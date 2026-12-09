@@ -274,7 +274,9 @@ export const STORAGE_OWNERSHIP = [
       "electron_main"
     ],
     "schemaVersion": 1,
-    "backupPolicy": "none"
+    "backupPolicy": "required_before_flip",
+    "workPackage": "W5",
+    "backupShape": "namespace_backup"
   },
   {
     "id": "mcp_removal_evidence",

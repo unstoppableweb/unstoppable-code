@@ -49,6 +49,19 @@ export type GeneratedWatcherMessageDeliveryOutcome =
   | 'parent_gone';
 
 const DESTINATION_UNAVAILABLE = 'Watcher destination chat is not available.';
+
+/**
+ * CAN-9632: the destination chat can't take the message (`parent_gone`): no
+ * live chat tab, a read-only or non-chat tab, a Bot's terminal-backed chat, or
+ * a scope that takes no turns. Typed, so a caller decides from this result
+ * where it was observed instead of re-reading the chat later.
+ */
+export class WatcherDestinationUnavailableError extends Error {
+  constructor() {
+    super(DESTINATION_UNAVAILABLE);
+    this.name = 'WatcherDestinationUnavailableError';
+  }
+}
 const deliveryTails = new Map<string, Promise<void>>();
 
 /**
@@ -392,6 +405,6 @@ export async function deliverWatcherMessageToChat(
       : {}),
     watcherDeliveryId: delivery.deliveryId,
   });
-  if (outcome === 'parent_gone') throw new Error(DESTINATION_UNAVAILABLE);
+  if (outcome === 'parent_gone') throw new WatcherDestinationUnavailableError();
   return outcome;
 }

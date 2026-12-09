@@ -110,8 +110,8 @@ import { registerHostedSettingsCanopyClient } from './hosted-settings-client-reg
 /**
  * Build the desktop capability set for a given platform. Desktop runs the full
  * local-first app, so everything is enabled except voice dictation, which
- * runs on macOS (voice mode's speech engine) and Linux (the bundled helper),
- * not on Windows. The web adapter
+ * runs on macOS and Linux through the speech worker, with a Linux helper
+ * fallback during model migration, and not on Windows. The web adapter
  * reports a relay-limited set (CAN-736).
  *
  * `nativeWorktreeOpen` is `true` because the native `OpenDropdown` IDE/Finder
@@ -949,7 +949,7 @@ export function createDesktopCanopyClient(
     typeof window !== 'undefined' &&
     window.api?.voice?.readAloud !== undefined &&
     window.api.voiceCall !== undefined
-      ? desktopVoiceClients(window.api.voiceCall, resolveDesktopPlatform())
+      ? desktopVoiceClients(window.api.voiceCall)
       : {}),
     // Registry reads (BOTS-10, BOTS-08). Writes stay refused until the
     // placement operations land.
@@ -1075,7 +1075,6 @@ function pairedScopeCapabilities(
  */
 function desktopVoiceClients(
   voiceCall: VoiceCallApi,
-  platform: NodeJS.Platform,
 ): Pick<CanopyClient, 'voiceFeatures' | 'voiceMode'> {
   const voiceFeatures = createDesktopVoiceFeatures({
     api: window.api.voice,
@@ -1086,12 +1085,7 @@ function desktopVoiceClients(
   });
   return {
     voiceFeatures,
-    // Linux's recognition model serves its dictation helper, which voice
-    // mode's speech engine can't read yet.
-    voiceMode: createDesktopVoiceModeClient(
-      voiceFeatures,
-      platform !== 'linux',
-    ),
+    voiceMode: createDesktopVoiceModeClient(voiceFeatures, true),
   };
 }
 

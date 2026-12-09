@@ -230,12 +230,14 @@ import {
   createDaemonHookSourceHost,
 } from '@canopy/core-runtime/node/initiated-work/daemon-hook-sources';
 import {
+  activateFileAnnotationsOwnerFlip,
   CORE_ANNOTATION_READ_CALLER_GRANTS,
   CORE_ANNOTATION_WRITE_CALLER_GRANTS,
   createCoreAnnotationReadModule,
   createCoreAnnotationWriteModule,
   createDaemonAnnotationReadHost,
   isDaemonAnnotationsWriter,
+  opensFileAnnotationWrites,
 } from '@canopy/core-runtime/node/annotations/daemon-annotation-reads';
 import { createDaemonCatalogSourceList } from './catalog-source-list';
 import { createDaemonTerminalModule } from './terminals';
@@ -849,10 +851,15 @@ export interface StartCanopyDaemonOptions extends CanopyDaemonArguments {
    * replace the compiled ones for the file_annotations gate and every
    * annotation write. Main never supplies them, so production keeps the
    * compiled rows, which leave file_annotations with Electron main, and
-   * composes no annotation write.
+   * composes no annotation write. `peers` replaces the presence records the
+   * owner-flip activation defers on (7b-2), and `readinessMs` how long the
+   * start waits for that activation; production uses
+   * PREFERENCE_ACTIVATION_READINESS_MS.
    */
   readonly annotations?: {
     readonly ownership: readonly StorageOwnershipRow[];
+    readonly peers?: () => Promise<readonly string[]>;
+    readonly readinessMs?: number;
   };
   /**
    * Trusted test composition only (CAN-8106): ownership rows that replace the
@@ -1170,6 +1177,33 @@ export function sealDaemonClosure(
 
 /** Past phase 7's 5 s; CAN-8314's 60 s wait still covers the stop. */
 const PREFERENCE_STOP_SETTLE_MS = 10_000;
+
+/**
+ * Waits for `work`, at most `ms` or until `signal` aborts; past either the
+ * work goes on in the background (CAN-8592).
+ */
+async function withinReadiness(
+  work: Promise<void>,
+  signal: AbortSignal | undefined,
+  ms: number,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort = (): void => undefined;
+  try {
+    await Promise.race([
+      work,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ms);
+        onAbort = resolve;
+        if (signal?.aborted) resolve();
+        signal?.addEventListener('abort', onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
 
 /** Whether `work` settles within `ms`; the timer never outlives the race. */
 async function settlesWithin(
@@ -1654,13 +1688,19 @@ async function startOwnedDaemon(
     let hookSources: RuntimeModule | undefined;
     // CAN-4735: the annotation reads, for scopes this root tracks, and the
     // writes only where the rows name the daemon file_annotations' writer.
+    // Those stay closed until its owner flip (7b-2), run once this daemon
+    // has published, opens them.
     const annotationOwnership =
       options.annotations?.ownership ?? STORAGE_OWNERSHIP;
     const annotationWriter = isDaemonAnnotationsWriter(annotationOwnership);
+    let annotationWritesOpen = false;
     const annotationHost = createDaemonAnnotationReadHost({
       dataRoot: canonicalDataRoot,
       resolveScope,
-      ...(annotationWriter && { writeOwnership: annotationOwnership }),
+      ...(annotationWriter && {
+        writeOwnership: annotationOwnership,
+        writesOpen: (): boolean => annotationWritesOpen,
+      }),
     });
     const annotationReads = createCoreAnnotationReadModule(annotationHost);
     const annotationWrites = annotationWriter
@@ -2193,8 +2233,20 @@ async function startOwnedDaemon(
     const preferencesSettled = async (): Promise<boolean> =>
       !preferenceDocument ||
       (await settlesWithin(preferenceDocument.quiesce(), settleMs));
+    // The file_annotations flip writes the root too, so the endpoint stays
+    // until it has settled as well.
+    let annotationActivation: Promise<void> | undefined;
+    const annotationsSettled = async (): Promise<boolean> =>
+      !annotationActivation ||
+      (await settlesWithin(annotationActivation, settleMs));
+    // Past a bound the endpoint stays: a failed start exits like a crash.
     undo.push(async () => {
-      if (!(await w5Exited(w5)) || !(await preferencesSettled())) return;
+      if (
+        !(await w5Exited(w5)) ||
+        !(await preferencesSettled()) ||
+        !(await annotationsSettled())
+      )
+        return;
       await closePublication();
     });
     // CAN-8592: the activation, migrations and stamp write the preferences
@@ -2202,25 +2254,57 @@ async function startOwnedDaemon(
     // endpoint threw above. Past the bound it finishes in the background and
     // the write latch refuses saves meanwhile. Never rejects; the runtime's
     // stop waits for it, and the endpoint stays until it has settled.
-    if (preferenceDocument) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let onAbort = (): void => undefined;
-      try {
-        await Promise.race([
-          preferenceDocument.load(),
-          new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, PREFERENCE_ACTIVATION_READINESS_MS);
-            onAbort = resolve;
-            if (options.startupSignal?.aborted) resolve();
-            options.startupSignal?.addEventListener('abort', onAbort, {
-              once: true,
-            });
-          }),
-        ]);
-      } finally {
-        clearTimeout(timer);
-        options.startupSignal?.removeEventListener('abort', onAbort);
-      }
+    if (preferenceDocument)
+      await withinReadiness(
+        preferenceDocument.load(),
+        options.startupSignal,
+        PREFERENCE_ACTIVATION_READINESS_MS,
+      );
+    // CAN-4735 7b-2: as the preferences activation (CAN-8592), only the
+    // daemon that published flips file_annotations; one that lost the
+    // endpoint threw above. Writes are refused until it opens them, and past
+    // the readiness bound it finishes in the background. Never rejects.
+    if (annotationWriter) {
+      annotationActivation = activateFileAnnotationsOwnerFlip({
+        dataRoot: canonicalDataRoot,
+        ownership: annotationOwnership,
+        // A peer whose presence says it writes annotations through the
+        // daemon is no pre-flip writer; every other live peer but a daemon
+        // defers the flip.
+        preFlipWriters: async () =>
+          options.annotations?.peers
+            ? options.annotations.peers()
+            : (
+                await listW5RootPresencePeerRecords({
+                  dataRoot: canonicalDataRoot,
+                  inspect: (pid) =>
+                    platform.supervision.inspectProcess({ pid }),
+                })
+              )
+                .filter(
+                  ({ hostKind, daemonAnnotationsOwner }) =>
+                    hostKind !== 'daemon' && !daemonAnnotationsOwner,
+                )
+                .map(({ hostKind }) => hostKind),
+        syncDirectory: (folder) => flushDirectory(folder, { os }),
+        flushRequiresWriteHandle: os === 'win32',
+        log: DAEMON_PREFERENCE_LOG,
+      }).then(
+        (outcome) => {
+          annotationWritesOpen = opensFileAnnotationWrites(outcome);
+        },
+        (error: unknown) => {
+          DAEMON_PREFERENCE_LOG.error(
+            'The file annotations owner flip failed; writes stay closed and the next launch retries.',
+            error,
+          );
+        },
+      );
+      await withinReadiness(
+        annotationActivation,
+        options.startupSignal,
+        options.annotations?.readinessMs ?? PREFERENCE_ACTIVATION_READINESS_MS,
+      );
     }
     checkStartup();
     let requestStop: (reason: string) => void = () => undefined;
@@ -2451,6 +2535,8 @@ async function startOwnedDaemon(
       // this one waits on, bounded, before the endpoint goes.
       if (!(await preferencesSettled()))
         throw new Error('The preferences activation has not settled.');
+      if (!(await annotationsSettled()))
+        throw new Error('The file annotations owner flip has not settled.');
       await closePublication();
       uninstallRowSource();
       uninstallDetectedPlans();

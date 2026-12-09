@@ -3130,6 +3130,8 @@ export interface SearchPullRequestsResponse {
 export interface GetRepoSlugRequest {
   /** Absolute path of the repo whose origin remote is inspected. */
   repoPath: string;
+  /** Skip the cached slug and read origin again; the read replaces the entry. */
+  fresh?: boolean;
 }
 
 export interface RepoSlug {
@@ -15368,6 +15370,10 @@ export interface AutomationRunTarget {
 export type { AutomationSkipReason } from '@canopy/protocol/agent-artifacts';
 import type { AutomationSkipReason } from '@canopy/protocol/agent-artifacts';
 
+/** Known cause of a failed automation run (CAN-9578). */
+export type { AutomationFailureReason } from '@canopy/protocol/agent-artifacts';
+import type { AutomationFailureReason } from '@canopy/protocol/agent-artifacts';
+
 /** Scope used when comparing If Command idempotency keys. */
 export type AutomationIfCommandIdempotencyScope = 'global' | 'self';
 
@@ -16181,6 +16187,8 @@ export interface ScheduledActivityRun {
   /** The omitted count is a lower bound because enumeration hit a safety cap. */
   missedOccurrencesTruncated?: boolean;
   error?: string;
+  /** Set with `error` on a failed run whose cause is known. */
+  failureReason?: AutomationFailureReason;
   result?: AutomationRunResult;
   skipReason?: AutomationSkipReason;
   idempotencyKey?: string;
@@ -25011,6 +25019,10 @@ export const IPC_CHANNELS = {
   botsDelete: 'bots:delete',
   botsSettingsLoad: 'bots:settings:load',
   botsSettingsSave: 'bots:settings:save',
+  // CAN-9525: Share a custom Bot. This computer's own app windows only.
+  botsShareGetState: 'bots:share:get-state',
+  botsSharePublish: 'bots:share:publish',
+  botsShareStop: 'bots:share:stop',
   experimentsGetSnapshot: 'experiments:get-snapshot',
   experimentsSetChoice: 'experiments:set-choice',
   experimentsSnapshotChanged: 'experiments:snapshot-changed',

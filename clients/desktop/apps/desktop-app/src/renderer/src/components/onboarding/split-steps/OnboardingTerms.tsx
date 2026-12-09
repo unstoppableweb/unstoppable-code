@@ -79,7 +79,11 @@ export function OnboardingWelcomePoints({
       {/* The agents step signs in with the person's own Claude, Codex and
           other accounts. */}
       <OnboardingPoint icon={<KeyIcon size="md" aria-hidden />}>
-        Bring your own subscription
+        <span className="flex flex-col gap-0.5">
+          <span>Bring your own subscription</span>
+          {/* As the data choices' notes below: what the point means (CAN-9588). */}
+          <span className="text-xs fg-tertiary">Claude, Codex and more</span>
+        </span>
       </OnboardingPoint>
       {children}
     </OnboardingPoints>

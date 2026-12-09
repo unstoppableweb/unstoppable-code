@@ -153,7 +153,7 @@ export const MOONSHINE_SMALL_STREAMING_EN = entry({
  * The recognition model voice mode's speech engine reads (CAN-8468). The
  * engine (`@moonshine-ai/moonshine-wasm` 0.1.6, its newest release) loads
  * one `frontend.ort`, which `quantized_26_11_02` splits into a model and its
- * weights, so voice mode pins the version before the split. Sizes and
+ * weights, so every desktop pins the version before the split. Sizes and
  * sha256 were taken from Moonshine's own server over HTTPS, without
  * redirects, on 2026-12-01.
  */
@@ -209,6 +209,10 @@ export const MOONSHINE_MEDIUM_STREAMING_EN_VOICE_MODE = entry({
   ],
 });
 
+/** Verified pre-migration copies the Linux helper can still read. */
+export const LEGACY_LINUX_DICTATION_MODELS: readonly SpeechModelManifestEntry[] =
+  [MOONSHINE_MEDIUM_STREAMING_EN, MOONSHINE_SMALL_STREAMING_EN];
+
 /** Every model this version knows, by id. */
 export const SPEECH_MODEL_MANIFEST: Readonly<
   Record<string, SpeechModelManifestEntry>
@@ -220,9 +224,8 @@ export const SPEECH_MODEL_MANIFEST: Readonly<
 };
 
 /**
- * The model this version installs for Linux dictation. `medium-streaming`
- * is the default (D2); switching to `small-streaming` is a change here, not
- * in the helper. Elsewhere the store's recognition model serves only voice
- * mode, which installs {@link MOONSHINE_MEDIUM_STREAMING_EN_VOICE_MODE}.
+ * One recognition model for dictation and voice mode on every desktop.
+ * The legacy Linux copies stay known until the replacement verifies, so
+ * existing users can dictate through the helper during migration (CAN-8627).
  */
-export const DEFAULT_SPEECH_MODEL = MOONSHINE_MEDIUM_STREAMING_EN;
+export const DEFAULT_SPEECH_MODEL = MOONSHINE_MEDIUM_STREAMING_EN_VOICE_MODE;

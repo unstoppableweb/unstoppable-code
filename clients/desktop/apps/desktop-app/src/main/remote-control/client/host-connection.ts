@@ -33,6 +33,9 @@ import {
   SessionClockReadingSchema,
   InvokeParamsSchema,
   isRemoteChannelUnavailableError,
+  CoreCallResultSchema,
+  RemoteOperationFailureSchema,
+  REMOTE_CORE_GATE_CODES,
   REMOTE_PROTOCOL_MISMATCH_CODE,
   REMOTE_EVENTS,
   REMOTE_METHODS,
@@ -65,7 +68,20 @@ import {
   RpcPublicError,
   RpcRemoteError,
 } from '../transport/rpc-peer';
-import { PAIRED_EXPIRY_CHANNELS } from './paired-invoke-deadlines';
+import {
+  PAIRED_EXPIRY_CHANNELS,
+  pairedInvokeDeadlineMs,
+  PAIRED_READ_DEADLINE_MS,
+} from './paired-invoke-deadlines';
+import { SHARED_CONTAINER_CORE_ROUTES } from './shared-container-core-routes';
+
+/** Refused before it ran, as the host refuses a late call: safe to retry. */
+function expiredCall(): RpcRemoteError {
+  return new RpcRemoteError(
+    'The call expired before the other computer could run it.',
+    'timeout',
+  );
+}
 
 /** Wall and monotonic clocks apart by more than this since a clock base mean a sleep. */
 const CLOCK_BASE_DRIFT_MS = 2_000;
@@ -502,26 +518,27 @@ export class RemoteHostConnection {
       if ('reply' in legacy) return legacy.reply;
       sent = [legacy.forward, ...args.slice(1)];
     }
+    // A host that lists the operation serves it, so it gets the call over
+    // core and every refusal reaches the window (CAN-8398 2a).
+    // shortcut: a host that doesn't list it (an older one) still gets the
+    // bridge channel, which has no deadline; drop this when CAN-8398 retires
+    // the bridge here.
+    const route = SHARED_CONTAINER_CORE_ROUTES.get(channel);
+    if (route && this.helloValue?.coreOperations?.[route.operation] === 1)
+      return this.callSharedContainerCore(
+        rpc,
+        route,
+        sent,
+        timeoutMs ??
+          pairedInvokeDeadlineMs(channel, sent) ??
+          PAIRED_READ_DEADLINE_MS,
+      );
     // No deadline by default: local IPC has none, and a dropped session
     // rejects. A paired window's calls pass one (CAN-8536), and it travels on
-    // the host's session clock where the host keeps one (CAN-9276): its
-    // reading plus the time since, so the two wall clocks needn't agree.
-    const base = PAIRED_EXPIRY_CHANNELS.has(channel) ? this.clockBase : null;
-    // This computer's monotonic clock pauses while it sleeps, so a base the
-    // wall clock has moved away from is stale: the call goes without an
-    // expiry, as before, and the clock is read again.
-    const fresh =
-      base !== null &&
-      Math.abs(Date.now() - base.wall - (performance.now() - base.at)) <=
-        CLOCK_BASE_DRIFT_MS;
-    if (base && !fresh) this.refreshClock(rpc);
-    const expiry =
-      timeoutMs !== null && base && fresh
-        ? {
-            generation: base.generation,
-            at: base.reading + (performance.now() - base.at) + timeoutMs,
-          }
-        : undefined;
+    // the host's session clock where the host keeps one (CAN-9276).
+    const expiry = PAIRED_EXPIRY_CHANNELS.has(channel)
+      ? this.expiryIn(rpc, timeoutMs)
+      : undefined;
     try {
       const result = await rpc.request(
         REMOTE_METHODS.invoke,
@@ -599,6 +616,99 @@ export class RemoteHostConnection {
     return this.mcpSignInStarts.delete(id);
   }
 
+  /**
+   * An expiry `budgetMs` from now on the host's session clock: its reading
+   * plus the time since, so the two wall clocks needn't agree. This
+   * computer's monotonic clock pauses while it sleeps, so a base the wall
+   * clock has moved away from is stale: no expiry, and the clock is read
+   * again.
+   */
+  private expiryIn(
+    rpc: RpcPeer,
+    budgetMs: number | null,
+  ): { generation: number; at: number } | undefined {
+    const base = this.clockBase;
+    if (!base) return undefined;
+    if (
+      Math.abs(Date.now() - base.wall - (performance.now() - base.at)) >
+      CLOCK_BASE_DRIFT_MS
+    ) {
+      this.refreshClock(rpc);
+      return undefined;
+    }
+    return budgetMs === null
+      ? undefined
+      : {
+          generation: base.generation,
+          at: base.reading + (performance.now() - base.at) + budgetMs,
+        };
+  }
+
+  /**
+   * A shared-container channel as the core operation the host serves for it
+   * (CAN-8398 2a). One deadline covers the call, its clock reads and the
+   * wait for the host: a stale clock is read again and the call resent once
+   * over core with only the time left, and a call out of time is refused as
+   * a timeout the caller may retry. A late or stale call never goes to the
+   * channel, which has no deadline.
+   */
+  private async callSharedContainerCore(
+    rpc: RpcPeer,
+    route: NonNullable<ReturnType<typeof SHARED_CONTAINER_CORE_ROUTES.get>>,
+    args: unknown[],
+    budgetMs: number,
+  ): Promise<unknown> {
+    const deadline = performance.now() + budgetMs;
+    const left = (): number => deadline - performance.now();
+    for (let attempt = 0; ; attempt += 1) {
+      let expiry = left() > 0 ? this.expiryIn(rpc, left()) : undefined;
+      if (!expiry && left() > 0) {
+        await this.clockSettledWithin(left());
+        expiry = left() > 0 ? this.expiryIn(rpc, left()) : undefined;
+      }
+      if (!expiry) throw expiredCall();
+      const answer = CoreCallResultSchema.parse(
+        await rpc.request(
+          REMOTE_METHODS.coreCall,
+          {
+            operation: route.operation,
+            version: 1,
+            params: route.params(args),
+            expiry,
+          },
+          // Like every paired call's (CAN-8536), this timer pauses while the
+          // session is suspended; the host's expiry still bounds delivery.
+          { timeoutMs: Math.ceil(left()) },
+        ),
+      );
+      if (answer.ok) return route.reply(answer.result);
+      const { kind, code, message, retry } = answer.error;
+      if (code === REMOTE_CORE_GATE_CODES.staleClock && attempt === 0) {
+        this.refreshClock(rpc);
+        await this.clockSettledWithin(left());
+        continue;
+      }
+      // Refused at the gate, so it never ran.
+      if (
+        code === REMOTE_CORE_GATE_CODES.staleClock ||
+        code === REMOTE_CORE_GATE_CODES.deliveryExpired
+      )
+        throw expiredCall();
+      // The host's refusal, as the bridge passed its refusals on: its text,
+      // which only declared operation errors carry, and its retry advice.
+      const advice = RemoteOperationFailureSchema.safeParse({
+        status: kind,
+        retry,
+      });
+      throw new RpcRemoteError(
+        message,
+        undefined,
+        undefined,
+        advice.success ? advice.data : undefined,
+      );
+    }
+  }
+
   private refreshClock(rpc: RpcPeer): void {
     if (this.clockRefresh) return;
     const read = (): Promise<void> => {
@@ -629,6 +739,18 @@ export class RemoteHostConnection {
   /** Settles once a clock read under way has, so a call stamps the new one. */
   clockSettled(): Promise<void> {
     return this.clockRefresh ?? Promise.resolve();
+  }
+
+  /** As clockSettled, but no longer than `ms`: a call's deadline still holds. */
+  private async clockSettledWithin(ms: number): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      this.clockSettled(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, Math.max(0, ms));
+      }),
+    ]);
+    clearTimeout(timer);
   }
 
   post(
@@ -831,6 +953,11 @@ export class RemoteHostConnection {
         version: this.options.version,
         ...(controller ? { controller } : {}),
         exactWorktreeBaseBranch: true,
+        // Its core calls beyond updates carry an expiry (CAN-4182).
+        expiries: true,
+        // It sends a channel over core when the host lists the operation
+        // (SHARED_CONTAINER_CORE_ROUTES), so the host refuses the channel.
+        coreCalls: true,
         transport: { resume: REMOTE_TRANSPORT_RESUME_VERSION },
         ...(this.options.webPreview?.() === true
           ? { webPreview: { version: REMOTE_TUNNEL_VERSION } }

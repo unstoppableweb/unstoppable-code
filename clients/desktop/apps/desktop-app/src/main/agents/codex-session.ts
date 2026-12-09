@@ -1635,6 +1635,10 @@ export class CodexProvider implements AgentProvider {
       },
       getAppliedCodexThinkingLevel: (turnId) =>
         client?.getAppliedThinkingLevel(turnId),
+      getAppliedCodexAiCreditsRouted: (turnId) =>
+        client?.getAppliedAiCreditsRouted(turnId),
+      getAppliedCodexServiceTier: (turnId) =>
+        client?.getAppliedServiceTier(turnId),
       getSteeringTarget: () => client?.getSteeringTarget(),
       getSteeringWorkingDirectory: () => opts.cwd,
       submitSteeringInput: (text, attemptId, userMessageId, target, handoff) =>

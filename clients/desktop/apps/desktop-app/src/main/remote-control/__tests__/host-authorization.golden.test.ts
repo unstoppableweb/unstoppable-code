@@ -180,6 +180,8 @@ import { createPairedComputersApi } from '../../../preload/api/paired-computers-
 import type { PreloadIpcRenderer } from '../../../preload/ipc-router';
 import type { HostBridge } from '../host/bridge-window';
 import { pairingProofFor } from '../host/controller-profile';
+import type * as VoiceFeatures from '../../voice/voice-features';
+import { VoiceCallService } from '../../voice-call/service';
 import { mcpRemoteSignInTarget } from '../host/mcp-sign-in-target';
 import { RemoteHostConnection } from '../client/host-connection';
 import { cancelMcpOAuthFlow, startMcpOAuthFlow } from '../../mcp/oauth-client';
@@ -1527,7 +1529,7 @@ describe('controller profiles', () => {
   );
 
   it.each(['desktop', 'mobile', 'browser'] as const)(
-    "keeps Bot settings' edit, delete and settings routes from a %s controller (CAN-7405)",
+    "keeps Bot settings' edit, delete, settings and share routes from a %s controller (CAN-7405, CAN-9525)",
     async (kind) => {
       // Bot settings edit and delete as this computer's person, so they
       // stay with this computer's own app window, as New Bot does.
@@ -1562,6 +1564,19 @@ describe('controller profiles', () => {
           IPC_CHANNELS.botsSettingsSave,
           [{ botId, kind: 'instructions', content: 'x', revision: '1' }],
         ],
+        // CAN-9525: sharing a Bot publishes its instructions to the cloud.
+        [IPC_CHANNELS.botsShareGetState, [{ botId }]],
+        [
+          IPC_CHANNELS.botsSharePublish,
+          [
+            {
+              botId,
+              audience: 'public',
+              include: { plugins: true, routines: false },
+            },
+          ],
+        ],
+        [IPC_CHANNELS.botsShareStop, [{ botId }]],
       ] satisfies [string, unknown[]][]) {
         expect(await invokeCodeWith(rpc, channel, args)).toBe(
           'remote_channel_unavailable',
@@ -2262,6 +2277,181 @@ describe('one-window desktop controllers (CAN-7758)', () => {
     await values.endChat(chat);
     await expect(readOutput()).resolves.toEqual({ status: 'not_found' });
     await expect(readTranscript()).resolves.toEqual({ lines: [] });
+  });
+
+  it('hands a paired window its newest redacted records within what it takes, never a newest one past it, when redaction lengthens a transcript or output (CAN-9791)', async () => {
+    const live = jest
+      .spyOn(pairedWindowChat, 'requestNamesLiveChat')
+      .mockResolvedValue(true);
+    cleanups.push(() => live.mockRestore());
+    const dir = await mkdtemp(join(tmpdir(), 'rc-redacted-size-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const values = new ChatSecretStore({
+      filePath: (): string => join(dir, 'chat-secrets.json'),
+      auditFilePath: (): string => join(dir, 'audit.jsonl'),
+      encryption: {
+        available: (): boolean => true,
+        encrypt: (text: string): Buffer => Buffer.from(text, 'utf8'),
+        decrypt: (ciphertext: Buffer): string => ciphertext.toString('utf8'),
+      },
+    });
+    setChatSecretStoreForTests(values);
+    cleanups.push(() => setChatSecretStoreForTests(null));
+    const chat = { projectId: 'shop', worktreeId: 'release', chatId: 'chat-1' };
+    // A 4-character value, the shortest redaction matches: each 'abcd '
+    // goes out as 33 characters.
+    // A 64-character name, the longest: each 'wxyz' goes out as 73.
+    const longName = 'DEPLOY_TOKEN_'.padEnd(64, 'X');
+    await values.put(chat, {
+      DEPLOY_TOKEN_PRODUCTION: 'abcd',
+      [longName]: 'wxyz',
+    });
+    const marker = '[secret:DEPLOY_TOKEN_PRODUCTION]';
+    const dense = (units: number): string => 'abcd '.repeat(units);
+    const redacted = (units: number): string => `${marker} `.repeat(units);
+    let transcript: unknown = null;
+    let output: unknown = null;
+    const hub = new Hub();
+    const desktop = addController(hub, 'desktop');
+    const browser = addController(hub, 'browser');
+    const host = await createHost(hub, {
+      settings: {
+        pairedControllers: [pinned(desktop), pinned(browser, 'browser')],
+      },
+      invokeResultFor: (channel) =>
+        channel === IPC_CHANNELS.activityReadTaskOutput
+          ? output
+          : channel === IPC_CHANNELS.activityReadChatWorkflowAgentTranscript
+            ? transcript
+            : 'ok',
+    });
+    const { rpc } = await control(host, desktop);
+    await hello(rpc, { version: VERSION, controller: oneWindow });
+    const read = async (channel: string, extra: object): Promise<unknown> =>
+      rpc.request(REMOTE_METHODS.invoke, {
+        channel,
+        args: [{ ...chat, ...extra }],
+      });
+    const readTranscript = (): Promise<unknown> =>
+      read(IPC_CHANNELS.activityReadChatWorkflowAgentTranscript, {
+        runId: 'wf_abc123',
+        agentId: 'a1',
+      });
+    // 1.5 M characters read, 9.9 M once redacted: the newest whole records
+    // within 8 Mi characters, marked truncated.
+    transcript = {
+      lines: [
+        'first record',
+        ...Array.from({ length: 299 }, () => dense(1_000)),
+        'last record abcd',
+      ],
+    };
+    const tail = (await readTranscript()) as {
+      lines: string[];
+      truncated?: boolean;
+    };
+    const chars = tail.lines.reduce((sum, line) => sum + line.length, 0);
+    expect(tail.truncated).toBe(true);
+    expect(chars).toBeLessThanOrEqual(8 * 1024 * 1024);
+    expect(chars).toBeGreaterThan(8 * 1024 * 1024 - 33_000);
+    expect(tail.lines.at(-1)).toBe(`last record ${marker}`);
+    expect(tail.lines[0]).toBe(redacted(1_000));
+    expect(tail.lines.join('\n')).not.toContain('abcd');
+    // A newest record past that alone: no lines, never an older one.
+    transcript = { lines: ['older record', dense(300_000)] };
+    await expect(readTranscript()).resolves.toEqual({
+      lines: [],
+      tooLarge: true,
+    });
+    // A paired browser has no such cap: it gets the transcript redacted only.
+    const { rpc: web } = await control(host, browser);
+    await hello(web, {
+      version: VERSION,
+      controller: { kind: 'browser', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    await expect(
+      web.request(REMOTE_METHODS.invoke, {
+        channel: IPC_CHANNELS.activityReadChatWorkflowAgentTranscript,
+        args: [{ ...chat, runId: 'wf_abc123', agentId: 'a1' }],
+      }),
+    ).resolves.toEqual({ lines: ['older record', redacted(300_000)] });
+    // Output read within 256 KiB, 1.65 MB once redacted: its newest whole
+    // lines within 1 MiB of UTF-8, marked truncated.
+    output = {
+      status: 'ok',
+      lines: Array.from({ length: 50 }, () => dense(1_000)),
+      nextOffset: 250_000,
+      reset: false,
+      truncated: false,
+      done: true,
+    };
+    const page = (await read(IPC_CHANNELS.activityReadTaskOutput, {
+      taskId: 'task-1',
+    })) as { lines: string[]; truncated: boolean; nextOffset: number };
+    expect(page.truncated).toBe(true);
+    expect(page.nextOffset).toBe(250_000);
+    expect(page.lines).toEqual(
+      Array.from({ length: Math.floor((1024 * 1024) / 33_000) }, () =>
+        redacted(1_000),
+      ),
+    );
+    // The separate window has no such cap either: it gets both redacted only.
+    const separate = await control(host, desktop);
+    await hello(separate.rpc);
+    const readSeparate = (channel: string, extra: object): Promise<unknown> =>
+      separate.rpc.request(REMOTE_METHODS.invoke, {
+        channel,
+        args: [{ ...chat, ...extra }],
+      });
+    await expect(
+      readSeparate(IPC_CHANNELS.activityReadChatWorkflowAgentTranscript, {
+        runId: 'wf_abc123',
+        agentId: 'a1',
+      }),
+    ).resolves.toEqual({ lines: ['older record', redacted(300_000)] });
+    await expect(
+      readSeparate(IPC_CHANNELS.activityReadTaskOutput, { taskId: 'task-1' }),
+    ).resolves.toMatchObject({
+      truncated: false,
+      lines: Array.from({ length: 50 }, () => redacted(1_000)),
+    });
+    // A page after an offset is at most 64 KiB as the reader returns it;
+    // dense with the long-named value, it is 1.17 MB once redacted. Read
+    // after an offset, it never skips lines its next read would miss.
+    const page64 = Array.from({ length: 16 }, () => 'wxyz'.repeat(1_000));
+    expect(page64.join('\n').length).toBeLessThanOrEqual(64 * 1024);
+    output = {
+      status: 'ok',
+      lines: page64,
+      nextOffset: 64_015,
+      reset: false,
+      truncated: false,
+      done: false,
+    };
+    await expect(
+      read(IPC_CHANNELS.activityReadTaskOutput, {
+        taskId: 'task-1',
+        fromOffset: 0,
+      }),
+    ).resolves.toEqual({ status: 'not_found' });
+    // A reset after an offset (another file, CAN-9783) answers with a tail,
+    // which keeps its newest lines as any tail does.
+    output = { ...(output as object), reset: true };
+    await expect(
+      read(IPC_CHANNELS.activityReadTaskOutput, {
+        taskId: 'task-1',
+        fromOffset: 0,
+      }),
+    ).resolves.toMatchObject({ status: 'ok', reset: true, truncated: true });
+    output = { ...(output as object), reset: false };
+    // Read as a tail, the same page keeps its newest lines.
+    const tailPage = (await read(IPC_CHANNELS.activityReadTaskOutput, {
+      taskId: 'task-1',
+    })) as { lines: string[]; truncated: boolean };
+    expect(tailPage.truncated).toBe(true);
+    expect(tailPage.lines).toEqual(
+      Array.from({ length: 14 }, () => `[secret:${longName}]`.repeat(1_000)),
+    );
   });
 
   it("screens the output a paired window's Activity dialog reads, as it sends it: secret values replaced, and none once the chat's values are forgotten (CAN-8752)", async () => {
@@ -4265,6 +4455,100 @@ describe('one-window desktop controllers (CAN-7758)', () => {
     expect(desktop.pushes).toEqual(pushes);
   });
 
+  it('hands another computer or a phone live tasks without their text, the same whether or not a guess matched another chat (CAN-9640)', async () => {
+    const task = { projectId: 'shop', worktreeId: 'release' };
+    const row = (description: string): unknown => ({
+      chats: {
+        'chat-b': {
+          sessionActive: true,
+          liveTasks: [
+            {
+              taskId: 'bg-1',
+              status: 'running',
+              description,
+              workflowName: description,
+              phase: description,
+              summary: description,
+              usage: { toolUses: 2 },
+            },
+          ],
+        },
+      },
+    });
+    const textless = {
+      chats: {
+        'chat-b': {
+          sessionActive: true,
+          liveTasks: [
+            { taskId: 'bg-1', status: 'running', usage: { toolUses: 2 } },
+          ],
+        },
+      },
+    };
+    // This computer's own list with a task's text showing another chat's
+    // value, as a redaction marker or as the value itself, and one without.
+    let list = row('pin [secret:OTHER_PIN]');
+    const hub = new Hub();
+    const desktop = addController(hub, 'desktop');
+    const phone = addController(hub, 'mobile');
+    const host = await createHost(hub, {
+      settings: {
+        pairedControllers: [pinned(desktop), pinned(phone, 'mobile')],
+      },
+      invokeResultFor: (channel) =>
+        channel === IPC_CHANNELS.activityListLiveBgTasks ? list : 'ok',
+    });
+    const { rpc } = await control(host, desktop);
+    await hello(rpc, { version: VERSION, controller: oneWindow });
+    const { rpc: phoneRpc } = await control(host, phone);
+    await hello(phoneRpc);
+    const read = (peer: RpcPeer): Promise<unknown> =>
+      peer.request(REMOTE_METHODS.invoke, {
+        channel: IPC_CHANNELS.activityListLiveBgTasks,
+        args: [task],
+      });
+    const matched = [await read(rpc), await read(phoneRpc)];
+    list = row('pin 4831');
+    expect([await read(rpc), await read(phoneRpc)]).toEqual(matched);
+    expect(matched).toEqual([textless, textless]);
+  });
+
+  it("pushes another computer a live task without its text, so a closed chat's value in it doesn't reach that computer (CAN-9640)", async () => {
+    const { host, desktop } = await oneWindowSession({});
+    // Chat A closed, so its value is no longer redacted in chat B's row.
+    host.mainPush(IPC_CHANNELS.activityLiveBgTasksChanged, [
+      {
+        projectId: 'shop',
+        worktreeId: 'release',
+        chatId: 'chat-b',
+        sessionActive: true,
+        liveTasks: [
+          {
+            taskId: 'bg-1',
+            status: 'running',
+            description: 'deploy canary-closed-chat-a',
+            summary: 'deploy canary-closed-chat-a',
+          },
+        ],
+      },
+    ]);
+    await until(() => desktop.pushPayloads.length > 0);
+    expect(desktop.pushPayloads).toEqual([
+      {
+        channel: IPC_CHANNELS.activityLiveBgTasksChanged,
+        args: [
+          {
+            projectId: 'shop',
+            worktreeId: 'release',
+            chatId: 'chat-b',
+            sessionActive: true,
+            liveTasks: [{ taskId: 'bg-1', status: 'running' }],
+          },
+        ],
+      },
+    ]);
+  });
+
   it('refuses an incompatible second hello on an admitted session, which keeps serving its list', async () => {
     const { host, rpc } = await oneWindowSession({});
     for (const params of [
@@ -6166,6 +6450,87 @@ describe('browser controller channels', () => {
     });
     expect(await invokeCode(fromDesktop.rpc, channel)).toBe('ok');
     expect(host.bridge.invokes).toEqual([channel, ...archiveChannels, channel]);
+  });
+
+  it('announces Linux phone calls and refuses signaling when the phone flag turns off (CAN-8627)', async () => {
+    const flags = { phone: true };
+    let enabled = (): boolean => false;
+    try {
+      jest.isolateModules(() => {
+        jest.doMock('@canopy/core-platform', () => ({
+          hostPlatformOperatingSystem: (): string => 'linux',
+        }));
+        jest.doMock('../../feature-flags', () => ({
+          getFeatureFlagService: (): unknown => ({
+            isEnabled: (key: string): boolean =>
+              key === CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls.key &&
+              flags.phone,
+          }),
+        }));
+        enabled = jest.requireActual<typeof VoiceFeatures>(
+          '../../voice/voice-features',
+        ).phoneVoiceCallsEnabled;
+      });
+      const unexpected = (): never => {
+        throw new Error('Unexpected media or model access');
+      };
+      const calls = new VoiceCallService({
+        enabled,
+        readConfig: unexpected,
+        prepareSpeechModels: unexpected,
+        iceServers: unexpected,
+        replyModel: unexpected,
+        createCall: unexpected,
+        microphoneAllowed: unexpected,
+        chatWritable: unexpected,
+        newId: unexpected,
+      });
+      setVoiceCallServed(() => calls.serves());
+      const hub = new Hub();
+      const phone = addController(hub, 'mobile');
+      const host = await createHost(hub, {
+        settings: { pairedControllers: [pinned(phone, 'mobile')] },
+      });
+      const owner = {
+        controllerDeviceId: phone.identity.deviceId,
+        bridgeId: 1,
+        isAuthorized: (): boolean => true,
+        push: unexpected,
+        onGone: unexpected,
+      };
+      const signal = { op: 'hangup', callId: 'linux-phone-call-8627' };
+      const mobileHello = {
+        version: VERSION,
+        controller: {
+          kind: 'mobile' as const,
+          minVersion: REMOTE_PROTOCOL_VERSION,
+        },
+      };
+      for (const scenario of [
+        { phone: true },
+        { phone: false },
+        { phone: true },
+      ]) {
+        flags.phone = scenario.phone;
+        const connection = await control(host, phone);
+        const features = (await hello(connection.rpc, mobileHello)).features;
+        if (flags.phone) {
+          expect(features).toMatchObject({ voiceCall: true });
+          await expect(calls.handle(owner, signal)).resolves.toEqual({
+            ok: true,
+          });
+        } else {
+          expect(features).not.toHaveProperty('voiceCall');
+          await expect(calls.handle(owner, signal)).rejects.toThrow(
+            'voice_call_unavailable',
+          );
+        }
+      }
+    } finally {
+      setVoiceCallServed(() => false);
+      jest.dontMock('@canopy/core-platform');
+      jest.dontMock('../../feature-flags');
+    }
   });
 
   it('announces voice calls and serves their channels to phones and browsers only (CAN-8312, CAN-8620)', async () => {
@@ -16970,11 +17335,16 @@ describe('plan publication: serves no core.publication operation over the remote
         'core.publication.delete',
       ];
       await withPublicationController('desktop', async (session) => {
+        // CAN-8398 2a / Nick Q1: exactly these two are listed for desktop
+        // controllers; any other publication operation listed fails here.
         expect(
-          Object.keys(session.hello.coreOperations ?? {}).filter((operation) =>
-            operation.startsWith('core.publication.'),
-          ),
-        ).toEqual([]);
+          Object.keys(session.hello.coreOperations ?? {})
+            .filter((operation) => operation.startsWith('core.publication.'))
+            .sort(),
+        ).toEqual([
+          'core.publication.fileScope.update',
+          'core.publication.preview.get',
+        ]);
         const clock = session.hello.clock;
         if (!clock) throw new Error('The host sent no session clock.');
         const expiry = {

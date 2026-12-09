@@ -87,7 +87,11 @@ import type {
   PersistedChatTab,
   PersistedHostQueuedMessage,
 } from '@canopy/desktop-shared/types';
-import { getProviderForModel } from '@canopy/desktop-shared/types';
+import {
+  getProviderForModel,
+  normalizeAgentModelConfig,
+  resolveProviderModelConfig,
+} from '@canopy/desktop-shared/types';
 import type { AgentSentInfo } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import { readErrorClassification } from '@canopy/protocol/app-errors';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
@@ -310,6 +314,7 @@ import { chatInputRefusal } from '@canopy/protocol/remote-control/shell/input-de
 import type { SessionDiagnosticRecord } from '../../observability/service';
 import { setDelegationActivity } from '../../agents/delegation/activity';
 import { installDelegationLifecycle } from '../../agents/delegation/lifecycle';
+import { captureTypedSteerTurnModelConfig } from '../../agents/typed-steer-turn-model-config';
 import {
   resetWorkspaceTargetExclusionsForTests,
   withWorkspaceTargetAutoArchiveLease,
@@ -331,6 +336,31 @@ jest.mock('../../lib/chat-input-delivery-diagnostics', () => {
         mockInputDeliveryOutcomes.push(record);
       }),
   };
+});
+
+// The typed-steer cases resolve their follow-up from fixed preferences; every
+// other caller gets the real module (CAN-8967, CAN-9617).
+let mockTypedSteerPreferences: object | undefined;
+let mockProviderDefaultsRevision = 0;
+jest.mock('../../lib/preferences-store', () => {
+  let actual: Record<string | symbol, unknown> | undefined;
+  return new Proxy(
+    {},
+    {
+      get: (_target, key): unknown =>
+        key === 'readPreferencesFileDetailed' && mockTypedSteerPreferences
+          ? async (): Promise<unknown> => ({
+              preferences: mockTypedSteerPreferences,
+              authority: 'ok',
+            })
+          : key === 'getProviderModelConfigDefaultsRevision' &&
+              mockTypedSteerPreferences
+            ? (): number => mockProviderDefaultsRevision
+            : (actual ??= jest.requireActual('../../lib/preferences-store'))[
+                key
+              ],
+    },
+  );
 });
 
 jest.mock('../../observability', () => ({
@@ -19523,6 +19553,333 @@ describe('chat state service', () => {
         }
       },
     );
+
+    // CAN-9617: a typed steer joins a Codex turn only when the settings that
+    // turn applied are known and equal the follow-up's; anything unknown or
+    // different leaves the row queued. One row per rule, plus a control.
+    describe('typed steer admission reads the pinned turn (CAN-9617)', () => {
+      const request: ChatSendMessageRequest = {
+        ...SCOPE,
+        chatId: 'chat-1',
+        userMessageId: 'row-1',
+        text: 'Original message',
+        model: 'claude-opus-4-6',
+        providerType: 'claude',
+        inputMode: 'voice',
+        globalInstructionsSnapshot: '',
+      };
+      const followUp = resolveProviderModelConfig(
+        'codex',
+        {
+          thinkingLevel: request.thinkingLevel,
+          modelConfig: normalizeAgentModelConfig(request.modelConfig),
+          codexFastModeEnabled: request.codexFastModeEnabled,
+        },
+        undefined,
+      );
+      const matching: Partial<AgentSession> = {
+        getSteeringCapabilities: () => ({
+          provider: 'codex',
+          generation: 'generation-1',
+          steer: true,
+          withdraw: false,
+          interrupt: true,
+        }),
+        getSteeringTarget: () => ({
+          sessionId: 'thread-1',
+          turnId: 'native-1',
+        }),
+        getAppliedCodexThinkingLevel: () => followUp.thinkingLevel,
+        getAppliedCodexAiCreditsRouted: () => false,
+        getAppliedCodexContextWindow: () =>
+          followUp.contextWindow ?? 'model-default',
+        // The follow-up resolves Regular speed, which Codex sends as `default`.
+        getAppliedCodexServiceTier: () => 'default',
+      };
+
+      it.each<{
+        name: string;
+        session: Partial<AgentSession>;
+        /** The follow-up's own settings, when they differ from dispatch's. */
+        sent?: Partial<ChatSendMessageRequest>;
+        submits: boolean;
+      }>([
+        {
+          name: 'control: every applied setting matches',
+          session: {},
+          submits: true,
+        },
+        {
+          name: 'the pinned turn runs at another service tier',
+          session: { getAppliedCodexServiceTier: () => 'priority' },
+          submits: false,
+        },
+        {
+          name: "the pinned turn's service tier is unknown",
+          session: { getAppliedCodexServiceTier: () => undefined },
+          submits: false,
+        },
+        {
+          name: 'the turn applied another context window',
+          session: { getAppliedCodexContextWindow: () => 'maximum' },
+          submits: false,
+        },
+        {
+          name: 'the turn started through AI Credits',
+          session: { getAppliedCodexAiCreditsRouted: () => true },
+          submits: false,
+        },
+        {
+          // Ordinary dispatch refuses this pair; normalizing it alone would
+          // read Regular speed and match the Regular turn.
+          name: 'the follow-up asks for Regular speed with fast mode on',
+          session: {},
+          sent: { modelConfig: { speed: 'standard', fastMode: true } },
+          submits: false,
+        },
+      ])('$name', async ({ session, sent, submits }) => {
+        const f = await deliveryFixture({}, {}, paths, {
+          ...matching,
+          ...session,
+        });
+        // Dispatch recorded the same settings and speed as the follow-up, so
+        // only the turn's applied reads can tell the rows apart.
+        captureTypedSteerTurnModelConfig(
+          f.session,
+          'root-1',
+          followUp,
+          request,
+        );
+        mockTypedSteerPreferences = {};
+        try {
+          const steered = f.target.inputDelivery.steerQueued(
+            { ...request, ...sent },
+            () => [],
+            { commandId: 'steer-1', outcome: 'applied', entityId: 'chat-1' },
+            jest.fn(),
+            'desktop',
+            'restore',
+            undefined,
+            'queue-typed',
+            { steerTurnId: 'root-1', stillAdmitted: () => true },
+          );
+          if (submits) {
+            await steered;
+            expect(f.submittedCalls).toEqual([
+              expect.objectContaining({
+                target: { sessionId: 'thread-1', turnId: 'native-1' },
+              }),
+            ]);
+            return;
+          }
+          await expect(steered).rejects.toThrow(
+            'The running turn no longer matches this message',
+          );
+          expect(f.submission).not.toHaveBeenCalled();
+          // Refused before its claim: no attempt, so the row stays queued.
+          expect(
+            (await f.target.getState(f.scope)).tabsFile.tabs[0].inputDelivery
+              ?.rows ?? [],
+          ).toEqual([]);
+        } finally {
+          mockTypedSteerPreferences = undefined;
+        }
+      });
+
+      // CAN-8967 Rule B: the steer goes only to the native turn its check
+      // read; a turn Codex adopts after the check gets nothing.
+      it('pins the Codex turn its check read: a native turn adopted after the check gets no steer', async () => {
+        let adopted = false;
+        const f = await deliveryFixture({}, {}, paths, {
+          ...matching,
+          getAppliedCodexContextWindow: () => {
+            // Codex adopts a new native turn right after the check's reads.
+            void Promise.resolve().then(() => {
+              adopted = true;
+            });
+            return followUp.contextWindow ?? 'model-default';
+          },
+          getSteeringTarget: () => ({
+            sessionId: 'thread-1',
+            turnId: adopted ? 'native-2' : 'native-1',
+          }),
+        });
+        captureTypedSteerTurnModelConfig(
+          f.session,
+          'root-1',
+          followUp,
+          request,
+        );
+        mockTypedSteerPreferences = {};
+        try {
+          await expect(
+            f.target.inputDelivery.steerQueued(
+              request,
+              () => [],
+              { commandId: 'steer-1', outcome: 'applied', entityId: 'chat-1' },
+              jest.fn(),
+              'desktop',
+              'restore',
+              undefined,
+              'queue-typed',
+              { steerTurnId: 'root-1', stillAdmitted: () => true },
+            ),
+          ).rejects.toThrow('The running turn no longer matches this message');
+          expect(adopted).toBe(true);
+          expect(f.submission).not.toHaveBeenCalled();
+          expect(
+            (await f.target.getState(f.scope)).tabsFile.tabs[0].inputDelivery
+              ?.rows ?? [],
+          ).toEqual([]);
+        } finally {
+          mockTypedSteerPreferences = undefined;
+        }
+      });
+
+      // The claim's checks run while its transaction is built; its write is
+      // awaited before it publishes. A change in that gap refuses the claim
+      // at publication, so nothing publishes and the row stays queued.
+      it.each([
+        ['a send enters the live queue', 'send'],
+        ['Codex adopts another native turn', 'adopt'],
+        ['the Codex provider defaults change', 'defaults'],
+      ] as const)(
+        '%s while the claim is written: no steer, the row stays queued',
+        async (_name, change) => {
+          let queueReads = 0;
+          let changed = false;
+          const f = await deliveryFixture({}, {}, paths, {
+            ...matching,
+            getSteeringTarget: () => ({
+              sessionId: 'thread-1',
+              turnId: change === 'adopt' && changed ? 'native-2' : 'native-1',
+            }),
+          });
+          captureTypedSteerTurnModelConfig(
+            f.session,
+            'root-1',
+            followUp,
+            request,
+          );
+          mockTypedSteerPreferences = {};
+          try {
+            await expect(
+              f.target.inputDelivery.steerQueued(
+                request,
+                () => [],
+                {
+                  commandId: 'steer-1',
+                  outcome: 'applied',
+                  entityId: 'chat-1',
+                },
+                jest.fn(),
+                'desktop',
+                'restore',
+                undefined,
+                'queue-typed',
+                {
+                  steerTurnId: 'root-1',
+                  stillAdmitted: () => {
+                    queueReads += 1;
+                    // The second read is the claim transaction's; the change
+                    // lands while that transaction's write is awaited.
+                    if (queueReads === 2)
+                      void Promise.resolve().then(() => {
+                        changed = true;
+                        if (change === 'defaults') {
+                          // Fast becomes the Codex default: dispatch would
+                          // now send this follow-up at another tier.
+                          mockTypedSteerPreferences = {
+                            providerModelConfigDefaults: {
+                              codex: { speed: 'fast' },
+                            },
+                          };
+                          mockProviderDefaultsRevision += 1;
+                        }
+                      });
+                    return !(change === 'send' && changed);
+                  },
+                },
+              ),
+            ).rejects.toThrow(
+              'The running turn no longer matches this message',
+            );
+            expect(changed).toBe(true);
+            // The send is seen by the publication's own queue read.
+            if (change === 'send') expect(queueReads).toBe(3);
+            expect(f.submission).not.toHaveBeenCalled();
+            expect(
+              (await f.target.getState(f.scope)).tabsFile.tabs[0].inputDelivery
+                ?.rows ?? [],
+            ).toEqual([]);
+          } finally {
+            mockTypedSteerPreferences = undefined;
+          }
+        },
+      );
+
+      // The rule: every typed admission condition is checked again at Codex's
+      // final pre-send callback, the actual write. A defaults change after the
+      // claim published refuses there, and the row goes back to the queue.
+      it('the Codex provider defaults change after the claim, before the final pre-send check: nothing is sent, the row goes back to the queue', async () => {
+        const f = await deliveryFixture({}, {}, paths, matching);
+        captureTypedSteerTurnModelConfig(
+          f.session,
+          'root-1',
+          followUp,
+          request,
+        );
+        let handedOff: boolean | undefined;
+        f.submission.mockImplementation(
+          (_text, attemptId, _userMessageId, _target, handoff) => {
+            // Fast becomes the Codex default while the steer is on its way.
+            mockTypedSteerPreferences = {
+              providerModelConfigDefaults: { codex: { speed: 'fast' } },
+            };
+            mockProviderDefaultsRevision += 1;
+            // Codex's `beforeSend`, the last check before the write.
+            handedOff = handoff?.canHandoff();
+            return Promise.resolve(
+              handedOff
+                ? { kind: 'accepted', attemptId }
+                : {
+                    kind: 'rejected',
+                    attemptId,
+                    reason: 'The active turn no longer accepts steering',
+                    fallback: 'ordinary',
+                    refusal: chatInputRefusal('handoff-interrupted'),
+                  },
+            );
+          },
+        );
+        const restore = jest
+          .spyOn(getChatQueueService(), 'restoreWithdrawnInput')
+          .mockResolvedValue(undefined);
+        mockTypedSteerPreferences = {};
+        try {
+          await expect(
+            f.target.inputDelivery.steerQueued(
+              request,
+              () => [],
+              { commandId: 'steer-1', outcome: 'applied', entityId: 'chat-1' },
+              jest.fn(),
+              'desktop',
+              'restore',
+              undefined,
+              'queue-typed',
+              { steerTurnId: 'root-1', stillAdmitted: () => true },
+            ),
+          ).resolves.toBe(false);
+          expect(f.submission).toHaveBeenCalledTimes(1);
+          expect(handedOff).toBe(false);
+          // Back at the queue head through the typed steer's own restore.
+          expect(restore).toHaveBeenCalledTimes(1);
+        } finally {
+          restore.mockRestore();
+          mockTypedSteerPreferences = undefined;
+        }
+      });
+    });
 
     it('P43 held restore, then edit: a refused steer the user edits and saves is never sent by the retry (CAN-8517)', async () => {
       const { f, queue, release, restore } = await heldRestoreFixture();

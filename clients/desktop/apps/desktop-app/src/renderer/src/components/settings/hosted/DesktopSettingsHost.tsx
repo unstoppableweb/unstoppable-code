@@ -588,17 +588,10 @@ function useDesktopSettingsRouter(): SettingsRouter {
       refresh: (): void => {
         const location = useNavigationStore.getState().settingsHostedLocation;
         if (store === null || location === null) return;
-        const state = store.getState();
-        // A refresh follows a change (a rename, a role change), so what a
-        // hover prefetched for another tab may be stale.
-        state.dropPrefetches();
-        void state.loadPage(location.route, { force: true });
-        void state.loadBootstrap(
-          location.route.scope === 'organization'
-            ? location.route.organizationId
-            : null,
-          { force: true },
-        );
+        // A refresh follows a change (a rename, a role change, a new
+        // organization). Reload every scope's bootstrap, not just this one's:
+        // each carries the membership list the scope picker shows (CAN-9603).
+        void store.getState().refresh(location.route);
       },
       back: (): void =>
         useNavigationStore.getState().backAccountOrganizationSettings(),

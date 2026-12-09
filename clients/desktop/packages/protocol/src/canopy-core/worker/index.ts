@@ -9,6 +9,7 @@ export * from './code-graph';
 export * from './code-graph-reads';
 export * from './execution-secrets';
 export * from './filesystem';
+export * from './filesystem-glob';
 export * from './filesystem-writes';
 export * from './git';
 export * from './git-branch-writes';

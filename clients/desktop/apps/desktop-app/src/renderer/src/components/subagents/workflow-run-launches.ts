@@ -7,30 +7,17 @@
  * stay in this desktop-only projection and never enter the subagent tree.
  */
 import {
-  extractWorkflowNameFromScript,
-  isWorkflowLaunchReceipt,
-  parseWorkflowReceipt,
-} from '@/components/chat/workflow-receipt';
+  workflowLaunches,
+  type WorkflowLaunch,
+  type WorkflowLaunchCall,
+} from '@canopy/ui-shared/components/chat';
+import { isWorkflowLaunchReceipt } from '@/components/chat/workflow-receipt';
 import type { ChatMessage } from '@/stores/chatStore';
 
-/** Fallback run name when the script has no readable `meta.name`. */
-export const WORKFLOW_RUN_FALLBACK_NAME = 'Workflow';
-
-/** One `Workflow` tool call and what its launch receipt reported. */
-export interface WorkflowLaunch {
-  readonly toolUseId: string;
-  /** `meta.name` from the workflow script. */
-  readonly name: string;
-  /** Message timestamp of the tool call. */
-  readonly launchedAt: number;
-  readonly summary?: string;
-  /** Run id (`wf_…`) from the receipt; absent until the receipt arrives. */
-  readonly runId?: string;
-  /** Provider background task id from the receipt. */
-  readonly taskId?: string;
-  /** Absolute run transcript directory from the receipt. */
-  readonly transcriptDir?: string;
-}
+export {
+  WORKFLOW_RUN_FALLBACK_NAME,
+  type WorkflowLaunch,
+} from '@canopy/ui-shared/components/chat';
 
 /** The root chat a paired computer's run is read by, on that computer. */
 export interface PairedWorkflowRunChat {
@@ -73,25 +60,6 @@ const pairedLocationCache = new WeakMap<
 const EMPTY_LAUNCHES: readonly WorkflowLaunch[] = [];
 const EMPTY_LOCATIONS: readonly WorkflowRunLocation[] = [];
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function scriptName(input: string): string {
-  try {
-    const parsed: unknown = JSON.parse(input);
-    if (!isRecord(parsed)) return WORKFLOW_RUN_FALLBACK_NAME;
-    const script = parsed.script;
-    if (typeof script !== 'string') return WORKFLOW_RUN_FALLBACK_NAME;
-    return (
-      extractWorkflowNameFromScript(script)?.trim() ||
-      WORKFLOW_RUN_FALLBACK_NAME
-    );
-  } catch {
-    return WORKFLOW_RUN_FALLBACK_NAME;
-  }
-}
-
 /**
  * Every `Workflow` tool call in launch order, with its receipt when present.
  * Cached per messages array, so repeated calls on an unchanged transcript are
@@ -103,14 +71,14 @@ export function collectWorkflowLaunches(
   const cached = launchCache.get(messages);
   if (cached) return cached;
 
-  const calls: { toolUseId: string; name: string; launchedAt: number }[] = [];
+  const calls: WorkflowLaunchCall[] = [];
   const receipts = new Map<string, string>();
   for (const message of messages) {
     for (const block of message.blocks) {
       if (block.type === 'tool_use' && block.toolName === 'Workflow') {
         calls.push({
           toolUseId: block.toolUseId,
-          name: scriptName(block.input),
+          input: block.input,
           launchedAt: message.timestamp,
         });
       } else if (
@@ -127,21 +95,9 @@ export function collectWorkflowLaunches(
     return EMPTY_LAUNCHES;
   }
 
-  const launches = calls.map((call): WorkflowLaunch => {
-    const output = receipts.get(call.toolUseId);
-    const receipt = output === undefined ? null : parseWorkflowReceipt(output);
-    return {
-      toolUseId: call.toolUseId,
-      name: call.name,
-      launchedAt: call.launchedAt,
-      ...(receipt?.summary ? { summary: receipt.summary } : {}),
-      ...(receipt?.runId ? { runId: receipt.runId } : {}),
-      ...(receipt?.taskId ? { taskId: receipt.taskId } : {}),
-      ...(receipt?.transcriptDir
-        ? { transcriptDir: receipt.transcriptDir }
-        : {}),
-    };
-  });
+  const launches = workflowLaunches(calls, (toolUseId) =>
+    receipts.get(toolUseId),
+  );
   launchCache.set(messages, launches);
   return launches;
 }

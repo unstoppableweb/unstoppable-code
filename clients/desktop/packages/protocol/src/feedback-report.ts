@@ -182,6 +182,13 @@ export class FeedbackDiagnosticsExpiredError extends Error {
     this.name = 'FeedbackDiagnosticsExpiredError';
   }
 }
+/** Diagnostics did not fit the archive limits; the report can go without them. */
+export class FeedbackDiagnosticsTooLargeError extends Error {
+  constructor(message = 'Diagnostics are too large to attach.') {
+    super(message);
+    this.name = 'FeedbackDiagnosticsTooLargeError';
+  }
+}
 export interface FeedbackReportClient {
   /** Host build policy. Missing fails closed; raw contents remain downloadable. */
   readonly diagnosticTextVisibility?: 'inline' | 'download-only';

@@ -380,6 +380,27 @@ export function getOpenCodeEnabledRevision(): number {
   return openCodeEnabledRevision;
 }
 
+// Moves before any read can serve changed provider model defaults: when a
+// save that changes them starts, when the daemon client adopts another
+// client's commit, when reads switch to or from the disk projection, and on
+// recovery or latch; and again when a commit settles. A typed steer snapshots
+// it before reading the defaults and refuses at each later boundary if it
+// moved (CAN-9617); a synchronous check cannot repeat the async read.
+let providerModelConfigDefaultsRevision = 0;
+export function getProviderModelConfigDefaultsRevision(): number {
+  return providerModelConfigDefaultsRevision;
+}
+function noteProviderModelConfigDefaultsChange({
+  previous,
+  next,
+}: Pick<DomainPreferenceChange, 'previous' | 'next'>): void {
+  if (
+    JSON.stringify(previous.providerModelConfigDefaults) !==
+    JSON.stringify(next.providerModelConfigDefaults)
+  )
+    providerModelConfigDefaultsRevision++;
+}
+
 let preferencesRendererLoadOperation: Promise<PreferencesLoadResult> | null =
   null;
 let rendererPreferencesCache: PreferencesData | null = null;
@@ -468,6 +489,7 @@ async function settleDomainCommit(
 ): Promise<void> {
   if (change.previous.opencodeEnabled !== change.next.opencodeEnabled)
     openCodeEnabledRevision++;
+  noteProviderModelConfigDefaultsChange(change);
   rendererPreferencesCache = clientLocalPreferences.isReady()
     ? withClientLocal(change.next)
     : null;
@@ -579,6 +601,7 @@ async function notifyPipelineEnablementChange(
 const preferencesHooks: PreferencesRepositoryHooks<StoredDomainPreferences> = {
   ...saveHooks,
   beforeSave: async (change, document): Promise<void> => {
+    noteProviderModelConfigDefaultsChange(change);
     noticeCopilotSelectionChanging(change);
     await notifyPipelineEnablementChange(change);
     await recordUsageDataRevocations(
@@ -587,11 +610,13 @@ const preferencesHooks: PreferencesRepositoryHooks<StoredDomainPreferences> = {
     );
   },
   onRecoveryLatched: () => {
+    providerModelConfigDefaultsRevision++;
     notifyCopilotSelectionAuthority({ kind: 'unavailable' });
     invalidateRendererPreferencesCache();
     applyPreferencesRecoveryLatched();
   },
   onRecovered: (restored) => {
+    providerModelConfigDefaultsRevision++;
     rendererPreferencesCache = clientLocalPreferences.isReady()
       ? withClientLocal(restored)
       : null;
@@ -628,6 +653,7 @@ const daemonPreferencesHooks: DaemonPreferencesHooks<StoredDomainPreferences> =
   {
     ...saveHooks,
     beforeSave: async (change): Promise<void> => {
+      noteProviderModelConfigDefaultsChange(change);
       noticeCopilotSelectionChanging(change);
       await notifyPipelineEnablementChange(change);
       // As the in-process journal's `deny`: a revoked flow stops in main
@@ -681,6 +707,8 @@ export function createDaemonDomainPreferences(
     ...(seam.onSnapshotChanged !== undefined && {
       onSnapshotChanged: seam.onSnapshotChanged,
     }),
+    beforeDiscoveredServed: (previous, next) =>
+      noteProviderModelConfigDefaultsChange({ previous, next }),
     // Resolved at each use, as the in-process document resolves them.
     paths: {
       get document(): string {
@@ -802,6 +830,8 @@ export function createDaemonOwnedDomainPreferences(
       invalidateRendererPreferencesCache();
       broadcastPreferencesChanged();
     },
+    beforeBaseChanges: (previous, next) =>
+      noteProviderModelConfigDefaultsChange({ previous, next }),
     log: daemonPreferencesLog,
   });
   // Main's usage-data policy, one-window switch and suggestions gate follow

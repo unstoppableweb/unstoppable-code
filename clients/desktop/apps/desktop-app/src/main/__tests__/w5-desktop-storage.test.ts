@@ -792,6 +792,56 @@ describe('file annotation write admission (CAN-4735)', () => {
     expect(mockFs.touched.filter((path) => path === statePath)).toEqual([]);
     expect(readFileSync(statePath, 'utf8')).toBe(before);
   });
+
+  it("refuses every write to a state file the daemon's owner flip rewrote at version 2, changing nothing, and still reads it (7b-2)", async () => {
+    const scope = { projectId: 'project-fenced', worktreeId: 'fenced' };
+    const operations = getDesktopAnnotationOperations();
+    await operations.appendAnnotations({
+      scope,
+      file,
+      annotations: [annotation],
+      commentThreads: [],
+    });
+    const statePath = getFileAnnotationsStateFilePath(
+      scope.projectId,
+      scope.worktreeId,
+    );
+    const fenced = JSON.stringify({
+      ...JSON.parse(readFileSync(statePath, 'utf8')),
+      version: 2,
+    });
+    writeFileSync(statePath, fenced);
+
+    for (const write of [
+      operations.appendAnnotations({
+        scope,
+        file,
+        annotations: [{ ...annotation, id: 'note-2' }],
+        commentThreads: [],
+      }),
+      operations.saveDocument({
+        scope,
+        document: { file, annotations: [], commentThreads: [] },
+        baseCommentThreadIds: [],
+      }),
+      operations.dismissAnnotation({ scope, file, annotationId: 'note-1' }),
+    ])
+      await expect(write).rejects.toMatchObject({
+        payload: {
+          code: 'core.annotation.damagedState',
+          details: { reason: 'DAMAGED_STATE' },
+        },
+      });
+    expect(readFileSync(statePath, 'utf8')).toBe(fenced);
+    await expect(
+      operations.getDocument({ scope, file }),
+    ).resolves.toMatchObject({
+      document: {
+        revision: 1,
+        annotations: [{ id: 'note-1', title: 'First note' }],
+      },
+    });
+  });
 });
 
 describe('annotation writes follow the file_annotations row (CAN-4735 7b-1)', () => {

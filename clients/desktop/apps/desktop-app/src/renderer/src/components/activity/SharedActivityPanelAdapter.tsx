@@ -227,12 +227,15 @@ export interface SharedActivityPanelAdapterProps {
   readonly layout?: 'stack' | 'card';
   /** Opens a card row's section in its own panel (`card` layout only). */
   readonly onOpenCardSection?: (sectionId: string) => boolean;
+  /** Moves Activity from the card to the Side Panel (`card` layout only). */
+  readonly onMoveCardToSidePanel?: () => void;
 }
 
 export function SharedActivityPanelAdapter({
   worktreeSelection,
   layout = 'stack',
   onOpenCardSection,
+  onMoveCardToSidePanel,
 }: SharedActivityPanelAdapterProps = {}): JSX.Element {
   useActivityEventSubscriptions();
   const storedSelection = useChatStore((state) => state.selectedWorktree);
@@ -280,6 +283,7 @@ export function SharedActivityPanelAdapter({
           worktreeSelection={worktreeSelection}
           layout={layout}
           onOpenCardSection={onOpenCardSection}
+          onMoveCardToSidePanel={onMoveCardToSidePanel}
           mcpScope={{
             projectId: selectedWorktree?.projectId ?? '',
             worktreeId: selectedWorktree?.worktreeId ?? '',
@@ -290,6 +294,7 @@ export function SharedActivityPanelAdapter({
           worktreeSelection={worktreeSelection}
           layout={layout}
           onOpenCardSection={onOpenCardSection}
+          onMoveCardToSidePanel={onMoveCardToSidePanel}
           detectedMcp={null}
         />
       )}
@@ -323,6 +328,7 @@ function SharedActivityPanelAdapterContents({
   worktreeSelection,
   layout = 'stack',
   onOpenCardSection,
+  onMoveCardToSidePanel,
   detectedMcp,
 }: SharedActivityPanelAdapterProps & {
   readonly detectedMcp: LocalMcpModel | null;
@@ -1064,7 +1070,9 @@ function SharedActivityPanelAdapterContents({
             />
           ) : rendered.definition.id === 'summary' &&
             !sectionHasContent.summary &&
-            pairedReads === 'local' ? (
+            // A paired task's first summary is generated on its computer,
+            // where that computer announces `summaryRefresh` (CAN-9640).
+            (pairedReads === 'local' || summaryRefreshEnabled) ? (
             <NativeBody
               body={
                 <PanelSection
@@ -1186,6 +1194,9 @@ function SharedActivityPanelAdapterContents({
       hideTabs
       layout={layout}
       onOpenCardSection={onOpenCardSection}
+      {...(onMoveCardToSidePanel === undefined
+        ? {}
+        : { onMoveCardToSidePanel })}
       cardHiddenSections={cardHiddenSections}
       onCardSectionHiddenChange={
         layout === 'card' ? setCardSectionHidden : undefined

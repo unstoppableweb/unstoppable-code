@@ -1747,12 +1747,26 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
   });
 
   /**
+   * Run once each, in order, by the next chat sends, before the chat takes
+   * the message: a hook that throws fails that send as production would.
+   */
+  const beforeSends: Array<(delivery: WatcherChatDelivery) => Promise<void>> =
+    [];
+
+  /** The delivery module the watcher service loaded. */
+  const chatDelivery = (): typeof WatcherChatDeliveryModule =>
+    jest.requireActual<typeof WatcherChatDeliveryModule>(
+      '../../services/watcher-chat-delivery',
+    );
+
+  /**
    * CAN-9572: each automation's run history, as its archive answers a
    * history read; an Error fails that automation's read.
    */
   const automationHistory = new Map<string, object[] | Error>();
 
   function watcherHost(): WatcherHost {
+    beforeSends.length = 0;
     jest.doMock('../../services/background-execution-context', () => ({
       ...jest.requireActual<object>(
         '../../services/background-execution-context',
@@ -1790,8 +1804,10 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
         sendAppAdvisorWindowCommand: () => undefined,
         sendChatWindowCommand: () => false,
         // As production delivers: a Bot's terminal-backed chat can't take
-        // the message (`deliverWithinScope` answers parent_gone).
+        // the message (`deliverWithinScope` answers parent_gone, which
+        // `deliverWatcherMessageToChat` throws typed).
         deliverWatcherMessage: async (delivery) => {
+          await beforeSends.shift()?.(delivery);
           const tab = (
             await jest
               .requireActual<
@@ -1802,13 +1818,9 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
           if (
             tab &&
             isBotProjectId(delivery.projectId) &&
-            jest
-              .requireActual<
-                typeof WatcherChatDeliveryModule
-              >('../../services/watcher-chat-delivery')
-              .isTerminalBackedClaudeTab(tab)
+            chatDelivery().isTerminalBackedClaudeTab(tab)
           )
-            throw new Error('Watcher destination is unavailable.');
+            throw new (chatDelivery().WatcherDestinationUnavailableError)();
           delivered.push(delivery);
           return 'submitted';
         },
@@ -1900,6 +1912,11 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
     destination: { projectId: string; chatId?: string };
     pendingLocalDelivery?: { deliveryId: string };
     deliveryError?: string;
+    runtimeState?: {
+      pendingDelivery?: unknown;
+      running?: boolean;
+      attempts?: number;
+    };
   }
 
   /** The stored watcher rows, with their delivery state. */
@@ -1915,10 +1932,15 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
     ).watchers;
   }
 
-  /** Runs `after` once a watcher write publishes a firing row. */
+  /**
+   * Runs `after` once a watcher write publishes a row with a pending
+   * delivery: a firing row's, or with `scheduled`, a due wakeup's or
+   * command's committed scheduler event.
+   */
   function afterFiringPublishes(
     watchers: WatcherHost['watchers'],
     after: () => void,
+    scheduled = false,
   ): void {
     const service = watchers as unknown as {
       writeStoreCopy: (
@@ -1932,7 +1954,14 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
       .spyOn(service, 'writeStoreCopy')
       .mockImplementation(async (file, ...rest) => {
         await publish(file, ...rest);
-        if (!done && file.watchers.some((row) => row.pendingLocalDelivery)) {
+        if (
+          !done &&
+          file.watchers.some((row) =>
+            scheduled
+              ? row.runtimeState?.pendingDelivery
+              : row.pendingLocalDelivery,
+          )
+        ) {
           done = true;
           after();
         }
@@ -2079,6 +2108,12 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
     watchers: WatcherHost['watchers'],
     destination: ChatAddress,
     toolUseId: string,
+    run: { command: string; intervalSeconds: number; maxAttempts: number } = {
+      // The output differs from the command text, so only a run prints it.
+      command: "printf 'can-9532-%s\\n' ran",
+      intervalSeconds: 5,
+      maxAttempts: 1,
+    },
   ): Promise<{ id: string }> {
     const scope = {
       projectId: watchedWorktree.projectId,
@@ -2098,7 +2133,8 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
             uuid: scope.worktreeId,
             displayName: 'command-worktree',
             branchName: 'command-worktree',
-            createdAt: new Date().toISOString(),
+            // Fixed, so arming a second command keeps the first one's scope.
+            createdAt: '2026-12-01T00:00:00.000Z',
           },
         ],
       }),
@@ -2108,14 +2144,7 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
       .resolveWorktreeCwd(scope.projectId, scope.worktreeId);
     await mkdir(cwd, { recursive: true });
     return watchers.createLocalWatcher(
-      {
-        kind: 'command_watch',
-        // The output differs from the command text, so only a run prints it.
-        command: "printf 'can-9532-%s\\n' ran",
-        cwd,
-        intervalSeconds: 5,
-        maxAttempts: 1,
-      },
+      { kind: 'command_watch', ...run, cwd },
       destination,
       toolUseId,
       undefined,
@@ -2166,6 +2195,14 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
   const CHAT_GONE =
     'Bot chat unavailable: the chat this watcher wakes was deleted or archived.';
 
+  const CHAT_UNREADABLE =
+    "Bot chat unavailable: the chat this watcher wakes couldn't be read.";
+
+  const TERMINAL_CHAT =
+    "Bot chat unavailable: the chat this watcher wakes uses the terminal interface, which can't receive watcher messages.";
+
+  const COMPLETED: ReadonlySet<string> = new Set(['fired', 'delivery_failed']);
+
   /** The rows of `chat`, as [trigger, status, error] once each has ended. */
   async function endedRows(
     watchers: WatcherHost['watchers'],
@@ -2175,6 +2212,9 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
       .filter((row) => row.destination.projectId === projectId)
       .map((row) => {
         expect(row.pendingLocalDelivery).toBeUndefined();
+        // CAN-9632: an ended wakeup or command keeps no scheduler event.
+        expect(row.runtimeState?.pendingDelivery).toBeUndefined();
+        expect(row.runtimeState?.running).toBeFalsy();
         return [row.trigger, row.status, row.deliveryError ?? ''];
       });
   }
@@ -2182,8 +2222,17 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
   const BOT_UNAVAILABLE =
     'Bot unavailable: Bots is off, the Bot was archived or deleted, or the account changed.';
 
-  const LOCAL_WATCHER_REFUSAL =
-    "A custom Bot can't schedule wakeups or watch commands yet (CAN-9632). Ask the Orchestrator to do it.";
+  const BOT_FOLDER_COMMAND_REFUSAL =
+    "A command watcher can't run in a custom Bot's own folder. Select a project worktree, then watch the command.";
+
+  /** A command a delegate's WatchCommand arms: no execution scope. */
+  const unscopedCommand = {
+    kind: 'command_watch',
+    command: "printf 'can-9532-%s\\n' ran",
+    cwd: tmpdir(),
+    intervalSeconds: 5,
+    maxAttempts: 1,
+  } as const;
 
   /** The Orchestrator's Primary chat. */
   async function orchestratorPrimary(host: Host): Promise<ChatAddress> {
@@ -2195,7 +2244,7 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
     };
   }
 
-  it("delivers pipeline, hook and automation-run watchers into the Bot chat that armed them, refuses its wakeups and commands, and runs the Orchestrator's wakeups, commands and automation-run watchers as before", async () => {
+  it("delivers pipeline, hook, automation-run, wakeup and command watchers into the Bot chat that armed them, and runs the Orchestrator's wakeups, commands and automation-run watchers as before", async () => {
     gate.enabled = true;
     const { host, watchers, delivered } = watcherHost();
     const bot = await createBot(host, 'Delivery');
@@ -2268,44 +2317,58 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
       ),
     ).toMatchObject({ ok: true });
 
-    // ScheduleWakeup and WatchCommand from a Bot chat are refused (CAN-9632):
-    // the chat's own tools arm through createLocalWatcher, and a managed
-    // delegate's through the watcher port.
-    await expect(
-      watchers.createLocalWatcher(wakeup, bot.primary, 'arm-wakeup'),
-    ).rejects.toThrow(LOCAL_WATCHER_REFUSAL);
-    await expect(commandWatcher(watchers, task, 'arm-command')).rejects.toThrow(
-      LOCAL_WATCHER_REFUSAL,
-    );
+    // ScheduleWakeup and WatchCommand from a Bot chat (CAN-9632): the
+    // App Advisor runtime's tools arm through createLocalWatcher, a regular
+    // chat's and a managed delegate's through the watcher port.
+    await watchers.createLocalWatcher(wakeup, bot.primary, 'arm-wakeup');
+    // As the watch_command tool arms it after approval: the selected
+    // worktree is the execution scope and its checkout the cwd.
+    const command = await commandWatcher(watchers, task, 'arm-command');
+    // The watcher port's createLocalWatcherFor serves
+    // core.initiatedWork.watcher.create (core-watcher-adapter.ts).
     const port = jest.requireActual<typeof DesktopWatcherPortModule>(
       '../../agent-actions/desktop-watcher-port',
     );
-    const delegate = { ...task, delegationId: 'delegation-1' };
-    for (const target of [
-      wakeup,
-      {
-        kind: 'command_watch',
-        command: "printf 'can-9532-%s\\n' ran",
-        cwd: tmpdir(),
-        intervalSeconds: 5,
-        maxAttempts: 1,
-      } as const,
-    ])
-      expect(
-        await port.createLocalWatcherFor(target, delegate, {
-          toolUseId: `arm-delegate-${target.kind}`,
-        }),
-      ).toEqual({ text: LOCAL_WATCHER_REFUSAL, isError: true });
+    const armed = async (
+      result: Promise<{ text: string; isError?: boolean }>,
+    ): Promise<unknown> => JSON.parse((await result).text);
     expect(
-      (await storedRows(watchers)).map((row) => row.trigger).sort(),
-    ).toEqual([
-      'automation_run',
-      'automation_run',
-      'automation_run',
-      'worktree_hook_triggered',
-      'worktree_pipeline_completion',
-      'worktree_pipeline_completion',
-    ]);
+      await armed(
+        port.createLocalWatcherFor(wakeup, task, {
+          toolUseId: 'arm-port-wakeup',
+        }),
+      ),
+    ).toMatchObject({ ok: true });
+    // A managed delegate inside a Bot is no watcher recipient, as for every
+    // other watcher; its command has no execution scope, so it would also
+    // run in the Bot's own folder. Neither arms.
+    const delegate = { ...task, delegationId: 'delegation-1' };
+    expect(
+      await port.createLocalWatcherFor(wakeup, delegate, {
+        toolUseId: 'arm-delegate-wakeup',
+      }),
+    ).toEqual({ text: 'Watcher recipient is unavailable.', isError: true });
+    expect(
+      await port.createLocalWatcherFor(unscopedCommand, delegate, {
+        toolUseId: 'arm-delegate-command',
+      }),
+    ).toEqual({ text: BOT_FOLDER_COMMAND_REFUSAL, isError: true });
+    expect(
+      (await storedRows(watchers))
+        .filter((row) => row.trigger !== 'worktree_pipeline_completion')
+        .map((row) => [row.trigger, row.destination.chatId])
+        .sort(),
+    ).toEqual(
+      [
+        ['automation_run', broken.primary.chatId],
+        ['automation_run', bot.primary.chatId],
+        ['automation_run', task.chatId],
+        ['command_watch_resolved', task.chatId],
+        ['scheduled_wakeup', bot.primary.chatId],
+        ['scheduled_wakeup', task.chatId],
+        ['worktree_hook_triggered', bot.primary.chatId],
+      ].sort(),
+    );
 
     // The Orchestrator's wakeups, commands and automation watchers still arm
     // and run.
@@ -2320,7 +2383,7 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
       orchestrator,
       'arm-orchestrator-wakeup',
     );
-    const command = await commandWatcher(
+    const orchestratorCommand = await commandWatcher(
       watchers,
       orchestrator,
       'arm-orchestrator-command',
@@ -2351,7 +2414,7 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
     automationHistory.set('automation-1', [archivedRun('automation-1')]);
     skipAMinute();
     await watchers.reconcileAtStartup();
-    await settled(() => delivered.length >= 8);
+    await settled(() => delivered.length >= 11);
 
     const into = (address: ChatAddress): number =>
       delivered.filter(
@@ -2360,14 +2423,15 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
           delivery.worktreeId === address.worktreeId &&
           delivery.chatId === address.chatId,
       ).length;
-    // Pipeline, hook and automation in the Bot's Primary; pipeline and the
-    // run-now automation in its Task chat; wakeup, command and automation in
-    // the Orchestrator; nothing anywhere else.
-    expect(into(bot.primary)).toBe(3);
-    expect(into(task)).toBe(2);
+    // Pipeline, hook, wakeup and automation in the Bot's Primary; pipeline,
+    // command, the port's wakeup and the run-now automation in its Task
+    // chat; wakeup, command and automation in the Orchestrator; nothing
+    // anywhere else.
+    expect(into(bot.primary)).toBe(4);
+    expect(into(task)).toBe(4);
     expect(into(orchestrator)).toBe(3);
     expect(into(broken.primary)).toBe(0);
-    expect(delivered).toHaveLength(8);
+    expect(delivered).toHaveLength(11);
     const automationRuns = delivered
       .filter((delivery) =>
         delivery.hiddenContextText?.includes('"kind": "automation_run"'),
@@ -2383,22 +2447,27 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
         [orchestrator.chatId, 'automation-1'],
       ].sort(),
     );
-    // The command ran in the worktree, succeeded, and its output woke the
-    // Orchestrator chat that armed it.
-    const commandDeliveries = delivered.filter(
-      (delivery) => delivery.watcherId === command.id,
-    );
-    expect(commandDeliveries).toHaveLength(1);
-    expect(commandDeliveries[0]).toMatchObject(orchestrator);
-    expect(commandDeliveries[0]?.hiddenContextText).toContain(COMMAND_OUTPUT);
-    expect(commandDeliveries[0]?.hiddenContextText).toMatch(
-      /"outcome": "success"/,
-    );
+    // Each command ran in the worktree, succeeded, and its output woke the
+    // chat that armed it: the Bot's Task chat and the Orchestrator's.
+    for (const [id, chat] of [
+      [command.id, task],
+      [orchestratorCommand.id, orchestrator],
+    ] as const) {
+      const commandDeliveries = delivered.filter(
+        (delivery) => delivery.watcherId === id,
+      );
+      expect(commandDeliveries).toHaveLength(1);
+      expect(commandDeliveries[0]).toMatchObject(chat);
+      expect(commandDeliveries[0]?.hiddenContextText).toContain(COMMAND_OUTPUT);
+      expect(commandDeliveries[0]?.hiddenContextText).toMatch(
+        /"outcome": "success"/,
+      );
+    }
   });
 
   it('reports no watcher a Bot lost between arming and publishing it', async () => {
     gate.enabled = true;
-    const { host, watchers } = watcherHost();
+    const { host, watchers, delivered } = watcherHost();
     const store = host.registry.getBotRegistryStore();
     const archived = await createBot(host, 'Archived while arming');
     const paused = await createBot(host, 'Paused while arming');
@@ -2423,20 +2492,39 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
         toolUseId: 'arm-paused-pipeline',
       }),
     ).toMatchObject({ ok: false, rejectedIndex: 0 });
+    // ScheduleWakeup arms through createLocalWatcher (CAN-9632).
+    gate.enabled = true;
+    revokeBeforePublish(watchers, () => {
+      gate.enabled = false;
+      return Promise.resolve();
+    });
+    await expect(
+      watchers.createLocalWatcher(wakeup, paused.primary, 'arm-lost-wakeup'),
+    ).rejects.toThrow('Chat watcher access is unavailable.');
 
     // A Task chat deleted after arming's preflight is refused at its commit
     // write, and nothing is reported armed.
     gate.enabled = true;
     const live = await createBot(host, 'Chat gone while arming');
     const task = await createTaskChat(host, live.primary.projectId);
-    revokeBeforeArmingCommits(watchers, () =>
-      host.workEntries.removeWorkEntryRow(task.projectId, task.worktreeId),
-    );
+    const removeTask = (): Promise<void> =>
+      host.workEntries.removeWorkEntryRow(task.projectId, task.worktreeId);
+    const restoreTask = (): Promise<unknown> =>
+      host.workEntries.createWorkEntry(task.projectId, {
+        id: task.worktreeId,
+        createdAt: new Date().toISOString(),
+      });
+    revokeBeforeArmingCommits(watchers, removeTask);
     expect(
       await watchers.setup(pipelineWatcher('gone-pipeline'), task, {
         toolUseId: 'arm-gone-pipeline',
       }),
     ).toMatchObject({ ok: false, rejectedIndex: 0 });
+    await restoreTask();
+    revokeBeforeArmingCommits(watchers, removeTask);
+    await expect(
+      watchers.createLocalWatcher(wakeup, task, 'arm-gone-wakeup'),
+    ).rejects.toThrow(/deleted or archived/);
 
     // CAN-9572: an automation-run watcher is refused the same way: for an
     // archived Bot or a deleted chat at arming, and for a chat deleted
@@ -2464,6 +2552,53 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
     ).toMatchObject({ ok: false, rejectedIndex: 0 });
 
     expect(await watchers.list()).toEqual([]);
+    expect(await storedRows(watchers)).toEqual([]);
+
+    // CAN-9632: a Task chat archived while the wakeup's row is being
+    // written: arming reports it as not armed, and the written row ends
+    // through the one terminal transition, so nothing fires it.
+    await restoreTask();
+    revokeBeforePublish(watchers, removeTask);
+    await expect(
+      watchers.createLocalWatcher(wakeup, task, 'arm-archived-wakeup'),
+    ).rejects.toThrow(/deleted or archived/);
+    expect(await watchers.list()).toEqual([]);
+    expect(await endedRows(watchers, task.projectId)).toEqual([
+      ['scheduled_wakeup', 'delivery_failed', CHAT_GONE],
+    ]);
+
+    // CAN-9632: the chat read after the wakeup's row is written fails.
+    // Arming reports the failure and the written row ends (fail closed), so
+    // no scheduler step runs or delivers it.
+    await restoreTask();
+    const reader = jest.requireActual<typeof ChatTabsReaderModule>(
+      '../../lib/chat-tabs-reader',
+    );
+    const service = watchers as unknown as {
+      writeStoreCopy: (...args: unknown[]) => Promise<void>;
+    };
+    const publish = service.writeStoreCopy.bind(watchers);
+    jest
+      .spyOn(service, 'writeStoreCopy')
+      .mockImplementationOnce(async (...args) => {
+        await publish(...args);
+        jest
+          .spyOn(reader, 'readChatTabsFile')
+          .mockRejectedValueOnce(new Error('The chat store is unreadable.'));
+      });
+    await expect(
+      watchers.createLocalWatcher(wakeup, task, 'arm-unreadable-wakeup'),
+    ).rejects.toThrow('The chat store is unreadable.');
+    jest.restoreAllMocks();
+    skipAMinute();
+    await watchers.reconcileAtStartup();
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    expect(delivered).toEqual([]);
+    expect(await watchers.list()).toEqual([]);
+    expect(await endedRows(watchers, task.projectId)).toEqual([
+      ['scheduled_wakeup', 'delivery_failed', CHAT_GONE],
+      ['scheduled_wakeup', 'delivery_failed', CHAT_UNREADABLE],
+    ]);
   });
 
   it('ends each pipeline and automation-run watcher refused at fire (its Bot archived or deleted, or Bots turned off, before the run ended), publication or delivery time with the reason, records one refused after its send as fired, and sends nothing more once Bots are back on or after a restart', async () => {
@@ -2490,6 +2625,13 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
           toolUseId: `arm-${pipelineId}`,
         }),
       ).toMatchObject({ ok: true });
+    // CAN-9632: wakeups, one refused at fire, one at delivery.
+    for (const bot of [archived, paused])
+      await watchers.createLocalWatcher(
+        wakeup,
+        bot.primary,
+        `arm-${bot.botId}-wakeup`,
+      );
     // CAN-9572: automation-run watchers of the Bots refused at fire.
     for (const [bot, automationId] of [
       [archived, 'automation-archived'],
@@ -2565,20 +2707,39 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
     await watchers.handleAutomationRunEvent(
       automationFinished('automation-paused'),
     );
+    // CAN-9632: the wakeups come due. The archived Bot's is refused when the
+    // scheduler commits its event; the paused Bot's event is committed and
+    // Bots turn off before it is delivered.
+    gate.enabled = true;
+    afterFiringPublishes(
+      watchers,
+      () => {
+        gate.enabled = false;
+      },
+      true,
+    );
+    skipAMinute();
+    await watchers.reconcileAtStartup();
     await settled(async () =>
       (await storedRows(watchers)).every(
         (row) => row.status === 'delivery_failed' || row.status === 'fired',
       ),
     );
+    jest.restoreAllMocks();
 
     // Only the send that was refused after it went out arrived.
     const sentOnce = [expect.objectContaining(sent.primary)];
     expect(first.delivered).toEqual(sentOnce);
-    for (const bot of [archived, deleted, paused])
+    for (const bot of [archived, paused])
       expect(await endedRows(watchers, bot.primary.projectId)).toEqual([
         ['worktree_pipeline_completion', 'delivery_failed', BOT_UNAVAILABLE],
+        ['scheduled_wakeup', 'delivery_failed', BOT_UNAVAILABLE],
         ['automation_run', 'delivery_failed', BOT_UNAVAILABLE],
       ]);
+    expect(await endedRows(watchers, deleted.primary.projectId)).toEqual([
+      ['worktree_pipeline_completion', 'delivery_failed', BOT_UNAVAILABLE],
+      ['automation_run', 'delivery_failed', BOT_UNAVAILABLE],
+    ]);
     for (const bot of [saved, staged])
       expect(await endedRows(watchers, bot.primary.projectId)).toEqual([
         ['worktree_pipeline_completion', 'delivery_failed', BOT_UNAVAILABLE],
@@ -2594,11 +2755,16 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
         })
         .catch(() => ({ ok: false })),
     ).toMatchObject({ ok: false });
+    await expect(
+      watchers.createLocalWatcher(wakeup, paused.primary, 'arm-while-off'),
+    ).rejects.toThrow('Bot was not found.');
 
-    // Back on, then a restart: nothing is held, so nothing is sent.
+    // Back on, then a restart: nothing is held, so nothing ended is sent. A
+    // wakeup armed before the restart still wakes its Bot chat after it.
     gate.enabled = true;
     await watchers.resumeHeldChatWatcherDeliveries();
     await new Promise((resolve) => setTimeout(resolve, 1500));
+    await watchers.createLocalWatcher(wakeup, sent.primary, 'arm-restart');
     watchers.shutdown();
     await watchers.drain();
     await host.chatState.getChatStateService().drain();
@@ -2611,10 +2777,12 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
     ])
       automationHistory.set(automationId, [archivedRun(automationId)]);
     const second = watcherHost();
+    skipAMinute();
     await second.watchers.reconcileAtStartup();
+    await settled(() => second.delivered.length > 0);
     await new Promise((resolve) => setTimeout(resolve, 1500));
     expect(first.delivered).toEqual(sentOnce);
-    expect(second.delivered).toEqual([]);
+    expect(second.delivered).toEqual([expect.objectContaining(sent.primary)]);
   });
 
   it('ends an automation-run watcher that startup recovery refused (Bots turned off before its run ended), even when Bots come back before the end is written', async () => {
@@ -2677,6 +2845,7 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
         toolUseId: 'arm-gone-pipeline',
       }),
     ).toMatchObject({ ok: true });
+    await watchers.createLocalWatcher(wakeup, task, 'arm-gone-wakeup');
     expect(
       await watchers.setup(watchAutomation('automation-gone'), task, {
         toolUseId: 'arm-gone-automation',
@@ -2684,28 +2853,235 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
     ).toMatchObject({ ok: true });
     await host.workEntries.removeWorkEntryRow(task.projectId, task.worktreeId);
 
+    // CAN-9632: a Task chat archived while the scheduler sends its wakeup,
+    // and restored before the refusal is handled: the send's own typed
+    // result (production's for a chat with no live tab) ends the row.
+    const racing = await createBot(host, 'Chat archived while sending');
+    const racingTask = await createTaskChat(host, racing.primary.projectId);
+    await watchers.createLocalWatcher(wakeup, racingTask, 'arm-racing-wakeup');
+    beforeSends.push(async (delivery) => {
+      expect(delivery).toMatchObject(racingTask);
+      await host.workEntries.removeWorkEntryRow(
+        racingTask.projectId,
+        racingTask.worktreeId,
+      );
+      await host.workEntries.createWorkEntry(racingTask.projectId, {
+        id: racingTask.worktreeId,
+        createdAt: new Date().toISOString(),
+      });
+      throw new (chatDelivery().WatcherDestinationUnavailableError)();
+    });
+
+    // CAN-9632: a failing command whose Task chat is archived between two
+    // attempts runs no further attempt and ends.
+    const failing = await createBot(host, 'Chat archived between attempts');
+    const failingTask = await createTaskChat(host, failing.primary.projectId);
+    const runs = join(
+      await mkdtemp(join(tmpdir(), 'can-9632-runs-')),
+      'runs.log',
+    );
+    const failingCommand = await commandWatcher(
+      watchers,
+      failingTask,
+      'arm-failing-command',
+      {
+        command: `printf x >> '${runs}'; exit 1`,
+        intervalSeconds: 300,
+        maxAttempts: 2,
+      },
+    );
+
     await watchers.handlePipelineTerminalEvent(
       pipelineFinished('gone-pipeline'),
     );
     await watchers.handleAutomationRunEvent(
       automationFinished('automation-gone'),
     );
-    await settled(async () =>
-      (await storedRows(watchers)).every((row) => row.deliveryError),
-    );
-    // The chat coming back wakes nothing: no retry is left to send it.
-    await host.workEntries.createWorkEntry(task.projectId, {
-      id: task.worktreeId,
-      createdAt: new Date().toISOString(),
-    });
     automationHistory.set('automation-gone', [archivedRun('automation-gone')]);
+    // The scheduler delivers each due wakeup with a stable delivery id; its
+    // refusal ends the row too, before any retry.
+    skipAMinute();
+    await watchers.reconcileAtStartup();
+    const commandRow = async (): Promise<StoredRow | undefined> =>
+      (await storedRows(watchers)).find((row) => row.id === failingCommand.id);
+    await settled(async () =>
+      (await storedRows(watchers)).every(
+        (row) => row.id === failingCommand.id || row.deliveryError,
+      ),
+    );
+    // Its first attempt failed; the chat is archived before the second.
+    await settled(async () => {
+      const state = (await commandRow())?.runtimeState;
+      return state?.attempts === 1 && state.running === false;
+    });
+    await host.workEntries.removeWorkEntryRow(
+      failingTask.projectId,
+      failingTask.worktreeId,
+    );
+    jest.restoreAllMocks();
+    const now = Date.now.bind(Date);
+    jest.spyOn(Date, 'now').mockImplementation(() => now() + 600_000);
+    await watchers.reconcileAtStartup();
+    await settled(async () => (await commandRow())?.status !== 'active');
+    // The chats coming back wake nothing: no retry is left to send them,
+    // even once the scheduler's retry delays have passed.
+    for (const chat of [task, failingTask])
+      await host.workEntries.createWorkEntry(chat.projectId, {
+        id: chat.worktreeId,
+        createdAt: new Date().toISOString(),
+      });
     await watchers.reconcileAtStartup();
     await new Promise((resolve) => setTimeout(resolve, 1500));
+    expect(await readFile(runs, 'utf8')).toBe('x');
     expect(delivered).toEqual([]);
+    expect(await endedRows(watchers, failingTask.projectId)).toEqual([
+      ['command_watch_resolved', 'delivery_failed', CHAT_GONE],
+    ]);
     expect(await endedRows(watchers, task.projectId)).toEqual([
       ['worktree_pipeline_completion', 'delivery_failed', CHAT_GONE],
+      ['scheduled_wakeup', 'delivery_failed', CHAT_GONE],
       ['automation_run', 'delivery_failed', CHAT_GONE],
     ]);
+    expect(await endedRows(watchers, racingTask.projectId)).toEqual([
+      ['scheduled_wakeup', 'delivery_failed', CHAT_GONE],
+    ]);
+
+    // CAN-9632: a custom Bot row is checked with delivery's one chat check
+    // at each effect, and a refusal that was observed stays final.
+    jest.restoreAllMocks();
+    const realNow = Date.now.bind(Date);
+    let skipped = 0;
+    jest.spyOn(Date, 'now').mockImplementation(() => realNow() + skipped);
+    const service = watchers as unknown as {
+      // Its scheduler's due-row scan, as its timer runs it.
+      localScheduler: {
+        rescan: () => Promise<void>;
+        deps: {
+          outputPath: (row: StoredRow, attempt: number) => Promise<string>;
+        };
+      };
+      markDeliveryFailed: (...args: unknown[]) => Promise<void>;
+    };
+    const rowOf = async (id: string): Promise<StoredRow | undefined> =>
+      (await storedRows(watchers)).find((row) => row.id === id);
+
+    // A chat archived once the attempt write is done, before the command
+    // starts: the command doesn't run, and the row ends.
+    const launching = await createBot(host, 'Chat archived at launch');
+    const launchingTask = await createTaskChat(
+      host,
+      launching.primary.projectId,
+    );
+    const launchRuns = join(
+      await mkdtemp(join(tmpdir(), 'can-9632-launch-')),
+      'runs.log',
+    );
+    const outputPath = service.localScheduler.deps.outputPath;
+    jest
+      .spyOn(service.localScheduler.deps, 'outputPath')
+      .mockImplementation(async (row, attempt) => {
+        if (row.destination.projectId === launchingTask.projectId)
+          await host.workEntries.removeWorkEntryRow(
+            launchingTask.projectId,
+            launchingTask.worktreeId,
+          );
+        return outputPath(row, attempt);
+      });
+    const launchingCommand = await commandWatcher(
+      watchers,
+      launchingTask,
+      'arm-launching-command',
+      {
+        command: `printf x >> '${launchRuns}'; exit 1`,
+        intervalSeconds: 300,
+        maxAttempts: 2,
+      },
+    );
+    await settled(
+      async () => (await rowOf(launchingCommand.id))?.status !== 'active',
+    );
+
+    // A send's refusal whose ending write fails once, with the chat back
+    // before the scheduler retries: the retry only ends the row.
+    const refusedOnce = await createBot(host, 'Refusal write fails');
+    const refusedTask = await createTaskChat(
+      host,
+      refusedOnce.primary.projectId,
+    );
+    const refusedWakeup = await watchers.createLocalWatcher(
+      wakeup,
+      refusedTask,
+      'arm-refused-wakeup',
+    );
+    beforeSends.push(async () => {
+      await host.workEntries.removeWorkEntryRow(
+        refusedTask.projectId,
+        refusedTask.worktreeId,
+      );
+      throw new (chatDelivery().WatcherDestinationUnavailableError)();
+    });
+    jest
+      .spyOn(service, 'markDeliveryFailed')
+      .mockImplementationOnce(async () => {
+        await host.workEntries.createWorkEntry(refusedTask.projectId, {
+          id: refusedTask.worktreeId,
+          createdAt: new Date().toISOString(),
+        });
+        throw new Error('The watcher store is unavailable.');
+      });
+    skipped += 61_000;
+    await service.localScheduler.rescan();
+    await settled(
+      async () => (await rowOf(refusedWakeup.id))?.deliveryError !== undefined,
+    );
+    skipped += 600_000;
+    await service.localScheduler.rescan();
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+
+    // The destination switches to the terminal interface after arming, as
+    // its feature flag turning on does: the next scheduler step ends the row
+    // with that reason.
+    const switching = await createBot(host, 'Chat switched to terminal');
+    const switchingTask = await createTaskChat(
+      host,
+      switching.primary.projectId,
+      'claude-code',
+    );
+    // Armed while the chat interface serves it, as with the terminal
+    // interface's feature flag off.
+    const chatInterface = jest
+      .spyOn(
+        jest.requireActual<typeof ClaudeTuiChatsModule>(
+          '../../lib/claude-tui-chats',
+        ),
+        'getEffectiveClaudeChatInterfaceMode',
+      )
+      .mockReturnValue('canopy');
+    const switchingWakeup = await watchers.createLocalWatcher(
+      wakeup,
+      switchingTask,
+      'arm-switching-wakeup',
+    );
+    chatInterface.mockRestore();
+    skipped += 61_000;
+    await service.localScheduler.rescan();
+    await settled(async () =>
+      COMPLETED.has((await rowOf(switchingWakeup.id))?.status ?? ''),
+    );
+
+    expect({
+      commandRuns: await readFile(launchRuns, 'utf8').catch(() => ''),
+      delivered,
+      launching: await endedRows(watchers, launchingTask.projectId),
+      refused: await endedRows(watchers, refusedTask.projectId),
+      switching: await endedRows(watchers, switchingTask.projectId),
+    }).toEqual({
+      commandRuns: '',
+      delivered: [],
+      launching: [['command_watch_resolved', 'delivery_failed', CHAT_GONE]],
+      refused: [['scheduled_wakeup', 'delivery_failed', CHAT_GONE]],
+      switching: [['scheduled_wakeup', 'delivery_failed', TERMINAL_CHAT]],
+    });
   });
 
   it("removes a Bot's watchers when the Bot is archived, keeps legacy chat watchers and watchers into a terminal Bot chat refused and leaves the Orchestrator's watchers as they were", async () => {
@@ -2730,6 +3106,33 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
       error:
         "This Bot chat uses the terminal interface, which can't receive watcher messages. Arm the watcher from a Bot chat that uses the chat interface.",
     });
+    await expect(
+      watchers.createLocalWatcher(wakeup, terminalTask, 'arm-terminal-wakeup'),
+    ).rejects.toThrow(/terminal interface/);
+
+    // CAN-9632: a command runs in its execution scope, or without one (a
+    // delegate's WatchCommand through the watcher port) in its destination's.
+    // Either way one that would run in a Bot's own folder is refused, and
+    // nothing runs.
+    await expect(
+      watchers.createLocalWatcher(
+        unscopedCommand,
+        terminal.primary,
+        'arm-bot-folder-command',
+      ),
+    ).rejects.toThrow(BOT_FOLDER_COMMAND_REFUSAL);
+    await expect(
+      watchers.createLocalWatcher(
+        unscopedCommand,
+        await orchestratorPrimary(host),
+        'arm-bot-scope-command',
+        undefined,
+        {
+          projectId: terminal.primary.projectId,
+          worktreeId: BOT_PRIMARY_SCOPE_ID,
+        },
+      ),
+    ).rejects.toThrow(BOT_FOLDER_COMMAND_REFUSAL);
     // A chat delivery can't resolve can't be woken, so arming refuses it.
     const missingChat = { ...terminal.primary, chatId: 'no-such-chat' };
     expect(
@@ -2742,12 +3145,16 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
       error:
         "This Bot chat was deleted or archived, so a watcher can't wake it. Arm the watcher from a Bot chat that is open.",
     });
+    await expect(
+      watchers.createLocalWatcher(wakeup, missingChat, 'arm-missing-wakeup'),
+    ).rejects.toThrow(/deleted or archived/);
 
     expect(await watchers.list()).toEqual([]);
 
-    // Archive removes the Bot's active watchers; its pipeline then
-    // finishing sends nothing.
+    // Archive removes the Bot's active watchers, its wakeup included; its
+    // pipeline then finishing sends nothing.
     const bot = await createBot(host, 'Archive me');
+    await watchers.createLocalWatcher(wakeup, bot.primary, 'arm-archive');
     expect(
       await watchers.setup(pipelineWatcher('archive-pipeline'), bot.primary, {
         toolUseId: 'arm-archive-pipeline',
@@ -2760,7 +3167,7 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
         new AbortController().signal,
       )
       .find((stop) => stop.kind === 'watchers');
-    expect(await watcherStop?.count()).toBe(1);
+    expect(await watcherStop?.count()).toBe(2);
     await watcherStop?.stop();
     expect(await watcherStop?.count()).toBe(0);
     await watchers.handlePipelineTerminalEvent(

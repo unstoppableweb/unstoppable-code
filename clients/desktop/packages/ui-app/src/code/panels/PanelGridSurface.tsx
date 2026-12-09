@@ -188,6 +188,8 @@ export interface PanelGridSurfaceServices {
   getChatReadState?: (chatTabId: string) => 'read' | 'unread' | undefined;
   /** A tab's archive row in its menu; see `PanelTabContextMenu`. */
   getTabArchiveAction?: PanelTabContextMenuProps['getArchiveAction'];
+  /** A tab's host rows atop its menu; see `PanelTabContextMenu`. */
+  getTabLeadingActions?: PanelTabContextMenuProps['getLeadingActions'];
   /** Marks a chat unread or read; omitted where read state is unsupported. */
   onSetChatUnread?: (chatTabId: string, unread: boolean) => void;
   renderAddTabMenu: (props: PanelAddTabMenuRenderProps) => ReactNode;
@@ -354,6 +356,7 @@ export function PanelGridSurface({
     canRenameChat,
     onRenameTerminal,
     getTabArchiveAction,
+    getTabLeadingActions,
     getChatReadState,
     onSetChatUnread,
     renderAddTabMenu,
@@ -930,6 +933,7 @@ export function PanelGridSurface({
           canRenameChat={canRenameChat}
           onRenameTerminal={onRenameTerminal}
           getArchiveAction={getTabArchiveAction}
+          getLeadingActions={getTabLeadingActions}
           getChatReadState={getChatReadState}
           onSetChatUnread={onSetChatUnread}
           onNewWindow={popOut !== undefined ? handleNewWindow : undefined}

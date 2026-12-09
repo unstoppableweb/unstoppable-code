@@ -363,9 +363,8 @@ export function createDesktopVoiceFeatures(
 
 /**
  * Desktop's `client.voiceMode` (CAN-8620): the voice features' session,
- * offered while voice features are on and this computer can run voice mode
- * (`available`: not on Linux yet). Each composer still decides which of its
- * chats offer it.
+ * offered when this computer can run voice mode (`available`). Each composer
+ * still decides which of its chats offer it.
  */
 export function createDesktopVoiceModeClient(
   features: VoiceFeaturesClient,

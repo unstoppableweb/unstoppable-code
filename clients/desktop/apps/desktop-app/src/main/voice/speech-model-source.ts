@@ -3,9 +3,8 @@ import { app, net } from 'electron';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import {
   DEFAULT_SPEECH_MODEL,
-  MOONSHINE_MEDIUM_STREAMING_EN_VOICE_MODE,
+  LEGACY_LINUX_DICTATION_MODELS,
   SpeechModelInstallError,
-  type SpeechModelManifestEntry,
 } from '@canopy/core-runtime/dictation';
 import { DEFAULT_VOICE_MODEL } from '@canopy/core-runtime/voice';
 import { getBrandEnv } from '@canopy/execution-engine/brand/env';
@@ -110,20 +109,6 @@ function speechModelFetch(baseUrl: string | null): SpeechModelFetch {
 }
 
 /**
- * The recognition model this desktop installs. Linux dictation's helper
- * reads {@link DEFAULT_SPEECH_MODEL}. Elsewhere voice mode's engine reads
- * {@link MOONSHINE_MEDIUM_STREAMING_EN_VOICE_MODE} (CAN-8468), for voice
- * mode and, on macOS, dictation; Linux doesn't offer voice mode yet.
- */
-export function desktopSpeechModel(
-  os: string = hostPlatformOperatingSystem(),
-): SpeechModelManifestEntry {
-  return os === 'linux'
-    ? DEFAULT_SPEECH_MODEL
-    : MOONSHINE_MEDIUM_STREAMING_EN_VOICE_MODE;
-}
-
-/**
  * The recognition model's store, fetching through Electron's network stack:
  * for dictation (macOS and Linux), and for voice mode on every desktop
  * platform (CAN-8468).
@@ -151,7 +136,7 @@ export function desktopVoiceModelHostOptions(): DesktopDictationHostOptions {
   };
 }
 
-/** The installed model the dictation helper loads, and how to load it. */
+/** A verified recognition model directory and its architecture. */
 export interface InstalledSpeechModel {
   readonly directory: string;
   readonly architecture: string;
@@ -159,14 +144,13 @@ export interface InstalledSpeechModel {
 
 /**
  * The directory and architecture of this version's speech model, or null
- * when no verified copy is installed. The helper is only ever given a
- * directory whose marker matches the manifest, never a partial download.
+ * when no verified copy is installed. No engine receives a partial download.
  */
 export async function resolveInstalledSpeechModel(): Promise<InstalledSpeechModel | null> {
   const options = desktopSpeechModelHostOptions();
   if (!options.supported()) return null;
   const host = createDesktopDictationHost(options);
-  const model = desktopSpeechModel();
+  const model = DEFAULT_SPEECH_MODEL;
   if (!(await host.isInstalled(model))) return null;
   return {
     directory: join(options.modelsDir, model.id),
@@ -174,10 +158,24 @@ export async function resolveInstalledSpeechModel(): Promise<InstalledSpeechMode
   };
 }
 
-/**
- * The verified recognition model as voice mode's speech engine loads it:
- * voice mode, and dictation on macOS. Null when none is installed.
- */
+/** The verified legacy copy for Linux dictation's migration fallback. */
+export async function resolveInstalledLegacyDictationModel(): Promise<InstalledSpeechModel | null> {
+  if (hostPlatformOperatingSystem() !== 'linux') return null;
+  const options = desktopSpeechModelHostOptions();
+  if (!options.supported()) return null;
+  const host = createDesktopDictationHost(options);
+  for (const model of LEGACY_LINUX_DICTATION_MODELS) {
+    if (await host.isInstalled(model)) {
+      return {
+        directory: join(options.modelsDir, model.id),
+        architecture: model.architecture,
+      };
+    }
+  }
+  return null;
+}
+
+/** The shared recognition model, as the speech worker loads it. */
 export async function installedAsrModel(): Promise<AsrModelFiles | null> {
   const model = await resolveInstalledSpeechModel();
   if (model === null) return null;

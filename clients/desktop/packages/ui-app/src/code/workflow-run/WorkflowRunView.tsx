@@ -28,12 +28,17 @@ export type WorkflowAgentTranscriptRenderer = (
 /** What an agent's card shows when it has no transcript to show. */
 export function WorkflowAgentTranscriptFallback({
   resultPreview,
+  tooLarge = false,
 }: {
   resultPreview: string | undefined;
+  /** That computer's transcript is past what this window takes (CAN-9791). */
+  tooLarge?: boolean;
 }): JSX.Element {
   return (
     <div className="py-1 text-xs fg-secondary">
-      {resultPreview ?? 'No transcript available.'}
+      {tooLarge
+        ? 'This transcript is too large to show here.'
+        : (resultPreview ?? 'No transcript available.')}
     </div>
   );
 }

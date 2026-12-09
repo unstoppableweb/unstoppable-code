@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { BRAND } from '@canopy/brand/current';
 import type {
   ReadWorkspaceDriftSummaryResponse,
@@ -5,6 +6,7 @@ import type {
   WorkspaceDriftIssue,
 } from '@canopy/desktop-shared/types';
 import {
+  findExistingProjectConfigFile,
   getCanopyJsonPath,
   hasManifestRepos,
   readCanopyJson,
@@ -41,14 +43,19 @@ export async function computeWorkspaceDriftIssues(
     workspaceId,
     worktreeId,
   );
-  const targetCanopyJsonPath = getCanopyJsonPath(targetRepoPath);
+  // The file read is the first that exists among the brand's names, so name
+  // that one; the primary name only when none exists yet.
+  const targetCanopyJsonPath =
+    (await findExistingProjectConfigFile(targetRepoPath)) ??
+    getCanopyJsonPath(targetRepoPath);
+  const configFile = path.basename(targetCanopyJsonPath);
 
   let manifest;
   try {
     manifest = await readCanopyJson(targetRepoPath);
   } catch (error) {
     const message =
-      error instanceof Error ? error.message : 'canopy.json is invalid';
+      error instanceof Error ? error.message : `${configFile} is invalid`;
     return {
       issues: [
         {
@@ -63,17 +70,18 @@ export async function computeWorkspaceDriftIssues(
   }
 
   if (manifest === null) {
-    const isSingleRepo = config.type === 'single-repo';
+    // Single-repo projects don't need the file, so its absence isn't an issue.
     return {
-      issues: [
-        {
-          code: 'missing-canopy-json',
-          message: isSingleRepo
-            ? 'canopy.json is not present — optional for single-repo projects'
-            : 'canopy.json is missing from this project root',
-          blocking: !isSingleRepo,
-        },
-      ],
+      issues:
+        config.type === 'single-repo'
+          ? []
+          : [
+              {
+                code: 'missing-canopy-json',
+                message: `${configFile} is missing from this project root.`,
+                blocking: true,
+              },
+            ],
       targetRepoPath,
       targetCanopyJsonPath,
     };
@@ -84,8 +92,7 @@ export async function computeWorkspaceDriftIssues(
     if (hasManifestRepos(manifest)) {
       issues.push({
         code: 'single-repo-has-repos',
-        message:
-          'This project is tracked as single-repo, but canopy.json defines multi-repo children.',
+        message: `This project is tracked as single-repo, but ${configFile} lists repos.`,
         blocking: true,
       });
     }
@@ -101,8 +108,7 @@ export async function computeWorkspaceDriftIssues(
   if (!hasManifestRepos(manifest)) {
     issues.push({
       code: 'multi-repo-missing-repos',
-      message:
-        'This project is tracked as multi-repo, but canopy.json does not include repos.',
+      message: `This project is tracked as multi-repo, but ${configFile} lists no repos.`,
       blocking: true,
     });
     return {
@@ -140,7 +146,7 @@ export async function computeWorkspaceDriftIssues(
     if (!trackedRepo) {
       issues.push({
         code: 'manifest-repo-missing-local-binding',
-        message: `canopy.json includes repo "${manifestRepo.id}", but ${BRAND.displayName} has no tracked local binding for it.`,
+        message: `${configFile} includes repo "${manifestRepo.id}", but ${BRAND.displayName} has no tracked local binding for it.`,
         blocking: true,
         repoId: manifestRepo.id,
       });
@@ -150,7 +156,7 @@ export async function computeWorkspaceDriftIssues(
     if (trackedRepo.manifestUrl !== manifestRepo.url) {
       issues.push({
         code: 'manifest-repo-url-mismatch',
-        message: `Repo "${manifestRepo.id}" has a different URL in canopy.json than in ${BRAND.displayName} tracking.`,
+        message: `Repo "${manifestRepo.id}" has a different URL in ${configFile} than in ${BRAND.displayName} tracking.`,
         blocking: true,
         repoId: manifestRepo.id,
       });
@@ -164,7 +170,7 @@ export async function computeWorkspaceDriftIssues(
 
     issues.push({
       code: 'tracked-manifest-repo-missing-from-canopy',
-      message: `${BRAND.displayName} tracks repo "${trackedRepo.id}" from the project manifest, but this canopy.json does not include it.`,
+      message: `${BRAND.displayName} tracks repo "${trackedRepo.id}" from the project manifest, but ${configFile} does not include it.`,
       blocking: true,
       repoId: trackedRepo.id,
     });

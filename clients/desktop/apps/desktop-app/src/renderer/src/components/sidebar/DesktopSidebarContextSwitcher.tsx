@@ -16,6 +16,7 @@ import { openSettingsPathOrWeb } from '@/lib/navigation/settings-destinations';
 import { useDesktopPendingInvitations } from './useDesktopPendingInvitations';
 import { useDesktopTeamDialogs } from './useDesktopTeamDialogs';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import { useNavigationStore } from '@/stores/navigationStore';
 
 /**
  * Feed, Statistics, Digests, the AI Credits pool and Organization settings open inside
@@ -23,6 +24,13 @@ import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
  */
 const openSettingsPath = (path: string): void => {
   openSettingsPathOrWeb(path);
+};
+
+/** Signed out, the Account page in Settings is the sign-in. */
+const openSignIn = (): void => {
+  useNavigationStore
+    .getState()
+    .openAccountOrganizationSettings({ scope: 'account', page: 'account' });
 };
 
 /**
@@ -105,6 +113,7 @@ function AvailableContextSwitcher({
             creditsVisible,
             digestsVisible,
             onOpenPath: openSettingsPath,
+            onSignIn: openSignIn,
             onCreateTeam: teamDialogs.openCreateTeam,
             onInviteToTeam: teamDialogs.openInvite,
             ...(creditsOrganizationId === null

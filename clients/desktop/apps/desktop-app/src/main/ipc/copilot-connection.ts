@@ -3,9 +3,13 @@ import {
   IPC_CHANNELS,
   type CopilotConnectionStatus,
 } from '@canopy/desktop-shared/types';
+import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
+import { readCopilotSetupStep } from '@canopy/desktop-shared/node/copilot/setup-step';
 import { registerIpcHandler } from './register';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import { sendToWebContents } from '../lib/web-contents-send';
 import { COPILOT_SETUP_TIMEOUT_MS } from '../copilot/connection';
+import { copilotSetupInProgressError } from '../copilot/service-errors';
 import { broadcastModelRegistryUpdated } from '../models/model-registry';
 import { notifyModelCatalogChanged } from '../remote-projection/agent-catalog-compatibility';
 
@@ -37,7 +41,7 @@ async function owned<T>(
 ): Promise<T> {
   assertOwner(event);
   if (Array.from(operations).some((operation) => operation.mutation))
-    throw new Error('Copilot setup is already running.');
+    throw copilotSetupInProgressError('Copilot setup is already running.');
   const controller = new AbortController();
   const stop = (): void => controller.abort();
   const owner = event.sender;
@@ -74,6 +78,42 @@ async function owned<T>(
     owner.off('destroyed', stop);
     owner.off('render-process-gone', stop);
     owner.off('did-start-navigation', stop);
+  }
+}
+
+const ERROR_NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+const ERROR_CODE = /^[A-Z][A-Z0-9_]{1,39}$/;
+
+/**
+ * One `main.log` line for a connect that ended without connecting
+ * (CAN-7884): the step it stopped at, its catalog code when it is a known
+ * outcome, the names of the error and its cause, and its system code. Never
+ * the message, which can carry a path or a provider response, and never a
+ * token. A cancel leaves no line.
+ */
+function logConnectFailure(error: unknown, change: boolean): void {
+  try {
+    const name: unknown = Reflect.get(Object(error), 'name');
+    if (name === 'AbortError') return;
+    const code: unknown = Reflect.get(Object(error), 'code');
+    const cause: unknown = Reflect.get(Object(error), 'cause');
+    const causeName: unknown =
+      cause === undefined ? undefined : Reflect.get(Object(cause), 'name');
+    logMainProcessWarn('[copilot] connect failed', {
+      action: change ? 'change-account' : 'connect',
+      step: readCopilotSetupStep(error) ?? 'preparing',
+      outcome: readErrorClassification(error)?.code ?? 'unexpected',
+      name:
+        typeof name === 'string' && ERROR_NAME.test(name) ? name : undefined,
+      code:
+        typeof code === 'string' && ERROR_CODE.test(code) ? code : undefined,
+      causeName:
+        typeof causeName === 'string' && ERROR_NAME.test(causeName)
+          ? causeName
+          : undefined,
+    });
+  } catch {
+    /* Logging must never change the rejection. */
   }
 }
 
@@ -131,6 +171,9 @@ export function registerCopilotConnectionHandlers(): void {
         // A temporary catalog failure does not undo a confirmed account sign-in.
         await listCopilotModels(signal).catch(() => undefined);
         return status;
+      } catch (error) {
+        logConnectFailure(error, change);
+        throw error;
       } finally {
         publish();
       }

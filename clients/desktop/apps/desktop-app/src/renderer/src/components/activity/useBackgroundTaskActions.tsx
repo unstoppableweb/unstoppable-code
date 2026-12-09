@@ -14,7 +14,7 @@ import {
   usePairedBackgroundOutputReads,
   usePairedWorkflowRunReads,
 } from './usePairedActivityReads';
-import { PairedActivityUpdateNotice } from './PairedActivityUpdateNotice';
+import { PairedOutputUnavailableNotice } from './PairedActivityUpdateNotice';
 import { pairedWorkflowRunSource } from '@/stores/chat/paired-computer/workflow-run-seam';
 import {
   pairedOutputGeneration,
@@ -174,7 +174,7 @@ export function useBackgroundTaskActions({
         ...(pairedOutputReads === 'update'
           ? {
               renderOutputUnavailable: (): ReactNode => (
-                <PairedActivityUpdateNotice projectId={projectId} />
+                <PairedOutputUnavailableNotice projectId={projectId} />
               ),
             }
           : {}),

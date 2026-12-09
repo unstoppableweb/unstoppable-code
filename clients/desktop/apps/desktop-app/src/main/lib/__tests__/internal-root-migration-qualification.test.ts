@@ -15,8 +15,10 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -32,6 +34,7 @@ import {
   type PreferencesDocument,
   type PreferencesDocumentSlot,
 } from '@canopy/core-runtime/node/preferences';
+import { assertRowWritable } from '@canopy/core-runtime/node/pipeline/store';
 import { createDaemonPreferences } from '@canopy/core-runtime/node/preferences/daemon-document';
 import { PREFERENCES_BACKUPS_FOLDER } from '@canopy/core-runtime/node/preferences/family';
 import {
@@ -612,6 +615,52 @@ describe('CAN-8422 preferences format v2', () => {
       expect(existsSync(uncited)).toBe(false);
       expect(tree(joinPath(root, copy.path))).toEqual(copy.files);
     });
+
+    // Creating a link needs privileges on Windows; the walk itself is the same on every platform.
+    const itWithLinks = process.platform === 'win32' ? it.skip : it;
+
+    // A daemon owner record moved out of the root and linked back, as the
+    // record itself and as its folder, is unreadable (gate item 8).
+    itWithLinks.each([
+      ['storage-records/preferences/owner-flip.json', 'owner-flip.json'],
+      ['storage-records/preferences', 'preferences'],
+    ])(
+      'reads the owner record as unreadable when %s is a symbolic link out of the root',
+      async (linked, moved) => {
+        const root = newRoot();
+        await convertedProfile(root);
+        expect(
+          (await activatePreferencesOwnerFlip(flipLaunch(root))).kind,
+        ).toBe('activated');
+        const outside = newRoot();
+        renameSync(joinPath(root, linked), joinPath(outside, moved));
+        symlinkSync(joinPath(outside, moved), joinPath(root, linked));
+
+        expect(
+          (await activatePreferencesOwnerFlip(flipLaunch(root))).kind,
+        ).toBe('record-unreadable');
+      },
+    );
+
+    itWithLinks(
+      'still reads a daemon owner record through a data root that is itself a symbolic link',
+      async () => {
+        const real = newRoot();
+        await convertedProfile(real);
+        expect(
+          (await activatePreferencesOwnerFlip(flipLaunch(real))).kind,
+        ).toBe('activated');
+        const linked = joinPath(newRoot(), 'linked-root');
+        symlinkSync(real, linked);
+
+        expect(
+          (await activatePreferencesOwnerFlip(flipLaunch(linked))).kind,
+        ).toBe('active');
+        await expect(
+          assertRowWritable(linked, 'preferences', 'daemon'),
+        ).resolves.toBeUndefined();
+      },
+    );
 
     const SLOTS: Record<PreferencesDocumentSlot, string> = {
       primary: PRIMARY,

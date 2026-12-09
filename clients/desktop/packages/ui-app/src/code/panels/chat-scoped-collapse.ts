@@ -117,9 +117,10 @@ interface SameChatSideView {
 /**
  * What a side view does while the selected chat stays the same: fold when
  * the chat closes its last tab there and other chats' tabs remain; open a
- * view folded for being empty once the chat gets a tab there, unless the
- * chat chose to keep it closed. A Side Panel also folded for a narrow window
- * opens only once the window widens.
+ * view folded for being empty (on a switch to a chat with nothing there) once
+ * the chat gets a tab there, unless the chat chose to keep it closed. A fold
+ * from closing the last tab doesn't count as folded for being empty. A Side
+ * Panel also folded for a narrow window opens only once the window widens.
  */
 function sameChatSideViewAction(
   view: SameChatSideView,
@@ -177,6 +178,14 @@ export function useChatScopedSideViewCollapse(layoutKey: string): void {
      */
     const foldedEmpty = new Set<string>();
     /**
+     * Side views folded because the selected chat closed its last tab there.
+     * The person closed it, so the New tab the Side Panel then gets for that
+     * chat must not open it again (CAN-9541). The chat then remembers it
+     * closed, so only a reveal (which expands it) opens it. Cleared on a chat
+     * switch and once the view opens.
+     */
+    const closedLast = new Set<string>();
+    /**
      * Each side view's shown tab count at the end of the previous sync. Syncs
      * that run while this one applies a change return early; the outer sync
      * records the counts after its own changes, so none is lost.
@@ -205,6 +214,7 @@ export function useChatScopedSideViewCollapse(layoutKey: string): void {
         previousChat = chat;
         pending = new Map();
         foldedEmpty.clear();
+        closedLast.clear();
         shownBefore = new Map();
         return;
       }
@@ -249,12 +259,23 @@ export function useChatScopedSideViewCollapse(layoutKey: string): void {
         // A fold the user undid, or a group that left, is no longer ours.
         if (collapsedOf(groupId) !== true) foldedEmpty.delete(groupId);
       }
+      for (const groupId of [...closedLast]) {
+        // A fold still waiting to land (refused under a maximize) stays ours.
+        if (collapsedOf(groupId) !== true && !pending.has(groupId)) {
+          closedLast.delete(groupId);
+        }
+      }
       applying = true;
       try {
         if (chat !== previousChat) {
           // A different chat: bring back what it had.
           previousChat = chat;
           pending = new Map();
+          // Another chat didn't close it: for that chat it is folded empty.
+          for (const groupId of closedLast) {
+            if (collapsedOf(groupId) === true) foldedEmpty.add(groupId);
+          }
+          closedLast.clear();
           for (const groupId of groupIds) {
             const collapsed = collapsedOf(groupId);
             if (collapsed === undefined) continue;
@@ -315,9 +336,12 @@ export function useChatScopedSideViewCollapse(layoutKey: string): void {
             // A view showing this chat's tabs is no longer folded for being
             // empty, whatever happens to it now.
             if (shown > 0) foldedEmpty.delete(groupId);
-            if (action === 'fold') applyOrQueue(groupId, true, collapsed);
-            else if (action === 'open') applyOrQueue(groupId, false, collapsed);
-            else if (action === 'reopenWhenWide') {
+            if (action === 'fold') {
+              closedLast.add(groupId);
+              applyOrQueue(groupId, true, collapsed);
+            } else if (action === 'open') {
+              applyOrQueue(groupId, false, collapsed);
+            } else if (action === 'reopenWhenWide') {
               setSidePanelReopenWhenWide(layoutKey, true);
             }
           }
@@ -330,6 +354,7 @@ export function useChatScopedSideViewCollapse(layoutKey: string): void {
       );
       const othersOnly = new Set(groupIds.filter(holdsOnlyOthers));
       for (const groupId of othersOnly) {
+        if (closedLast.has(groupId)) continue;
         if (collapsedOf(groupId) === true) foldedEmpty.add(groupId);
       }
       // Remember what this chat's side views are now; a group still waiting

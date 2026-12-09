@@ -45,6 +45,11 @@ import {
  * no build's compiled rows do yet (7b-1); then the same host also writes.
  */
 
+export {
+  activateFileAnnotationsOwnerFlip,
+  opensFileAnnotationWrites,
+} from './owner-flip-activation';
+
 /** The grants a daemon client needs for the annotation reads. */
 export const CORE_ANNOTATION_READ_CALLER_GRANTS = [
   ANNOTATION_GRANTS.read,
@@ -69,9 +74,15 @@ export interface DaemonAnnotationReadHostOptions {
   resolveScope: FilesystemScopeResolver;
   /**
    * The rows each write is admitted against. Given only where they name the
-   * daemon the writer; without them the host is read-only.
+   * daemon the writer and its owner flip opened writes; without them the
+   * host is read-only.
    */
   writeOwnership?: readonly StorageOwnershipRow[];
+  /**
+   * Whether the owner flip has opened the writes yet; until then each write
+   * is refused capability_unavailable before anything is read (7b-2).
+   */
+  writesOpen?: () => boolean;
 }
 
 /** A scope's read-only operations host, resolved from trusted records. */
@@ -99,7 +110,7 @@ function unavailable(
 export function createDaemonAnnotationReadHost(
   options: DaemonAnnotationReadHostOptions,
 ): DaemonAnnotationReadHost {
-  const { dataRoot, resolveScope, writeOwnership } = options;
+  const { dataRoot, resolveScope, writeOwnership, writesOpen } = options;
   return async (scope) => {
     // As Electron main's hostScope: no unvalidated ID reaches a path.
     if (!isValidId(scope.projectId) || !isValidId(scope.worktreeId))
@@ -155,14 +166,23 @@ export function createDaemonAnnotationReadHost(
       engine: createFileAnnotationEngine({
         statePath: () => statePath,
         dataRoot: () => dataRoot,
-        // Admitted per write, before the state file is touched.
+        // Admitted per write, before the state file is touched; written at
+        // version 2, which builds that write only version 1 refuse (7b-2).
         ...(writeOwnership && {
-          admitWrite: () =>
+          stateVersion: 2,
+          admitWrite: () => {
+            if (writesOpen?.() === false)
+              throw new CanopyOperationError({
+                kind: 'capability_unavailable',
+                message: "This daemon isn't serving annotation changes yet.",
+                retry: { kind: 'never' },
+              });
             assertStorageWriteAllowed(
               'file_annotations',
               'daemon',
               writeOwnership,
-            ),
+            );
+          },
         }),
       }),
       roots: () => Promise.resolve(roots),

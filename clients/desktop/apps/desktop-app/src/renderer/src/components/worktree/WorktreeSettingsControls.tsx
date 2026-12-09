@@ -177,8 +177,8 @@ export function WorkspaceHealthIssuesBlock({
             <Stack gap="tight">
               <div className="font-medium fg-primary">Project health</div>
               <div className="text-xs fg-secondary">
-                {brandText.appName} compares this project&apos;s tracked state
-                against the evaluated <code>canopy.json</code>.
+                Checks that the repos {brandText.appName} tracks for this
+                project match the project config file below.
               </div>
             </Stack>
             {driftWorktree && (

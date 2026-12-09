@@ -11,7 +11,7 @@ import {
 } from '../voice-call/speech-protocol';
 
 /*
- * The composer's dictation on macOS: voice mode's Moonshine engine and
+ * The composer's dictation on macOS and Linux: voice mode's Moonshine engine and
  * recognition model in a speech worker, in place of a helper process. The
  * session contract is the Linux helper's: `interim` as words arrive, then
  * `final` and `stopped` once the audio ends, or `error`. A cancelled take

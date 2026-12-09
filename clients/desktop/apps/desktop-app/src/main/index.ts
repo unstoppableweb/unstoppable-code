@@ -68,6 +68,12 @@ import { isBotsExperimentEnabled } from './bots/gate';
 import { registerBotCreateHandler } from './ipc/bot-create';
 import { registerLegacyTaskMigrationHandler } from './ipc/bot-legacy-task-migration';
 import { registerBotSettingsHandlers } from './ipc/bot-settings';
+import { registerBotShareHandlers } from './ipc/bot-share';
+import {
+  botShareClient,
+  botShareWebUrl,
+  resolveBotShareCredential,
+} from './bots/share/bot-share-client';
 import {
   getBotProposalNoticeDelivery,
   getBotProposalService,
@@ -7330,6 +7336,41 @@ void app.whenReady().then(async (): Promise<void> => {
       (await import('./bots/bot-home')).readBotInstructions(botId),
     saveInstructions: async (botId, request) =>
       (await import('./bots/bot-home')).saveBotInstructions(botId, request),
+  });
+  registerBotShareHandlers({
+    isTrustedSender: (event) =>
+      isLocalAppWindowSender(event, {
+        getAppWindows: () => [getMainWindow(), getAppAdvisorRendererSurface()],
+        resolveRemoteBridgeSender,
+        packagedRendererUrls: rendererOrigin.trustedRendererPageUrls(),
+        devServerUrl: is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined,
+      }),
+    isEnabled: isBotsExperimentEnabled,
+    // Loaded on first use: sharing is not on the startup path.
+    build: async (botId, include) =>
+      (await import('./bots/share/main-bot-share')).buildMainSharedBotDocument(
+        botId,
+        include,
+      ),
+    readSettings: async (botId) =>
+      (await import('./bots/bot-settings')).readBotSettings(botId),
+    readShareForCleanup: async (botId) =>
+      (await import('./bots/bot-settings')).readBotShareForCleanup(botId),
+    updateSettings: async (botId, patch, options) =>
+      (await import('./bots/bot-settings')).updateBotSettings(
+        botId,
+        patch,
+        options,
+      ),
+    recordShare: async (botId, share, options) =>
+      (await import('./bots/bot-settings')).recordBotShare(
+        botId,
+        share,
+        options,
+      ),
+    resolveCredential: resolveBotShareCredential,
+    client: botShareClient,
+    webUrl: botShareWebUrl,
   });
   registerLegacyTaskMigrationHandler({
     isTrustedSender: (event) =>

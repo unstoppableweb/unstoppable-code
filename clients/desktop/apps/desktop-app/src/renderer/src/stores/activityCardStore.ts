@@ -1,15 +1,25 @@
 import { create } from 'zustand';
-import { namesPairedComputer } from '@/lib/paired-storage';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { DEFAULT_CHAT_GROUP_ID } from '@/lib/panels/panel-group-ids';
 
 export const ACTIVITY_CARD_ELEMENT_ID = 'worktree-activity-card';
 
 /**
- * Where the chats whose card the user hid are kept, so the choice survives a
- * restart. A renderer-only UI choice, like the other `canopy.*` keys.
+ * Whether the person showed or hid the card: one choice for every chat and
+ * task on this device, since Activity is the same in every chat of a task.
+ * A renderer-only UI choice, like the other `canopy.*` keys. Chats with a
+ * paired computer share it too: it names no chat, so it needs no exemption.
  */
-export const ACTIVITY_CARD_HIDDEN_STORAGE_KEY =
-  'canopy.activityCard.hiddenChats';
+export const ACTIVITY_CARD_VISIBLE_STORAGE_KEY = 'canopy.activityCard.visible';
+
+/** Where Activity shows: in the chat as the card, or as a Side Panel tab. */
+export const ACTIVITY_PLACEMENT_STORAGE_KEY = 'canopy.activity.placement';
+
+/**
+ * The per-chat choice this replaced. It can't tell "never toggled" from
+ * "shown again", so it is dropped rather than carried over.
+ */
+const LEGACY_HIDDEN_CHATS_STORAGE_KEY = 'canopy.activityCard.hiddenChats';
 
 /**
  * Where the sections hidden from the card are kept: one list for every
@@ -19,60 +29,75 @@ export const ACTIVITY_CARD_HIDDEN_STORAGE_KEY =
 export const ACTIVITY_CARD_HIDDEN_SECTIONS_STORAGE_KEY =
   'canopy.activityCard.hiddenSections';
 
-/** A chat's key: its worktree panel key, then its chat tab id. */
-export function activityCardChatKey(
-  worktreeKey: string,
-  chatTabId: string,
-): string {
-  return `${worktreeKey}/${chatTabId}`;
+export type ActivityPlacement = 'chat' | 'side-panel';
+type CardChoice = 'shown' | 'hidden';
+
+/**
+ * Runs `run` on local storage, or gives `fallback` when storage is
+ * unavailable, full, or holds a value that doesn't parse. A choice that
+ * can't be saved still holds for this session.
+ */
+function withStorage<T>(run: (storage: Storage) => T, fallback: T): T {
+  try {
+    return run(window.localStorage);
+  } catch (error) {
+    // Storage blocked, full or corrupt: recorded, then the default applies.
+    reportClientAppError(error);
+    return fallback;
+  }
 }
 
-/** The chats whose card is hidden, by chat key. */
-type HiddenChats = Readonly<Record<string, true>>;
+function readString(storageKey: string): string | null {
+  return withStorage((storage) => storage.getItem(storageKey), null);
+}
+
+function writeString(storageKey: string, value: string): void {
+  withStorage((storage) => storage.setItem(storageKey, value), undefined);
+}
 
 function readStringList(storageKey: string): readonly string[] {
-  try {
-    const raw = window.localStorage.getItem(storageKey);
+  return withStorage((storage) => {
+    const raw = storage.getItem(storageKey);
     const parsed: unknown = raw === null ? null : JSON.parse(raw);
     return Array.isArray(parsed)
       ? parsed.filter((key): key is string => typeof key === 'string')
       : [];
-  } catch {
-    return [];
-  }
+  }, []);
 }
 
-function writeStringList(storageKey: string, keys: readonly string[]): void {
-  try {
-    window.localStorage.setItem(storageKey, JSON.stringify(keys));
-  } catch {
-    // Storage full or unavailable: the choice still holds for this session.
-  }
+function readCardChoice(): CardChoice | null {
+  const raw = withStorage((storage) => {
+    storage.removeItem(LEGACY_HIDDEN_CHATS_STORAGE_KEY);
+    return storage.getItem(ACTIVITY_CARD_VISIBLE_STORAGE_KEY);
+  }, null);
+  return raw === 'shown' || raw === 'hidden' ? raw : null;
 }
 
-function readHiddenChats(): HiddenChats {
-  const hidden: Record<string, true> = {};
-  for (const key of readStringList(ACTIVITY_CARD_HIDDEN_STORAGE_KEY)) {
-    if (!namesPairedComputer(key)) hidden[key] = true;
-  }
-  return hidden;
-}
-
-function writeHiddenChats(hidden: HiddenChats): void {
-  writeStringList(
-    ACTIVITY_CARD_HIDDEN_STORAGE_KEY,
-    // A paired computer's chat is remembered for this session only.
-    // shortcut: keys of closed chats stay stored, prune them if the list grows.
-    Object.keys(hidden).filter((key) => !namesPairedComputer(key)),
-  );
+/** The saved placement, or `null` before the person or a layout set one. */
+function readPlacement(): ActivityPlacement | null {
+  const raw = readString(ACTIVITY_PLACEMENT_STORAGE_KEY);
+  return raw === 'chat' || raw === 'side-panel' ? raw : null;
 }
 
 interface ActivityCardState {
   /**
-   * Each chat remembers whether its card is hidden, so switching chats shows
-   * each one as it was left. A chat never toggled shows its card.
+   * The person's last show or hide, or `null` before they made one. Until
+   * then the card shows only where it fits beside the chat, never floating
+   * over it.
    */
-  readonly hiddenChats: HiddenChats;
+  readonly cardChoice: CardChoice | null;
+  /**
+   * Worktrees whose card shows for this session without a saved choice:
+   * something revealed it for the person (a workflow run starting) rather
+   * than them asking. Only that task's chats show it.
+   */
+  readonly revealedWorktrees: ReadonlySet<string>;
+  /** Whether the hosting chat has room for the card beside its column. */
+  readonly cardFitsBeside: boolean;
+  /** Where Activity shows in Minimal. Advanced always uses the card. */
+  readonly placement: ActivityPlacement;
+  /** Whether a placement was saved, by the person or by following a layout. */
+  readonly placementChosen: boolean;
   /**
    * The chat panel that last had focus, by worktree panel key. The card
    * follows it, and stays with it while focus moves to a non-chat panel.
@@ -81,35 +106,53 @@ interface ActivityCardState {
   readonly focusedChatPanels: Readonly<Record<string, string>>;
   /** Section ids the person hid from the card, on this device. */
   readonly hiddenSections: ReadonlySet<string>;
-  readonly toggle: (chatKey: string) => void;
-  /** Shows the card for `chatKey`, remembering the choice like a toggle. */
-  readonly show: (chatKey: string) => void;
+  readonly setCardShown: (shown: boolean) => void;
+  /** Shows `worktreeKey`'s card for this session without saving a choice. */
+  readonly revealForSession: (worktreeKey: string) => void;
+  readonly setCardFitsBeside: (fits: boolean) => void;
+  readonly setPlacement: (placement: ActivityPlacement) => void;
   readonly setFocusedChatPanel: (worktreeKey: string, panelId: string) => void;
   readonly setSectionHidden: (sectionId: string, hidden: boolean) => void;
 }
 
+const savedPlacement = readPlacement();
+
 export const useActivityCardStore = create<ActivityCardState>((set) => ({
-  hiddenChats: readHiddenChats(),
+  cardChoice: readCardChoice(),
+  revealedWorktrees: new Set(),
+  // Unknown until the hosting chat measures, which it does before paint.
+  cardFitsBeside: false,
+  placement: savedPlacement ?? 'chat',
+  placementChosen: savedPlacement !== null,
   focusedChatPanels: {},
   hiddenSections: new Set(
     readStringList(ACTIVITY_CARD_HIDDEN_SECTIONS_STORAGE_KEY),
   ),
-  toggle: (chatKey): void =>
+  setCardShown: (shown): void => {
+    const cardChoice: CardChoice = shown ? 'shown' : 'hidden';
+    writeString(ACTIVITY_CARD_VISIBLE_STORAGE_KEY, cardChoice);
+    set({ cardChoice, revealedWorktrees: new Set() });
+  },
+  revealForSession: (worktreeKey): void =>
+    set((state) =>
+      state.revealedWorktrees.has(worktreeKey)
+        ? state
+        : {
+            revealedWorktrees: new Set([
+              ...state.revealedWorktrees,
+              worktreeKey,
+            ]),
+          },
+    ),
+  setCardFitsBeside: (fits): void =>
+    set((state) =>
+      state.cardFitsBeside === fits ? state : { cardFitsBeside: fits },
+    ),
+  setPlacement: (placement): void =>
     set((state) => {
-      const { [chatKey]: wasHidden, ...rest } = state.hiddenChats;
-      const hiddenChats: HiddenChats = wasHidden
-        ? rest
-        : { ...state.hiddenChats, [chatKey]: true };
-      writeHiddenChats(hiddenChats);
-      return { hiddenChats };
-    }),
-  show: (chatKey): void =>
-    set((state) => {
-      if (!state.hiddenChats[chatKey]) return state;
-      const hiddenChats: Record<string, true> = { ...state.hiddenChats };
-      delete hiddenChats[chatKey];
-      writeHiddenChats(hiddenChats);
-      return { hiddenChats };
+      if (state.placementChosen && state.placement === placement) return state;
+      writeString(ACTIVITY_PLACEMENT_STORAGE_KEY, placement);
+      return { placement, placementChosen: true };
     }),
   setSectionHidden: (sectionId, hidden): void =>
     set((state) => {
@@ -117,9 +160,10 @@ export const useActivityCardStore = create<ActivityCardState>((set) => ({
       const hiddenSections = new Set(state.hiddenSections);
       if (hidden) hiddenSections.add(sectionId);
       else hiddenSections.delete(sectionId);
-      writeStringList(ACTIVITY_CARD_HIDDEN_SECTIONS_STORAGE_KEY, [
-        ...hiddenSections,
-      ]);
+      writeString(
+        ACTIVITY_CARD_HIDDEN_SECTIONS_STORAGE_KEY,
+        JSON.stringify([...hiddenSections]),
+      );
       return { hiddenSections };
     }),
   setFocusedChatPanel: (worktreeKey, panelId): void =>
@@ -135,12 +179,24 @@ export const useActivityCardStore = create<ActivityCardState>((set) => ({
     ),
 }));
 
-/** Whether the card is shown for `chatKey`. */
+/**
+ * Whether `worktreeKey`'s card shows, wherever Activity is the card. A run's
+ * reveal wins over a saved "hidden" on purpose: the person started the run
+ * and wants to see it, and their next show or hide ends the reveal.
+ */
 export function isActivityCardOpen(
-  state: Pick<ActivityCardState, 'hiddenChats'>,
-  chatKey: string | null,
+  state: Pick<
+    ActivityCardState,
+    'cardChoice' | 'revealedWorktrees' | 'cardFitsBeside'
+  >,
+  worktreeKey: string | null,
 ): boolean {
-  return chatKey !== null && state.hiddenChats[chatKey] !== true;
+  if (worktreeKey !== null && state.revealedWorktrees.has(worktreeKey)) {
+    return true;
+  }
+  return state.cardChoice === null
+    ? state.cardFitsBeside
+    : state.cardChoice === 'shown';
 }
 
 interface CardHostLayout {

@@ -6267,16 +6267,19 @@ jobs:
       identity = internalRootIdentity(home, brand);
       await source();
       const before = await worker.inventory(identity);
-      // Keep a missing addon missing even if another suite builds the repository cache.
-      const missingAddon =
-        (windows || process.platform === 'linux') &&
-        !existsSync(
-          resolve(
-            '.cache/native-owned-child',
-            `${process.platform}-${process.arch}`,
-            'core-owned-child.node',
-          ),
-        );
+      // The operator script loads the repository cache's addon (resolved from
+      // its own location, not the working directory). Other suites in the same
+      // Jest shard build that cache on demand with an atomic rename and never
+      // remove it, so the addon can appear while a command runs. Only assert on
+      // a run whose addon presence was the same before and after it.
+      const addon = resolve(
+        '.cache/native-owned-child',
+        `${process.platform}-${process.arch}`,
+        'core-owned-child.node',
+      );
+      const addonMissing = (): boolean =>
+        (windows || process.platform === 'linux') && !existsSync(addon);
+      let inventoried = false;
       for (const linked of [false, true]) {
         const environmentHome = linked ? join(home, 'home-alias') : home;
         if (linked) await symlink(home, environmentHome, 'dir');
@@ -6288,23 +6291,38 @@ jobs:
         };
         delete environment.NODE_OPTIONS;
         const execute = promisify(execFile);
-        const execution = execute(
-          process.execPath,
-          [
-            '--import',
-            pathToFileURL(require.resolve('tsx')).href,
-            join(__dirname, '../../../../scripts/internal-root-migration.ts'),
-            `--brand=${brand.id}`,
-            '--inventory',
-            ...(brand.id === 'unstoppable-code' ? ['--declare-internal'] : []),
-          ],
-          {
-            cwd: missingAddon ? temporaryHome : undefined,
-            env: environment,
-            timeout: 45_000,
-            maxBuffer: 8 * 1024 * 1024,
-          },
-        );
+        const inventory = (): Promise<{ stdout: string; stderr: string }> =>
+          execute(
+            process.execPath,
+            [
+              '--import',
+              pathToFileURL(require.resolve('tsx')).href,
+              join(__dirname, '../../../../scripts/internal-root-migration.ts'),
+              `--brand=${brand.id}`,
+              '--inventory',
+              ...(brand.id === 'unstoppable-code'
+                ? ['--declare-internal']
+                : []),
+            ],
+            {
+              env: environment,
+              timeout: 45_000,
+              maxBuffer: 8 * 1024 * 1024,
+            },
+          );
+        let missingAddon = addonMissing();
+        let execution = inventory();
+        if (missingAddon) {
+          // Settle the run before checking whether the addon appeared during it.
+          await execution.catch(() => undefined);
+          if (!addonMissing()) {
+            // Ambiguous run: the addon is present from now on, so repeat it.
+            // A discarded success wrote only what the repeat writes again (the
+            // coordination root and its advisory report), so it changes nothing.
+            missingAddon = false;
+            execution = inventory();
+          }
+        }
         if (missingAddon) {
           const error: unknown = await execution.then(
             () => {
@@ -6338,6 +6356,7 @@ jobs:
           );
         } else {
           const result = await execution;
+          inventoried = true;
           const savedReport: unknown = JSON.parse(
             await readFile(
               join(identity.coordination, 'cleanup-candidates.json'),
@@ -6422,12 +6441,14 @@ jobs:
         if (linked) await rm(environmentHome);
       }
       expect((await readdir(home)).sort()).toEqual(
-        (missingAddon
-          ? [`.${brand.id}`]
-          : [`.${brand.id}`, `.${brand.id}-internal-migration`]
+        (inventoried
+          ? [`.${brand.id}`, `.${brand.id}-internal-migration`]
+          : [`.${brand.id}`]
         ).sort(),
       );
     },
+    // Up to five operator launches when an ambiguous run is repeated.
+    180_000,
   );
 
   test.each([canopy, unstoppableCode])(

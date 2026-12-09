@@ -23,18 +23,10 @@ async function loadDesktopDictationHost(): Promise<CoreDictationHost> {
   return createDesktopDictationHost(desktopSpeechModelHostOptions());
 }
 
-/** The model this desktop installs (see `desktopSpeechModel`). */
-async function loadDesktopDictationOptions(): Promise<CoreDictationHandlerOptions> {
-  const { desktopSpeechModel } = await import('../voice/speech-model-source');
-  return { model: desktopSpeechModel() };
-}
-
 export function createCoreDictationAdapter(
   resolveHost: DictationHostResolver = loadDesktopDictationHost,
-  resolveOptions: () => Promise<CoreDictationHandlerOptions> = resolveHost ===
-  loadDesktopDictationHost
-    ? loadDesktopDictationOptions
-    : (): Promise<CoreDictationHandlerOptions> => Promise.resolve({}),
+  resolveOptions: () => Promise<CoreDictationHandlerOptions> = (): Promise<CoreDictationHandlerOptions> =>
+    Promise.resolve({}),
 ): Pick<CoreDictationHandlers, 'queries' | 'instructions'> {
   let handlers: Promise<CoreDictationHandlers> | null = null;
   const resolve = (): Promise<CoreDictationHandlers> => {

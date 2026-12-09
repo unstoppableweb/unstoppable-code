@@ -142,6 +142,22 @@ function modelCount(count: number): string {
   return `${String(count)} ${count === 1 ? 'model' : 'models'}`;
 }
 
+/**
+ * The idle line for an agent the app downloads support for on the first
+ * press, so a press never starts a download unannounced (CAN-9592). Framed
+ * as what the app gains: people often have the agent's own tool already.
+ */
+function supportLine(
+  agent: string,
+  installed: boolean,
+  archiveBytes: number | undefined,
+): string | undefined {
+  if (installed) return undefined;
+  return archiveBytes
+    ? `Add ${agent} support · ${String(Math.round(archiveBytes / 1_000_000))} MB`
+    : `Add ${agent} support`;
+}
+
 function downloadProgress(percent: number | undefined): number | undefined {
   return percent === undefined ? undefined : percent / 100;
 }
@@ -787,11 +803,11 @@ function CopilotAgentRow(): JSX.Element | null {
             kind: 'connecting',
             status:
               status.phase === 'downloading'
-                ? 'Downloading Copilot…'
+                ? 'Adding Copilot support…'
                 : status.phase === 'checking'
                   ? 'Checking Copilot access…'
                   : status.phase === 'verifying'
-                    ? 'Verifying download…'
+                    ? 'Verifying Copilot support…'
                     : 'Preparing Copilot…',
             asks: false,
             progress:
@@ -829,7 +845,15 @@ function CopilotAgentRow(): JSX.Element | null {
                 },
               ],
             }
-          : { kind: 'idle', onConnect: (): void => run('connect') };
+          : {
+              kind: 'idle',
+              onConnect: (): void => run('connect'),
+              line: supportLine(
+                'Copilot',
+                status.installed,
+                status.archiveBytes,
+              ),
+            };
   return (
     <OnboardingAgentRow
       name="GitHub Copilot"
@@ -914,11 +938,11 @@ function CursorConnectionAgentRow({
             kind: 'connecting',
             status:
               status.phase === 'downloading'
-                ? 'Downloading Cursor…'
+                ? 'Adding Cursor support…'
                 : status.phase === 'verifying'
-                  ? 'Verifying download…'
+                  ? 'Verifying Cursor support…'
                   : status.phase === 'installing'
-                    ? 'Installing Cursor…'
+                    ? 'Setting up Cursor support…'
                     : status.phase === 'signing-out'
                       ? 'Signing out of Cursor…'
                       : 'Preparing Cursor…',
@@ -938,7 +962,15 @@ function CursorConnectionAgentRow({
             cancel: cursor.dismissFailure,
           }
         : !cursor.connected
-          ? { kind: 'idle', onConnect: (): void => run(cursor.connect) }
+          ? {
+              kind: 'idle',
+              onConnect: (): void => run(cursor.connect),
+              line: supportLine(
+                'Cursor',
+                status.installed,
+                status.archiveBytes,
+              ),
+            }
           : cursor.accountUnavailable
             ? {
                 kind: 'failed',
@@ -1060,11 +1092,11 @@ function OpenCodeAgentRow(): JSX.Element | null {
               kind: 'connecting',
               status:
                 status.phase === 'downloading'
-                  ? 'Downloading OpenCode…'
+                  ? 'Adding OpenCode support…'
                   : status.phase === 'discovering'
                     ? 'Loading your OpenCode models…'
                     : status.phase === 'verifying'
-                      ? 'Verifying download…'
+                      ? 'Verifying OpenCode support…'
                       : 'Preparing OpenCode…',
               asks: false,
               progress:
@@ -1081,7 +1113,15 @@ function OpenCodeAgentRow(): JSX.Element | null {
                 cancel: (): void => setError(null),
               }
             : !connected
-              ? { kind: 'idle', onConnect: (): void => run('connect') }
+              ? {
+                  kind: 'idle',
+                  onConnect: (): void => run('connect'),
+                  line: supportLine(
+                    'OpenCode',
+                    status.installed,
+                    status.archiveBytes,
+                  ),
+                }
               : models === 0
                 ? {
                     kind: 'connecting',
@@ -1233,7 +1273,7 @@ function AntigravityConnectionAgentRow({
     : cliStatusFailed
       ? {
           kind: 'failed',
-          message: 'Couldn’t check the Antigravity CLI',
+          message: 'Couldn’t check Antigravity support',
           retry: (): void => void cli.checkInstall(),
         }
       : cliInProgress
@@ -1241,8 +1281,8 @@ function AntigravityConnectionAgentRow({
             kind: 'connecting',
             status:
               cli.runtime?.phase === 'verifying'
-                ? 'Verifying download…'
-                : 'Downloading the Antigravity CLI…',
+                ? 'Verifying Antigravity support…'
+                : 'Adding Antigravity support…',
             asks: false,
             cancel: cli.installing ? cli.cancelInstall : undefined,
           }
@@ -1252,7 +1292,7 @@ function AntigravityConnectionAgentRow({
             !antigravity.signIn
           ? {
               kind: 'failed',
-              message: 'Couldn’t install the Antigravity CLI',
+              message: 'Couldn’t add Antigravity support',
               // The action that started the install (Connect or a
               // reconnect), so a reconnect stays a reconnect. An install
               // that failed before this row ran anything (elsewhere, or
@@ -1343,6 +1383,9 @@ function AntigravityConnectionAgentRow({
                           onConnect: antigravity.disconnected
                             ? (): void => changeConnection(false)
                             : signIn,
+                          line: needsCli
+                            ? 'Add Antigravity support'
+                            : undefined,
                         };
   const state = waiting ? waitForTerminal(own) : own;
   return (
@@ -1439,6 +1482,7 @@ function AccountAgentRow(): JSX.Element {
           kind: 'connecting',
           status: 'Log in to use your account',
           asks: true,
+          collapsible: true,
           cancel: panelPending ? undefined : (): void => setPanel(false),
           expanded: (
             <div className="pb-4">
@@ -1492,7 +1536,11 @@ function AccountAgentRow(): JSX.Element {
             : !signedIn
               ? auth.errorMessage !== null
                 ? { kind: 'failed', message: auth.errorMessage, retry: connect }
-                : { kind: 'idle', onConnect: connect }
+                : {
+                    kind: 'idle',
+                    onConnect: connect,
+                    line: 'Pay as you go with AI Credits',
+                  }
               : creditsSettling
                 ? {
                     kind: 'connecting',
@@ -1576,6 +1624,7 @@ function GatewayAgentRow(): JSX.Element | null {
         kind: 'connecting',
         status: 'Choose a gateway and add your key',
         asks: true,
+        collapsible: true,
         cancel: close,
         expanded: (
           <div className="pb-4">
@@ -1626,9 +1675,10 @@ function GatewayAgentRow(): JSX.Element | null {
 }
 
 /**
- * The agents step's lists: every agent this computer can run and an AI
- * gateway, then, set apart, the product's own account. Each connects in its
- * own row.
+ * The agents step's lists: first how the tokens are paid for (the product's
+ * own account, then an AI gateway, which feeds models to the agents rather
+ * than being one), then every agent this computer can run. Each connects in
+ * its own row.
  */
 export function OnboardingAgents(): JSX.Element {
   const antigravity = useFeatureFlagsStore(isAntigravityHarnessReleased);
@@ -1641,21 +1691,21 @@ export function OnboardingAgents(): JSX.Element {
     <OpenCodeAgentRow key="opencode" />,
     // Where Settings offers it: macOS, and supported Linux hosts.
     antigravityHost && <AntigravityAgentRow key="antigravity" />,
-    <GatewayAgentRow key="gateway" />,
   ];
   const [owner, setOwner] = useState<string | null>(null);
   const slot = useMemo(() => ({ owner, setOwner }), [owner]);
   return (
     <TerminalSlotContext.Provider value={slot}>
-      {/* The product's own account is set apart from the agents a person
-          brings: a wider gap, and a line that says what it is for. */}
       <div className="flex flex-col gap-6">
-        <OnboardingAgentList aria-label="Agents">{rows}</OnboardingAgentList>
-        <OnboardingAgentList
-          aria-label={`${brand.displayName} account`}
-          title="Pay as you go with AI Credits"
-        >
+        <OnboardingAgentList aria-label="API billing" title="API billing">
           <AccountAgentRow />
+          <GatewayAgentRow />
+        </OnboardingAgentList>
+        <OnboardingAgentList
+          aria-label="Bring your own subscription"
+          title="Bring your own subscription"
+        >
+          {rows}
         </OnboardingAgentList>
       </div>
     </TerminalSlotContext.Provider>

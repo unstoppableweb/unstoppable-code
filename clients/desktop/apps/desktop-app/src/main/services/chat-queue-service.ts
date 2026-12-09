@@ -1,6 +1,13 @@
 import { isAutomationRunInput } from '../agent-messaging/automation-run-source';
 import { DELEGATION_NOTICE_KIND } from '@canopy/agent-actions';
-import { readAutoResumeMetadata } from '@canopy/protocol/remote-control/shell';
+import {
+  isSteerTurnId,
+  readAutoResumeMetadata,
+  type ChatSteerBlockedReason,
+} from '@canopy/protocol/remote-control/shell';
+import { isCoworkWorkspace } from '../lib/workspace-registry';
+import { isTypedSteerRestoreIntent } from './chat-input-delivery-state';
+import { readSteerByDefaultEnabledInMain } from './labs-experiments-runtime';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 import {
   carriesAutomationGrant,
@@ -108,7 +115,10 @@ import {
   startChatWaitOperation,
   type ChatWaitOperation,
 } from '../observability/chat-wait-diagnostics';
-import type { GeneratedSteeringResult } from './chat-input-delivery-coordinator';
+import type {
+  GeneratedSteeringResult,
+  TypedSteer,
+} from './chat-input-delivery-coordinator';
 import type { ChatMutationOptions } from './chat-state-contracts';
 import type {
   ChatTurnPhase,
@@ -475,6 +485,8 @@ interface RunNowGrant {
 
 interface HostQueuedMessage extends PersistedHostQueuedMessage {
   ordinaryOnly?: boolean;
+  /** Runtime-only: why this typed send asked to steer but waits (CAN-8967). */
+  typedSteerBlockedReason?: ChatSteerBlockedReason;
   editLocked?: boolean;
   /** Runtime-only hold: retain the durable row, but do not stall later input. */
   watcherDeliveryHeld?: ChatWatcherHeldOutcome;
@@ -716,6 +728,8 @@ export interface ChatQueueServiceDependencies {
     /** Runs once the input-delivery ledger durably owns the input. */
     claimed?: () => void,
   ): Promise<GeneratedSteeringResult>;
+  /** The steer-by-default Labs flag; unavailable reads as off (CAN-8967). */
+  typedSteeringEnabled?(): boolean;
   steerQueuedGenerated?(
     request: ChatSendMessageRequest,
     origin: ChatQueueOrigin,
@@ -1307,6 +1321,29 @@ function hiddenFromPairedCaller(
   );
 }
 
+/**
+ * A person's own Cowork send that asks to steer the turn it names. Claude, App
+ * Advisor and Worktree chats stay queued until their turns record the
+ * settings a steer must match (CAN-8967).
+ */
+function isTypedSteerRequest(request: ChatSendMessageRequest): boolean {
+  return (
+    request.sendWhileRunning === 'steer' &&
+    isSteerTurnId(request.steerTurnId) &&
+    !isGeneratedInputRequest(request) &&
+    !isInternalChatRequest(request) &&
+    (request.initiationSource === undefined ||
+      request.initiationSource === 'user' ||
+      request.initiationSource === 'portal') &&
+    !request.agentSent &&
+    !request.agentSenderProvenance &&
+    request.hiddenContext?.kind !== 'agent-sender-context' &&
+    !request.autoResume &&
+    !request.resumesInterruptedTurn &&
+    isCoworkWorkspace(request.projectId)
+  );
+}
+
 function canSteerQueuedMessage(
   entry: ChatQueueEntry,
   message: HostQueuedMessage,
@@ -1441,6 +1478,9 @@ function queuedMessageView(
       : {}),
     ...(turnPhase === 'foreground' && isGeneratedInputRequest(message.request)
       ? { waitingReason: 'steer_unavailable' }
+      : {}),
+    ...(turnPhase === 'foreground' && message.typedSteerBlockedReason
+      ? { waitingReason: message.typedSteerBlockedReason }
       : {}),
     ...(canSteerQueuedMessage(entry, message, turnPhase)
       ? { canSteer: true }
@@ -1719,6 +1759,7 @@ const DEFAULT_DEPENDENCIES: ChatQueueServiceDependencies = {
     const { getChatStateService } = await import('./chat-state-service');
     await getChatStateService().inputDelivery.retryHeldSteerRestores(target);
   },
+  typedSteeringEnabled: () => readSteerByDefaultEnabledInMain() === true,
   steerQueuedGenerated: async (
     request,
     origin,
@@ -4255,18 +4296,20 @@ export class ChatQueueService {
       // queue behind it (CAN-7877).
       entry.guardedSave !== undefined
     ) {
-      await this.enqueueDurably(
+      const typed =
+        isTypedSteerRequest(request) &&
+        this.dependencies.typedSteeringEnabled?.() === true;
+      const message: HostQueuedMessage = {
+        id: this.dependencies.createId(),
         request,
-        entry,
-        {
-          id: this.dependencies.createId(),
-          request,
-          origin,
-          enqueuedAtMs: this.dependencies.now(),
-          ...options,
-        },
-        prepend,
-      );
+        origin,
+        enqueuedAtMs: this.dependencies.now(),
+        ...options,
+        // Shown until a steer takes the row; manual Steer still works.
+        ...(typed ? { typedSteerBlockedReason: 'steer_unavailable' } : {}),
+      };
+      await this.enqueueDurably(request, entry, message, prepend);
+      if (typed) this.steerTypedSendOnce(request, entry, message);
       // A restored row can leave the host queue non-empty while every runtime
       // gate is idle (for example after an auth-preflight refusal). A new send
       // is the user's explicit retry trigger: preserve FIFO by enqueueing it,
@@ -5714,6 +5757,8 @@ export class ChatQueueService {
     guard?: ChatQueueEntryGuard,
     /** The acting remote controller's pairing check (CAN-7947). */
     canCommit?: ChatPairingCheck,
+    /** An automatic steer of a typed send (CAN-8967). */
+    typed?: TypedSteer,
   ): Promise<ChatQueueMutationResult> {
     // Like Run now, a steer starts from the queue a pending pairing-checked
     // save leaves, and is refused once its controller is unpaired.
@@ -5837,6 +5882,13 @@ export class ChatQueueService {
         { actor: canCommit, row: message.canCommit },
         // The claim takes this queue copy; no later save brings it back.
         message.id,
+        // Until the claim, nothing else may be queued; rows that arrive
+        // after it queue behind a refused steer's restore at the head.
+        typed && {
+          steerTurnId: typed.steerTurnId,
+          stillAdmitted: (): boolean =>
+            typed.stillAdmitted() && (claimed || entry.queue.length === 0),
+        },
       );
       const provenance = message.request.agentSenderProvenance;
       if (
@@ -5911,6 +5963,41 @@ export class ChatQueueService {
         this.scheduleDrain(target, entry, 0);
       this.schedulePendingGeneratedSteering(entry);
     }
+  }
+
+  /**
+   * R1 (CAN-8967): a typed send that is the chat's only queued row, for the
+   * running turn it names, is steered once, as if Steer were pressed. Anything
+   * else leaves it queued with its reason. There is no automatic retry.
+   */
+  private steerTypedSendOnce(
+    target: ChatQueueTarget,
+    entry: ChatQueueEntry,
+    message: HostQueuedMessage,
+  ): void {
+    const steerTurnId = message.request.steerTurnId;
+    if (steerTurnId === undefined) return;
+    const stillAdmitted = (): boolean =>
+      this.entries.get(chatQueueKey(target)) === entry &&
+      this.dependencies.typedSteeringEnabled?.() === true &&
+      entry.activeTurnUserMessageId === steerTurnId;
+    if (
+      !stillAdmitted() ||
+      entry.queue.length !== 1 ||
+      entry.queue[0] !== message ||
+      !canSteerQueuedMessage(entry, message, this.getTurnPhase(target, entry))
+    )
+      return;
+    this.steer(
+      target,
+      message.id,
+      { commandId: `typed-steer:${message.id}`, outcome: 'applied' },
+      { entryRevision: message.revision ?? 1 },
+      undefined,
+      { steerTurnId, stillAdmitted },
+    ).catch((error: unknown) => {
+      logMainProcessWarn('[chat-queue] A typed send stays queued:', error);
+    });
   }
 
   private isQueueEntryClosing(
@@ -6068,11 +6155,19 @@ export class ChatQueueService {
     );
     entry.recoveryWait = wait;
     wait.claim();
+    // A refused typed steer goes back to the head: only rows that arrived
+    // after its claim can be in the queue (CAN-8967).
+    const typedRestore =
+      options?.intent !== undefined &&
+      isTypedSteerRestoreIntent(options.intent);
     const message: HostQueuedMessage = {
       id: queueId,
       request,
       origin,
       enqueuedAtMs: this.dependencies.now(),
+      ...(typedRestore
+        ? { typedSteerBlockedReason: 'steer_unavailable' as const }
+        : {}),
       ...(options?.steerRetry ? { revision: options.steerRetry.revision } : {}),
       ...(options?.ordinaryOnly === true ? { ordinaryOnly: true } : {}),
       ...(options?.canCommit ? { canCommit: options.canCommit } : {}),
@@ -6082,6 +6177,7 @@ export class ChatQueueService {
       options?.canCommit ?? (options?.intent ? (): boolean => true : undefined);
     const preceding = options?.steerRetry?.precedingQueueIds;
     const restoreIndex = (): number | undefined => {
+      if (typedRestore) return 0;
       if (!preceding) return undefined;
       return entry.queue.reduce(
         (index, candidate, position) =>

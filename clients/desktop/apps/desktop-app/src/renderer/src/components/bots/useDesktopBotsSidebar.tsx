@@ -316,6 +316,7 @@ export function useDesktopBotsSidebar(
           entries={appAdvisorEntries}
           docked={appAdvisorDocked}
           maxEntries={CHATS_SECTION_VISIBLE_ENTRIES}
+          archiveOnHover
         />
       ) : null,
     [appAdvisorDocked, appAdvisorEntries, showChats],

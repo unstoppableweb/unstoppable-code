@@ -146,13 +146,12 @@ export const CLIENT_FEATURE_FLAGS = {
   },
   canopyDesktopLabsSteerByDefault: {
     key: 'canopy-desktop-labs-steer-by-default',
-    // Off until opted in (CAN-7349). Dormant: nothing reads it yet, so it is
-    // `interface` and stays out of the core snapshot until a backend gates
-    // behavior on it.
+    // Off until opted in (CAN-7349). `both`: desktop main gates steering a
+    // typed Cowork send on it (CAN-8967), and Settings → Labs reads it.
     launchDarklyDisabledDefaultValue: 'offered',
     launchDarklyEnabledUnavailableValue: 'offered',
     localOnlyDefaultValue: 'offered',
-    ownership: 'interface',
+    ownership: 'both',
     description: 'Availability of the Steer by default Labs experiment.',
   },
   canopyPostHogCaptureEnabled: {
@@ -499,9 +498,8 @@ export const CLIENT_FEATURE_FLAGS = {
       "Offers workflow webhooks: shows Workflow webhooks under Settings → Connections → Webhooks and on a workflow's Trigger tab, lets a person enable a workflow binding and its tokens, accepts the public workflow run and status endpoints, and desktop main serves a workflow webhook session's binding calls only while it is on.",
   },
   // Phone voice calls (CAN-8781): a paired phone talks with this computer's
-  // voice agent. Calls stay off on Linux until voice mode runs there
-  // (CAN-8627). On without LaunchDarkly, off when it is configured but
-  // unavailable.
+  // voice agent on every desktop platform. On without LaunchDarkly, off
+  // when it is configured but unavailable.
   canopySharedPhoneVoiceCalls: {
     key: 'canopy-shared-phone-voice-calls',
     launchDarklyDisabledDefaultValue: true,

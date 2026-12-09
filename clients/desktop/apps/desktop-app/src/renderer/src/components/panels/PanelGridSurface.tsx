@@ -1,5 +1,9 @@
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import { ActivityCardToggle } from '@/components/activity/ActivityCardControl';
+import {
+  activityTabMenuItems,
+  useActivityPlacementFollowsSidePanel,
+} from '@/components/activity/activity-placement';
 import { useChatTabRename } from '@/components/chat/ChatTabRenameDialog';
 import { useTerminalRename } from '@canopy/ui-app/terminal-core';
 import { PanelAddTabMenu } from '@/components/panels/PanelAddTabMenu';
@@ -535,6 +539,17 @@ export function PanelGridSurface({
   const layoutInMemory = usePanelLayoutStore(
     (state) => state.layouts[worktreeKey] !== undefined,
   );
+  // The Activity tab's menu moves Activity to the chat, in Minimal only.
+  const activityTabLeadingActions = useCallback(
+    (tab: { readonly kind: string }) =>
+      minimal && activityIsCard ? activityTabMenuItems(worktreeKey, tab) : [],
+    [activityIsCard, minimal, worktreeKey],
+  );
+  // Only once the layout is in memory: a tab it restores is not one opened.
+  useActivityPlacementFollowsSidePanel(
+    worktreeKey,
+    minimal && activityIsCard && layoutInMemory,
+  );
   const gridLoading = !modeHydrated || !layoutInMemory;
 
   // The Side Panel can be emptied (it then lists what to
@@ -976,6 +991,7 @@ export function PanelGridSurface({
           ? undefined
           : openTerminalRename,
       getTabArchiveAction: rootChatArchiveAction,
+      getTabLeadingActions: activityTabLeadingActions,
       // Not gated on read-only: viewers may mark chats read and unread.
       getChatReadState: chatReadState?.getChatReadState,
       onSetChatUnread: chatReadState?.onSetChatUnread,
@@ -1060,6 +1076,7 @@ export function PanelGridSurface({
       renderTabStripAccessory,
       resolveFileTabPath,
       rootChatArchiveAction,
+      activityTabLeadingActions,
       isBotPrimaryChatPanel,
       keepsBotPrimaryTab,
       withBotPrimaryTabKept,

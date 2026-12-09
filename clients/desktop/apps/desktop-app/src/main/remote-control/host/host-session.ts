@@ -36,6 +36,10 @@ import {
   type ControllerBotMemoryReads,
 } from './controller-bot-memory';
 import {
+  remoteLiveTaskPush,
+  remoteLiveTaskResult,
+} from './live-task-remote-text';
+import {
   secretSafeAgentTranscript,
   secretSafeTaskOutput,
 } from './agent-transcript-secrets';
@@ -66,6 +70,7 @@ import {
   REMOTE_CORE_DEFAULT_DEADLINE_MS,
   REMOTE_CORE_GATE_CODES,
   REMOTE_CORE_OPERATIONS,
+  REMOTE_DESKTOP_CORE_OPERATIONS,
   REMOTE_EVENTS,
   REMOTE_TRANSPORT_RESUME_VERSION,
   REMOTE_TUNNEL_VERSION,
@@ -113,6 +118,7 @@ import {
 } from '../../canopy-runtime/interface-tools/remote-interface-leases';
 import {
   HOST_FEATURES,
+  channelRoutedToCore,
   controllerInvokeDecision,
   controllerMayInvoke,
   controllerMayUseChannel,
@@ -484,6 +490,11 @@ export class RemoteHostSession {
   private greeted = false;
   /** The latest hello announced expiries on core calls (CAN-4182). */
   private expiries = false;
+  /**
+   * The operations the latest hello listed, when it declared `coreCalls`:
+   * their channels are refused to this session (CAN-8398 2b).
+   */
+  private coreCallOperations: ReadonlySet<string> = new Set();
   private readonly clock: SessionClock;
   /** Each open core stream's close, by key, including ones still opening. */
   private readonly coreSubscriptions = new Map<string, () => void>();
@@ -655,6 +666,7 @@ export class RemoteHostSession {
     args: readonly unknown[],
   ): 'allow' | 'channel' | 'arguments' {
     if (!this.oneWindowAllowsInvoke(channel, args)) return 'channel';
+    if (channelRoutedToCore(channel, this.coreCallOperations)) return 'channel';
     return controllerInvokeDecision(
       this.options.kind,
       channel,
@@ -854,7 +866,11 @@ export class RemoteHostSession {
       this.options.session.grant,
     );
     if (Array.isArray(hostOnly)) projectedArgs = hostOnly;
-    const urlArgs = projectControllerPush(channel, projectedArgs);
+    // A live task's text stays on this computer too (CAN-9640).
+    const urlArgs = remoteLiveTaskPush(
+      channel,
+      projectControllerPush(channel, projectedArgs),
+    );
     // A browser's sign-in text may be held back or split (its scrubber).
     const signInPushes =
       this.options.kind === 'browser'
@@ -1170,7 +1186,8 @@ export class RemoteHostSession {
             ? browserInvokeRejection(channel, error)
             : error;
         });
-        // Bot memory stays on this computer (CAN-8201).
+        // Bot memory stays on this computer (CAN-8201), and so does a live
+        // task's text (CAN-9640).
         const urlResult = projectControllerResult(
           channel,
           // Host-only remote provenance stays here too (CAN-8335).
@@ -1184,10 +1201,11 @@ export class RemoteHostSession {
             this.options.session.grant,
           ),
         );
+        const textless = remoteLiveTaskResult(channel, urlResult);
         const projected =
           this.options.kind === 'browser'
-            ? projectBrowserResult(channel, urlResult)
-            : urlResult;
+            ? projectBrowserResult(channel, textless)
+            : textless;
         // A workflow agent's transcript, and a background process's output
         // (CAN-8752), also leave without their agent secret values, once
         // their Bot memory is out (CAN-9286); none of a chat whose values
@@ -1204,12 +1222,14 @@ export class RemoteHostSession {
                 projected,
                 stillServed,
                 args[0] ?? null,
+                this.options.kind === 'desktop' && this.oneWindow,
               )
             : channel === IPC_CHANNELS.activityReadTaskOutput
               ? await secretSafeTaskOutput(
                   projected,
                   stillServed,
                   args[0] ?? null,
+                  this.options.kind === 'desktop' && this.oneWindow,
                 )
               : projected;
         if (
@@ -1331,7 +1351,12 @@ export class RemoteHostSession {
           request.operation,
           request.version,
           request.params,
-          { kind: this.options.kind, signal: this.coreCalls.signal, ...gate },
+          {
+            kind: this.options.kind,
+            oneWindow: this.oneWindow,
+            signal: this.coreCalls.signal,
+            ...gate,
+          },
         );
       }
       case REMOTE_METHODS.coreSubscribe: {
@@ -1677,11 +1702,21 @@ export class RemoteHostSession {
     // leaves no earlier expiry negotiation behind.
     this.expiries =
       decision.outcome === 'compatible' && parsed.data.expiries === true;
+    this.coreCallOperations = new Set();
     if (decision.outcome === 'incompatible') return hello;
     if (this.options.core && this.options.kind === 'browser') {
       hello.coreOperations = { ...REMOTE_BROWSER_CORE_OPERATIONS };
       hello.clock = this.clock.read();
     }
+    if (this.options.core && this.options.kind === 'desktop' && !this.oneWindow)
+      hello.coreOperations = {
+        ...hello.coreOperations,
+        ...REMOTE_DESKTOP_CORE_OPERATIONS,
+      };
+    if (parsed.data.coreCalls === true)
+      this.coreCallOperations = new Set(
+        Object.keys(hello.coreOperations ?? {}),
+      );
     if (this.oneWindow && hello.features)
       hello.features.oneWindow = {
         // Without file owners, as on Windows, every background output read

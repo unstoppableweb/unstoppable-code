@@ -95,6 +95,33 @@ export function transcriptOverscanLimits(
 }
 
 /**
+ * The extracted indexes that name a current section, in order. The
+ * virtualizer looks up each extracted index in its measurements without a
+ * bounds check, so one at or past `count` becomes a missing virtual row. An
+ * index held in state, such as a scroll anchor's section, can outlive a
+ * transcript that shrank or a chat switched in place (CAN-7888).
+ */
+export function transcriptIndexesInRange(
+  indexes: Iterable<number>,
+  count: number,
+): number[] {
+  return Array.from(indexes)
+    .filter((index) => index >= 0 && index < count)
+    .sort((left, right) => left - right);
+}
+
+/**
+ * The virtual rows that exist, as the same array when none is missing so a
+ * memoized consumer keeps its identity.
+ */
+export function presentVirtualItems<Item>(
+  items: readonly (Item | undefined)[],
+): readonly Item[] {
+  const present = (item: Item | undefined): item is Item => item !== undefined;
+  return items.every(present) ? items : items.filter(present);
+}
+
+/**
  * The transcript window's sections: every visible one, plus its overscan
  * neighbours added progressively.
  *

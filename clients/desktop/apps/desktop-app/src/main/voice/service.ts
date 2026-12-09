@@ -35,19 +35,25 @@ interface ActiveSession {
   closed: boolean;
   stdinEnded: boolean;
   sawStoppedEvent: boolean;
+  sawErrorEvent: boolean;
 }
 
 function isJsonObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * Dictation on macOS runs voice mode's Moonshine engine in a speech worker
- * (`MoonshineDictation`); on Linux, the bundled helper process with its
- * own build of Moonshine. Both load the managed speech model.
- */
-function usesSpeechWorker(): boolean {
-  return hostPlatformOperatingSystem() === 'darwin';
+type DictationEngine =
+  | { readonly kind: 'worker' }
+  | { readonly kind: 'helper'; readonly args: string[] };
+
+/** Prefer the shared model; keep verified legacy Linux copies usable. */
+async function dictationEngine(): Promise<DictationEngine> {
+  if (hostPlatformOperatingSystem() === 'linux') {
+    if (await installedAsrModel()) return { kind: 'worker' };
+    const args = await helperArgs();
+    if (args.length > 0 && resolveBinary()) return { kind: 'helper', args };
+  }
+  return { kind: 'worker' };
 }
 
 const MODEL_MISSING_REASON = 'Download the speech model to use dictation.';
@@ -78,8 +84,9 @@ function linuxProbeCode(value: unknown): VoiceIsSupportedResponse['code'] {
  */
 async function helperArgs(): Promise<string[]> {
   if (hostPlatformOperatingSystem() !== 'linux') return [];
-  const { resolveInstalledSpeechModel } = await import('./speech-model-source');
-  const model = await resolveInstalledSpeechModel();
+  const { resolveInstalledLegacyDictationModel } =
+    await import('./speech-model-source');
+  const model = await resolveInstalledLegacyDictationModel();
   return model
     ? ['--model-dir', model.directory, '--model-arch', model.architecture]
     : [];
@@ -95,11 +102,12 @@ export class VoiceService {
   private listeners = new Set<VoiceEventListener>();
   private supportProbePromise: Promise<VoiceIsSupportedResponse> | null = null;
   private speechWorker: MoonshineDictation | null = null;
-  // Session IDs whose `start()` is awaiting setup but has not yet spawned
-  // the child. If `cancel()` arrives for one of these, we mark it as aborted
-  // so the eventual resume of `start()` bails before spawning.
+  // Session IDs awaiting engine selection or startup. Cancellation frees
+  // the slot and marks the pending start so it cannot launch afterward.
   private pendingStartIds = new Set<string>();
   private abortedStartIds = new Set<string>();
+  private stoppedStartIds = new Set<string>();
+  private workerSessions = new Map<string, { stopping: boolean }>();
 
   onEvent(listener: VoiceEventListener): () => void {
     this.listeners.add(listener);
@@ -116,7 +124,8 @@ export class VoiceService {
     if (!isVoiceDictationPlatform(hostPlatformOperatingSystem())) {
       return UNSUPPORTED_VOICE_RESPONSE;
     }
-    if (usesSpeechWorker()) {
+    const engine = await dictationEngine();
+    if (engine.kind === 'worker') {
       return (await installedAsrModel())
         ? { supported: true }
         : {
@@ -128,7 +137,7 @@ export class VoiceService {
     if (this.supportProbePromise) {
       return this.supportProbePromise;
     }
-    this.supportProbePromise = this.probe();
+    this.supportProbePromise = this.probe(engine.args);
     try {
       return await this.supportProbePromise;
     } finally {
@@ -140,16 +149,20 @@ export class VoiceService {
     this.speechWorker ??= new MoonshineDictation({
       resolveModel: installedAsrModel,
       fork: forkDictationWorker,
-      emit: (event): void => this.emit(event),
+      emit: (event): void => {
+        if (event.type === 'stopped' || event.type === 'error')
+          this.workerSessions.delete(event.sessionId);
+        this.emit(event);
+      },
     });
     return this.speechWorker;
   }
 
   async start(sessionId: string): Promise<void> {
-    if (usesSpeechWorker()) {
-      await this.dictation().start(sessionId);
-      return;
-    }
+    if (!isVoiceDictationPlatform(hostPlatformOperatingSystem()))
+      throw new Error('Voice input unavailable');
+    if ([...this.workerSessions.values()].some((session) => !session.stopping))
+      throw new Error('Voice session already active');
     // Self-heal: if a prior session's child exited without the JS side
     // observing a `stopped`/`error` event (e.g. the renderer unmounted
     // mid-start before its cancel path could reach us), the `activeSession`
@@ -166,38 +179,55 @@ export class VoiceService {
         this.activeSession = null;
       }
     }
-    // Reject concurrent starts that arrive while a prior start is still
-    // awaiting its support probe. Without this, both continuations would pass
-    // the activeSession guard, both spawn helpers after the probe resolves,
-    // and the second would overwrite `activeSession` — leaving the first
-    // child untracked and un-killable by cancel()/shutdown().
+    // Reserve the slot while selection and startup await, before either
+    // engine has an active session to reject an overlapping start.
     if (this.pendingStartIds.size > 0) {
       throw new Error('Voice session already active');
     }
     this.pendingStartIds.add(sessionId);
-    let support: VoiceIsSupportedResponse;
     let args: string[];
+    let stopped = false;
     try {
-      // The model is resolved once, and the probe and the session use the
-      // same arguments, so a model removed in between can't start the
-      // helper without one.
-      args = await helperArgs();
-      support = await this.probe(args);
+      let engine = await dictationEngine();
+      if (this.abortedStartIds.has(sessionId)) return;
+      if (engine.kind === 'helper') {
+        if (this.workerSessions.size > 0)
+          throw new Error('Voice session already active');
+        const support = await this.probe(engine.args);
+        if (this.abortedStartIds.has(sessionId)) return;
+        // Verification can remove the legacy copy during a successful probe too.
+        if (support.supported || support.code === 'model-missing')
+          engine = await dictationEngine();
+        if (this.abortedStartIds.has(sessionId)) return;
+        if (engine.kind === 'helper' && !support.supported)
+          throw new Error(
+            support.reason
+              ? `Voice input unavailable: ${support.reason}`
+              : 'Voice input unavailable',
+          );
+      }
+      if (engine.kind === 'worker') {
+        this.workerSessions.set(sessionId, { stopping: false });
+        try {
+          await this.dictation().start(sessionId);
+          if (this.abortedStartIds.has(sessionId)) {
+            this.speechWorker?.cancel(sessionId);
+            this.workerSessions.delete(sessionId);
+          } else if (this.stoppedStartIds.has(sessionId)) {
+            this.stop(sessionId);
+          }
+        } catch (error) {
+          this.workerSessions.delete(sessionId);
+          throw error;
+        }
+        return;
+      }
+      args = engine.args;
+      stopped = this.stoppedStartIds.has(sessionId);
     } finally {
       this.pendingStartIds.delete(sessionId);
-    }
-    if (this.abortedStartIds.delete(sessionId)) {
-      // A concurrent `cancel(sessionId)` arrived while we were awaiting setup.
-      // Abort before spawning so we never leak a child the renderer has
-      // already forgotten about.
-      return;
-    }
-    if (!support.supported) {
-      throw new Error(
-        support.reason
-          ? `Voice input unavailable: ${support.reason}`
-          : 'Voice input unavailable',
-      );
+      this.abortedStartIds.delete(sessionId);
+      this.stoppedStartIds.delete(sessionId);
     }
     const binary = resolveBinary();
     const child = spawn(binary, args, {
@@ -213,6 +243,7 @@ export class VoiceService {
       closed: false,
       stdinEnded: false,
       sawStoppedEvent: false,
+      sawErrorEvent: false,
     };
     this.activeSession = session;
 
@@ -248,7 +279,7 @@ export class VoiceService {
       session.closed = true;
       // A non-null signal means the OS terminated the child. Surface it as
       // an error so the UI does not silently revert to idle.
-      if (signal) {
+      if (signal && !session.sawErrorEvent) {
         const reason =
           session.stderrBuffer.trim() ||
           `${BRAND.dictation.displayName} terminated by ${signal}`;
@@ -257,24 +288,25 @@ export class VoiceService {
           sessionId: session.sessionId,
           message: reason,
         });
-      } else if (code !== null && code !== 0) {
+      } else if (code !== null && code !== 0 && !session.sawErrorEvent) {
         const reason = session.stderrBuffer.trim() || `exit code ${code}`;
         this.emit({
           type: 'error',
           sessionId: session.sessionId,
           message: reason,
         });
-      } else if (!session.sawStoppedEvent) {
+      } else if (!session.sawStoppedEvent && !session.sawErrorEvent) {
         this.emit({ type: 'stopped', sessionId: session.sessionId });
       }
       if (this.activeSession === session) {
         this.activeSession = null;
       }
     });
+    if (stopped) this.stop(sessionId);
   }
 
   pushAudio(sessionId: string, buffer: Buffer): void {
-    if (usesSpeechWorker()) {
+    if (this.workerSessions.has(sessionId)) {
       this.speechWorker?.pushAudio(sessionId, buffer);
       return;
     }
@@ -294,7 +326,11 @@ export class VoiceService {
   }
 
   stop(sessionId: string): void {
-    if (usesSpeechWorker()) {
+    if (this.pendingStartIds.has(sessionId))
+      this.stoppedStartIds.add(sessionId);
+    const worker = this.workerSessions.get(sessionId);
+    if (worker) {
+      worker.stopping = true;
       this.speechWorker?.stop(sessionId);
       return;
     }
@@ -316,16 +352,14 @@ export class VoiceService {
   }
 
   cancel(sessionId: string): void {
-    if (usesSpeechWorker()) {
-      this.speechWorker?.cancel(sessionId);
-      return;
-    }
     if (this.pendingStartIds.delete(sessionId)) {
-      // `start(sessionId)` is mid-await and has not spawned the child yet.
-      // Remove it from the pending set so a subsequent start() can claim the
-      // slot without waiting for the old probe to resolve, and mark it aborted
-      // so the resume of start() bails before spawning.
+      // Free the slot while the pending start unwinds. Its continuation
+      // observes the abort before starting or retaining either engine.
       this.abortedStartIds.add(sessionId);
+      this.stoppedStartIds.delete(sessionId);
+    }
+    if (this.workerSessions.delete(sessionId)) {
+      this.speechWorker?.cancel(sessionId);
       return;
     }
     const session = this.activeSession;
@@ -342,6 +376,8 @@ export class VoiceService {
    */
   shutdown(): void {
     this.speechWorker?.shutdown();
+    this.workerSessions.clear();
+    this.stoppedStartIds.clear();
     this.pendingStartIds.forEach((pending) => {
       this.abortedStartIds.add(pending);
     });
@@ -378,6 +414,13 @@ export class VoiceService {
   private dispatchLine(sessionId: string, line: string): void {
     const event = parseHelperEvent(sessionId, line);
     if (event) {
+      if (event.type === 'error') {
+        const session = this.activeSession;
+        if (session && session.sessionId === sessionId) {
+          if (session.sawErrorEvent) return;
+          session.sawErrorEvent = true;
+        }
+      }
       if (event.type === 'stopped') {
         const session = this.activeSession;
         if (session && session.sessionId === sessionId) {
@@ -401,11 +444,10 @@ export class VoiceService {
     });
   }
 
-  private async probe(knownArgs?: string[]): Promise<VoiceIsSupportedResponse> {
+  private async probe(args: string[]): Promise<VoiceIsSupportedResponse> {
     if (!isVoiceDictationPlatform(hostPlatformOperatingSystem())) {
       return UNSUPPORTED_VOICE_RESPONSE;
     }
-    const args = knownArgs ?? (await helperArgs());
     return new Promise((resolvePromise) => {
       const binary = resolveBinary();
       if (!binary) {
@@ -499,7 +541,16 @@ export function parseHelperEvent(
   if (type === 'error') {
     const message =
       typeof parsed.message === 'string' ? parsed.message : 'unknown error';
-    return { type: 'error', sessionId, message };
+    // The helper can lose its files while opening them after the last check.
+    const missingModel =
+      hostPlatformOperatingSystem() === 'linux' &&
+      (message === 'speech model not installed' ||
+        message.startsWith('speech model failed to load:'));
+    return {
+      type: 'error',
+      sessionId,
+      message: missingModel ? MODEL_MISSING_REASON : message,
+    };
   }
   return null;
 }

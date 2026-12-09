@@ -1,4 +1,9 @@
-import { authorizeCopilotSetup } from '@canopy/desktop-shared/node/copilot/setup-flow';
+import {
+  authorizeCopilotSetup,
+  copilotSignInCodeExpiredError,
+  copilotSignInDeclinedError,
+} from '@canopy/desktop-shared/node/copilot/setup-flow';
+import { atCopilotSetupStep } from '@canopy/desktop-shared/node/copilot/setup-step';
 import {
   observeProviderConnection,
   withProviderConnectionAttempt,
@@ -86,7 +91,18 @@ import {
   CopilotSignInExpiredError,
   untilAborted,
 } from './credential-broker';
-import { describeCopilotServiceRefusal } from './service-errors';
+import {
+  CopilotSetupCancelledError,
+  copilotAccessCheckFailedError,
+  copilotAccessRefusedError,
+  copilotCredentialStoreUnavailableError,
+  copilotPolicyBlockedError,
+  copilotSetupInProgressError,
+  copilotUnavailableError,
+  describeCopilotServiceRefusal,
+  isCopilotNetworkFailure,
+  isCopilotNoSeatRefusal,
+} from './service-errors';
 
 const GITHUB_HOST = 'https://github.com';
 /**
@@ -214,7 +230,9 @@ function runtimeArtifact(): ReturnType<typeof getCopilotRuntimeArtifact> {
 function installer(): CopilotRuntimeInstaller {
   const artifact = runtimeArtifact();
   if (!artifact)
-    throw new Error('GitHub Copilot is not available on this device.');
+    throw copilotUnavailableError(
+      'GitHub Copilot is not available on this device.',
+    );
   return new CopilotRuntimeInstaller({
     root: getCopilotRuntimeRootDir(),
     artifact,
@@ -227,7 +245,9 @@ function installer(): CopilotRuntimeInstaller {
 function deviceFlowOptions(): DeviceFlowOptions {
   const clientId = BRAND.copilot?.gitHubAppClientId;
   if (!clientId)
-    throw new Error("GitHub Copilot sign-in isn't set up for this build.");
+    throw copilotUnavailableError(
+      "GitHub Copilot sign-in isn't set up for this build.",
+    );
   const override = isE2eBuild()
     ? process.env.CANOPY_GITHUB_OAUTH_BASE_URL?.trim()
     : undefined;
@@ -726,8 +746,7 @@ async function connectCopilotImpl(
   changeAccount = false,
 ): Promise<CopilotConnectionStatus> {
   installer();
-  if (activeSetup)
-    throw new Error('Copilot account setup is already in progress.');
+  if (activeSetup) throw copilotSetupInProgressError();
   let finishSetup: () => void = () => undefined;
   const setup = {
     token: Symbol('copilot-setup'),
@@ -741,16 +760,18 @@ async function connectCopilotImpl(
   try {
     const flow = deviceFlowOptions();
     if (!isCopilotCredentialStorageAvailable())
-      throw new Error("Couldn't store the Copilot sign-in on this device.");
+      throw copilotCredentialStoreUnavailableError();
     await revokeRuntimes(setup.token);
     const epoch = generation;
     const base = await copilotConnectionStatus();
-    await installer().install(
-      AbortSignal.any([
-        signal,
-        AbortSignal.timeout(COPILOT_INSTALL_TIMEOUT_MS),
-      ]),
-      (phase, percent) => progress({ ...base, phase, percent }),
+    await atCopilotSetupStep('runtime-install', () =>
+      installer().install(
+        AbortSignal.any([
+          signal,
+          AbortSignal.timeout(COPILOT_INSTALL_TIMEOUT_MS),
+        ]),
+        (phase, percent) => progress({ ...base, phase, percent }),
+      ),
     );
     assertCopilotConnectionGeneration(epoch);
     if (changeAccount) await signOut();
@@ -759,7 +780,9 @@ async function connectCopilotImpl(
     let pending: CopilotGrant | undefined;
     let created: CopilotCredential | undefined;
     if (!account) {
-      const start = await startDeviceFlow(flow, signal);
+      const start = await atCopilotSetupStep('github-device-code', () =>
+        startDeviceFlow(flow, signal),
+      );
       progress({
         ...base,
         installed: true,
@@ -768,59 +791,62 @@ async function connectCopilotImpl(
         verificationUri: start.verificationUri,
         expiresAt: start.expiresAt,
       });
-      let outcome;
-      try {
-        outcome = await pollDeviceFlow(flow, start, signal);
-      } catch (error) {
-        // A cut-off after the code's lifetime is an expiry, not a cancellation.
-        if (Date.now() >= Date.parse(start.expiresAt))
-          throw new Error('The GitHub code expired. Connect again.');
-        throw error;
-      }
-      if (outcome.status === 'declined')
-        throw new Error('GitHub sign-in was declined.');
-      if (outcome.status === 'expired')
-        throw new Error('The GitHub code expired. Connect again.');
+      const grant = await atCopilotSetupStep('github-approval', async () => {
+        let outcome;
+        try {
+          outcome = await pollDeviceFlow(flow, start, signal);
+        } catch (error) {
+          // A cut-off after the code's lifetime is an expiry, not a cancellation.
+          if (Date.now() >= Date.parse(start.expiresAt))
+            throw copilotSignInCodeExpiredError();
+          throw error;
+        }
+        if (outcome.status === 'declined') throw copilotSignInDeclinedError();
+        if (outcome.status === 'expired') throw copilotSignInCodeExpiredError();
+        return outcome.grant;
+      });
       progress({ ...base, installed: true, phase: 'checking' });
-      const identity = await resolveGitHubIdentity(
-        outcome.grant.accessToken,
-        signal,
+      const identity = await atCopilotSetupStep('github-account', () =>
+        resolveGitHubIdentity(grant.accessToken, signal),
       );
       signal.throwIfAborted();
       // Prove Copilot access before anything is saved; the user may have a
       // GitHub account without a Copilot plan.
-      const probe = await openCopilotRuntime(
-        {
-          signal,
-          requireAccount: false,
-          purpose: 'setup-probe',
-          owner: { kind: 'discovery', id: 'copilot-setup-probe' },
-        },
-        setup.token,
-        {
-          clientId: flow.clientId,
-          host: GITHUB_HOST,
-          login: identity.login,
-          id: identity.id,
-          ...outcome.grant,
-        },
-      );
-      try {
-        await probe.probeAccess(signal);
-      } catch (error) {
-        signal.throwIfAborted();
-        if (isTransportFailure(error))
-          throw new Error(
-            "Couldn't check Copilot access. Check your connection and try again.",
-          );
-        // A seat that exists but is policy-blocked must not read as no seat.
-        throw (
-          describeCopilotServiceRefusal(error) ??
-          new Error("This GitHub account doesn't have Copilot access.")
+      await atCopilotSetupStep('copilot-access', async () => {
+        const probe = await openCopilotRuntime(
+          {
+            signal,
+            requireAccount: false,
+            purpose: 'setup-probe',
+            owner: { kind: 'discovery', id: 'copilot-setup-probe' },
+          },
+          setup.token,
+          {
+            clientId: flow.clientId,
+            host: GITHUB_HOST,
+            login: identity.login,
+            id: identity.id,
+            ...grant,
+          },
         );
-      } finally {
-        await probe.handle.close();
-      }
+        try {
+          await probe.probeAccess(signal);
+        } catch (error) {
+          signal.throwIfAborted();
+          if (isTransportFailure(error))
+            throw copilotAccessCheckFailedError(
+              error,
+              isCopilotNetworkFailure(error),
+            );
+          // A seat that exists but is policy-blocked must not read as no seat.
+          const refusal = describeCopilotServiceRefusal(error);
+          throw refusal
+            ? copilotPolicyBlockedError(refusal)
+            : copilotAccessRefusedError(error, isCopilotNoSeatRefusal(error));
+        } finally {
+          await probe.handle.close();
+        }
+      });
       signal.throwIfAborted();
       assertCopilotConnectionGeneration(epoch);
       pending = {
@@ -828,20 +854,27 @@ async function connectCopilotImpl(
         host: GITHUB_HOST,
         login: identity.login,
         id: identity.id,
-        ...outcome.grant,
+        ...grant,
       };
       account = { host: GITHUB_HOST, login: identity.login };
     }
     try {
-      if (pending) created = await commitCopilotGrant(pending);
+      const saving = pending;
+      if (saving)
+        created = await atCopilotSetupStep('sign-in-save', () =>
+          commitCopilotGrant(saving),
+        );
       signal.throwIfAborted();
-      assertCopilotConnectionGeneration(epoch);
-      await updatePreferencesFile(() => ({
-        copilotEnabled: true,
-        copilotAccount: account ?? undefined,
-      }));
+      // A disconnect that ran while the grant was saved ends this setup.
+      if (generation !== epoch) throw new CopilotSetupCancelledError();
+      await atCopilotSetupStep('sign-in-save', () =>
+        updatePreferencesFile(() => ({
+          copilotEnabled: true,
+          copilotAccount: account ?? undefined,
+        })),
+      );
       if (signal.aborted || generation !== epoch)
-        throw new Error('Copilot setup was cancelled.');
+        throw new CopilotSetupCancelledError();
     } catch (error) {
       // The grant and the pin are one setup. A grant this setup created must
       // not outlive a pin that never landed; a reused grant is left alone.

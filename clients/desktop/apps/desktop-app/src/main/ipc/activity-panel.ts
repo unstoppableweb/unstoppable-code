@@ -65,7 +65,10 @@ import {
   type FileDiffContent,
 } from '../lib/git';
 import { startOutputPolling, stopOutputPolling } from '../lib/bg-output-poller';
-import { readTaskOutputFile } from '../lib/task-output-reader';
+import {
+  readTaskOutputFile,
+  TASK_OUTPUT_GENERATION,
+} from '../lib/task-output-reader';
 import {
   deriveWorkflowRunStatePath,
   deriveWorkflowAgentTranscriptPath,
@@ -1415,6 +1418,14 @@ export function registerActivityPanelHandlers(
         !(Number.isSafeInteger(request.fromOffset) && request.fromOffset >= 0)
       )
         throw new Error('Invalid fromOffset');
+      if (
+        request.generation !== undefined &&
+        !(
+          typeof request.generation === 'string' &&
+          TASK_OUTPUT_GENERATION.test(request.generation)
+        )
+      )
+        throw new Error('Invalid generation');
     } catch (error) {
       throw classifyError(error, 'input.not_accepted');
     }
@@ -1436,6 +1447,7 @@ export function registerActivityPanelHandlers(
           !recorded.live,
           claudeRoot ? [claudeRoot] : [],
           remoteBridgeIsOneWindow(event.sender),
+          request.generation,
         ).catch(() => null)
       : null;
     if (

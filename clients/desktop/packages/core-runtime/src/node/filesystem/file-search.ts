@@ -3,7 +3,10 @@ import { realpath, stat } from 'node:fs/promises';
 import { basename, join, relative, resolve } from 'node:path';
 import picomatch from 'picomatch';
 import {
+  matchSearchGlob,
+  parseSearchGlob,
   WORKER_FILESYSTEM_SEARCH_DEFAULT_LIMIT,
+  type SearchGlob,
   type WorkerFilesystemSearchMatch,
   type WorkerFilesystemSearchParams,
   type WorkerFilesystemSearchPurpose,
@@ -78,6 +81,9 @@ function isMissingError(error: unknown): boolean {
     Reflect.get(error, 'code') === 'ENOENT'
   );
 }
+
+/** The longest a walk works without giving the event loop a turn. */
+const WALK_SLICE_MS = 25;
 
 /**
  * The file index walk the desktop composed in `lib/file-system-listing.ts`,
@@ -154,7 +160,16 @@ export function createFileIndexWalk(
         started = true;
         await enter(rootPath, signal);
       }
+      let sliceStarted = performance.now();
       for (;;) {
+        // Matching a directory's files runs synchronously: without a turn,
+        // a large one would hold the event loop past the request's deadline
+        // and abort (CAN-8946).
+        if (performance.now() - sliceStarted > WALK_SLICE_MS) {
+          await new Promise<void>((resume) => setImmediate(resume));
+          signal?.throwIfAborted();
+          sliceStarted = performance.now();
+        }
         const frame = frames[frames.length - 1];
         if (frame) {
           const entry = frame.entries[frame.index];
@@ -455,9 +470,18 @@ function globFilter(
   policy: FileIndexingMatchPolicy,
 ): ((relativePath: string) => boolean) | null {
   const patterns = (globs ?? []).filter((glob) => glob.length > 0);
-  return patterns.length === 0
-    ? null
-    : picomatch(patterns, { dot: true, nocase: !policy.caseSensitive });
+  if (patterns.length === 0) return null;
+  const bounded = patterns.map(parseSearchGlob);
+  if (bounded.every((glob): glob is SearchGlob => glob !== null))
+    return (relativePath) =>
+      bounded.some((glob) =>
+        matchSearchGlob(glob, relativePath, policy.caseSensitive),
+      );
+  // shortcut: picomatch-only syntax (braces, extglobs) still compiles to a
+  // regex that can backtrack; only local, trusted callers can send it, since
+  // the remote route refuses it (CAN-8946). Move them to the bounded grammar
+  // when a local caller starts taking patterns from untrusted input.
+  return picomatch(patterns, { dot: true, nocase: !policy.caseSensitive });
 }
 
 /** `query`, `include` and `exclude` over a walked file's root-relative path. */

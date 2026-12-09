@@ -14,6 +14,7 @@ import type {
   SharedContainerPreviewRequest,
   SharedContainerSharePreview,
 } from '@canopy/desktop-shared/types';
+import { resolveIpcOperationFailure } from '@/lib/ipc-operation-failure';
 import {
   committedTooLarge,
   instructOnce,
@@ -87,8 +88,19 @@ export class ShareScopeUnconfirmedError extends Error {
 export async function saveShareFileScope(
   request: SaveSharedContainerFileScopeRequest,
 ): Promise<SaveSharedContainerFileScopeResponse> {
-  if (isRemoteWindow())
-    return window.api.sharedContainers.saveFileScope(request);
+  if (isRemoteWindow()) {
+    try {
+      return await window.api.sharedContainers.saveFileScope(request);
+    } catch (error) {
+      // The other computer's keyed save ran out of time after it was sent,
+      // as `outcomeUnknown` reads a reply here (CAN-8398 2a).
+      if (
+        resolveIpcOperationFailure(error)?.retry.kind === 'same_idempotency_key'
+      )
+        throw new ShareScopeUnconfirmedError(false);
+      throw error;
+    }
+  }
   const reply = await instructOnce(
     'core.publication.fileScope.update',
     defined(request),

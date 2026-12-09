@@ -299,6 +299,12 @@ export function useWorkflowRunRowActions(
             }
           });
           return;
+        case 'edit-limit':
+          // The same row Settings search lands on for this limit.
+          useNavigationStore.getState().openSettings('performance', {
+            scrollTo: 'settings-max-active-pipelines',
+          });
+          return;
         case 'retry':
           if (executionId === undefined) return;
           void withBusy(row.key, () => executionActions.retry(executionId));

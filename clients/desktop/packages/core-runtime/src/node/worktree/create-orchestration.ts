@@ -44,7 +44,9 @@ export type WorktreeCreationRefusal =
   | 'read-only-scope'
   | 'invalid-selection'
   | 'unsupported-workspace'
-  | 'invalid-repository-selection';
+  | 'invalid-repository-selection'
+  /** The project's settings read was not authoritative (CAN-7900). */
+  | 'configuration-unavailable';
 
 /**
  * Worktree creation was refused at admission or identity validation. The name
@@ -53,14 +55,22 @@ export type WorktreeCreationRefusal =
 export class WorktreeCreationRefusedError extends Error {
   /** Internal checkout identity hint; adapters must never serialize this path. */
   readonly checkoutPath?: string;
+  // `declare`: only some programs' libs (via type-fest) give Error a `cause`.
+  declare readonly cause?: unknown;
 
   constructor(
     readonly reason: WorktreeCreationRefusal,
     message: string,
-    options?: { checkoutPath?: string },
+    options?: { checkoutPath?: string; cause?: unknown },
   ) {
     super(message);
     this.checkoutPath = options?.checkoutPath;
+    if (options?.cause !== undefined)
+      Object.defineProperty(this, 'cause', {
+        value: options.cause,
+        writable: true,
+        configurable: true,
+      });
   }
 }
 
@@ -1417,7 +1427,11 @@ export async function runMultiRepoCreation<
         if (!(await lifecycle.shouldContinue())) return await cancel();
         if (includeRootSetup) {
           const root = await setUpMultiRepoRoot(ports, plan);
-          if (!(await lifecycle.shouldContinue())) return await cancel();
+          if (!(await lifecycle.shouldContinue())) {
+            // The root's branch is added by now; cleanup deletes it.
+            rootBranchName = root.rootBranchName;
+            return await cancel();
+          }
           if (root.status === 'needs-repair') {
             // The checkout stays for an explicit repair; no group is added.
             await recordCreatePhase(decisions, ref, 'source-root-repair', true);

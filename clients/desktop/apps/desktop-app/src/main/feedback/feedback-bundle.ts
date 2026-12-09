@@ -1,5 +1,6 @@
 import { isWorkflowAuditTranscript } from '../observability/workflow-transcripts';
 import {
+  type AddFileOptions,
   FeedbackArchiveSizeLimitError,
   FeedbackBundleBuilder,
   MAX_FILE_BYTES,
@@ -638,20 +639,89 @@ function memoryHealthFilename(scope: LocalMemoryScopeRequest): string {
   }
 }
 
+/**
+ * The day-bucketed observability logs share this budget. A week of heavy use
+ * alone passes the bounded archive's expanded limit, which failed every
+ * diagnostics preview (CAN-9083), so the newest days fill it.
+ */
+const OBSERVABILITY_LOG_BUDGET_BYTES = 48 * 1024 * 1024;
+
+/** A day's log file; rewrite temporaries such as `.jsonl.tmp` are not days. */
+const OBSERVABILITY_DAY_FILE = /^\d{4}-\d{2}-\d{2}\.jsonl$/;
+
+/**
+ * The observability log files past the budget. The budget is charged for
+ * exactly the files the archive would admit: the same `addDirectoryIfSafe`
+ * calls run on an unbounded probe builder, so its symlink, root, policy,
+ * per-file size and unreadable-folder rules apply here too. Days
+ * (`YYYY-MM-DD.jsonl`) count whole, newest first; once a day does not fit, it
+ * and every older day are left out, so the bundle carries an unbroken run of
+ * complete recent days. Other files, such as a rewrite's temporary copy, count
+ * only after every day fit, so they never push out a day.
+ *
+ * The budget is approximate under concurrent writes: the observability service
+ * keeps appending to the newest day between this probe and the builder's
+ * admission. The builder reserves and reads each file at its own admission-time
+ * size, so later appends are never copied, and the few seconds of growth in
+ * between fit in the gap to the expanded limit.
+ */
+async function observabilityLogsOverBudget(
+  logDirs: readonly string[],
+  options: AddFileOptions,
+): Promise<Set<string>> {
+  const probe = new FeedbackBundleBuilder();
+  for (const dir of logDirs)
+    await probe.addDirectoryIfSafe(dir, dataRelativeZipPath(dir), options);
+  const days = new Map<string, { zipPaths: string[]; size: number }>();
+  const others: { zipPaths: string[]; size: number }[] = [];
+  for (const [zipPath, size] of probe.includedFileSizes()) {
+    const name = posix.basename(zipPath);
+    if (!OBSERVABILITY_DAY_FILE.test(name)) {
+      others.push({ zipPaths: [zipPath], size });
+      continue;
+    }
+    const day = days.get(name) ?? { zipPaths: [], size: 0 };
+    day.zipPaths.push(zipPath);
+    day.size += size;
+    days.set(name, day);
+  }
+  const ordered = [
+    ...[...days].sort(([a], [b]) => b.localeCompare(a)).map(([, day]) => day),
+    ...others,
+  ];
+  const over = new Set<string>();
+  let used = 0;
+  for (const group of ordered) {
+    if (over.size === 0 && used + group.size <= OBSERVABILITY_LOG_BUDGET_BYTES)
+      used += group.size;
+    else for (const zipPath of group.zipPaths) over.add(zipPath);
+  }
+  return over;
+}
+
 async function includeCoreDiagnostics(
   builder: FeedbackBundleBuilder,
 ): Promise<void> {
   const dataDir = getDataDir();
-  await builder.addDirectoryIfSafe(
+  const logDirs = [
     getAgentObservabilityDiagnosticsDir(),
-    dataRelativeZipPath(getAgentObservabilityDiagnosticsDir()),
-    { sourceRoot: dataDir, scrub: 'jsonl-records' },
-  );
-  await builder.addDirectoryIfSafe(
     getAgentObservabilityAuditDir(),
-    dataRelativeZipPath(getAgentObservabilityAuditDir()),
-    { sourceRoot: dataDir, scrub: 'jsonl-records' },
-  );
+  ];
+  const logOptions: AddFileOptions = {
+    sourceRoot: dataDir,
+    scrub: 'jsonl-records',
+  };
+  // Only a size-limited collection needs the budget; an unbounded one (a
+  // direct download, the legacy first attempt) keeps every day.
+  const overBudgetZipPaths = builder.bounded
+    ? await observabilityLogsOverBudget(logDirs, logOptions)
+    : undefined;
+  for (const dir of logDirs) {
+    await builder.addDirectoryIfSafe(dir, dataRelativeZipPath(dir), {
+      ...logOptions,
+      overBudgetZipPaths,
+    });
+  }
   await builder.addFileIfSafe(
     getAgentObservabilitySnapshotPath(),
     dataRelativeZipPath(getAgentObservabilitySnapshotPath()),
@@ -2234,7 +2304,7 @@ async function includeMatchingTranscripts(
           if (!(error instanceof FeedbackArchiveSizeLimitError)) continue;
           // As in base, a transcript past the byte budget is skipped while
           // smaller later ones may fit. Entry limits still reach the retry.
-          if (error.kind !== 'contents' || zipPath === undefined) throw error;
+          if (error.limit !== 'contents' || zipPath === undefined) throw error;
           overContents.add(zipPath);
           builder.recordSkipped(zipPath, 'too-large');
         }

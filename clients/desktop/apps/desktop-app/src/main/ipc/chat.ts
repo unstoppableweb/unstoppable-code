@@ -94,8 +94,6 @@ import {
   inferLegacyExecutionHarness,
   isAgentModel,
   isTerminalBackedInterfaceMode,
-  isThinkingLevel,
-  normalizeAgentModelConfig,
   normalizeThinkingForProvider,
   resolveModelAlias,
   resolveProviderModelConfig,
@@ -112,6 +110,7 @@ import {
   isPipelineEditorChatScope,
 } from '@canopy/desktop-shared/types';
 import { codexServiceTierForModelConfig } from '@canopy/execution-engine/lib/codex-model-config';
+import { buildModelConfigInput } from '../lib/model-config-input';
 import {
   applyAgentSessionCodexSpeed,
   codexSpeedFastMode,
@@ -785,49 +784,6 @@ function sendChatEvent(
       sendFailureReason: delivery.reason,
     });
   }
-}
-
-/**
- * Command-boundary check for a requested Codex speed. A legacy boolean-only
- * config stays valid; an exact speed must be supported and its `fastMode`
- * projection, when sent, must agree with it.
- */
-function assertCodexSpeedInput(modelConfig: unknown): void {
-  if (!isRecord(modelConfig) || modelConfig.speed === undefined) return;
-  if (!isCodexSpeed(modelConfig.speed)) {
-    throw new Error('Codex speed is unsupported');
-  }
-  if (
-    typeof modelConfig.fastMode === 'boolean' &&
-    modelConfig.fastMode !== codexSpeedFastMode(modelConfig.speed)
-  ) {
-    throw new Error('Codex fast mode contradicts the requested speed');
-  }
-}
-
-function buildModelConfigInput(
-  modelConfig: unknown,
-  legacy: {
-    thinkingLevel?: unknown;
-    codexFastModeEnabled?: unknown;
-  },
-): AgentModelConfig | undefined {
-  assertCodexSpeedInput(modelConfig);
-  const normalized = normalizeAgentModelConfig(modelConfig) ?? {};
-  if (
-    normalized.thinkingLevel === undefined &&
-    typeof legacy.thinkingLevel === 'string' &&
-    isThinkingLevel(legacy.thinkingLevel)
-  ) {
-    normalized.thinkingLevel = legacy.thinkingLevel;
-  }
-  if (
-    normalized.fastMode === undefined &&
-    typeof legacy.codexFastModeEnabled === 'boolean'
-  ) {
-    normalized.fastMode = legacy.codexFastModeEnabled;
-  }
-  return Object.keys(normalized).length > 0 ? normalized : undefined;
 }
 
 /**
@@ -4425,6 +4381,12 @@ export function registerChatHandlers(
               session,
               userMessageId,
               effectiveModelConfig,
+              // The instructions this dispatch used, which later sends carry.
+              {
+                ...req,
+                globalInstructionsSnapshot:
+                  authoritativeGlobalInstructionsSnapshot,
+              },
             );
           });
           turnRun.accepted();

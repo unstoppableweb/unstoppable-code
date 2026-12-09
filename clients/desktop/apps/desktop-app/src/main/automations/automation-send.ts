@@ -9,6 +9,7 @@ import {
   STANDALONE_CHAT_PROJECT_ID,
   type AgentProviderType,
   type AutomationAction,
+  type AutomationFailureReason,
   type ProjectOwnerContext,
   type ScheduledActivity,
 } from '@canopy/desktop-shared/types';
@@ -27,6 +28,17 @@ type AutomationSendCaller = Extract<TrustedSendCaller, { kind: 'pipeline' }>;
 /** Run history text when the automation's owner cannot reach its target. */
 export const AUTOMATION_OWNER_MISMATCH_MESSAGE =
   'This automation can no longer reach that chat. Edit this automation and pick another destination.';
+
+/** A run refused for a known cause the Runs list can point to a fix for. */
+export class AutomationRunFailure extends Error {
+  constructor(
+    message: string,
+    readonly reason: AutomationFailureReason,
+  ) {
+    super(message);
+    this.name = 'AutomationRunFailure';
+  }
+}
 
 /** Run history text for a Work Entry that is gone, as the native Cowork send said it. */
 export const AUTOMATION_WORK_ENTRY_UNAVAILABLE_MESSAGE =
@@ -71,6 +83,7 @@ async function automationSendOwner(
     bound !== undefined
       ? pipelineHostCallerOwner(bound)
       : await resolveProjectSavedOwner(target);
+  // Not access_removed: the resolver also returns unknown when it fails.
   if (owner.kind === 'unknown')
     throw new Error(AUTOMATION_OWNER_MISMATCH_MESSAGE);
   return owner.kind === 'none' ? { kind: 'personal' } : owner;
@@ -139,8 +152,14 @@ export function automationRefusalError(
   refusal: { code: AgentSendRefusalCode; message: string },
 ): Error {
   if (OWNER_MISMATCH_CODES.has(refusal.code))
-    return new Error(AUTOMATION_OWNER_MISMATCH_MESSAGE);
-  return new Error(`${AUTOMATION_SEND_REFUSED_MESSAGE} ${refusal.message}`);
+    return new AutomationRunFailure(
+      AUTOMATION_OWNER_MISMATCH_MESSAGE,
+      'access_removed',
+    );
+  const message = `${AUTOMATION_SEND_REFUSED_MESSAGE} ${refusal.message}`;
+  return refusal.code === 'advisor_access_disabled'
+    ? new AutomationRunFailure(message, 'access_removed')
+    : new Error(message);
 }
 
 /**

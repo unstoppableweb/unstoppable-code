@@ -441,11 +441,10 @@ export function inputRequestMatchesSettings(
   );
 }
 
-/** The per-message settings other than approval match the chat's exactly. */
-export function inputRequestMatchesNonApprovalSettings(
+/** A request's per-message settings other than approval, as one string. */
+export function inputRequestNonApprovalSignature(
   request: ChatSendMessageRequest,
-  tab: PersistedChatTab,
-): boolean {
+): string {
   const requestExecutionHarness =
     request.executionHarness ??
     (request.model ? getExecutionHarnessForModel(request.model) : undefined) ??
@@ -471,6 +470,14 @@ export function inputRequestMatchesNonApprovalSettings(
     request.aiCreditsRouting,
     request.codexProposalMode ?? 'optional',
   ];
+  return JSON.stringify(requestSignature);
+}
+
+/** The per-message settings other than approval match the chat's exactly. */
+export function inputRequestMatchesNonApprovalSettings(
+  request: ChatSendMessageRequest,
+  tab: PersistedChatTab,
+): boolean {
   const tabSignature = [
     tab.model ? resolveModelAlias(tab.model) : undefined,
     tab.providerType,
@@ -490,7 +497,9 @@ export function inputRequestMatchesNonApprovalSettings(
     tab.aiCreditsRouting,
     tab.proposalMode ?? 'optional',
   ];
-  return JSON.stringify(requestSignature) === JSON.stringify(tabSignature);
+  return (
+    inputRequestNonApprovalSignature(request) === JSON.stringify(tabSignature)
+  );
 }
 
 /** Detach destination identities and runtime grants while keeping source evidence. */

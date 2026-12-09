@@ -151,6 +151,7 @@ const WORKTREE_REFUSALS: Readonly<
   'base-task-detached': INVALID_STATE,
   'read-only-scope': INVALID_STATE,
   'unsupported-workspace': INVALID_STATE,
+  'configuration-unavailable': INVALID_STATE_REFRESH,
 };
 
 const ARCHIVE_REFUSALS: Readonly<

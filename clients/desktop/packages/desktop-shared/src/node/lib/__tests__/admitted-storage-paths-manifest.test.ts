@@ -9,7 +9,12 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import yaml from 'js-yaml';
+import {
+  AGENT_HOST_NAMESPACES,
+  isAgentDaemonHostingRequired,
+} from '@canopy/core-runtime/node/agent/hosting';
 import { STORAGE_OWNERSHIP } from '@canopy/core-runtime/storage';
+import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
 import {
   admittedStorageRowForPath,
   admittedStorageRowForSyncWrite,
@@ -23,6 +28,7 @@ import {
   registerCanopyDataRootResolver,
   registerCanopySecureRootResolver,
 } from '@canopy/execution-engine/node/lib/canopy-data-root-registration';
+import { selectAgentHostRoute } from '../../agent-host-route/selector';
 
 // Reads the planning census, so the desktop public export excludes this suite.
 const MANIFEST = resolve(
@@ -382,5 +388,80 @@ describe('Bot memory folders (CAN-7379)', () => {
     expect(() =>
       writeFileAtomicallySync(join(checkout, 'mcp-servers', 'index.json'), ''),
     ).toThrow(/mcp_servers_index.*unadmitted_writer/);
+  });
+});
+
+/*
+ * CAN-6995 S7a: clients route chat commands to the daemon only when the daemon
+ * composes the chat host, from the same compiled rows. A client that routed
+ * while the daemon declined, or the reverse, would strand every chat write.
+ */
+describe('agent host route selector (CAN-9129)', () => {
+  function row(
+    id: string,
+    transitionOwner: StorageOwnershipRow['transitionOwner'],
+  ): StorageOwnershipRow {
+    return {
+      id,
+      transitionOwner,
+      currentWriters: ['electron_main'],
+      schemaVersion: 1,
+      backupPolicy:
+        transitionOwner === 'daemon' ? 'required_before_flip' : 'none',
+    };
+  }
+
+  const ALL_DAEMON: readonly StorageOwnershipRow[] = [
+    ...STORAGE_OWNERSHIP,
+    ...AGENT_HOST_NAMESPACES.map((namespace) => row(namespace, 'daemon')),
+  ];
+
+  const MIXED: readonly (readonly [string, readonly StorageOwnershipRow[]])[] =
+    AGENT_HOST_NAMESPACES.flatMap((namespace) => [
+      [
+        `${namespace} legacy`,
+        [
+          ...STORAGE_OWNERSHIP,
+          ...AGENT_HOST_NAMESPACES.map((other) =>
+            row(other, other === namespace ? 'legacy' : 'daemon'),
+          ),
+        ],
+      ] as const,
+      [
+        `${namespace} missing`,
+        [
+          ...STORAGE_OWNERSHIP,
+          ...AGENT_HOST_NAMESPACES.filter((other) => other !== namespace).map(
+            (other) => row(other, 'daemon'),
+          ),
+        ],
+      ] as const,
+    ]);
+
+  describe('selector', () => {
+    it('keeps chats in process under the compiled rows', () => {
+      expect(selectAgentHostRoute()).toBe('in_process');
+    });
+
+    it('routes to the daemon only when every agent namespace admits it', () => {
+      expect(selectAgentHostRoute(ALL_DAEMON)).toBe('daemon');
+    });
+
+    it.each(MIXED)('stays in process when %s', (_name, rows) => {
+      expect(selectAgentHostRoute(rows)).toBe('in_process');
+    });
+
+    it.each([
+      ['compiled', STORAGE_OWNERSHIP],
+      ['all daemon', ALL_DAEMON],
+      ...MIXED,
+    ] as const)(
+      'agrees with the daemon host selection for %s rows',
+      (_name, rows) => {
+        expect(selectAgentHostRoute(rows) === 'daemon').toBe(
+          isAgentDaemonHostingRequired(rows),
+        );
+      },
+    );
   });
 });

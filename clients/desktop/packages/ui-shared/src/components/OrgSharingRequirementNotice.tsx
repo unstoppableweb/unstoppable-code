@@ -6,7 +6,7 @@ import {
   DATA_SHARING_SCOPE_ORDER,
   type DataSharingScopeKey,
 } from '../lib/data-sharing-features';
-import { SettingsLockedLabel } from './SettingsLockedLabel';
+import { Lock } from '../icons/AppIcons';
 
 const NOTICE_ID = 'org-sharing-notice';
 
@@ -15,8 +15,6 @@ export const ORG_SHARING_NOTICE_COPY = {
   titleSuffix: 'manages some data sharing',
   personalWork: 'Your Personal work still follows your own choices.',
   dismiss: 'Got it',
-  requiredBy: (organizationName: string): string =>
-    `Required by ${organizationName}`,
 } as const;
 
 export interface OrgSharingRequirementNoticeProps {
@@ -83,20 +81,24 @@ export function OrgSharingRequirementNotice({
     >
       <div className="flex min-w-0 flex-col gap-2 text-s">
         <p className="fg-secondary">
-          For work in <OrganizationName name={organizationName} /> projects,{' '}
-          <OrganizationName name={organizationName} /> requires
+          {/* One sentence around the name, so it stays here whole. */}
+          For work in <OrganizationName name={organizationName} /> projects,
+          your organization requires you to share:
         </p>
         <ul className="flex min-w-0 flex-col gap-2 fg-primary">
           {scopes.map((scope) => (
             <li
               key={scope}
-              className="min-w-0"
+              className="flex min-w-0 items-center gap-2"
               data-testid={`${NOTICE_ID}-row-${scope}`}
             >
-              <SettingsLockedLabel
-                label={DATA_SHARING_SCOPE_LABELS[scope]}
-                reason={ORG_SHARING_NOTICE_COPY.requiredBy(organizationName)}
+              {/* The intro names the organization once; the lock alone marks the row as set by it. */}
+              <Lock
+                size="sm"
+                aria-hidden="true"
+                className="shrink-0 fg-tertiary"
               />
+              {DATA_SHARING_SCOPE_LABELS[scope]}
             </li>
           ))}
         </ul>

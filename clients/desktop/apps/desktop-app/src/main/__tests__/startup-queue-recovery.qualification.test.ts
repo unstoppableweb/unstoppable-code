@@ -1,12 +1,33 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import { join } from 'node:path';
+import type { ChatSendMessageRequest } from '@canopy/desktop-shared/types';
+import { STANDALONE_CHAT_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import { scanInterruptedWork } from '../lib/interrupted-work-scan-worker';
 import { createWorkspaceStartupBarrier } from '../lib/workspace-startup';
 import {
   createQueueHarness,
   queuedRequest,
+  type QueueHarness,
 } from '../services/__tests__/helpers/queue-harness';
+
+// A typed steer reaches input delivery through a lazy import; one test holds
+// its eligibility checks open. Every other caller gets the real module.
+let steerQueued: jest.Mock | undefined;
+jest.mock('../services/chat-state-service', () => {
+  let actual: Record<string | symbol, unknown> | undefined;
+  return new Proxy(
+    {},
+    {
+      get: (_target, key): unknown =>
+        key === 'getChatStateService' && steerQueued
+          ? (): unknown => ({ inputDelivery: { steerQueued } })
+          : (actual ??= jest.requireActual('../services/chat-state-service'))[
+              key
+            ],
+    },
+  );
+});
 
 const target = { projectId: 'ws-1', worktreeId: 'wt-1', chatId: 'chat-1' };
 
@@ -238,4 +259,229 @@ describe('queued chats recover at startup (CAN-4112)', () => {
       -1,
     );
   });
+});
+
+describe('steer by default for typed Cowork sends (CAN-8967)', () => {
+  const cowork = {
+    projectId: STANDALONE_CHAT_PROJECT_ID,
+    worktreeId: 'wt-1',
+    chatId: 'chat-1',
+  };
+  const typed = (
+    id: string,
+    patch: Partial<ChatSendMessageRequest> = {},
+  ): ChatSendMessageRequest => ({
+    ...queuedRequest(cowork, id),
+    sendWhileRunning: 'steer',
+    steerTurnId: 'turn-1',
+    ...patch,
+  });
+  const rowsOf = (
+    harness: QueueHarness,
+    projectId: string,
+  ): (string | undefined)[][] =>
+    harness.service
+      .getWorktreeSnapshots(projectId, 'wt-1')
+      .flatMap((event) => event.queue)
+      .map((row) => [row.supersedesUserMessageId, row.waitingReason]);
+
+  // R1: each admission condition false leaves the row queued, with its
+  // reason when the flag is on; all true makes exactly one steer() call.
+  it.each<{
+    name: string;
+    flag?: boolean;
+    request?: ChatSendMessageRequest;
+    queuedFirst?: boolean;
+    expected: unknown[][];
+    steers: number;
+  }>([
+    {
+      name: 'all conditions hold',
+      expected: [['typed', 'steer_unavailable']],
+      steers: 1,
+    },
+    {
+      name: 'the flag is off',
+      flag: false,
+      expected: [['typed', undefined]],
+      steers: 0,
+    },
+    {
+      name: 'the send does not ask to steer',
+      request: typed('typed', { sendWhileRunning: 'queue' }),
+      expected: [['typed', undefined]],
+      steers: 0,
+    },
+    {
+      name: 'an automation sent it',
+      request: typed('typed', { initiationSource: 'automation' }),
+      expected: [['typed', undefined]],
+      steers: 0,
+    },
+    {
+      name: 'it names another turn',
+      request: typed('typed', { steerTurnId: 'turn-0' }),
+      expected: [['typed', 'steer_unavailable']],
+      steers: 0,
+    },
+    {
+      name: 'another row is queued',
+      queuedFirst: true,
+      expected: [
+        ['earlier', undefined],
+        ['typed', 'steer_unavailable'],
+      ],
+      steers: 0,
+    },
+  ])('R1 admission: $name', async (row) => {
+    const harness = createQueueHarness({
+      typedSteeringEnabled: () => row.flag ?? true,
+    });
+    const steer = jest
+      .spyOn(harness.service, 'steer')
+      .mockResolvedValue('applied');
+    await harness.service.submit(queuedRequest(cowork, 'turn-1'), 'desktop');
+    await harness.flush();
+    if (row.queuedFirst)
+      await harness.service.submit(queuedRequest(cowork, 'earlier'), 'desktop');
+    await harness.service.submit(row.request ?? typed('typed'), 'desktop');
+    await harness.flush();
+    expect(steer).toHaveBeenCalledTimes(row.steers);
+    if (row.steers)
+      expect(steer.mock.calls[0]?.[5]?.steerTurnId).toBe('turn-1');
+    // The mocked steer leaves the row; a real one takes it at the claim.
+    expect(rowsOf(harness, STANDALONE_CHAT_PROJECT_ID)).toEqual(row.expected);
+  });
+
+  it('R1 admission: a Worktree chat stays queued', async () => {
+    const harness = createQueueHarness({ typedSteeringEnabled: () => true });
+    const steer = jest.spyOn(harness.service, 'steer');
+    await harness.service.submit(queuedRequest(target, 'turn-1'), 'desktop');
+    await harness.flush();
+    await harness.service.submit({ ...typed('typed'), ...target }, 'desktop');
+    await harness.flush();
+    expect(steer).not.toHaveBeenCalled();
+    expect(rowsOf(harness, 'ws-1')).toEqual([['typed', undefined]]);
+  });
+
+  // R4: the typed row stays in every queue save until the claim that creates
+  // its delivery attempt takes it out. A send saved during the steer's checks
+  // keeps it; a restart then recovers it. After the claim, saves omit it, so a
+  // restart does not send it a second time.
+  it('R4 durability: a restart before the claim recovers the typed row, and one after it does not repeat it', async () => {
+    const harness = createQueueHarness({ typedSteeringEnabled: () => true });
+    let releaseChecks: () => void = () => undefined;
+    const checks = new Promise<void>((resolve) => {
+      releaseChecks = resolve;
+    });
+    let claim: () => void = () => undefined;
+    steerQueued = jest.fn(
+      async (
+        _request: ChatSendMessageRequest,
+        _queuedIds: () => string[],
+        _receipt: unknown,
+        claimed: () => void,
+      ) => {
+        claim = claimed;
+        await checks;
+        return true;
+      },
+    );
+    const recovered = (
+      write: (typeof harness.persisted)[number] | undefined,
+    ): string[] => {
+      const restarted = createQueueHarness();
+      for (const row of write?.queuedMessages ?? [])
+        if (write?.queuedMessageIds.includes(row.id))
+          restarted.service.hydratePersistedInput(
+            row.request,
+            row.id,
+            row.origin,
+            row.enqueuedAtMs,
+          );
+      return restarted.service
+        .getWorktreeSnapshots(STANDALONE_CHAT_PROJECT_ID, 'wt-1')
+        .flatMap((event) => event.queue)
+        .map((row) => row.supersedesUserMessageId ?? '');
+    };
+    try {
+      await harness.service.submit(queuedRequest(cowork, 'turn-1'), 'desktop');
+      await harness.flush();
+      await harness.service.submit(typed('typed'), 'desktop');
+      await harness.flush();
+      expect(steerQueued).toHaveBeenCalledTimes(1);
+      // A second send is saved while the typed steer's checks run.
+      await harness.service.submit(queuedRequest(cowork, 'second'), 'desktop');
+      await harness.flush();
+      expect(recovered(harness.persisted.at(-1))).toEqual(['typed', 'second']);
+      // The claim's own write removes the row; later saves leave it out.
+      claim();
+      await harness.flush();
+      await harness.service.submit(queuedRequest(cowork, 'third'), 'desktop');
+      await harness.flush();
+      expect(recovered(harness.persisted.at(-1))).toEqual(['second', 'third']);
+    } finally {
+      releaseChecks();
+      await harness.flush();
+      steerQueued = undefined;
+      harness.service.resetForTests();
+    }
+  });
+
+  // R3: a refused typed steer returns to the head, ahead of a row queued
+  // after its claim, from its persisted intent alone, so also after a
+  // restart between the cancel and the restore.
+  it.each([
+    ['in the same run', false],
+    ['after a restart', true],
+  ])(
+    'R3 restore: a refused typed steer returns to the head %s',
+    async (_n, restart) => {
+      let harness = createQueueHarness();
+      await harness.service.submit(queuedRequest(cowork, 'turn-1'), 'desktop');
+      await harness.flush();
+      await harness.service.submit(queuedRequest(cowork, 'later'), 'desktop');
+      await harness.flush();
+      if (restart) {
+        harness.service.resetForTests();
+        harness = createQueueHarness();
+        harness.service.hydratePersistedInput(
+          queuedRequest(cowork, 'later'),
+          'entry-later',
+          'desktop',
+          1,
+        );
+      }
+      await harness.service.restoreWithdrawnInput(
+        typed('typed'),
+        'typed',
+        undefined,
+        0,
+        'desktop',
+        undefined,
+        { waitForQueue: true, intent: 'steer-restore:typed:attempt-1' },
+      );
+      await harness.flush();
+      // The restore's own write, before any drain sends the head.
+      const restoreIds = (rowId: string): readonly string[] | undefined =>
+        harness.persisted.find(
+          (write) =>
+            write.mutation?.type === 'restore-input' &&
+            write.mutation.rowId === rowId,
+        )?.queuedMessageIds;
+      expect(restoreIds('typed')).toEqual(['typed', expect.any(String)]);
+      // A manual Steer's restore keeps its old place at the end.
+      await harness.service.restoreWithdrawnInput(
+        queuedRequest(cowork, 'manual'),
+        'manual',
+        undefined,
+        0,
+        'desktop',
+        undefined,
+        { waitForQueue: true, intent: 'steer-restore:attempt-2' },
+      );
+      await harness.flush();
+      expect(restoreIds('manual')?.at(-1)).toBe('manual');
+    },
+  );
 });

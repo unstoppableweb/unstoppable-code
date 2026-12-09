@@ -7,7 +7,7 @@
     "activity:file-diff": "22b5c8032700130fca3ec1f5144191c0",
     "activity:list-live-bg-tasks": "b41d601c2f0d0811db392a8e64634a0c",
     "activity:live-bg-tasks-changed": "81904870100ad41d092d6695d6de94bb",
-    "activity:read-chat-workflow-agent-transcript": "d7883abd0ea613b3fb9d58d039e85b29",
+    "activity:read-chat-workflow-agent-transcript": "d90a3f797c3649b4602c0719a88a4540",
     "activity:read-chat-workflow-run": "8b2dc223bf4b95831c2e5974fc08d6c2",
     "activity:stop-bg-process": "e707e50253d2d7a33a594ef0d5977ef2",
     "antigravity-runtime:cancel": "ed3f4e9c7ceaefb2d01241be6f7c614a",
@@ -99,15 +99,15 @@
     "file-tree:directory": "88479ae44f8fa42573fa6d6cf17618c3",
     "file-tree:roots": "abb0e32e4da2cea4bd2173a0bbc28cdd",
     "file:read-content": "8d8490766f9c47f167c8201406f3a286",
-    "github:commit-and-push": "b0d67da4b8cbf8447e1a8e315d079bfe",
-    "github:create-pr": "b6bd9b6fe804ca6518d2da87adab7fbb",
+    "github:commit-and-push": "3ea069320a41fd7efc9836559ecaad99",
+    "github:create-pr": "2b29b00c356868d31e765312f4070586",
     "github:get-pr-state": "209a580acbc3bd7a184cf0e346af9a77",
-    "github:merge-pr": "9f1897791575d04b5c0a97e37052956c",
+    "github:merge-pr": "f8504388403bec241be0f000ff6129b4",
     "github:merge-pr-progress": "483c3dd62779014ec75c8c9a83e186c7",
     "github:pr-creation-progress": "02dcb26225d4bea00013a10334cbabdb",
     "github:pr-status-event": "ea2c0b796780a9da14fe8bb70c292106",
-    "github:pull": "b42af36099a5293999ab1908a1895b33",
-    "github:push-only": "5be1f3a13825751909d7f98a2a70c98c",
+    "github:pull": "6ebb8189464712f2084bd33d2c3bf58f",
+    "github:push-only": "2268bff6c8a4ee367691f479ab7adc7e",
     "github:request-fast-refresh": "83142aa33c8349db1b27e623f3ab11ac",
     "github:request-refresh": "b15d988f3300d684a06f4a348b296673",
     "home:list-branch-targets": "136038dd9105deb1c45db4c6573e04c0",
@@ -149,7 +149,7 @@
     "pipelines:cancel-execution": "50191bd42250a12e8d8ab41ebd26e046",
     "pipelines:curated-import": "981b6240203d5518e5684027358a9bf9",
     "pipelines:discover-project": "8ca0565a33b151fa9a9ed5bdb1143ec1",
-    "pipelines:execute": "7648f152503081bc824b619f049a5b1a",
+    "pipelines:execute": "2469186fa592703436cc7a672d9baf31",
     "pipelines:execution-event": "ebb9bb7d82464e6a9f99f32e6543ab0b",
     "pipelines:get": "c8bf47fbc1aaeb651bf27e616a2d206f",
     "pipelines:get-execution": "cf4a2d5e49739ba21209928b7218e28f",
@@ -162,13 +162,13 @@
     "pipelines:queue-event": "4ab9f786ec59e4a8ef8301f7f2f74ee6",
     "pipelines:read-report-file": "7c2940292a5f293d78281c491dea9425",
     "pipelines:read-step-log": "f765d57d4fc0d67b1c7ca99ba08e4a34",
-    "pipelines:rerun-execution": "4008ebe9f15db20d6bfff149db157431",
-    "pipelines:resume": "9d4d12d497335226842c460000712a23",
-    "pipelines:retry-execution": "4008ebe9f15db20d6bfff149db157431",
+    "pipelines:rerun-execution": "34559b48792fa3470f554d31a995c20c",
+    "pipelines:resume": "cfb395788e0cbcfa4ccd4596c2a15b6f",
+    "pipelines:retry-execution": "34559b48792fa3470f554d31a995c20c",
     "pipelines:step-output-event": "b189b6d662881260d02fa9712d7719aa",
     "plugin-catalog:list": "7c4b93036038f30ff93220271a6c9c9f",
-    "plugins:install-built-in-plugin": "1983bf64bde93ccc97740815dce97553",
-    "plugins:install-plugin": "e67d61c99ddc895de9d68fe2c748aec2",
+    "plugins:install-built-in-plugin": "beb7e536a7fb5a922c31ebbc4319a2f0",
+    "plugins:install-plugin": "0845c83831eafb848a874c1f28170edf",
     "plugins:loadCacheOnly": "21a9deee2d87e6e8408b350801b36213",
     "preferences:changed": "3279b2989130ee7aeea331eebc0201da",
     "preferences:load": "22185155de35c642f12b2bd54832b7fc",
@@ -243,7 +243,7 @@
     "worktree:discard": "fda92517d78a294893fa2317048a03c7",
     "worktree:discard-describe": "ecab621b58287935fd7f3d4d801bf1a5",
     "worktree:get-path": "a81177d1ca0e66c46fd12f1dc1821963",
-    "worktree:git-failed": "ddb18e4b6ec9f4b2be76837d3f9eb13f",
+    "worktree:git-failed": "9ccf7fa1ca605223b74a938b4821a59e",
     "worktree:git-ready": "48bb9e0db1777681dcfdcff13a0170b7",
     "worktree:list-repo-entries": "4beacccc2cc6a863986ab5aed7325432",
     "worktree:recovery-finish": "1864dd7c27b117343ae985400d33da09",
@@ -295,8 +295,8 @@
       },
       "activity:read-chat-workflow-agent-transcript": {
         "capability": "workflowAgentTranscripts",
-        "shape": "d7883abd0ea613b3fb9d58d039e85b29",
-        "fingerprint": "1f836ccc2869183cb02efe56a8080c45"
+        "shape": "d90a3f797c3649b4602c0719a88a4540",
+        "fingerprint": "67a9ca38d07a3b60d49ddee6f0acb1df"
       },
       "activity:read-chat-workflow-run": {
         "capability": "workflowRuns",
@@ -305,8 +305,8 @@
       },
       "activity:read-task-output": {
         "capability": "backgroundOutput",
-        "shape": "8d6380c00f4303b33fc24812eb11cb37",
-        "fingerprint": "b098cbf84ef585ca9b572eeaa2487955"
+        "shape": "c9a8842e81f606ddf3b8593e5d4030ff",
+        "fingerprint": "8709922cc28df1870080585b3f7c674c"
       },
       "approval:auto-resolved": {
         "capability": "approvals",
@@ -945,6 +945,16 @@
         "channel": "chat:read-image-block",
         "fingerprint": "d9e05b124f3833dce7ccce6d72a8c7a1",
         "reason": "CAN-9639: a read the host's read limit turns away answers `{ busy: true }` instead of null. An older controller reads any reply without a string `dataUrl` as no image and shows the block as unavailable, as it did for null, so it ignores the busy answer."
+      },
+      {
+        "channel": "activity:read-chat-workflow-agent-transcript",
+        "fingerprint": "67a9ca38d07a3b60d49ddee6f0acb1df",
+        "reason": "CAN-9791 adds one optional reply field, tooLarge: true, sent with no lines when the host's redacted transcript ends in a record past the paired window's 8 Mi characters. Additive: an older desktop's decoder (a zod object) strips the unknown key and reads no lines, so its card shows the agent's result preview, as it did when it refused such a reply; an older host never sends it."
+      },
+      {
+        "channel": "activity:read-task-output",
+        "fingerprint": "8709922cc28df1870080585b3f7c674c",
+        "reason": "CAN-9783 adds an optional generation: a reply field naming the output file read, and a request field naming the file fromOffset came from. Additive: an older desktop's decoder (a zod object) strips the reply field, and this computer sends the request field only to a host whose reply carried a generation, so a host that would refuse it never receives it. A mismatch reads as the existing reset."
       }
     ]
   },

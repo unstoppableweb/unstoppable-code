@@ -1,4 +1,5 @@
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import { createHash } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import {
   lstat,
@@ -30,6 +31,22 @@ export interface TaskOutputSlice {
    * end, so no value in it is cut at either edge (CAN-8752).
    */
   wholeLines: boolean;
+  /**
+   * The file this read came from: its path, device and inode, opaque. A
+   * replaced file has another; one deleted and recreated on a reused inode
+   * keeps it (CAN-9783).
+   */
+  generation: string;
+}
+
+/** Sixteen hex digits naming an output file as it was opened (CAN-9783). */
+export const TASK_OUTPUT_GENERATION = /^[0-9a-f]{16}$/;
+
+function generationOf(path: string, dev: number, ino: number): string {
+  return createHash('sha256')
+    .update(`${path}\0${dev}\0${ino}`)
+    .digest('hex')
+    .slice(0, 16);
 }
 
 /**
@@ -144,6 +161,11 @@ export async function readTaskOutputFile(
    * (CAN-8752).
    */
   holdLastLine = false,
+  /**
+   * The file `fromOffset` was read from. Another file under the same task
+   * reads from its start, as a reset (CAN-9783).
+   */
+  fromGeneration?: string,
 ): Promise<TaskOutputSlice | null> {
   const lastLine = final && !holdLastLine;
   // Nothing follows the page in the same read but, once the task ended, a
@@ -181,7 +203,11 @@ export async function readTaskOutputFile(
     )
       return null;
     const { size } = opened;
-    const reset = fromOffset !== undefined && fromOffset > size;
+    const generation = generationOf(resolved, opened.dev, opened.ino);
+    const reset =
+      fromOffset !== undefined &&
+      (fromOffset > size ||
+        (fromGeneration !== undefined && fromGeneration !== generation));
     if (fromOffset === undefined || reset) {
       const start = Math.max(0, size - TAIL_BYTES);
       // The byte before the tail comes in the same read as the tail, so both
@@ -209,6 +235,7 @@ export async function readTaskOutputFile(
         wholeLines:
           (before === 0x0a || skip > 0) &&
           !cutAtEnd(data, skip + tail.consumed, more),
+        generation,
       };
     }
     // The byte before the page comes in the same read as the page (CAN-8752).
@@ -240,6 +267,7 @@ export async function readTaskOutputFile(
       truncated: !atEnd && (lines.length >= DELTA_LINES || more),
       atEnd,
       wholeLines,
+      generation,
     };
   } finally {
     await file.close();

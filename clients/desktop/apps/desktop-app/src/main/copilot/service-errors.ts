@@ -1,3 +1,5 @@
+import { classifyError } from '@canopy/protocol/app-errors/classification';
+
 /**
  * The Copilot service refused a request because an organization or
  * enterprise policy disables the feature for this seat. GitHub's CLI reports
@@ -10,6 +12,84 @@ export class CopilotPolicyError extends Error {
       "An organization policy blocks Copilot CLI for this GitHub account. Ask an organization owner to enable Copilot CLI in the organization's Copilot policies, then connect again.",
     );
     this.name = 'CopilotPolicyError';
+  }
+}
+
+/**
+ * Copilot setup outcomes the person can act on (CAN-7884). Each is marked
+ * with its catalog code where it is thrown, so the IPC boundary presents the
+ * code's copy instead of recording a defect. Messages stay as they were.
+ */
+export function copilotSetupInProgressError(
+  message = 'Copilot account setup is already in progress.',
+): Error {
+  return classifyError(new Error(message), 'external.setup_in_progress');
+}
+
+/**
+ * The access probe's refusal. Only a refusal the service answered for a
+ * missing seat (`noSeat`) is the person's to fix; any other refusal keeps
+ * this message, carries its cause and stays a reported defect, so an
+ * unexpected probe failure is never presented as a missing plan.
+ */
+export function copilotAccessRefusedError(
+  cause: unknown,
+  noSeat: boolean,
+): Error {
+  const error = withCause(
+    new Error("This GitHub account doesn't have Copilot access."),
+    cause,
+  );
+  return noSeat
+    ? classifyError(error, 'external.copilot_access_required')
+    : error;
+}
+
+/**
+ * The access probe could not reach the service. Only network evidence
+ * (`offline`) presents as offline; a runtime that closed or exited keeps
+ * this message, carries its cause and stays a reported defect.
+ */
+export function copilotAccessCheckFailedError(
+  cause: unknown,
+  offline: boolean,
+): Error {
+  const error = withCause(
+    new Error(
+      "Couldn't check Copilot access. Check your connection and try again.",
+    ),
+    cause,
+  );
+  return offline ? classifyError(error, 'external.offline') : error;
+}
+
+export function copilotCredentialStoreUnavailableError(): Error {
+  return classifyError(
+    new Error("Couldn't store the Copilot sign-in on this device."),
+    'external.credential_store_unavailable',
+  );
+}
+
+export function copilotUnavailableError(message: string): Error {
+  return classifyError(new Error(message), 'external.copilot_unavailable');
+}
+
+/** A policy refusal met while connecting; elsewhere it stays unmarked. */
+export function copilotPolicyBlockedError(
+  error: CopilotPolicyError,
+): CopilotPolicyError {
+  return classifyError(error, 'external.copilot_policy_blocked');
+}
+
+/**
+ * A setup ended by Cancel, by leaving the page, or by a disconnect that ran
+ * while it saved (its connection generation moved). Named `AbortError` so the IPC boundary passes it through as
+ * a cancellation, as it does the aborted signal's own reason.
+ */
+export class CopilotSetupCancelledError extends Error {
+  constructor() {
+    super('Copilot setup was cancelled.');
+    this.name = 'AbortError';
   }
 }
 
@@ -33,13 +113,39 @@ const POLICY_REFUSAL = [
 export function describeCopilotServiceRefusal(
   error: unknown,
 ): CopilotPolicyError | undefined {
-  const message =
-    error instanceof Error
-      ? error.message
-      : typeof error === 'string'
-        ? error
-        : '';
-  return POLICY_REFUSAL.some((pattern) => pattern.test(message))
+  return POLICY_REFUSAL.some((pattern) => pattern.test(messageOf(error)))
     ? new CopilotPolicyError()
     : undefined;
+}
+
+/**
+ * A refusal the service answered with 403 that isn't a policy refusal: as
+ * above, a seat that doesn't exist answers 403 (CAN-7884). Check
+ * {@link describeCopilotServiceRefusal} first.
+ */
+export function isCopilotNoSeatRefusal(error: unknown): boolean {
+  return /\b403\b/.test(messageOf(error));
+}
+
+/**
+ * Network evidence in a failed request, as opposed to a runtime that closed
+ * or exited, which is not the network (CAN-7884).
+ */
+export function isCopilotNetworkFailure(error: unknown): boolean {
+  return /fetch failed|ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|socket hang up|network/i.test(
+    messageOf(error),
+  );
+}
+
+/** The original failure, kept as `cause` for diagnostics; never shown. */
+function withCause(error: Error, cause: unknown): Error {
+  return cause === undefined ? error : Object.assign(error, { cause });
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error
+    ? error.message
+    : typeof error === 'string'
+      ? error
+      : '';
 }

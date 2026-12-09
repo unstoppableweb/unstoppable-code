@@ -257,6 +257,12 @@ export interface HomeLinkResolveContext {
   workspaceId: string | null;
   /** True only when the user picked the project, not MRU or fallback. */
   workspaceSelectionExplicit: boolean;
+  /**
+   * An agent's link create: a selected project that isn't connected to the
+   * link's repository yields to the one project that is, once fresh reads
+   * of both origins confirm it (CAN-9787).
+   */
+  selectionYieldsToRepositoryMatch?: boolean;
   /** Projects in the selected Personal/organization scope. */
   projects: readonly SidebarItem[];
   /** Projects the user can reach only by switching context. */
@@ -268,7 +274,11 @@ export interface HomeLinkResolveContext {
 }
 
 export interface HomeLinkResolveDeps {
-  getRepoSlug: (repoPath: string) => Promise<RepoSlug | null>;
+  /** `fresh` skips the cached slug; the read replaces the cache entry. */
+  getRepoSlug: (
+    repoPath: string,
+    options?: { fresh: true },
+  ) => Promise<RepoSlug | null>;
   resolvePullRequest: (
     repoPath: string,
     reference: string,
@@ -325,6 +335,28 @@ interface ProjectMatches {
   matches: SidebarItem[];
   /** A code project whose origin could not be read. */
   unknown: boolean;
+  unknownProjects: SidebarItem[];
+}
+
+/**
+ * A project's repository key; null when it has no checkout, no GitHub origin
+ * or an unreadable one. `fresh` reads origin past the slug cache.
+ */
+async function readRepositoryKey(
+  project: SidebarItem,
+  deps: Pick<HomeLinkResolveDeps, 'getRepoSlug'>,
+  fresh = false,
+): Promise<string | null> {
+  const repoPath = workspaceRepoPathForCreateFrom(project);
+  if (repoPath === null) return null;
+  try {
+    const slug = await (fresh
+      ? deps.getRepoSlug(repoPath, { fresh: true })
+      : deps.getRepoSlug(repoPath));
+    return slug ? slugKey(slug) : null;
+  } catch {
+    return null;
+  }
 }
 
 async function findProjectsForRepository(
@@ -342,16 +374,10 @@ async function findProjectsForRepository(
           .map(
             async (
               project,
-            ): Promise<{ project: SidebarItem; key: string | null } | null> => {
-              const repoPath = workspaceRepoPathForCreateFrom(project);
-              if (repoPath === null) return null;
-              try {
-                const slug = await deps.getRepoSlug(repoPath);
-                return { project, key: slug ? slugKey(slug) : null };
-              } catch {
-                return { project, key: null };
-              }
-            },
+            ): Promise<{ project: SidebarItem; key: string | null } | null> =>
+              workspaceRepoPathForCreateFrom(project) === null
+                ? null
+                : { project, key: await readRepositoryKey(project, deps) },
           ),
       )),
     );
@@ -367,6 +393,9 @@ async function findProjectsForRepository(
     // A null slug is a project without a GitHub origin or an unreadable one;
     // either way it is not proof the repository is absent.
     unknown: resolved.some((entry) => entry.key === null),
+    unknownProjects: resolved
+      .filter((entry) => entry.key === null)
+      .map((entry) => entry.project),
   };
 }
 
@@ -478,6 +507,43 @@ async function readyForProject(
   };
 }
 
+/**
+ * The only place an agent's link create leaves the selected project
+ * (CAN-9787). Cached slugs can be minutes old, so both origins are read
+ * again: the link goes to `candidate` only when the selection is freshly a
+ * non-match and the candidate freshly a match. An unreadable or changed
+ * origin blocks with a retry; the fresh reads refresh the cache, so the
+ * retry resolves against current origins.
+ */
+async function yieldSelectionToRepositoryMatch(
+  selected: SidebarItem,
+  candidate: SidebarItem,
+  repository: ParsedGitHubRepositoryReference,
+  pending: HomeLinkPendingBranch,
+  deps: HomeLinkResolveDeps,
+): Promise<HomeLinkResolution> {
+  const [selectedKey, candidateKey] = await Promise.all([
+    readRepositoryKey(selected, deps, true),
+    readRepositoryKey(candidate, deps, true),
+  ]);
+  if (selectedKey === repository.repositoryKey) {
+    return readyForProject(selected, pending, deps, repository.repositoryKey);
+  }
+  if (selectedKey === null) {
+    return blocked(
+      `Couldn’t read ${projectName(selected)}’s repository. Try again.`,
+      [{ kind: 'retry' }],
+    );
+  }
+  if (candidateKey !== repository.repositoryKey) {
+    return blocked(
+      `Couldn’t confirm that ${projectName(candidate)} is connected to ${repository.owner}/${repository.repo}. Try again.`,
+      [{ kind: 'retry' }],
+    );
+  }
+  return readyForProject(candidate, pending, deps, repository.repositoryKey);
+}
+
 async function resolveRepositoryDestination(
   repository: ParsedGitHubRepositoryReference,
   pending: HomeLinkPendingBranch,
@@ -485,7 +551,7 @@ async function resolveRepositoryDestination(
   deps: HomeLinkResolveDeps,
 ): Promise<HomeLinkResolution> {
   const repoLabel = `${repository.owner}/${repository.repo}`;
-  const { matches, unknown } = await findProjectsForRepository(
+  const { matches, unknown, unknownProjects } = await findProjectsForRepository(
     context.projects,
     repository.repositoryKey,
     deps,
@@ -506,6 +572,29 @@ async function resolveRepositoryDestination(
       pending,
       deps,
       repository.repositoryKey,
+    );
+  }
+  if (
+    context.selectionYieldsToRepositoryMatch === true &&
+    explicitCodeProject &&
+    matches.length === 1
+  ) {
+    return yieldSelectionToRepositoryMatch(
+      explicitCodeProject,
+      matches[0],
+      repository,
+      pending,
+      deps,
+    );
+  }
+  if (
+    context.selectionYieldsToRepositoryMatch === true &&
+    explicitCodeProject &&
+    unknownProjects.includes(explicitCodeProject)
+  ) {
+    return blocked(
+      `Couldn’t read ${projectName(explicitCodeProject)}’s repository. Try again.`,
+      [{ kind: 'retry' }],
     );
   }
   if (explicitCodeProject) {

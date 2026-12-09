@@ -373,6 +373,36 @@ describe('CAN-4475 R0 qualification evidence (CAN-7176)', () => {
       timeoutMs,
     );
 
+    it.each(['install.js', 'cli.js'])(
+      'R0-F1 child writer: the preload refuses the electron package %s before it loads',
+      async (file) => {
+        const fake = join(root(), 'fake');
+        const marker = join(root(), 'fake-electron-loaded');
+        await mkdir(join(fake, 'node_modules', 'electron'), {
+          recursive: true,
+        });
+        await writeFile(
+          join(fake, 'node_modules', 'electron', file),
+          "require('node:fs').writeFileSync(process.env.R0_FAKE_ELECTRON_MARKER, 'loaded');\n",
+        );
+        const result = spawnSync(
+          process.execPath,
+          ['--import', CHILD_PRELOAD, '-e', `require('electron/${file}')`],
+          {
+            cwd: fake,
+            encoding: 'utf8',
+            env: { ...process.env, R0_FAKE_ELECTRON_MARKER: marker },
+          },
+        );
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain(
+          'The child chat writer refuses the real electron package',
+        );
+        expect(existsSync(marker)).toBe(false);
+      },
+      timeoutMs,
+    );
+
     it(
       'R0-F1 child writer: a socket path over the macOS limit fails with a clear error',
       () => {

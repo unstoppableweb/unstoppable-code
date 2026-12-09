@@ -24,6 +24,14 @@ export interface FileAnnotationsStateV1 {
   files: StoredFileAnnotationDocument[];
 }
 
+/**
+ * Version 2 holds version 1's documents; only the number differs. The daemon
+ * writes it once it owns file_annotations (CAN-4735), so a build that writes
+ * only version 1 refuses the file instead of replacing it. Every read takes
+ * both.
+ */
+export type FileAnnotationsStateVersion = 1 | 2;
+
 export function isStoredFileAnnotation(
   value: unknown,
 ): value is StoredFileAnnotation {
@@ -123,12 +131,13 @@ export type FileAnnotationsStateRead =
   | { kind: 'damaged' };
 
 /**
- * Parses state text. A file that is not JSON, not a v1 document (a newer
- * version wrote it) or has no file list is `damaged`. Inside a v1 file,
- * entries this version cannot read are left out and counted.
+ * Parses state text. A file that is not JSON, of a version above `newest`
+ * (a newer writer wrote it) or has no file list is `damaged`. Inside a
+ * readable file, entries this version cannot read are left out and counted.
  */
 export function readFileAnnotationsState(
   raw: string | null,
+  newest: FileAnnotationsStateVersion,
 ): FileAnnotationsStateRead {
   if (raw === null)
     return {
@@ -142,7 +151,11 @@ export function readFileAnnotationsState(
   } catch {
     return { kind: 'damaged' };
   }
-  if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.files)) {
+  if (
+    !isRecord(value) ||
+    (value.version !== 1 && value.version !== newest) ||
+    !Array.isArray(value.files)
+  ) {
     return { kind: 'damaged' };
   }
   const files: StoredFileAnnotationDocument[] = [];
@@ -162,12 +175,13 @@ export function readFileAnnotationsState(
 export function parseFileAnnotationsState(
   raw: string | null,
 ): FileAnnotationsStateV1 {
-  const read = readFileAnnotationsState(raw);
+  const read = readFileAnnotationsState(raw, 2);
   return read.kind === 'ok' ? read.state : { version: 1, files: [] };
 }
 
 export function serializeFileAnnotationsState(
   state: FileAnnotationsStateV1,
+  version: FileAnnotationsStateVersion,
 ): string {
-  return JSON.stringify(state, null, 2);
+  return JSON.stringify({ ...state, version }, null, 2);
 }

@@ -416,6 +416,8 @@ interface CodexTurnState {
   previousTurnId?: string;
   userInterruptAcknowledged?: boolean;
   startParams?: AppServerRequestParams<'turn/start'>;
+  /** The route this turn was started with; unset for adopted turns. */
+  aiCreditsRouted?: boolean;
   recoveryPromise?: Promise<CodexProcessRecoveryResult>;
 }
 
@@ -3914,6 +3916,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
           : {}),
         lifecycleOrigin: 'user',
         allowResumeMerge: true,
+        aiCreditsRouted: opts.aiCreditsRouted === true,
         resolve,
         reject,
         items: new Map(),
@@ -4396,7 +4399,8 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     return { sessionId: threadId, turnId };
   }
 
-  getAppliedThinkingLevel(turnId: string): ThinkingLevel | undefined {
+  /** The running turn for `turnId` when its start settings still apply. */
+  private appliedTurn(turnId: string): CodexTurnState | undefined {
     const active = this.activeTurn;
     if (
       !this.threadReady ||
@@ -4408,9 +4412,22 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     ) {
       return undefined;
     }
-    const effort = active.startParams?.effort;
+    return active;
+  }
+
+  getAppliedThinkingLevel(turnId: string): ThinkingLevel | undefined {
+    const effort = this.appliedTurn(turnId)?.startParams?.effort;
     if (effort === 'none') return 'off';
     return isThinkingLevel(effort) ? effort : undefined;
+  }
+
+  getAppliedAiCreditsRouted(turnId: string): boolean | undefined {
+    return this.appliedTurn(turnId)?.aiCreditsRouted;
+  }
+
+  /** The service tier the running `turnId` was started with (CAN-9617). */
+  getAppliedServiceTier(turnId: string): string | undefined {
+    return this.appliedTurn(turnId)?.startParams?.serviceTier ?? undefined;
   }
 
   async submitSteeringInput(

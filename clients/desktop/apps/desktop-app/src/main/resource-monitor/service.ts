@@ -152,7 +152,11 @@ function isCodexPoolResourceSnapshotSummary(
 export class ResourceGuardError extends Error {
   readonly code = 'resource-guard-blocked';
 
-  constructor(message: string) {
+  constructor(
+    message: string,
+    /** Whether the active-work cap or memory pressure refused the start. */
+    readonly reason: ExecutionAdmissionError['reason'],
+  ) {
     super(message);
     this.name = 'ResourceGuardError';
   }
@@ -402,6 +406,7 @@ export class ResourceMonitorService {
         error.reason === 'limit' && error.maxActive !== null
           ? chatGuardMessage(error.maxActive)
           : `${BRAND.displayName} is under high memory pressure. Wait for active work to finish before starting another chat.`,
+        error.reason,
       );
     }
   }
@@ -420,7 +425,7 @@ export class ResourceMonitorService {
         throw error;
       }
       this.recordGuardBlocked('resource_guard_blocked_pipeline');
-      throw new ResourceGuardError(pipelineGuardMessage(error));
+      throw new ResourceGuardError(pipelineGuardMessage(error), error.reason);
     }
   }
 

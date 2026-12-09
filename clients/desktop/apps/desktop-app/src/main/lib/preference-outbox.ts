@@ -963,6 +963,12 @@ export interface PreferenceOutboxPortOptions<T extends object> {
    * reply's opt-ins were dropped from the queue (CAN-8593).
    */
   readonly onServedChanged?: () => void;
+  /**
+   * Synchronous, before reads serve a stored document that did not come from
+   * the client's cache replacing its own: a disk projection, or the daemon's
+   * document again after one. `previous` is what reads served until now.
+   */
+  readonly beforeBaseChanges?: (previous: T, next: T) => void;
   readonly maxEntries?: number;
   readonly log: { error(message: string, error?: unknown): void };
 }
@@ -1162,7 +1168,9 @@ export function createPreferenceOutboxPort<T extends object>(
     // whoever asked for it. A local change to a dead session's cache (an
     // acknowledged load error) proves nothing.
     onSnapshotChanged: () => {
-      if (client.isLive()) daemonAnswered();
+      const acknowledged = client.acknowledged();
+      if (client.isLive() && acknowledged !== null)
+        daemonAnswered(acknowledged);
       notify();
     },
   });
@@ -1215,20 +1223,23 @@ export function createPreferenceOutboxPort<T extends object>(
   let diskReads = 0;
   let diskShown = 0;
 
-  function daemonAnswered(): boolean {
+  /** `value` is the daemon's document, which reads serve from now on. */
+  function daemonAnswered(value: T): boolean {
     daemonAnswers += 1;
     daemonRead = true;
     diskProof = null;
-    const hadDisk = lastDisk !== null;
+    const disk = lastDisk;
     lastDisk = null;
     lastDiskRead = null;
-    return hadDisk;
+    if (disk === null) return false;
+    options.beforeBaseChanges?.(disk, value);
+    return true;
   }
 
   /** Every daemon read; the client answers from its cache only while its session lives. */
   async function readDaemon(): Promise<T> {
     const value = await client.read('persisted');
-    if (daemonAnswered()) notify();
+    if (daemonAnswered(value)) notify();
     return value;
   }
 
@@ -1256,6 +1267,8 @@ export function createPreferenceOutboxPort<T extends object>(
       if (generation < diskShown) return lastDiskRead ?? base;
       diskShown = generation;
       diskProof = provenOnDisk(projection) ? 'proven' : 'unproven';
+      const served = lastDisk ?? client.acknowledged();
+      if (served !== null) options.beforeBaseChanges?.(served, baseValue(base));
       lastDisk = baseValue(base);
       lastDiskRead = base;
       notify();

@@ -194,10 +194,14 @@ interface RepoSlugCacheEntry {
 }
 
 const repoSlugCache = new Map<string, RepoSlugCacheEntry>();
+/** The newest read started for each path; the sequence never repeats. */
+const latestRepoSlugRead = new Map<string, number>();
+let repoSlugReadSequence = 0;
 
 /** Test-only hook to reset the repo-slug TTL cache between tests. */
 export function __resetRepoSlugCacheForTests(): void {
   repoSlugCache.clear();
+  latestRepoSlugRead.clear();
 }
 
 /**
@@ -208,33 +212,53 @@ export function __resetRepoSlugCacheForTests(): void {
  * read plus a pure parse, so no GitHub broker/API call is involved; results
  * are cached per repo path for `REPO_SLUG_CACHE_TTL_MS`. `readRemoteUrl`
  * reads `origin` on a miss; it answers `null` for an absent origin or any
- * failure, as the direct read does.
+ * failure, as the direct read does. `fresh` skips the cached entry.
  */
 export async function getRepoSlugForRepoPath(
   repoPath: string,
   readRemoteUrl: (repoPath: string) => Promise<string | null> = getRemoteUrl,
+  fresh = false,
 ): Promise<RepoSlug | null> {
-  return getCachedRepoSlug(repoPath, async (path) =>
-    repoSlugOfRemoteUrl(await readRemoteUrl(path)),
+  return getCachedRepoSlug(
+    repoPath,
+    async (path) => repoSlugOfRemoteUrl(await readRemoteUrl(path)),
+    fresh,
   );
 }
 
 /**
- * The slug cached for `repoPath`, read by `readSlug` on a miss. A read that
- * rejects is not cached, so the next request reads again.
+ * The slug cached for `repoPath`, read by `readSlug` on a miss or when
+ * `fresh` is set; the read replaces the entry. A read that rejects is not
+ * cached, so the next request reads again; a fresh read that rejects also
+ * evicts the entry it skipped, so later reads don't answer the old slug.
+ * Only the newest read for a path writes or evicts, so a slower read that
+ * started earlier can't replace a newer slug (CAN-9796).
  */
 export async function getCachedRepoSlug(
   repoPath: string,
   readSlug: (repoPath: string) => Promise<RepoSlug | null>,
+  fresh = false,
 ): Promise<RepoSlug | null> {
-  const cached = repoSlugCache.get(repoPath);
+  const cached = fresh ? undefined : repoSlugCache.get(repoPath);
   if (cached && Date.now() - cached.cachedAt < REPO_SLUG_CACHE_TTL_MS) {
     return cached.slug;
   }
 
-  const slug = await readSlug(repoPath);
-  repoSlugCache.set(repoPath, { slug, cachedAt: Date.now() });
-  return slug;
+  const read = ++repoSlugReadSequence;
+  latestRepoSlugRead.set(repoPath, read);
+  const isNewestRead = (): boolean => latestRepoSlugRead.get(repoPath) === read;
+  try {
+    const slug = await readSlug(repoPath);
+    if (isNewestRead()) {
+      repoSlugCache.set(repoPath, { slug, cachedAt: Date.now() });
+    }
+    return slug;
+  } catch (error: unknown) {
+    if (fresh && isNewestRead()) repoSlugCache.delete(repoPath);
+    throw error;
+  } finally {
+    if (isNewestRead()) latestRepoSlugRead.delete(repoPath);
+  }
 }
 
 /** The slug of an `origin` URL as Git printed it; `null` for no GitHub remote. */

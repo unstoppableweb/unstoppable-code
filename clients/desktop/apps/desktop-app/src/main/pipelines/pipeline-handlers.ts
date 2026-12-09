@@ -337,7 +337,10 @@ import {
   trackExecution,
   tryReserveExecution,
 } from './pipeline-execution-registry';
-import { getResourceMonitorService } from '../resource-monitor';
+import {
+  getResourceMonitorService,
+  ResourceGuardError,
+} from '../resource-monitor';
 import { getPipelineAdvisorService } from './pipeline-advisor';
 import {
   listPipelineAdvisorSnapshots,
@@ -666,6 +669,30 @@ function sandboxAdmissionErrorCode(
   if (error instanceof LocalSandboxStateError) return error.code;
   if (error instanceof CanopyOperationError)
     return pipelineSandboxErrorCodeFromWorker(error.payload.code);
+  return undefined;
+}
+
+type PipelineStartErrorCode = NonNullable<
+  Extract<PipelineExecutionStartResult, { success: false }>['errorCode']
+>;
+
+/** The typed code a refused start carries, when its cause is known. */
+function pipelineStartErrorCode(
+  error: unknown,
+  sandboxErrorCode: PipelineSandboxErrorCode | undefined,
+): PipelineStartErrorCode | undefined {
+  if (sandboxErrorCode) return sandboxErrorCode;
+  if (error instanceof SharedPipelinePinMismatchError)
+    return 'shared_pipeline_changed';
+  if (
+    error instanceof PipelineNowOwnedError ||
+    error instanceof PipelineDefinitionRemovedError
+  )
+    return error.code;
+  if (error instanceof ScheduledWorkflowRefusal)
+    return SCHEDULED_WORKFLOW_REFUSAL_CODE;
+  if (error instanceof ResourceGuardError)
+    return error.reason === 'limit' ? 'workflow_limit' : 'memory_pressure';
   return undefined;
 }
 
@@ -4872,19 +4899,11 @@ async function startPipelineExecutionFromMainInternal(args: {
       await discardRefusedSharedSnapshot(
         sharedPipelineSource.cachedPipelinePath,
       );
+    const errorCode = pipelineStartErrorCode(error, sandboxErrorCode);
     return {
       success: false,
       error: formatPipelineExecutionError(error),
-      ...(sandboxErrorCode
-        ? { errorCode: sandboxErrorCode }
-        : error instanceof SharedPipelinePinMismatchError
-          ? { errorCode: 'shared_pipeline_changed' as const }
-          : error instanceof PipelineNowOwnedError ||
-              error instanceof PipelineDefinitionRemovedError
-            ? { errorCode: error.code }
-            : error instanceof ScheduledWorkflowRefusal
-              ? { errorCode: SCHEDULED_WORKFLOW_REFUSAL_CODE }
-              : {}),
+      ...(errorCode ? { errorCode } : {}),
     };
   } finally {
     releaseResourceGuard?.();

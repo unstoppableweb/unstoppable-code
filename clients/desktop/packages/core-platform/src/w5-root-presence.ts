@@ -1,5 +1,9 @@
 import { readW5RootEvidence } from '@canopy/core-runtime/node/w5/service-history';
 import { isDaemonPreferencesWriter } from '@canopy/core-runtime/node/preferences/daemon-writer-row';
+import {
+  STORAGE_OWNERSHIP,
+  evaluateStorageWrite,
+} from '@canopy/core-runtime/storage';
 import { randomUUID } from 'node:crypto';
 import type { PlatformProcessInspection } from '@canopy/core-runtime';
 import { lstat, realpath, readdir, unlink, writeFile } from 'node:fs/promises';
@@ -23,6 +27,12 @@ export interface W5RootPresence {
  * the daemon the preferences writer (CAN-5722 F1c2). Earlier builds omit it.
  */
 export const W5_PRESENCE_DAEMON_PREFERENCES_OWNER = 'daemon';
+
+/**
+ * A host peer file's `annotationsOwner` in a build whose compiled rows make
+ * the daemon file_annotations' writer (CAN-4735). Earlier builds omit it.
+ */
+export const W5_PRESENCE_DAEMON_ANNOTATIONS_OWNER = 'daemon';
 
 export class W5RootPresenceBusyError extends Error {
   constructor(
@@ -151,6 +161,13 @@ export async function acquireW5RootPresence(
           ...(isDaemonPreferencesWriter() && {
             preferencesOwner: W5_PRESENCE_DAEMON_PREFERENCES_OWNER,
           }),
+          ...(evaluateStorageWrite(
+            'file_annotations',
+            'daemon',
+            STORAGE_OWNERSHIP,
+          ).allowed && {
+            annotationsOwner: W5_PRESENCE_DAEMON_ANNOTATIONS_OWNER,
+          }),
         }),
         { flag: 'wx', mode: 0o600 },
       );
@@ -212,11 +229,17 @@ export interface W5RootPresencePeerRecord {
    * for an earlier build, and for every peer read as `unknown`.
    */
   readonly daemonPreferencesOwner: boolean;
+  /**
+   * The record carries `annotationsOwner: 'daemon'` (CAN-4735). False for an
+   * earlier build, and for every peer read as `unknown`.
+   */
+  readonly daemonAnnotationsOwner: boolean;
 }
 
 const UNKNOWN_PEER: W5RootPresencePeerRecord = {
   hostKind: 'unknown',
   daemonPreferencesOwner: false,
+  daemonAnnotationsOwner: false,
 };
 
 /**
@@ -300,6 +323,9 @@ export async function listW5RootPresencePeerRecords(options: {
           daemonPreferencesOwner:
             Reflect.get(value, 'preferencesOwner') ===
             W5_PRESENCE_DAEMON_PREFERENCES_OWNER,
+          daemonAnnotationsOwner:
+            Reflect.get(value, 'annotationsOwner') ===
+            W5_PRESENCE_DAEMON_ANNOTATIONS_OWNER,
         });
     } catch (error) {
       if (

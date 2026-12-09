@@ -203,6 +203,11 @@ export interface ActivityReadWorkflowAgentTranscriptResponse {
   /** True when earlier transcript lines were left out of `lines`. */
   truncated?: boolean;
   /**
+   * Set, with no lines, when another computer's redacted transcript ends in
+   * a record longer than a paired window takes (CAN-9791).
+   */
+  tooLarge?: true;
+  /**
    * The agent's first task message, read from the start of its transcript and
    * capped at 64 KiB, so it is available even when `lines` is a tail.
    */
@@ -338,6 +343,11 @@ export interface ActivityReadTaskOutputRequest {
   chatId: string;
   taskId: string;
   fromOffset?: number;
+  /**
+   * The `generation` `fromOffset` came with. Another file under the task
+   * reads from its start, with `reset` (CAN-9783).
+   */
+  generation?: string;
 }
 
 export type ActivityReadTaskOutputResponse =
@@ -351,6 +361,10 @@ export type ActivityReadTaskOutputResponse =
       truncated: boolean;
       /** The task ended and this reply reaches the end of its output. */
       done: boolean;
+      /**
+       * The output file read, opaque; absent from older hosts (CAN-9783).
+       */
+      generation?: string;
     }
   | { status: 'not_found' };
 

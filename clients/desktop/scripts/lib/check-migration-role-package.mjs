@@ -31,6 +31,9 @@ const RELEASE_FLAVORS = Object.freeze({
   internal: { suffix: '.dev', secureMode: 'internal' },
 });
 
+/** The release workflow's counter: a positive integer, no leading zero. */
+const BUILD_NUMBER_PATTERN = /^[1-9]\d{0,8}$/;
+
 /** A daemon built without `CANOPY_BUILD_ID`; it never migrates. */
 export const DEVELOPMENT_FLAVOR = 'development';
 
@@ -71,6 +74,8 @@ export function daemonBuildIdentity({ brand, version, env = process.env }) {
       buildId: '',
       identifier: '',
       secureMode: '',
+      teamId: '',
+      buildNumber: '',
     });
   if (!MIGRATION_SIGNING_PATTERNS.buildId.test(buildId))
     throw new Error(
@@ -78,10 +83,24 @@ export function daemonBuildIdentity({ brand, version, env = process.env }) {
     );
   if (env.CANOPY_RELEASE_FLAVOR === undefined)
     throw new Error('CANOPY_BUILD_ID needs an explicit CANOPY_RELEASE_FLAVOR.');
+  // CAN-9055 Q2: the launcher's signing team. Unset, the daemon has no migration facts.
+  const teamId = env.CANOPY_SIGNING_TEAM_ID ?? '';
+  if (teamId !== '' && !MIGRATION_SIGNING_PATTERNS.teamId.test(teamId))
+    throw new Error(
+      `CANOPY_SIGNING_TEAM_ID must match ${MIGRATION_SIGNING_PATTERNS.teamId}; found ${JSON.stringify(teamId)}.`,
+    );
+  // CAN-9055 Q9a: the release workflow's counter orders builds. Unset, no cross-build resume.
+  const buildNumber = env.CANOPY_BUILD_NUMBER ?? '';
+  if (buildNumber !== '' && !BUILD_NUMBER_PATTERN.test(buildNumber))
+    throw new Error(
+      `CANOPY_BUILD_NUMBER must match ${BUILD_NUMBER_PATTERN}; found ${JSON.stringify(buildNumber)}.`,
+    );
   return Object.freeze({
     ...base,
     buildId,
     ...migrationFlavorIdentity(brand, env.CANOPY_RELEASE_FLAVOR),
+    teamId,
+    buildNumber,
   });
 }
 
@@ -99,6 +118,8 @@ export function daemonIdentityDefines(identity) {
       identity.identifier,
     ),
     __CANOPY_DAEMON_BUILD_SECURE_MODE__: JSON.stringify(identity.secureMode),
+    __CANOPY_DAEMON_BUILD_TEAM_ID__: JSON.stringify(identity.teamId),
+    __CANOPY_DAEMON_BUILD_NUMBER__: JSON.stringify(identity.buildNumber),
   };
 }
 

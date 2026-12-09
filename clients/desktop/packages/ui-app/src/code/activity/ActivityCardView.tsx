@@ -49,6 +49,7 @@ import {
 import {
   EyeOffIcon,
   MoreHorizontalIcon,
+  SidebarHiddenRightWideIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { Divider } from '@canopy/ui-shared/components';
 
@@ -126,6 +127,11 @@ export interface ActivityCardViewProps {
   readonly onRunAction?: (key: string) => void;
   /** More opened, so the host can load the bodies its actions live in. */
   readonly onMoreOpen?: () => void;
+  /**
+   * Moves Activity out of the chat into the host's side panel. Absent, More
+   * offers no move.
+   */
+  readonly onMoveToSidePanel?: () => void;
   /**
    * What the card says when no section has content, for a scope that shows
    * only some sections. Absent, it says nothing has happened here yet.
@@ -331,12 +337,14 @@ function MoreMenu({
   onChoose,
   onShow,
   onOpen,
+  onMoveToSidePanel,
 }: {
   readonly add: readonly ActivityCardRow[];
   readonly hidden: readonly ActivityCardRow[];
   readonly onChoose: (row: ActivityCardRow) => void;
   readonly onShow: (row: ActivityCardRow) => void;
   readonly onOpen?: () => void;
+  readonly onMoveToSidePanel?: () => void;
 }): JSX.Element {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -419,6 +427,25 @@ function MoreMenu({
               ))}
             </>
           ) : null}
+          {onMoveToSidePanel ? (
+            <>
+              {add.length > 0 || hidden.length > 0 ? <MenuDivider /> : null}
+              <MenuItem
+                data-testid="activity-card-move-to-side-panel"
+                onClick={(): void => {
+                  setOpen(false);
+                  onMoveToSidePanel();
+                }}
+              >
+                <MenuItemIcon tone="tertiary">
+                  <SidebarHiddenRightWideIcon aria-hidden="true" />
+                </MenuItemIcon>
+                <span className="min-w-0 flex-1 truncate">
+                  Move to side panel
+                </span>
+              </MenuItem>
+            </>
+          ) : null}
         </MenuRowStyleProvider>
       </Menu>
     </>
@@ -444,6 +471,7 @@ export function ActivityCardView({
   onHiddenChange,
   onRunAction,
   onMoreOpen,
+  onMoveToSidePanel,
   emptyTitle = 'Nothing has happened here yet.',
 }: ActivityCardViewProps): JSX.Element {
   const sensors = useSensors(
@@ -547,7 +575,9 @@ export function ActivityCardView({
             </DndContext>
           </div>
         )}
-        {add.length > 0 || hiddenRows.length > 0 ? (
+        {add.length > 0 ||
+        hiddenRows.length > 0 ||
+        onMoveToSidePanel !== undefined ? (
           <>
             {/* Inset to the rows' 8px padding, so it starts at their icons
                   and ends with their labels; 4px of space above and below. */}
@@ -558,6 +588,9 @@ export function ActivityCardView({
               add={add}
               hidden={hiddenRows}
               onOpen={onMoreOpen}
+              {...(onMoveToSidePanel === undefined
+                ? {}
+                : { onMoveToSidePanel })}
               onShow={(row): void => onHiddenChange?.(row.key, false)}
               onChoose={(row): void => {
                 if (row.onActivate) row.onActivate();

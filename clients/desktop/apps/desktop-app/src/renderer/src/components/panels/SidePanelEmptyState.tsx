@@ -133,9 +133,7 @@ export function PanelSurfacePicker({
       entry.instance === undefined &&
       entry.group === undefined &&
       entry.kind !== 'chat' &&
-      entry.kind !== 'new-tab' &&
-      // Activity opens from its own card, section by section.
-      entry.kind !== 'activity-section'
+      entry.kind !== 'new-tab'
     ) {
       entries.push(row(entry.kind, entry));
     }

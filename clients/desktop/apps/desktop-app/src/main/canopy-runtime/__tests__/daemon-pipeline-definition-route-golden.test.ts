@@ -1566,3 +1566,403 @@ posix('daemon pipeline definition route (CAN-5092 S1b)', () => {
     );
   });
 });
+
+import type * as MigrationLaunchNodeFs from 'node:fs';
+import type * as MigrationLaunchNodeOs from 'node:os';
+import type * as MigrationLaunchChannel from '../migration-channel';
+import type * as MigrationLaunchHost from '../electron-daemon-host';
+import type * as MigrationLaunchPlatform from '@canopy/core-platform';
+import type * as MigrationLaunchTransport from '@canopy/core-transport/node/migration-channel';
+import type * as MigrationLaunchRuntime from '@canopy/core-runtime';
+import type * as MigrationLaunchRuntimeNode from '@canopy/core-runtime/node';
+import type * as MigrationLaunchVault from '@canopy/core-runtime/node/vault';
+import type * as MigrationLaunchProtocol from '@canopy/protocol/canopy-core';
+
+/**
+ * CAN-9055 5w-3b: Electron's migration launch hands the Remote Control device
+ * key to the daemon's copy slot, compiled off. Through the real launch and a
+ * real in-process control stream, once the daemon holds the key (imported or
+ * exists) a re-spawn reads and sends nothing, a refused import keeps the key
+ * for the next spawn, and every byte of the handed buffer is zeroed. The host
+ * composes no launch and reads no key with the shipped role, even given
+ * facts, nor with the role forced on and no facts. The peer identity and
+ * daemon expectation are test stand-ins: production has no source for either
+ * yet (Q5, Q6).
+ */
+// Here, not in its own file: the Jest golden budget is full, and CAN-9488 restored no migration-channel home.
+posix('CAN-9055 Electron migration launch', () => {
+  type Answer = 'exists' | 'imported' | 'refused';
+  type ByteChannel = MigrationLaunchTransport.MigrationByteChannel;
+  type DeviceKey = MigrationLaunchChannel.ElectronMigrationDeviceKey;
+  type LauncherFrame = MigrationLaunchVault.MigrationLauncherFrame;
+  type HostMigration =
+    MigrationLaunchHost.ElectronDaemonHostInputs['migration'];
+  const { mkdtempSync } =
+    jest.requireActual<typeof MigrationLaunchNodeFs>('node:fs');
+  const { tmpdir } =
+    jest.requireActual<typeof MigrationLaunchNodeOs>('node:os');
+  const platform = jest.requireActual<typeof MigrationLaunchPlatform>(
+    '@canopy/core-platform',
+  );
+  const { ELECTRON_MIGRATION_ROLE, createElectronMigrationLaunch } =
+    jest.requireActual<typeof MigrationLaunchChannel>('../migration-channel');
+  const { migrationFirstFrame } = jest.requireActual<
+    typeof MigrationLaunchTransport
+  >('@canopy/core-transport/node/migration-channel');
+  const { createRuntimeProfileGraph, defineRuntimeModule } = jest.requireActual<
+    typeof MigrationLaunchRuntime
+  >('@canopy/core-runtime');
+  const { createCanopyObligationRegistry, serveCanopyControlStream } =
+    jest.requireActual<typeof MigrationLaunchRuntimeNode>(
+      '@canopy/core-runtime/node',
+    );
+  const {
+    encodeMigrationFrame,
+    migrationDaemonRequirement,
+    migrationOfferFrame,
+    parseMigrationLauncherFrame,
+    REMOTE_CONTROL_DEVICE_KEY_SLOT,
+  } = jest.requireActual<typeof MigrationLaunchVault>(
+    '@canopy/core-runtime/node/vault',
+  );
+  const { CORE_MIGRATION_INSTRUCTION_DEFINITIONS } = jest.requireActual<
+    typeof MigrationLaunchProtocol
+  >('@canopy/protocol/canopy-core');
+
+  const token = { pid: 42, pidversion: 7 };
+  const expected: MigrationLaunchVault.MigrationDaemonExpectation = {
+    teamId: 'ABCDE12345',
+    identifier: 'com.example.daemon',
+    binding: { kind: 'cdhash', cdhash: 'a'.repeat(40) },
+  };
+  const auth = { secret: 'a'.repeat(64), dataRootHash: 'b'.repeat(64) };
+  const SESSION = 'a'.repeat(32);
+  const RESULTS: Record<Answer, Parameters<typeof encodeMigrationFrame>[0]> = {
+    exists: { type: 'result', sessionId: SESSION, outcome: 'exists' },
+    imported: {
+      type: 'result',
+      sessionId: SESSION,
+      outcome: 'imported',
+      receipt: 'r'.repeat(43),
+    },
+    refused: {
+      type: 'result',
+      sessionId: SESSION,
+      outcome: 'refused',
+      reason: 'source-unavailable',
+    },
+  };
+
+  /** An in-memory socket pair; like SOCK_STREAM, it keeps no write boundaries. */
+  function bytePair(): [ByteChannel, ByteChannel] {
+    const queues: Uint8Array[][] = [[], []];
+    const readers: (() => void)[] = [
+      (): void => undefined,
+      (): void => undefined,
+    ];
+    let closed = false;
+    const make = (at: number): ByteChannel => ({
+      read: (signal): Promise<Uint8Array | null> => {
+        signal?.throwIfAborted();
+        return new Promise((resolve, reject) => {
+          let settled = false;
+          const abort = (): void => {
+            settled = true;
+            readers[at] = (): void => undefined;
+            reject(new Error('cancelled', { cause: signal?.reason }));
+          };
+          signal?.addEventListener('abort', abort, { once: true });
+          const deliver = (): void => {
+            if (settled || (!queues[at].length && !closed)) return;
+            settled = true;
+            readers[at] = (): void => undefined;
+            signal?.removeEventListener('abort', abort);
+            resolve(
+              queues[at].length ? Buffer.concat(queues[at].splice(0)) : null,
+            );
+          };
+          readers[at] = deliver;
+          setImmediate(deliver);
+        });
+      },
+      write: (bytes, signal): Promise<void> => {
+        signal?.throwIfAborted();
+        if (closed) throw new Error('closed');
+        queues[1 - at].push(Uint8Array.from(bytes));
+        setImmediate(() => readers[1 - at]());
+        return Promise.resolve();
+      },
+      close: (): void => {
+        if (closed) return;
+        closed = true;
+        setImmediate(() => {
+          readers[0]();
+          readers[1]();
+        });
+      },
+    });
+    return [make(0), make(1)];
+  }
+
+  /**
+   * Spawns once per answer on one launch, each spawn over a fresh channel to
+   * a daemon that offers the device key slot and answers its import. Returns
+   * the frames each spawn sent.
+   */
+  async function spawnEach(
+    deviceKey: DeviceKey,
+    answers: readonly Answer[],
+  ): Promise<LauncherFrame[][]> {
+    const sent: LauncherFrame[][] = [];
+    let answer: Answer = 'exists';
+    let frames: LauncherFrame[] = [];
+    const capture = jest.spyOn(platform, 'peerCaptureFor').mockReturnValue({
+      os: 'darwin',
+      spawned: { ...token, unreaped: true },
+      peer: {
+        kind: 'captured',
+        token,
+        codeToken: token,
+        signing: {
+          teamId: expected.teamId,
+          identifier: expected.identifier,
+          buildId: null,
+          codeFlags: 0x10000,
+          cdhash: 'a'.repeat(40),
+        },
+        requirement: {
+          text: migrationDaemonRequirement(expected),
+          satisfied: true,
+        },
+        staticCheck: 'not-run',
+      },
+    });
+    const runtime = createRuntimeProfileGraph({
+      profile: 'core',
+      identity: {
+        authorityId: 'authority',
+        runtimeId: 'runtime',
+        hostId: 'host',
+      },
+      modules: [
+        defineRuntimeModule({
+          name: 'core.vaultMigration',
+          plane: 'core',
+          definitions: {
+            queries: {},
+            instructions: CORE_MIGRATION_INSTRUCTION_DEFINITIONS,
+            streams: {},
+          },
+          handlers: {
+            queries: {},
+            instructions: {
+              'core.vaultMigration.exchange': ({ frame }) => {
+                const parsed = parseMigrationLauncherFrame(frame);
+                if (!parsed.ok) throw new Error(parsed.reason);
+                frames.push(parsed.frame);
+                if (parsed.frame.type === 'import') parsed.frame.value.fill(0);
+                return Promise.resolve({
+                  frames:
+                    parsed.frame.type === 'hello'
+                      ? [
+                          encodeMigrationFrame({ type: 'welcome' }),
+                          encodeMigrationFrame(
+                            migrationOfferFrame({
+                              sessionId: SESSION,
+                              slot: REMOTE_CONTROL_DEVICE_KEY_SLOT.id,
+                              challenge: 'c'.repeat(43),
+                              operation: 'import',
+                              purpose: 'migrate',
+                              expiresAt: new Date(
+                                Date.now() + 60_000,
+                              ).toISOString(),
+                            }),
+                          ),
+                        ]
+                      : [encodeMigrationFrame(RESULTS[answer])],
+                });
+              },
+            },
+            streams: {},
+          },
+        }),
+      ],
+      principalFor: () => 'migration-launcher',
+      phaseDeadlineMs: 1000,
+    });
+    await runtime.start();
+    let channel: ByteChannel | undefined;
+    const child = {
+      pid: token.pid,
+      exited: new Promise<{ code: number | null; signal: string | null }>(
+        () => undefined,
+      ),
+      commit: jest.fn(),
+      terminate: jest.fn((): Promise<void> => Promise.resolve()),
+    };
+    const launch = createElectronMigrationLaunch({
+      enabled: true,
+      children: {
+        spawn: jest.fn(),
+        spawnWithChannel: () => {
+          if (!channel) throw new Error('No channel.');
+          return Promise.resolve({ child, channel });
+        },
+      },
+      peerIdentity: {
+        claimLauncherChannel: jest.fn(),
+        captureLauncherEvidence: jest.fn(),
+        captureDaemonEvidence: () => ({
+          ok: true,
+          evidence: { role: 'daemon', ...token },
+        }),
+      },
+      expected,
+      deviceKey,
+    });
+    if (!launch) throw new Error('No launch.');
+    try {
+      for (const next of answers) {
+        answer = next;
+        frames = [];
+        const [daemon, launcher] = bytePair();
+        channel = launcher;
+        const framing = migrationFirstFrame(
+          daemon,
+          'daemon',
+          () => true,
+          AbortSignal.timeout(2000),
+        );
+        const serving = Promise.resolve(
+          serveCanopyControlStream({
+            stream: {
+              signal: new AbortController().signal,
+              read: async (options) => (await framing).read(options?.signal),
+              write: (bytes) => daemon.write(bytes),
+              close: (): Promise<void> => {
+                daemon.close();
+                return Promise.resolve();
+              },
+            },
+            auth,
+            dispatcher: runtime.dispatcher,
+            operations: runtime.operations,
+            caller: {
+              principalId: 'migration-launcher',
+              clientInstanceId: 'launcher',
+              authorityId: 'authority',
+              interfaceKind: 'daemon',
+              grants: ['core.runtime.read', 'core.vaultMigration.import'],
+            },
+            obligations: createCanopyObligationRegistry(),
+            buildVersion: '1',
+          }),
+        );
+        const stop = new AbortController();
+        const launched = await launch.spawn(
+          {
+            executable: '/test/daemon',
+            args: ['--migration-channel'],
+            environment: {},
+          },
+          auth,
+          stop.signal,
+        );
+        launched.commit(stop.signal);
+        stop.abort();
+        daemon.close();
+        await (await serving).close();
+        sent.push(frames);
+      }
+      return sent;
+    } finally {
+      await runtime.shutdown('test');
+      capture.mockRestore();
+    }
+  }
+  const savedKey = (): jest.Mock<Promise<Uint8Array | null>> =>
+    jest.fn(() => Promise.resolve<Uint8Array | null>(Buffer.from('saved-key')));
+  const types = (frames: LauncherFrame[] = []): string[] =>
+    frames.map((frame) => frame.type);
+
+  it.each(['exists', 'imported'] as const)(
+    'reads the key once, and after an %s answer a re-spawn sends nothing',
+    async (first) => {
+      const read = savedKey();
+      const [one, two] = await spawnEach({ read }, [first, 'exists']);
+      expect(types(one)).toEqual(['hello', 'import']);
+      expect(types(two)).toEqual([]);
+      expect(read).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('keeps the key after a refused import, so a re-spawn sends it again', async () => {
+    const read = savedKey();
+    const [one, two] = await spawnEach({ read }, ['refused', 'exists']);
+    expect(types(one)).toEqual(['hello', 'import']);
+    expect(types(two)).toEqual(['hello', 'import']);
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it('zeroes every byte of the handed key buffer after the import', async () => {
+    const handed = Buffer.from('saved-key');
+    await spawnEach({ read: () => Promise.resolve(handed) }, ['imported']);
+    expect([...handed].every((byte) => byte === 0)).toBe(true);
+  });
+
+  /** Composes the real host over a spied launch and key source; `forceOn` stands in for the switch. */
+  async function composeHost(
+    migration: HostMigration,
+    forceOn = false,
+  ): Promise<{ launch: jest.Mock; mint: jest.Mock }> {
+    const launch = jest.fn(createElectronMigrationLaunch);
+    const mint = jest.fn();
+    jest.doMock('../migration-channel', () => ({
+      ...jest.requireActual<object>('../migration-channel'),
+      ...(forceOn && {
+        ELECTRON_MIGRATION_ROLE: { enabled: true, reason: 'test' },
+      }),
+      createElectronMigrationLaunch: launch,
+    }));
+    jest.doMock('../../remote-control/remote-access-store', () => ({
+      ...jest.requireActual<object>('../../remote-control/remote-access-store'),
+      createMigrationDeviceKeySource: mint,
+    }));
+    const dataRoot = mkdtempSync(join(tmpdir(), 'can-9055-launch-'));
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const host = await import('../electron-daemon-host');
+        await host.createElectronDaemonHost({
+          dataRoot,
+          executable: '/usr/bin/false',
+          ...(migration && { migration }),
+        });
+      });
+    } finally {
+      jest.dontMock('../migration-channel');
+      jest.dontMock('../../remote-control/remote-access-store');
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+    return { launch, mint };
+  }
+
+  it('composes no launch and reads no key with the shipped role, even given facts', async () => {
+    expect(ELECTRON_MIGRATION_ROLE.enabled).toBe(false);
+    const { launch, mint } = await composeHost({
+      peerIdentity: {
+        claimLauncherChannel: jest.fn(),
+        captureLauncherEvidence: jest.fn(),
+        captureDaemonEvidence: jest.fn(),
+      },
+      expected,
+    });
+    expect(launch.mock.calls).toEqual([[{ enabled: false }]]);
+    expect(mint).not.toHaveBeenCalled();
+  });
+
+  it('composes no launch and reads no key without facts, even with the role on', async () => {
+    const { launch, mint } = await composeHost(undefined, true);
+    expect(launch.mock.calls).toEqual([[{ enabled: false }]]);
+    expect(mint).not.toHaveBeenCalled();
+  });
+});

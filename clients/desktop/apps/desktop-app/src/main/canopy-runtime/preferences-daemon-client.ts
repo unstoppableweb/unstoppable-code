@@ -161,6 +161,12 @@ export interface DaemonPreferencesClientOptions<T extends object> {
    * keys changed or not: the first read, a resync, an own commit (CAN-8593).
    */
   readonly onSnapshotChanged?: () => void;
+  /**
+   * Synchronous, as a document another client committed replaces the cached
+   * one, before any read can serve it: `previous` is what reads served until
+   * now. Commit consumers run later, queued behind this process's writes.
+   */
+  readonly beforeDiscoveredServed?: (previous: T, next: T) => void;
   readonly log: { error(message: string, error?: unknown): void };
 }
 
@@ -412,6 +418,8 @@ export function createDaemonPreferencesClient<T extends object>(
 
   function adopt(next: Snapshot<T>, origin: 'own' | 'discovered'): void {
     const before = snapshot;
+    if (before !== null && origin === 'discovered')
+      options.beforeDiscoveredServed?.(before.stored, next.stored);
     snapshot = next;
     if (before === null) return;
     const keys = changedKeys(before.stored, next.stored);

@@ -249,10 +249,12 @@ import {
 } from './browser-retirement-deadline';
 import {
   readWorkspaceConfig,
+  readWorkspaceConfigDetailed,
   readWorkspaceWorktrees,
   readWorkspaceWorktreesDetailed,
   removeWorkspaceWorktrees,
 } from './workspace-persistence';
+import { workspaceConfigUnavailable } from './workspace-config-unavailable';
 import {
   applyReservedWorktreeRecord,
   applyReservedWorktreeRemoval,
@@ -306,9 +308,13 @@ import { mapWithConcurrency } from './concurrency';
 import { validateWorktreeHealthForStats } from './worktree-health';
 import { recordWorktreeHealth } from './worktree-repair';
 import {
+  abandonWorktreeSetupCancellation,
+  afterWorktreeSetupCancellationCommits,
+  commitWorktreeSetupCancellation,
   consumeWorktreeSetupCancellation,
   isWorktreeSetupCancellationRequested,
   markWorktreeSetupCancellation,
+  takeWorktreeSetupCancellationDeleteBranch,
   type WorktreeSetupCancellationRef,
 } from './worktree-setup-cancellation';
 import { cleanupCompatibilitySymlinks } from './adhoc-multi-repo-workspaces';
@@ -2227,6 +2233,49 @@ async function isSupersededByReusedWorktreeId(
   return worktree !== null && worktree.createdAt !== ref.createdAt;
 }
 
+/**
+ * How a cancelled setup deletes the branches it added: the cancelling
+ * archive's own choice first, else the delete-on-archive preference, by the
+ * archive's rule.
+ */
+async function cancelledSetupBranchDeleter(
+  ref: WorktreeSetupCancellationRef,
+): Promise<typeof deleteBranch | null> {
+  const prefs = await readArchivePreferences().catch(() => null);
+  return resolveArchiveBranchDeleter(
+    takeWorktreeSetupCancellationDeleteBranch(ref),
+    prefs?.deleteBranchOnArchive === true,
+  );
+}
+
+/**
+ * Deletes a cancelled setup's branches once its cancelling archive has
+ * committed, with the deleter that archive's choice resolves to then: a
+ * choice taken earlier could belong to an attempt that was since abandoned.
+ * A branch that no longer points at the commit it had when cleanup started
+ * is no longer the setup's, so it is kept.
+ */
+async function deleteCancelledSetupBranches(
+  ref: WorktreeSetupCancellationRef,
+  branches: ReadonlyArray<{ repoPath: string; branchName: string }>,
+): Promise<void> {
+  const tipOf = ({
+    repoPath,
+    branchName,
+  }: (typeof branches)[number]): Promise<string | null> =>
+    resolveExactRefSha(repoPath, `refs/heads/${branchName}`).catch(() => null);
+  const tips = await settleAll(branches.map(tipOf));
+  await afterWorktreeSetupCancellationCommits(ref, async () => {
+    const deleter = await cancelledSetupBranchDeleter(ref);
+    if (!deleter) return;
+    for (const [index, branch] of branches.entries()) {
+      // shortcut: a branch moved between this read and the delete is still deleted if merged; pass the tip to the delete if that window matters.
+      if (tips[index] && (await tipOf(branch)) === tips[index])
+        await deleter(branch.repoPath, branch.branchName).catch(() => {});
+    }
+  });
+}
+
 async function cleanupCancelledSingleRepoSetup(options: {
   setupRef: WorktreeSetupCancellationRef;
   referenceRepoPath: string;
@@ -2235,6 +2284,8 @@ async function cleanupCancelledSingleRepoSetup(options: {
   createdBranchName: string | null;
 }): Promise<void> {
   if (await isSupersededByReusedWorktreeId(options.setupRef)) {
+    // Nothing to delete, but the choice is still taken.
+    await deleteCancelledSetupBranches(options.setupRef, []);
     return;
   }
 
@@ -2243,15 +2294,13 @@ async function cleanupCancelledSingleRepoSetup(options: {
     worktreeId: options.setupRef.worktreeId,
   }).catch(() => {});
 
-  if (options.createdBranchName) {
-    const prefs = await readArchivePreferences().catch(() => null);
-    if (prefs?.deleteBranchOnArchive === true) {
-      await deleteBranch(
-        options.referenceRepoPath,
-        options.createdBranchName,
-      ).catch(() => {});
-    }
-  }
+  const { createdBranchName, referenceRepoPath } = options;
+  await deleteCancelledSetupBranches(
+    options.setupRef,
+    createdBranchName
+      ? [{ repoPath: referenceRepoPath, branchName: createdBranchName }]
+      : [],
+  );
 
   await removeMetadataDirIfReservationIsStale(
     options.setupRef,
@@ -2279,6 +2328,8 @@ async function cleanupCancelledMultiRepoSetup(options: {
   rootBranchName: string | null;
 }): Promise<void> {
   if (await isSupersededByReusedWorktreeId(options.setupRef)) {
+    // Nothing to delete, but the choice is still taken.
+    await deleteCancelledSetupBranches(options.setupRef, []);
     return;
   }
 
@@ -2309,33 +2360,23 @@ async function cleanupCancelledMultiRepoSetup(options: {
 
   await removePhysicalWorktreeDirectory(options.worktreeDir).catch(() => {});
 
-  const prefs = await readArchivePreferences().catch(() => null);
-  if (prefs?.deleteBranchOnArchive === true) {
-    // Members sharing a repository share its branch: delete it once.
-    const branches = new Map<
-      string,
-      { repoPath: string; branchName: string }
-    >();
-    for (const repo of options.repos) {
-      const branchName = options.createdRepoBranches.get(repo.id);
-      if (branchName)
-        branches.set(JSON.stringify([resolve(repo.repoPath), branchName]), {
-          repoPath: repo.repoPath,
-          branchName,
-        });
-    }
-    await settleEach(
-      Array.from(branches.values(), ({ repoPath, branchName }) =>
-        deleteBranch(repoPath, branchName),
-      ),
-    );
-    if (options.referenceRepoPath && options.rootBranchName) {
-      await deleteBranch(
-        options.referenceRepoPath,
-        options.rootBranchName,
-      ).catch(() => {});
-    }
+  // Members sharing a repository share its branch: delete it once.
+  const branches = new Map<string, { repoPath: string; branchName: string }>();
+  for (const repo of options.repos) {
+    const branchName = options.createdRepoBranches.get(repo.id);
+    if (branchName)
+      branches.set(JSON.stringify([resolve(repo.repoPath), branchName]), {
+        repoPath: repo.repoPath,
+        branchName,
+      });
   }
+  const { referenceRepoPath, rootBranchName } = options;
+  await deleteCancelledSetupBranches(options.setupRef, [
+    ...branches.values(),
+    ...(referenceRepoPath && rootBranchName
+      ? [{ repoPath: referenceRepoPath, branchName: rootBranchName }]
+      : []),
+  ]);
 
   await removeMetadataDirIfReservationIsStale(
     options.setupRef,
@@ -3226,7 +3267,17 @@ async function createAdmittedSingleRepoWorktree(
     validateId(options.baseWorktreeId, 'baseWorktreeId');
   }
 
-  const config = await readWorkspaceConfig(options.workspaceId);
+  const read = await readWorkspaceConfigDetailed(options.workspaceId);
+  if (read.authority === 'unreadable')
+    throw workspaceConfigUnavailable(
+      read.unserved,
+      "Couldn't create this worktree because this project's settings couldn't be read.",
+      (message, cause) =>
+        new WorktreeCreationRefusedError('configuration-unavailable', message, {
+          cause,
+        }),
+    );
+  const { config } = read;
   if (config.type !== 'single-repo' || !config.repoPath) {
     refuseWorktreeCreation(
       'unsupported-workspace',
@@ -4795,7 +4846,7 @@ function consumeSetupCancellationOnError(
   error: unknown,
 ): never {
   if (setupRef) {
-    consumeWorktreeSetupCancellation(setupRef);
+    abandonWorktreeSetupCancellation(setupRef);
   }
   throw normalizeError(error);
 }
@@ -4809,7 +4860,7 @@ function throwRejectedTeardown(
   }
 
   if (setupRef) {
-    consumeWorktreeSetupCancellation(setupRef);
+    abandonWorktreeSetupCancellation(setupRef);
   }
   throw teardownResult.reason instanceof Error
     ? teardownResult.reason
@@ -5040,7 +5091,7 @@ export const electronFinalizeHost: W5FinalizeHost<ElectronFinalizeContext> = {
     );
   },
   consumeSetupCancellation: (context) => {
-    if (context.setupRef) consumeWorktreeSetupCancellation(context.setupRef);
+    if (context.setupRef) commitSetupCancellation(context.setupRef);
   },
   endSetups: (context) => {
     endWorktreeGitSetup(context.workspaceId, context.worktreeId);
@@ -5080,7 +5131,7 @@ async function finalizeArchiveCleanup(
       : undefined);
   const containerId = options.containerId ?? options.worktreeId;
   const { archiveContainer } = options;
-  return finalizeWorktreeRemoval(
+  const finalized = finalizeWorktreeRemoval(
     {
       host: electronFinalizeHost,
       steps: ambientDestructiveSteps,
@@ -5136,6 +5187,24 @@ async function finalizeArchiveCleanup(
     },
     options.onArchiveDeletionCommitted,
   );
+  // A failure with the row still there (or unreadable) leaves the setup's
+  // branches; once the row is gone the archive has committed, even if a later
+  // step failed, so the deletes run (a no-op if the commit already ran them).
+  const { setupRef } = options;
+  return setupRef
+    ? finalized.catch(async (error: unknown) => {
+        if (await isReservedWorktreeCurrent(setupRef).catch(() => true))
+          abandonWorktreeSetupCancellation(setupRef);
+        else commitSetupCancellation(setupRef);
+        throw error;
+      })
+    : finalized;
+}
+
+/** The row removal has committed: a cancelled setup's deferred deletes run. */
+function commitSetupCancellation(ref: WorktreeSetupCancellationRef): void {
+  for (const deletes of commitWorktreeSetupCancellation(ref))
+    detachedWorkCallback(deletes)();
 }
 
 export async function retryDeferredTemporaryWorkspaceDeletion(
@@ -5222,7 +5291,17 @@ async function archiveSingleRepoWorktreeWithoutOperationLock(options: {
     options.expectedCreatedAt,
   );
   if (setupRef) {
-    markWorktreeSetupCancellation(setupRef);
+    // A pending setup takes a keep when it cleans up. shortcut: only a keep
+    // is carried (the archive may still narrow a delete), so an explicit
+    // delete with the preference off leaves a cancelled setup's branch;
+    // carry the archive's final choice if that matters.
+    markWorktreeSetupCancellation(
+      setupRef,
+      options.deleteBranch === false &&
+        persistedWorktree?.setupPhase === 'git-pending'
+        ? { deleteBranch: false }
+        : undefined,
+    );
   }
 
   try {
@@ -6701,7 +6780,17 @@ async function archiveMultiRepoWorktreeWithoutOperationLock(options: {
     options.expectedCreatedAt,
   );
   if (setupRef) {
-    markWorktreeSetupCancellation(setupRef);
+    // A pending setup takes a keep when it cleans up. shortcut: only a keep
+    // is carried (the archive may still narrow a delete), so an explicit
+    // delete with the preference off leaves a cancelled setup's branch;
+    // carry the archive's final choice if that matters.
+    markWorktreeSetupCancellation(
+      setupRef,
+      options.deleteBranch === false &&
+        persistedWorktree?.setupPhase === 'git-pending'
+        ? { deleteBranch: false }
+        : undefined,
+    );
   }
   let localWatcherFenceHeld = false;
 

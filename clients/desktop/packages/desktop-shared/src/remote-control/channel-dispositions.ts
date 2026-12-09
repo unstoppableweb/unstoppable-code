@@ -1301,6 +1301,11 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     botsDelete: 'blocked',
     botsSettingsLoad: 'blocked',
     botsSettingsSave: 'blocked',
+    // CAN-9525: sharing a Bot publishes it as this computer's person, so only
+    // this computer's own windows reach it; main refuses bridges too.
+    botsShareGetState: 'blocked',
+    botsSharePublish: 'blocked',
+    botsShareStop: 'blocked',
     experimentsGetSnapshot: 'tunnel',
     experimentsSetChoice: 'tunnel',
     experimentsSnapshotChanged: 'tunnel',

@@ -1,4 +1,5 @@
 import { isAutomationExecutionLocation } from '@canopy/protocol/automations';
+import { isAutomationFailureReason } from '@canopy/protocol/agent-artifacts';
 import {
   appendFile,
   mkdir,
@@ -175,6 +176,12 @@ export function isAutomationRunArchiveRecord(
   ) {
     return false;
   }
+  // A reason this build doesn't know is dropped, keeping the run and its error.
+  if (
+    value.failureReason !== undefined &&
+    !isAutomationFailureReason(value.failureReason)
+  )
+    delete value.failureReason;
   if (
     value.idempotencyKey !== undefined &&
     typeof value.idempotencyKey !== 'string'

@@ -3,6 +3,7 @@ import type {
   PipelineSandboxErrorCode,
   WorkerPipelineSurvivalAssessment,
 } from '@canopy/protocol/canopy-core';
+import type { AutomationFailureReason } from '@canopy/protocol/agent-artifacts';
 import type { PublicShareVersion } from '@canopy/protocol/sharing';
 // Definition types and semantic helpers have one environment-neutral implementation.
 import type {
@@ -2086,7 +2087,13 @@ export type PipelineExecutionStartResult =
         | 'pipeline_definition_installing'
         // CAN-5782: an automation's start of a definition its schedule may
         // not run (a timed fire records it as skipped before its If Command).
-        | 'schedule_refused';
+        | 'schedule_refused'
+        // CAN-9578: the resource guard refused the start at the active
+        // workflow cap, or under memory pressure.
+        | Extract<
+            AutomationFailureReason,
+            'workflow_limit' | 'memory_pressure'
+          >;
     };
 
 export interface ProjectPipelineRequest {

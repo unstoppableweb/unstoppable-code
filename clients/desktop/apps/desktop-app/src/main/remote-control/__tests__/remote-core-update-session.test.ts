@@ -32,7 +32,10 @@ import type * as UpdateIpc from '../../ipc/update';
 import type * as LinuxManualUpdate from '../../updater/linux-manual-update';
 import { encodeRemoteWindowArgument } from '@canopy/desktop-shared/remote-control/window-context';
 import type { DeviceKind } from '@canopy/protocol/device-relay';
-import { createCanopyDispatcher } from '@canopy/core-runtime';
+import {
+  createCanopyDispatcher,
+  type CanopyHandlerContext,
+} from '@canopy/core-runtime';
 import {
   IPC_CHANNELS,
   type RemoteHostUpdateStatus,
@@ -41,14 +44,26 @@ import {
 } from '@canopy/desktop-shared/types';
 import {
   createCoreUpdateHandlers,
+  type CoreUpdateHandlers,
   type CoreUpdateHost,
   type DesktopUpdateSnapshot,
 } from '@canopy/core-runtime/update';
 import {
   CanopyErrorPayloadSchema,
+  type CanopyGrantName,
+  CORE_PUBLICATION_SHARED_CONTAINER_INSTRUCTION_DEFINITIONS,
+  CORE_PUBLICATION_SHARED_CONTAINER_QUERY_DEFINITIONS,
+  CORE_SHARED_CONTAINER_QUERY_DEFINITIONS,
+  PublicationPreviewSchema,
+  SharedContainerAcceptanceListResultSchema,
+  SharedContainerFileScopeSchema,
+  SharedContainerForkProvenanceGetResultSchema,
+  SharedContainerRunGetResultSchema,
   UPDATE_INSTRUCTION_DEFINITIONS,
   UPDATE_QUERY_DEFINITIONS,
   UPDATE_STREAM_DEFINITIONS,
+  WORKER_FILESYSTEM_QUERY_DEFINITIONS,
+  type WorkerFilesystemSearchParams,
 } from '@canopy/protocol/canopy-core';
 
 jest.mock('../../observability', () => ({
@@ -62,6 +77,7 @@ import type { PreloadIpcRenderer } from '../../../preload/ipc-router';
 import { getSecretStoragePolicy } from '../../lib/secure-storage-policy';
 import type { RemoteControlWindows } from '../client/remote-windows';
 import { RemoteHostConnection } from '../client/host-connection';
+import { SHARED_CONTAINER_CORE_ROUTES } from '../client/shared-container-core-routes';
 import { createOneWindowSessionPolicy } from '../client/one-window-session-policy';
 import {
   PairedComputerConnections,
@@ -79,6 +95,7 @@ import {
   type RemoteCoreAccess,
 } from '../host/remote-core-access';
 import { oneWindowControllerProfile } from '@canopy/protocol/remote-control/channels';
+import { CHANNEL_UNAVAILABLE_CODE } from '@canopy/protocol/remote-control';
 import {
   CoreCallResultSchema,
   DESKTOP_ONE_WINDOW_MIN_PROTOCOL_VERSION,
@@ -113,10 +130,138 @@ interface Harness {
   installs: string[];
   /** Every attempt record the host was given; null withdraws it. */
   attempts: Array<string | null>;
+  /** The controller's `remote-device:<id>` principal on this host. */
+  principal: string;
+  /** Every shared-container handler call, with the caller it saw. */
+  seen: SharedContainerCall[];
+  /** Channels the host's bridge was asked to run (CAN-8398 2b). */
+  bridged: string[];
   /** Holds the controller's frames at the relay until `release`. */
   hold: () => void;
   release: () => void;
   close: () => Promise<void>;
+}
+
+interface SharedContainerCall {
+  operation: string;
+  principalId: string;
+  grants: string[];
+}
+
+const SHARE_PREVIEW = PublicationPreviewSchema.parse({
+  containerType: 'CODE_WORKTREE',
+  chatCount: 0,
+  planCount: 0,
+  attachmentCount: 0,
+  noteCount: 0,
+  promptCount: 0,
+  notes: [],
+  prompts: [],
+  startPage: null,
+  dirtyFileCount: 0,
+  untrackedCandidates: [],
+  untrackedCandidateCount: 0,
+  approvedFileScope: { includedPaths: [] },
+  artifactBudget: { used: 0, limit: 10 },
+});
+const SHARE_SCOPE = {
+  fileScope: SharedContainerFileScopeSchema.parse({ includedPaths: ['src'] }),
+};
+const ACCEPTED = SharedContainerAcceptanceListResultSchema.parse({
+  containerIds: [],
+  records: {},
+});
+const PROVENANCE = SharedContainerForkProvenanceGetResultSchema.parse({
+  provenance: null,
+});
+const RUN_STATUS = SharedContainerRunGetResultSchema.parse({
+  allowed: false,
+  values: [],
+  unsetRequiredEnv: [],
+  runCopySizeBytes: '0',
+  runCopyNeedsRefresh: false,
+  hasRunningProcesses: false,
+});
+
+/**
+ * A host dispatcher serving core.update and the shared-container operations
+ * a paired window calls (CAN-8398 2a), whose handlers record the caller and
+ * answer a fixed result.
+ */
+function sharedContainerDispatcher(
+  update: CoreUpdateHandlers,
+  seen: SharedContainerCall[],
+  /** A grant the dispatcher's preview definition demands beyond its own. */
+  previewDemands?: CanopyGrantName,
+): ReturnType<typeof createCanopyDispatcher> {
+  const record =
+    <R>(operation: string, result: R) =>
+    (_params: unknown, context: CanopyHandlerContext): Promise<R> => {
+      seen.push({
+        operation,
+        principalId: context.caller.principalId,
+        grants: [...context.caller.grants].sort(),
+      });
+      return Promise.resolve(result);
+    };
+  const preview =
+    CORE_PUBLICATION_SHARED_CONTAINER_QUERY_DEFINITIONS[
+      'core.publication.preview.get'
+    ];
+  return createCanopyDispatcher({
+    profile: 'core',
+    definitions: {
+      queries: {
+        ...UPDATE_QUERY_DEFINITIONS,
+        ...CORE_PUBLICATION_SHARED_CONTAINER_QUERY_DEFINITIONS,
+        ...CORE_SHARED_CONTAINER_QUERY_DEFINITIONS,
+        'core.publication.preview.get': previewDemands
+          ? {
+              ...preview,
+              requiredGrants: [...preview.requiredGrants, previewDemands],
+            }
+          : preview,
+      },
+      instructions: {
+        ...UPDATE_INSTRUCTION_DEFINITIONS,
+        ...CORE_PUBLICATION_SHARED_CONTAINER_INSTRUCTION_DEFINITIONS,
+      },
+      streams: UPDATE_STREAM_DEFINITIONS,
+    },
+    handlers: {
+      queries: {
+        ...update.queries,
+        'core.publication.fileScope.get': record(
+          'core.publication.fileScope.get',
+          SHARE_SCOPE,
+        ),
+        'core.publication.preview.get': record(
+          'core.publication.preview.get',
+          SHARE_PREVIEW,
+        ),
+        'core.sharedContainer.acceptance.list': record(
+          'core.sharedContainer.acceptance.list',
+          ACCEPTED,
+        ),
+        'core.sharedContainer.forkProvenance.get': record(
+          'core.sharedContainer.forkProvenance.get',
+          PROVENANCE,
+        ),
+        'core.sharedContainer.run.get': record(
+          'core.sharedContainer.run.get',
+          RUN_STATUS,
+        ),
+      },
+      instructions: {
+        ...update.instructions,
+        'core.publication.fileScope.update': record(
+          'core.publication.fileScope.update',
+          SHARE_SCOPE,
+        ),
+      },
+      streams: update.streams,
+    },
+  });
 }
 
 async function harness(
@@ -126,6 +271,8 @@ async function harness(
   minIntervalMs = 0,
   clock?: HostClocks,
   updateHost?: CoreUpdateHost,
+  /** A grant the dispatcher's preview definition demands beyond its own. */
+  previewDemands?: CanopyGrantName,
 ): Promise<Harness> {
   let snapshot: DesktopUpdateSnapshot = {
     phase: 'downloaded',
@@ -171,46 +318,43 @@ async function harness(
     },
   };
   const allow = { value: true };
-  const dispatcher = createCanopyDispatcher({
-    profile: 'core',
-    definitions: {
-      queries: UPDATE_QUERY_DEFINITIONS,
-      instructions: UPDATE_INSTRUCTION_DEFINITIONS,
-      streams: UPDATE_STREAM_DEFINITIONS,
-    },
-    handlers: createCoreUpdateHandlers(updateHost ?? host, {
-      epoch: 'host-epoch',
-      remote: {
-        allowed: allowed ?? ((): boolean => allow.value),
-        nameOf: () => 'Laptop',
-        minIntervalMs,
-        subscribe: (listener) => {
-          policyListeners.add(listener);
-          return (): void => {
-            policyListeners.delete(listener);
-          };
-        },
+  const update = createCoreUpdateHandlers(updateHost ?? host, {
+    epoch: 'host-epoch',
+    remote: {
+      allowed: allowed ?? ((): boolean => allow.value),
+      nameOf: () => 'Laptop',
+      minIntervalMs,
+      subscribe: (listener) => {
+        policyListeners.add(listener);
+        return (): void => {
+          policyListeners.delete(listener);
+        };
       },
-    }),
+    },
   });
+  const seen: SharedContainerCall[] = [];
+  const dispatcher = sharedContainerDispatcher(update, seen, previewDemands);
 
   const hub = new InMemoryRelayHub();
   const laptop = createTestDevice(hub, 'Laptop');
   const studio = createTestDevice(hub, 'Studio');
   await flushRelay();
   const { initiator, responder } = await openControlSession(laptop, studio);
+  const bridged: string[] = [];
   const session = new RemoteHostSession({
     session: responder,
     kind,
     attributedDeviceId: responder.peerDeviceId,
     // A compatible hello warms the bridge, and a bridge that fails to start
-    // ends the session: this one starts and serves no tunneled call.
+    // ends the session: this one starts and records each tunneled call.
     createBridge: (): Promise<HostBridge> =>
       Promise.resolve({
         getChatInterest: () => undefined,
         window: null,
-        invoke: (): Promise<never> =>
-          Promise.reject(new Error('no tunneled calls in this test')),
+        invoke: (channel): Promise<null> => {
+          bridged.push(channel);
+          return Promise.resolve(null);
+        },
         post: (): void => undefined,
         onPush: () => (): void => undefined,
         onClosed: () => (): void => undefined,
@@ -242,6 +386,9 @@ async function harness(
   return {
     controller,
     events,
+    principal: `remote-device:${responder.peerDeviceId}`,
+    seen,
+    bridged,
     setSnapshot,
     allow,
     setAllowed: (allowed) => {
@@ -1114,6 +1261,497 @@ describe('the per-call gate for core operations beyond updates (CAN-4182)', () =
   });
 });
 
+describe("a browser's search patterns (CAN-8946)", () => {
+  const invalid = { ok: false, error: { kind: 'invalid_argument' } };
+  let current: Harness | null = null;
+  afterEach(async () => {
+    await current?.close();
+    current = null;
+  });
+
+  /** A browser's session to a host that records each search it dispatches. */
+  async function browser(): Promise<{
+    search: (globs: {
+      include?: string[];
+      exclude?: string[];
+    }) => Promise<ReturnType<typeof CoreCallResultSchema.parse>>;
+    searches: WorkerFilesystemSearchParams[];
+  }> {
+    const searches: WorkerFilesystemSearchParams[] = [];
+    const files = createCanopyDispatcher({
+      profile: 'worker',
+      definitions: {
+        queries: {
+          'worker.filesystem.search':
+            WORKER_FILESYSTEM_QUERY_DEFINITIONS['worker.filesystem.search'],
+        },
+        instructions: {},
+        streams: {},
+      },
+      handlers: {
+        queries: {
+          'worker.filesystem.search': (params) => {
+            searches.push(params);
+            return { matches: [], nextCursor: null, truncated: false };
+          },
+        },
+        instructions: {},
+        streams: {},
+      },
+    });
+    const opened = await harness(undefined, 'browser', () =>
+      createRemoteCoreAccess(() => files),
+    );
+    current = {
+      ...opened,
+      close: async (): Promise<void> => {
+        await opened.close();
+        await files.shutdown();
+      },
+    };
+    const clock = z
+      .object({ reading: z.number(), generation: z.number().int() })
+      .parse(
+        HelloResultSchema.parse(
+          await opened.controller.request(REMOTE_METHODS.hello, {
+            version: HOST_VERSION,
+            expiries: true,
+          }),
+        ).clock,
+      );
+    return {
+      searches,
+      search: async (globs) =>
+        CoreCallResultSchema.parse(
+          await opened.controller.request(REMOTE_METHODS.coreCall, {
+            operation: 'worker.filesystem.search',
+            version: 1,
+            params: {
+              scope: { chatId: 'chat-1' },
+              fileRootId: 'project',
+              query: '',
+              mode: 'name',
+              ...globs,
+            },
+            expiry: {
+              at: clock.reading + 60_000,
+              generation: clock.generation,
+            },
+          }),
+        ),
+    };
+  }
+
+  it('serves bounded include and exclude patterns to a browser', async () => {
+    const { search, searches } = await browser();
+    const served = [
+      {},
+      { include: [], exclude: [] },
+      {
+        include: ['src/**/*.ts', '!**/*.d.ts', 'docs/[a-c]?.md', 'b[^0-9].ts'],
+        exclude: ['**/node_modules/**', '*'],
+      },
+      // At every limit: 16 patterns a list, 1,024 characters in all.
+      {
+        include: Array.from({ length: 16 }, () => 'x'.repeat(32)),
+        exclude: Array.from({ length: 16 }, () => 'y'.repeat(32)),
+      },
+      { include: ['a'.repeat(256)] },
+    ];
+    for (const globs of served)
+      expect([globs, await search(globs)]).toMatchObject([globs, { ok: true }]);
+    // Each dispatched search carries its pattern lists as sent.
+    expect(searches).toMatchObject(served);
+  });
+
+  it('refuses patterns outside the bounded grammar before dispatch', async () => {
+    const { search, searches } = await browser();
+    // The first seven backtracked in picomatch on ordinary names (CAN-8398 1c).
+    const refused = [
+      '**/(a+)+b',
+      '**/([^/]+)+x',
+      '(a|aa)(a|aa)b',
+      '{a,aa}{a,aa}b',
+      '**/*.{ts,tsx}',
+      '@(a)',
+      '[a-z]+',
+      'a|b',
+      'a\\*',
+      '[[:alpha:]]',
+      '[!a]',
+      '[!a-c]x',
+      // picomatch also reads a class with no range or special character as
+      // its literal text, so it keeps picomatch locally and is refused here.
+      '[id]',
+      '[ab]',
+      'app/[id]/page.tsx',
+      // picomatch unquotes `"`, and compiles these whole patterns through
+      // fast paths the bounded matcher doesn't follow.
+      'src/"my file.ts"',
+      '*.*',
+      '**/*.*',
+      '!*.*',
+      '!**/*.*',
+      // picomatch's class matches `/` here, and it escapes only the first of
+      // a doubled `+`, `$` or `^`.
+      'docs[ -~]README.md',
+      '[^.-0]x',
+      'C++*.md',
+      'a+b',
+      'a$$b?',
+      '^^*',
+      '[]',
+      '[a',
+      'a]',
+      '[z-a]',
+      'a**b',
+      '***',
+      '!!a',
+      'a!b',
+      '/src',
+      'a//b',
+      'a/',
+      '../x',
+      './x',
+      '',
+    ];
+    for (const pattern of refused)
+      for (const globs of [{ include: [pattern] }, { exclude: [pattern] }])
+        expect([globs, await search(globs)]).toMatchObject([globs, invalid]);
+    for (const globs of [
+      { include: Array.from({ length: 17 }, () => '*.ts') },
+      { exclude: Array.from({ length: 17 }, () => '*.ts') },
+      { include: ['a'.repeat(257)] },
+      {
+        include: Array.from({ length: 16 }, () => 'x'.repeat(32)),
+        exclude: Array.from({ length: 16 }, (_, at) =>
+          at === 0 ? 'y'.repeat(33) : 'y'.repeat(32),
+        ),
+      },
+    ])
+      expect(await search(globs)).toMatchObject(invalid);
+    expect(searches).toEqual([]);
+  });
+});
+
+describe("a paired window's shared-container operations over core.call (CAN-8398 2a)", () => {
+  const COMPATIBLE = { version: HOST_VERSION, expiries: true };
+  const WORKTREE = { projectId: 'proj-1', worktreeId: 'wt-1' };
+  /** The operations, their params and exactly the grants each one holds. */
+  const OPERATIONS = {
+    'core.publication.preview.get': {
+      params: { ...WORKTREE, containerType: 'CODE_WORKTREE' },
+      grants: ['core.publication.read', 'core.workspace.read'],
+      result: SHARE_PREVIEW,
+    },
+    'core.publication.fileScope.update': {
+      params: { ...WORKTREE, includedPaths: ['src'] },
+      grants: ['core.publication.write', 'core.workspace.write'],
+      result: SHARE_SCOPE,
+    },
+    'core.sharedContainer.acceptance.list': {
+      params: {},
+      grants: ['core.publication.read'],
+      result: ACCEPTED,
+    },
+    'core.sharedContainer.forkProvenance.get': {
+      params: WORKTREE,
+      grants: ['core.publication.read', 'core.workspace.read'],
+      result: PROVENANCE,
+    },
+  } as const;
+  type Operation = keyof typeof OPERATIONS;
+  const NAMES: Operation[] = [
+    'core.publication.preview.get',
+    'core.publication.fileScope.update',
+    'core.sharedContainer.acceptance.list',
+    'core.sharedContainer.forkProvenance.get',
+  ];
+  const ClockSchema = z.object({
+    reading: z.number(),
+    generation: z.number().int(),
+  });
+
+  let current: Harness | null = null;
+  afterEach(async () => {
+    await current?.close();
+    current = null;
+  });
+
+  async function greeted(
+    kind: DeviceKind = 'desktop',
+    previewDemands?: CanopyGrantName,
+  ): Promise<{ h: Harness; clock: { reading: number; generation: number } }> {
+    current = await harness(
+      undefined,
+      kind,
+      undefined,
+      0,
+      undefined,
+      undefined,
+      previewDemands,
+    );
+    const result = HelloResultSchema.parse(
+      await current.controller.request(REMOTE_METHODS.hello, COMPATIBLE),
+    );
+    // A phone's hello carries no session clock: any stamp will do there.
+    return {
+      h: current,
+      clock: ClockSchema.parse(result.clock ?? { reading: 0, generation: 1 }),
+    };
+  }
+
+  async function stamped(
+    h: Harness,
+    clock: { reading: number; generation: number },
+    operation: string,
+    params: unknown,
+    extra: Record<string, unknown> = {},
+  ): Promise<ReturnType<typeof CoreCallResultSchema.parse>> {
+    return CoreCallResultSchema.parse(
+      await h.controller.request(REMOTE_METHODS.coreCall, {
+        operation,
+        version: 1,
+        params,
+        expiry: { at: clock.reading + 60_000, generation: clock.generation },
+        ...extra,
+      }),
+    );
+  }
+
+  it.each(NAMES)(
+    'serves %s to a desktop controller with exactly its grants',
+    async (operation) => {
+      const { h, clock } = await greeted();
+      expect(
+        await stamped(h, clock, operation, OPERATIONS[operation].params),
+      ).toEqual({ ok: true, result: OPERATIONS[operation].result });
+      expect(h.seen).toEqual([
+        {
+          operation,
+          principalId: h.principal,
+          grants: [...OPERATIONS[operation].grants].sort(),
+        },
+      ]);
+    },
+  );
+
+  it('advertises them to a compatible desktop controller', async () => {
+    current = await harness();
+    const result = HelloResultSchema.parse(
+      await current.controller.request(REMOTE_METHODS.hello, COMPATIBLE),
+    );
+    for (const operation of NAMES)
+      expect(result.coreOperations?.[operation]).toBe(1);
+  });
+
+  // The host grants from its own table: an operation that demands more than
+  // it grants is refused by the dispatcher, and its handler never runs.
+  it('is refused without a grant the operation demands', async () => {
+    const { h, clock } = await greeted('desktop', 'core.publication.admin');
+    expect(
+      await stamped(
+        h,
+        clock,
+        'core.publication.preview.get',
+        OPERATIONS['core.publication.preview.get'].params,
+      ),
+    ).toMatchObject({ ok: false, error: { kind: 'permission_denied' } });
+    expect(h.seen).toEqual([]);
+  });
+
+  it('grants a write to fileScope.update only', async () => {
+    const { h, clock } = await greeted();
+    for (const operation of NAMES)
+      await stamped(h, clock, operation, OPERATIONS[operation].params);
+    expect(
+      h.seen
+        .filter((call) => call.grants.some((grant) => grant.endsWith('.write')))
+        .map((call) => call.operation),
+    ).toEqual(['core.publication.fileScope.update']);
+  });
+
+  it.each(NAMES)(
+    'refuses %s with an unknown params field',
+    async (operation) => {
+      const { h, clock } = await greeted();
+      expect(
+        await stamped(h, clock, operation, {
+          ...OPERATIONS[operation].params,
+          hostPath: '/etc',
+        }),
+      ).toMatchObject({ ok: false, error: { kind: 'invalid_argument' } });
+      expect(h.seen).toEqual([]);
+    },
+  );
+
+  it.each(NAMES)('refuses %s at another version', async (operation) => {
+    const { h, clock } = await greeted();
+    expect(
+      await stamped(h, clock, operation, OPERATIONS[operation].params, {
+        version: 2,
+      }),
+    ).toMatchObject({ ok: false, error: { kind: 'capability_unavailable' } });
+    expect(h.seen).toEqual([]);
+  });
+
+  it.each(NAMES)('keeps %s behind the per-call gate', async (operation) => {
+    const { h, clock } = await greeted();
+    expect(
+      CoreCallResultSchema.parse(
+        await h.controller.request(REMOTE_METHODS.coreCall, {
+          operation,
+          version: 1,
+          params: OPERATIONS[operation].params,
+        }),
+      ),
+    ).toMatchObject({
+      ok: false,
+      error: { kind: 'invalid_argument', code: 'expiry_required' },
+    });
+    expect(
+      await stamped(h, clock, operation, OPERATIONS[operation].params, {
+        expiry: {
+          at: clock.reading + 60_000,
+          generation: clock.generation + 1,
+        },
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: { kind: 'failed_precondition', code: 'stale_clock' },
+    });
+    expect(h.seen).toEqual([]);
+  });
+
+  it('refuses them to a controller that did not announce expiries', async () => {
+    current = await harness();
+    await current.controller.request(REMOTE_METHODS.hello, {
+      version: HOST_VERSION,
+    });
+    for (const operation of NAMES)
+      expect(
+        await call(current.controller, operation, OPERATIONS[operation].params),
+      ).toMatchObject({
+        ok: false,
+        error: { kind: 'failed_precondition', code: 'controller_incompatible' },
+      });
+    expect(current.seen).toEqual([]);
+  });
+
+  // A one-window window has no shared-container surface: the host neither
+  // lists them nor serves them, so calling without the listing fails too.
+  it('neither lists nor serves them to a one-window session', async () => {
+    current = await harness();
+    const hello = HelloResultSchema.parse(
+      await current.controller.request(REMOTE_METHODS.hello, {
+        ...COMPATIBLE,
+        controller: oneWindowControllerProfile(),
+      }),
+    );
+    expect(hello.features?.oneWindow).toBeDefined();
+    for (const operation of NAMES)
+      expect(hello.coreOperations?.[operation]).toBeUndefined();
+    const clock = ClockSchema.parse(hello.clock);
+    for (const operation of NAMES)
+      expect(
+        await stamped(current, clock, operation, OPERATIONS[operation].params),
+      ).toMatchObject({ ok: false, error: { kind: 'capability_unavailable' } });
+    expect(current.seen).toEqual([]);
+  });
+
+  it('serves none of them to a browser controller', async () => {
+    const { h, clock } = await greeted('browser');
+    for (const operation of NAMES)
+      expect(
+        await stamped(h, clock, operation, OPERATIONS[operation].params),
+      ).toMatchObject({ ok: false, error: { kind: 'capability_unavailable' } });
+    expect(h.seen).toEqual([]);
+  });
+
+  // A phone makes no core calls at all: the method itself is refused.
+  it('refuses core.call itself to a mobile controller', async () => {
+    const { h, clock } = await greeted('mobile');
+    for (const operation of NAMES)
+      await expect(
+        stamped(h, clock, operation, OPERATIONS[operation].params),
+      ).rejects.toBeInstanceOf(RpcRemoteError);
+    expect(h.seen).toEqual([]);
+  });
+
+  it('keeps fileScope.get local', async () => {
+    const { h, clock } = await greeted();
+    expect(
+      await stamped(h, clock, 'core.publication.fileScope.get', WORKTREE),
+    ).toMatchObject({ ok: false, error: { kind: 'capability_unavailable' } });
+    expect(h.seen).toEqual([]);
+  });
+
+  // Run status stays on its channel until run.get answers within the core
+  // deadline: measuring a large run copy can take longer.
+  it('keeps run.get local', async () => {
+    const { h, clock } = await greeted();
+    expect(
+      await stamped(h, clock, 'core.sharedContainer.run.get', {
+        containerId: 'box-1',
+        revisionId: 'rev-1',
+      }),
+    ).toMatchObject({ ok: false, error: { kind: 'capability_unavailable' } });
+    expect(h.seen).toEqual([]);
+  });
+
+  // CAN-8398 2b: a window that declared `coreCalls` reaches these operations
+  // over core, so the host refuses their channels for its session.
+  const ROUTED = [...SHARED_CONTAINER_CORE_ROUTES.keys()];
+
+  /** The host's answer to invoking `channel`: `bridged`, or its refusal code. */
+  async function invoked(h: Harness, channel: string): Promise<string> {
+    try {
+      await h.controller.request(REMOTE_METHODS.invoke, { channel, args: [] });
+      return 'bridged';
+    } catch (error) {
+      return error instanceof RpcRemoteError
+        ? (error.code ?? error.message)
+        : String(error);
+    }
+  }
+
+  async function declaring(params: Record<string, unknown>): Promise<Harness> {
+    current = await harness();
+    await current.controller.request(REMOTE_METHODS.hello, params);
+    return current;
+  }
+
+  it('refuses the channels a declaring window reaches over core', async () => {
+    const h = await declaring({ ...COMPATIBLE, coreCalls: true });
+    for (const channel of ROUTED)
+      expect([channel, await invoked(h, channel)]).toEqual([
+        channel,
+        CHANNEL_UNAVAILABLE_CODE,
+      ]);
+    expect(h.bridged).toEqual([]);
+  });
+
+  it('keeps the channels for a window that did not declare', async () => {
+    const h = await declaring(COMPATIBLE);
+    for (const channel of ROUTED) await invoked(h, channel);
+    expect(h.bridged).toEqual(ROUTED);
+  });
+
+  it('keeps run status and every other channel for a declaring window', async () => {
+    const h = await declaring({ ...COMPATIBLE, coreCalls: true });
+    const kept = [IPC_CHANNELS.sharedContainersRunStatus, 'update:get-state'];
+    for (const channel of kept) await invoked(h, channel);
+    expect(h.bridged).toEqual(kept);
+  });
+
+  it('lifts the refusal when a later hello does not declare', async () => {
+    const h = await declaring({ ...COMPATIBLE, coreCalls: true });
+    await h.controller.request(REMOTE_METHODS.hello, COMPATIBLE);
+    for (const channel of ROUTED) await invoked(h, channel);
+    expect(h.bridged).toEqual(ROUTED);
+  });
+});
+
 /** A controller one protocol ahead of the host: the host is the older one. */
 const NEW_CONTROLLER = {
   protocolVersion: REMOTE_PROTOCOL_VERSION + 1,
@@ -1156,6 +1794,10 @@ interface ControllerFixture {
   restartHost: (version: typeof HOST_VERSION) => { comeBack: () => void };
   /** The version the host's next hello reports, without a restart. */
   setHostVersion: (version: typeof HOST_VERSION) => void;
+  /** Shared-container handler calls the host ran (CAN-8398 2a). */
+  shareCalls: SharedContainerCall[];
+  /** Channels the host's bridge was asked to run. */
+  bridgeCalls: string[];
   /**
    * The relay toward this computer. `hold` keeps the host's frames from
    * arriving; `outage` drops this computer's relay connection, losing what
@@ -1186,6 +1828,8 @@ async function controllerFixture(
     helloDelayMs?: number;
     /** The host's clocks, which the test moves; the real ones if absent. */
     hostClock?: HostClocks;
+    /** Wraps the host's core access, as an older host would answer. */
+    wrapCore?: (core: RemoteCoreAccess) => RemoteCoreAccess;
   } = {},
 ): Promise<ControllerFixture> {
   let snapshot: DesktopUpdateSnapshot = {
@@ -1243,15 +1887,10 @@ async function controllerFixture(
   };
   // Each run of the host has its own core.update handlers and stream epoch.
   const runs: Array<ReturnType<typeof createCanopyDispatcher>> = [];
+  const shareCalls: SharedContainerCall[] = [];
   const startRun = (): ReturnType<typeof createCanopyDispatcher> => {
-    const run = createCanopyDispatcher({
-      profile: 'core',
-      definitions: {
-        queries: UPDATE_QUERY_DEFINITIONS,
-        instructions: UPDATE_INSTRUCTION_DEFINITIONS,
-        streams: UPDATE_STREAM_DEFINITIONS,
-      },
-      handlers: createCoreUpdateHandlers(host, {
+    const run = sharedContainerDispatcher(
+      createCoreUpdateHandlers(host, {
         epoch: `host-epoch-${runs.length + 1}`,
         remote: {
           allowed: (): boolean => allow.value,
@@ -1265,7 +1904,8 @@ async function controllerFixture(
           },
         },
       }),
-    });
+      shareCalls,
+    );
     runs.push(run);
     return run;
   };
@@ -1278,15 +1918,20 @@ async function controllerFixture(
   let hostVersion = options.hostVersion ?? HOST_VERSION;
   let offline = false;
   const sessions: RemoteHostSession[] = [];
+  const wrapCore = options.wrapCore ?? ((access): RemoteCoreAccess => access);
   const core =
     options.serveCore === false
       ? undefined
-      : createRemoteCoreAccess(() => dispatcher);
+      : wrapCore(createRemoteCoreAccess(() => dispatcher));
+  const bridgeCalls: string[] = [];
   const reconnects = { count: 0 };
   const bridge: HostBridge = {
     getChatInterest: () => undefined,
     window: null,
-    invoke: options.invoke ?? (() => Promise.resolve(null)),
+    invoke: (channel, args) => {
+      bridgeCalls.push(channel);
+      return options.invoke?.(channel, args) ?? Promise.resolve(null);
+    },
     post: () => undefined,
     onPush: () => () => undefined,
     onClosed: () => () => undefined,
@@ -1353,6 +1998,8 @@ async function controllerFixture(
   return {
     deviceId: studio.identity.deviceId,
     connection,
+    shareCalls,
+    bridgeCalls,
     holdWindowless: () => {
       const connections = new PairedComputerConnections({
         policy: createOneWindowSessionPolicy(controllerVersion),
@@ -2189,6 +2836,333 @@ describe("a paired window's call deadlines (CAN-8536)", () => {
     expect(codeOf(IPC_CHANNELS.chatGetState)).not.toBe(
       'external.remote_request_timed_out',
     );
+  });
+});
+
+describe("a paired window's shared-container calls from the controller (CAN-8398 2a)", () => {
+  let fixture: ControllerFixture | null = null;
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    await fixture?.close();
+    fixture = null;
+  });
+
+  const WORKTREE = { projectId: 'proj-1', worktreeId: 'wt-1' };
+  const PREVIEW_REQUEST = [{ ...WORKTREE, containerType: 'CODE_WORKTREE' }];
+  const ClockStampSchema = z.object({ at: z.number(), generation: z.number() });
+
+  /** A host whose clocks the test moves. */
+  function movingClock(): {
+    clock: HostClocks;
+    tick: (ms: number) => void;
+    resume: () => void;
+  } {
+    const time = { wall: 1_000_000, monotonic: 5_000, resumes: 0 };
+    return {
+      clock: {
+        wall: () => time.wall,
+        monotonic: () => time.monotonic,
+        resumes: () => time.resumes,
+      },
+      tick: (ms) => {
+        time.wall += ms;
+        time.monotonic += ms;
+      },
+      resume: () => {
+        time.resumes += 1;
+      },
+    };
+  }
+
+  it('sends a call the host serves over core only, never also on the bridge', async () => {
+    fixture = await controllerFixture({ controller: HOST_VERSION });
+    expect(
+      await fixture.connection.invoke(
+        IPC_CHANNELS.sharedContainersPreview,
+        PREVIEW_REQUEST,
+      ),
+    ).toEqual(SHARE_PREVIEW);
+    // The channel answers the provenance itself, not its envelope.
+    expect(
+      await fixture.connection.invoke(
+        IPC_CHANNELS.sharedContainersReadForkProvenance,
+        [WORKTREE],
+      ),
+    ).toBeNull();
+    expect(fixture.shareCalls.map((call) => call.operation)).toEqual([
+      'core.publication.preview.get',
+      'core.sharedContainer.forkProvenance.get',
+    ]);
+    expect(fixture.bridgeCalls).toEqual([]);
+  });
+
+  /** A host that lists the operations and refuses every one with `error`. */
+  const refusing =
+    (
+      error: Extract<
+        ReturnType<typeof CoreCallResultSchema.parse>,
+        { ok: false }
+      >['error'],
+    ) =>
+    (core: RemoteCoreAccess): RemoteCoreAccess => ({
+      ...core,
+      call: (controllerDeviceId, operation, version, params, context) =>
+        operation.startsWith('core.update.')
+          ? core.call(controllerDeviceId, operation, version, params, context)
+          : Promise.resolve({ ok: false, error }),
+    });
+
+  it('falls back to the bridge on an older host that lists none of them', async () => {
+    fixture = await controllerFixture({
+      controller: HOST_VERSION,
+      serveCore: false,
+    });
+    await fixture.connection.invoke(
+      IPC_CHANNELS.sharedContainersPreview,
+      PREVIEW_REQUEST,
+    );
+    expect(fixture.bridgeCalls).toEqual([IPC_CHANNELS.sharedContainersPreview]);
+    expect(fixture.shareCalls).toEqual([]);
+  });
+
+  // A host that lists an operation serves it: its refusal (here, sharing
+  // turned off) is the answer, never a reason to try the bridge. It reaches
+  // the window as a channel's refusal does: the host's text and advice.
+  it('gives the window the refusal of a host that lists them, never the bridge', async () => {
+    fixture = await controllerFixture({
+      controller: HOST_VERSION,
+      wrapCore: refusing({
+        kind: 'capability_unavailable',
+        message: 'Shared containers are disabled.',
+        retry: { kind: 'never' },
+      }),
+    });
+    const refused = fixture.connection.invoke(
+      IPC_CHANNELS.sharedContainersPreview,
+      PREVIEW_REQUEST,
+    );
+    await expect(refused).rejects.toBeInstanceOf(RpcRemoteError);
+    await expect(refused).rejects.toMatchObject({
+      message: 'Shared containers are disabled.',
+      code: undefined,
+      operationFailure: {
+        status: 'capability_unavailable',
+        retry: { kind: 'never' },
+      },
+    });
+    expect(fixture.bridgeCalls).toEqual([]);
+  });
+
+  // Advice the session can't carry (here, an older host's refusal with no
+  // retry) is left out; the host's text still reaches the window.
+  it('passes on a refusal without advice the session can carry', async () => {
+    fixture = await controllerFixture({
+      controller: HOST_VERSION,
+      wrapCore: refusing({
+        kind: 'host_specific',
+        message: 'This computer refused the call.',
+      }),
+    });
+    const refused = fixture.connection.invoke(
+      IPC_CHANNELS.sharedContainersListAccepted,
+      [],
+    );
+    await expect(refused).rejects.toBeInstanceOf(RpcRemoteError);
+    await expect(refused).rejects.toMatchObject({
+      message: 'This computer refused the call.',
+      operationFailure: undefined,
+    });
+    expect(fixture.bridgeCalls).toEqual([]);
+  });
+
+  // A keyed save the handler ran past its deadline may have run: the host
+  // says so with same_idempotency_key, as its dispatcher does for a keyed
+  // write, and the window gets that advice to read the scope again. It is
+  // never sent again, over core or on the channel.
+  it('reports a call past its deadline with the host advice, never resent', async () => {
+    fixture = await controllerFixture({
+      controller: HOST_VERSION,
+      wrapCore: refusing({
+        kind: 'deadline_exceeded',
+        message: 'The operation timed out.',
+        retry: { kind: 'same_idempotency_key' },
+      }),
+    });
+    const request = jest.spyOn(RpcPeer.prototype, 'request');
+    const save = fixture.connection.invoke(
+      IPC_CHANNELS.sharedContainersSaveFileScope,
+      [{ ...WORKTREE, includedPaths: ['src'] }],
+    );
+    // The host's answer, not a `timeout`, which would say it never ran.
+    await expect(save).rejects.toBeInstanceOf(RpcRemoteError);
+    await expect(save).rejects.toMatchObject({
+      message: 'The operation timed out.',
+      code: undefined,
+      operationFailure: {
+        status: 'deadline_exceeded',
+        retry: { kind: 'same_idempotency_key' },
+      },
+    });
+    expect(
+      request.mock.calls.filter(
+        ([method]) => method === REMOTE_METHODS.coreCall,
+      ),
+    ).toHaveLength(1);
+    expect(fixture.bridgeCalls).toEqual([]);
+  });
+
+  // CAN-8398 2b: so a host that lists the operations refuses their channels.
+  it('declares in its hello that it sends them over core', async () => {
+    const request = jest.spyOn(RpcPeer.prototype, 'request');
+    fixture = await controllerFixture({ controller: HOST_VERSION });
+    await fixture.connection.invoke(
+      IPC_CHANNELS.sharedContainersListAccepted,
+      [],
+    );
+    const hellos = request.mock.calls.filter(
+      ([method]) => method === REMOTE_METHODS.hello,
+    );
+    expect(hellos.length).toBeGreaterThan(0);
+    for (const [, params] of hellos)
+      expect(params).toMatchObject({ coreCalls: true });
+  });
+
+  it('reads run status over its channel, even from a host that lists the others', async () => {
+    fixture = await controllerFixture({ controller: HOST_VERSION });
+    await fixture.connection.invoke(IPC_CHANNELS.sharedContainersRunStatus, [
+      { containerId: 'box-1', revisionId: 'rev-1' },
+    ]);
+    expect(fixture.bridgeCalls).toEqual([
+      IPC_CHANNELS.sharedContainersRunStatus,
+    ]);
+    expect(fixture.shareCalls).toEqual([]);
+  });
+
+  it('reads a stale clock again and resends once over core, never on the bridge', async () => {
+    const host = movingClock();
+    fixture = await controllerFixture({
+      controller: HOST_VERSION,
+      hostClock: host.clock,
+    });
+    await fixture.connection.invoke(
+      IPC_CHANNELS.sharedContainersListAccepted,
+      [],
+    );
+    // The host slept: its clock is on a new generation the controller's
+    // stamp does not carry.
+    host.resume();
+    // The clock read takes 600 ms, which the resend's deadline must not get
+    // back: one deadline covers the call.
+    const connection = fixture.connection;
+    const settle = connection.clockSettled.bind(connection);
+    jest.spyOn(connection, 'clockSettled').mockImplementation(async () => {
+      await settle();
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    });
+    const request = jest.spyOn(RpcPeer.prototype, 'request');
+    expect(
+      await fixture.connection.invoke(
+        IPC_CHANNELS.sharedContainersListAccepted,
+        [],
+      ),
+    ).toEqual(ACCEPTED);
+    const stamps = request.mock.calls
+      .filter(([method]) => method === REMOTE_METHODS.coreCall)
+      .map(([, params]) =>
+        z.object({ expiry: ClockStampSchema }).parse(params),
+      );
+    expect(stamps).toHaveLength(2);
+    expect(stamps[1].expiry.at - stamps[0].expiry.at).toBeLessThan(300);
+    expect(fixture.shareCalls).toHaveLength(2);
+    expect(fixture.bridgeCalls).toEqual([]);
+  });
+
+  it('refuses a call that arrives late as retryable, never on the bridge', async () => {
+    const host = movingClock();
+    fixture = await controllerFixture({
+      controller: HOST_VERSION,
+      hostClock: host.clock,
+    });
+    await fixture.connection.invoke(
+      IPC_CHANNELS.sharedContainersListAccepted,
+      [],
+    );
+    // The host's clock runs past any budget before the call arrives, on the
+    // same generation.
+    host.tick(10 * 60_000);
+    const late = fixture.connection.invoke(
+      IPC_CHANNELS.sharedContainersPreview,
+      PREVIEW_REQUEST,
+    );
+    await expect(late).rejects.toBeInstanceOf(RpcRemoteError);
+    await expect(late).rejects.toMatchObject({ code: 'timeout' });
+    expect(fixture.shareCalls.map((call) => call.operation)).toEqual([
+      'core.sharedContainer.acceptance.list',
+    ]);
+    expect(fixture.bridgeCalls).toEqual([]);
+  });
+
+  it('gives up on a clock read that never answers once the deadline passes', async () => {
+    const host = movingClock();
+    fixture = await controllerFixture({
+      controller: HOST_VERSION,
+      hostClock: host.clock,
+    });
+    await fixture.connection.invoke(
+      IPC_CHANNELS.sharedContainersListAccepted,
+      [],
+    );
+    host.resume();
+    // The host refuses the stale call but never answers the clock read, so
+    // the controller has no fresh clock to stamp a resend with.
+    const request: unknown = Reflect.get(RpcPeer.prototype, 'request');
+    const isRequest = (value: unknown): value is RpcPeer['request'] =>
+      typeof value === 'function';
+    if (!isRequest(request)) throw new Error('RpcPeer has no request.');
+    jest.spyOn(RpcPeer.prototype, 'request').mockImplementation(function (
+      this: RpcPeer,
+      method,
+      params,
+      options,
+    ) {
+      return method === REMOTE_METHODS.sessionClock
+        ? new Promise<unknown>(() => undefined)
+        : request.call(this, method, params, options);
+    });
+    const call = fixture.connection.invokeOnOpenSession(
+      IPC_CHANNELS.sharedContainersListAccepted,
+      [],
+      300,
+    );
+    const outcome = await Promise.race([
+      call.then(
+        () => 'answered',
+        (error: unknown) =>
+          error instanceof RpcRemoteError ? error.code : 'other',
+      ),
+      new Promise((resolve) =>
+        setTimeout(() => resolve('still waiting'), 2_000),
+      ),
+    ]);
+    expect(outcome).toBe('timeout');
+    expect(fixture.bridgeCalls).toEqual([]);
+  });
+
+  // A remote window's call passes no deadline of its own; the call's still
+  // bounds the wait for the host, so a host that never answers can't hold it.
+  it('bounds the wait for the host by the deadline when the window passes none', async () => {
+    fixture = await controllerFixture({ controller: HOST_VERSION });
+    const request = jest.spyOn(RpcPeer.prototype, 'request');
+    await fixture.connection.invoke(
+      IPC_CHANNELS.sharedContainersListAccepted,
+      [],
+    );
+    const timeouts = request.mock.calls
+      .filter(([method]) => method === REMOTE_METHODS.coreCall)
+      .map(([, , options]) => options?.timeoutMs);
+    expect(timeouts).toHaveLength(1);
+    expect(timeouts[0]).toEqual(expect.any(Number));
+    expect(timeouts[0]).toBeLessThanOrEqual(60_000);
   });
 });
 

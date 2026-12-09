@@ -295,18 +295,17 @@ export function SettingsScopePicker({
                     <MenuItemTrailing>
                       {ROLE_LABEL[organization.role]}
                     </MenuItemTrailing>
-                    {selected ? (
-                      <CheckIcon
-                        size={16}
-                        aria-hidden="true"
-                        className="shrink-0"
-                      />
-                    ) : null}
+                    {/* Every row keeps the check's slot, so role tags line up. */}
+                    <span className="flex size-4 shrink-0">
+                      {selected ? (
+                        <CheckIcon size={16} aria-hidden="true" />
+                      ) : null}
+                    </span>
                   </MenuItem>
                 );
               })}
               {combined ? (
-                <MenuLabel id={switchNoteId}>
+                <MenuLabel id={switchNoteId} className="whitespace-normal!">
                   Switches {brandName} to this organization.
                 </MenuLabel>
               ) : null}

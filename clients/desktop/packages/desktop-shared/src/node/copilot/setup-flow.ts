@@ -1,10 +1,28 @@
+import { classifyError } from '@canopy/protocol/app-errors/classification';
 import {
   startDeviceFlow,
   pollDeviceFlow,
   type DeviceFlowOptions,
   type DeviceFlowGrant,
 } from './device-flow';
+import { atCopilotSetupStep } from './setup-step';
 import type { CopilotConnectionStatus } from '../../types/copilot-connection';
+
+/** A declined GitHub sign-in: the person's answer, not a defect (CAN-7884). */
+export function copilotSignInDeclinedError(): Error {
+  return classifyError(
+    new Error('GitHub sign-in was declined.'),
+    'external.sign_in_declined',
+  );
+}
+
+/** A GitHub code that ran out before it was entered (CAN-7884). */
+export function copilotSignInCodeExpiredError(): Error {
+  return classifyError(
+    new Error('The GitHub code expired. Connect again.'),
+    'external.sign_in_code_expired',
+  );
+}
 
 /** Trusted setup ingress. No durable write is permitted before the authority's entitlement probe. */
 export async function authorizeCopilotSetup(options: {
@@ -34,11 +52,13 @@ export async function authorizeCopilotSetup(options: {
   const { signal, base, flow } = options;
   const progress = (status: CopilotConnectionStatus): void =>
     options.progress(status);
-  await options.install((phase, percent) =>
-    progress({ ...base, phase, percent }),
+  await atCopilotSetupStep('runtime-install', () =>
+    options.install((phase, percent) => progress({ ...base, phase, percent })),
   );
   signal.throwIfAborted();
-  const start = await startDeviceFlow(flow, signal);
+  const start = await atCopilotSetupStep('github-device-code', () =>
+    startDeviceFlow(flow, signal),
+  );
   progress({
     ...base,
     installed: true,
@@ -47,26 +67,29 @@ export async function authorizeCopilotSetup(options: {
     verificationUri: start.verificationUri,
     expiresAt: start.expiresAt,
   });
-  let outcome;
-  try {
-    outcome = await pollDeviceFlow(flow, start, signal);
-  } catch (error) {
-    if ((flow.now ?? Date.now)() >= Date.parse(start.expiresAt))
-      throw new Error('The GitHub code expired. Connect again.');
-    throw error;
-  }
-  if (outcome.status === 'declined')
-    throw new Error('GitHub sign-in was declined.');
-  if (outcome.status === 'expired')
-    throw new Error('The GitHub code expired. Connect again.');
+  const grant = await atCopilotSetupStep('github-approval', async () => {
+    let outcome;
+    try {
+      outcome = await pollDeviceFlow(flow, start, signal);
+    } catch (error) {
+      if ((flow.now ?? Date.now)() >= Date.parse(start.expiresAt))
+        throw copilotSignInCodeExpiredError();
+      throw error;
+    }
+    if (outcome.status === 'declined') throw copilotSignInDeclinedError();
+    if (outcome.status === 'expired') throw copilotSignInCodeExpiredError();
+    return outcome.grant;
+  });
   progress({ ...base, installed: true, phase: 'checking' });
-  const identity = await options.identity(outcome.grant.accessToken, signal);
+  const identity = await atCopilotSetupStep('github-account', () =>
+    options.identity(grant.accessToken, signal),
+  );
   signal.throwIfAborted();
   return {
     version: 1,
     clientId: flow.clientId,
     host: 'https://github.com',
     ...identity,
-    ...outcome.grant,
+    ...grant,
   };
 }

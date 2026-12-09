@@ -1276,10 +1276,13 @@ describe('consumer boundary', () => {
     const hits = ['apps', 'packages', 'scripts'].flatMap(scan).sort()
       .filter(Boolean)
       .filter((file) => !file.startsWith('packages/core-platform/'))
-      // Named fixtures exercise host-only composition, not production consumers.
+      // Named fixtures exercise host-only composition, not production consumers;
+      // the route golden's fake launcher children name spawnWithChannel.
       .filter(
         (file) =>
-          file !== 'apps/core-daemon/src/__tests__/closure-sources.test.ts',
+          file !== 'apps/core-daemon/src/__tests__/closure-sources.test.ts' &&
+          file !==
+            'apps/desktop-app/src/main/canopy-runtime/__tests__/daemon-pipeline-definition-route-golden.test.ts',
       );
     // Exact membership excludes CLI, renderer, preload, agent, Portal, relay and remote exposure.
     expect(hits).toEqual([

@@ -1,5 +1,9 @@
 import { z } from 'zod';
-import { parseWorkflowRunReply } from '@canopy/protocol/remote-control/workflow-run-reply';
+import {
+  PAIRED_AGENT_TRANSCRIPT_CHAR_LIMIT,
+  PAIRED_TASK_OUTPUT_BYTE_LIMIT,
+  parseWorkflowRunReply,
+} from '@canopy/protocol/remote-control/workflow-run-reply';
 import type {
   ActivityLiveBgTasksChatState,
   ActivityReadTaskOutputResponse,
@@ -282,12 +286,21 @@ export function pairedLiveBgTasks(
   };
 }
 
-// The host sends at most its tail of 20,000 lines in 4 MiB. Each line is a
+// The host sends at most its tail of 20,000 lines, redacted, within the
+// characters a paired window takes (CAN-9785, CAN-9791). Each line is a
 // transcript record, kept whole: cut, it would no longer parse.
 const AGENT_TRANSCRIPT_LINE_LIMIT = 20_000;
 const pairedAgentTranscriptSchema = z.object({
-  lines: z.array(z.string()).max(AGENT_TRANSCRIPT_LINE_LIMIT),
+  lines: z
+    .array(z.string())
+    .max(AGENT_TRANSCRIPT_LINE_LIMIT)
+    .refine(
+      (lines) =>
+        lines.reduce((sum, line) => sum + line.length, 0) <=
+        PAIRED_AGENT_TRANSCRIPT_CHAR_LIMIT,
+    ),
   truncated: z.boolean().optional(),
+  tooLarge: z.literal(true).optional(),
   initialPrompt: z
     .string()
     .transform((value) => value.slice(0, SUMMARY_TEXT_LIMIT))
@@ -305,9 +318,10 @@ export function pairedWorkflowAgentTranscript(
   return parsed.success ? parsed.data : { lines: [] };
 }
 
-// The host sends at most its tail of 2,000 lines in 256 KiB.
+// The host sends at most its tail of 2,000 lines, redacted, within the
+// UTF-8 a paired window takes (CAN-9791).
 const TASK_OUTPUT_LINE_LIMIT = 2_000;
-const TASK_OUTPUT_BYTE_LIMIT = 1024 * 1024;
+const TASK_OUTPUT_BYTE_LIMIT = PAIRED_TASK_OUTPUT_BYTE_LIMIT;
 const utf8 = new TextEncoder();
 
 /**
@@ -335,6 +349,10 @@ const pairedTaskOutputSchema = z.union([
     reset: z.boolean(),
     truncated: z.boolean(),
     done: z.boolean(),
+    generation: z
+      .string()
+      .regex(/^[0-9a-f]{16}$/)
+      .optional(),
   }),
   z.object({ status: z.literal('not_found') }),
 ]);

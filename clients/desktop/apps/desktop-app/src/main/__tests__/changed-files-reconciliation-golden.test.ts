@@ -2,6 +2,7 @@ import type { useActivityStore as ActivityStoreHook } from '../../renderer/src/s
 import type { useProjectsStore as ProjectsStoreHook } from '../../renderer/src/stores/projectsStore';
 import type { ipcTranscriptReadClient as IpcTranscriptReads } from '../../renderer/src/client/ipc-transcript-read-client';
 import type { readPairedBackgroundOutput as ReadPairedBackgroundOutput } from '../../renderer/src/stores/chat/paired-computer/background-output-seam';
+import type { createPairedComputerChatBackendCore as CreatePairedBackendCore } from '../../renderer/src/stores/chat/paired-computer/paired-computer-chat-backend';
 // Real Git and registered activity IPC, through the production renderer refresh
 // entry points and store. Only IPC registration and unrelated host APIs are fake.
 jest.mock('@canopy/ui-shared/primitives/Skeleton', () => ({
@@ -2239,6 +2240,47 @@ it('streams background output across polls with no empty row after each poll (CA
       });
     });
 
+    it('names the output file each read came from, so a read after an offset in a replaced file starts over from it (CAN-9783)', async () => {
+      const output = join(folder, 'task-gen.output');
+      writeFileSync(output, 'first one\nfirst two\n');
+      launch(CHAT, 'task-gen', output);
+      const request = { ...CHAT, taskId: 'task-gen' };
+      const first = (await read(request)) as {
+        nextOffset: number;
+        generation: string;
+      };
+      expect(first.generation).toMatch(/^[0-9a-f]{16}$/);
+      // The same file reads on from its offset.
+      writeFileSync(output, 'first one\nfirst two\nfirst three\n');
+      const after = {
+        ...request,
+        fromOffset: first.nextOffset,
+        generation: first.generation,
+      };
+      expect(await read(after)).toMatchObject({
+        status: 'ok',
+        lines: ['first three'],
+        reset: false,
+        generation: first.generation,
+      });
+      // Replaced under the same task id, past the old offset: read from
+      // its start, as a reset, naming the new file.
+      writeFileSync(`${output}.next`, 'second one\nsecond two\nsecond three\n');
+      renameSync(`${output}.next`, output);
+      const replaced = (await read(after)) as { generation: string };
+      expect(replaced).toMatchObject({
+        status: 'ok',
+        lines: ['second one', 'second two', 'second three'],
+        reset: true,
+      });
+      expect(replaced.generation).toMatch(/^[0-9a-f]{16}$/);
+      expect(replaced.generation).not.toBe(first.generation);
+      // A generation that isn't one is refused as input.
+      await expect(
+        read({ ...after, generation: 'not-a-generation' }),
+      ).rejects.toThrow();
+    });
+
     it("serves a one-window paired window a task's output only while its chat is open, checked again after the read (CAN-8752)", async () => {
       const output = join(folder, 'task-open.output');
       writeFileSync(output, 'open output\n');
@@ -2711,6 +2753,40 @@ describe("reads a paired chat's delegate child pages on that computer (CAN-9185)
     ).resolves.toEqual({ ok: false, kind: 'unavailable' });
     expect(delegateReads(invoke)).toHaveLength(1);
   });
+
+  it("reads a delegate's field body past a full page that computer redacted as failed (CAN-9785)", async () => {
+    const { api, invoke } = pairedApi(['delegationPages']);
+    const reads = await windowReads(api);
+    const content = {
+      ...pageRequest,
+      messageId: 'message-1',
+      blockOrdinal: 0,
+      field: 'output' as const,
+      offset: 0,
+      limit: 65_536,
+    };
+    const answer = (text: string): void => {
+      invoke.mockImplementation((_device: string, channel: string) =>
+        Promise.resolve(
+          channel === 'chat:read-delegation-content'
+            ? {
+                ok: true,
+                value: { text, nextOffset: 65_536, byteLength: 70_000 },
+              }
+            : undefined,
+        ),
+      );
+    };
+    // A full page whose cut-off `<local_memory` tail that computer redacted.
+    answer(`${'x'.repeat(65_536 - 13)}Kept on this computer.`);
+    await expect(
+      reads.content(content, new AbortController().signal),
+    ).resolves.toMatchObject({ ok: true });
+    answer('x'.repeat(65_536 + 23));
+    await expect(
+      reads.content(content, new AbortController().signal),
+    ).resolves.toEqual({ ok: false, kind: 'failed' });
+  });
 });
 
 describe("reads a paired task's background output on that computer (CAN-8752)", () => {
@@ -2862,6 +2938,49 @@ describe("reads a paired task's background output on that computer (CAN-8752)", 
     }
   });
 
+  it("tells a Windows computer's missing output apart from an old version in its output dialog (CAN-9163)", async () => {
+    const { createElement } = await import('react');
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { useRemoteControlStore } =
+      await import('../../renderer/src/stores/remoteControlStore');
+    const { PairedActivityUpdateNotice, PairedOutputUnavailableNotice } =
+      await import('../../renderer/src/components/activity/PairedActivityUpdateNotice');
+    /** `notice` rendered for this paired computer on `platform`. */
+    const render = (
+      notice: typeof PairedOutputUnavailableNotice,
+      platform: string,
+    ): string => {
+      // A server render reads the store's initial state, so the paired
+      // computer's record goes there for the render.
+      const { hosts } = useRemoteControlStore.getInitialState().state;
+      hosts.splice(0, hosts.length, {
+        deviceId: DEVICE,
+        name: 'Studio PC',
+        platform,
+      } as never);
+      try {
+        return renderToStaticMarkup(
+          createElement(notice, { projectId: chat.projectId }),
+        );
+      } finally {
+        hosts.splice(0, hosts.length);
+      }
+    };
+    // The output dialog's row: a Windows computer never offers
+    // backgroundOutput, so it isn't asked to update; an older one is.
+    const windows = render(PairedOutputUnavailableNotice, 'win32');
+    expect(windows).toContain('Studio PC');
+    expect(windows).toContain('show background output here yet');
+    expect(windows).not.toContain('Update');
+    expect(render(PairedOutputUnavailableNotice, 'darwin')).toContain(
+      'to see this here',
+    );
+    // Other sections' notice still asks a Windows computer to update.
+    expect(render(PairedActivityUpdateNotice, 'win32')).toContain(
+      'to see this here',
+    );
+  });
+
   it("reads nothing where that computer doesn't serve background output", async () => {
     const { invoke, seam } = await pairedOutputReads(
       ['activityReads', 'workflowRuns'],
@@ -2871,6 +2990,94 @@ describe("reads a paired task's background output on that computer (CAN-8752)", 
       seam.readPairedBackgroundOutput(chat, ['task-1']),
     ).rejects.toThrow();
     expect(outputReads(invoke)).toEqual([]);
+  });
+});
+
+describe('bounds a paired reply at what that computer can send (CAN-9785)', () => {
+  const DEVICE = 'Mb8kQz3Vh2xN0pRt5LwY7a';
+  const paired = (id: string): string =>
+    qualifyId({ kind: 'paired-computer', deviceId: DEVICE }, id);
+  const chat = {
+    projectId: paired('proj-1'),
+    worktreeId: paired('wt-1'),
+    chatId: paired('chat-1'),
+  };
+  /** That computer's backend, connected, answering every read with `reply`. */
+  async function pairedReads(
+    reply: unknown,
+  ): Promise<ReturnType<typeof CreatePairedBackendCore>> {
+    const state = {
+      status: 'connected',
+      version: {},
+      capabilities: ['workflowAgentTranscripts', 'toolOutput', 'images'],
+    };
+    const api: unknown = {
+      hold: () => Promise.resolve({ holdId: 'hold-1', state }),
+      release: () => Promise.resolve(),
+      invoke: () => Promise.resolve(reply),
+      send: () => undefined,
+      getState: () => Promise.resolve(state),
+      update: () => Promise.resolve(),
+      localProjectFacts: () => Promise.resolve({}),
+      onUpdate: () => () => undefined,
+      onStateChanged: () => () => undefined,
+    };
+    const { createPairedComputerChatBackendCore } =
+      await import('../../renderer/src/stores/chat/paired-computer/paired-computer-chat-backend');
+    return createPairedComputerChatBackendCore({ getApi: () => api as never });
+  }
+
+  it("reads a workflow agent's transcript past twice the host's 4 MiB as no lines", async () => {
+    const read = async (reply: unknown): Promise<unknown> =>
+      (await pairedReads(reply)).readChatWorkflowAgentTranscript(
+        chat,
+        'wf_abc123',
+        'a1',
+      );
+    // A full tail its redaction lengthened past 4 Mi characters still reads.
+    const lines = ['x'.repeat(4 * 1024 * 1024), 'y'.repeat(4 * 1024 * 1024)];
+    await expect(read({ lines })).resolves.toEqual({ lines });
+    await expect(read({ lines: [...lines, 'z'] })).resolves.toEqual({
+      lines: [],
+    });
+    // That computer's word that its newest record is past it (CAN-9791).
+    const tooLarge = { lines: [], tooLarge: true };
+    await expect(read(tooLarge)).resolves.toEqual(tooLarge);
+  });
+
+  it('refuses a tool output page longer than the bytes it asked for', async () => {
+    const sha = 'a'.repeat(64);
+    const request = {
+      messageId: 'message-1',
+      toolUseId: 'tool-1',
+      requestId: 'request-1',
+      reference: {
+        version: 1 as const,
+        artifactId: `sha256-v1-${sha}`,
+        byteLength: 100_000,
+        sha256: sha,
+        encoding: 'utf-8' as const,
+        mediaType: 'text/plain' as const,
+      },
+      offset: 0,
+      limit: 4096,
+    };
+    const read = async (text: string): Promise<unknown> =>
+      (
+        await pairedReads({ text, byteLength: 100_000, nextOffset: 4096 })
+      ).readToolOutput(chat, request);
+    await expect(read('x'.repeat(4096))).resolves.toMatchObject({
+      byteLength: 100_000,
+    });
+    await expect(read('x'.repeat(4097))).rejects.toThrow();
+  });
+
+  it("shows no image for a data URL longer than a 5 MiB image's", async () => {
+    const read = async (dataUrl: string): Promise<unknown> =>
+      (await pairedReads({ dataUrl })).readImageBlock(chat, 'message-1', 0);
+    const largest = `data:image/png;base64,${'A'.repeat(4 * Math.ceil((5 * 1024 * 1024) / 3))}`;
+    await expect(read(largest)).resolves.toBe(largest);
+    await expect(read(`${largest}${'A'.repeat(64)}`)).resolves.toBeNull();
   });
 });
 

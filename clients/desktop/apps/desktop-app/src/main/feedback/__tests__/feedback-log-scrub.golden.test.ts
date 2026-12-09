@@ -6,15 +6,37 @@
  * is replaced by a neutral marker; everything else is copied byte for byte.
  * Every value below is a fake built at runtime, and every file is a fixture in
  * a temp root: no real log or app data directory is read.
+ *
+ * CAN-9083: a person with a long, busy observability history can still attach
+ * diagnostics to a report. Through the real snapshot preparation, the
+ * day-bucketed logs fill a budget newest day first and older days are listed
+ * as too large, so the archive stays inside its limits. A size failure keeps
+ * its own name on the way out, even through a stable build's IPC rejection, so
+ * the report dialog can say why. The budget leaves out whole days only, and
+ * counts exactly the files the archive admits: an unreadable folder leaves the
+ * budget on for its readable siblings, a symlinked folder the archive refuses
+ * costs nothing, and a rewrite temporary never pushes out a real day.
+ * Unbounded collection (direct downloads) is not trimmed. Those files are
+ * sparse fixtures.
  */
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, open, rm, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  open,
+  rm,
+  symlink,
+  truncate,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { open as openZip, type Entry, type ZipFile } from 'yauzl';
 import { BRAND } from '@canopy/brand/current';
 import { resetResolvedCanopyDataDirForTests } from '@canopy/desktop-shared/canopy-paths';
+import { toAppError } from '@canopy/protocol/app-errors';
 import { findSecretMaterialRule } from '@canopy/protocol/capability-files';
 import { findSharedTextCredentialRule } from '@canopy/protocol/shared-containers';
 import type { MainLogFlushResult } from '../../lib/async-main-log-sink';
@@ -34,6 +56,10 @@ jest.mock('@canopy/core-platform', () => ({
   ...jest.requireActual<object>('@canopy/core-platform'),
   hostPlatformOperatingSystem: (): string => 'linux',
 }));
+// A stable build: IPC rejections carry catalog copy unless a contract keeps them.
+jest.mock('../../ipc/app-error-policy', () => ({
+  ipcShowsRawErrorDetail: (): boolean => false,
+}));
 jest.mock('../../lib/main-process-logging', () => ({
   ...jest.requireActual<object>('../../lib/main-process-logging'),
   flushMainProcessLogging: (): Promise<MainLogFlushResult> =>
@@ -46,11 +72,20 @@ jest.mock('../../lib/main-process-logging', () => ({
     }),
 }));
 
+import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
+import { FeedbackDiagnosticsTooLargeError } from '@canopy/protocol/feedback-report';
+import { createDesktopFeedbackReportClient } from '../../../renderer/src/client/feedback-report-client';
+import { toIpcRejection } from '../../ipc/app-error-rejection';
 import {
+  FeedbackArchiveSizeLimitError,
   FeedbackBundleBuilder,
   MAX_FEEDBACK_MANIFEST_BYTES,
 } from '../feedback-archive';
 import { feedbackLogsForTests } from '../feedback-bundle';
+import {
+  prepareFeedbackDiagnostics,
+  releaseFeedbackDiagnostics,
+} from '../feedback-snapshots';
 import {
   createFeedbackScrub,
   feedbackScrubForTests,
@@ -3229,4 +3264,273 @@ describe('a placeholder assignment in process output (CAN-7630)', () => {
       expect(out).toBe(text);
     },
   );
+});
+
+const TEST_TIMEOUT_MS = 120_000;
+const MiB = 1024 * 1024;
+const HEAVY_HISTORY_OWNER = 'heavy-history-golden';
+// Seven days of about 22 MiB each: 154 MiB, past the 100 MiB expanded limit.
+const DAYS = [
+  '2026-11-25',
+  '2026-11-26',
+  '2026-11-27',
+  '2026-11-28',
+  '2026-11-29',
+  '2026-11-30',
+  '2026-12-01',
+];
+
+/** A sparse file of `bytes` zeros: its size counts, its disk use does not. */
+async function sized(path: string, bytes: number): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, '');
+  await truncate(path, bytes);
+}
+
+function dayZipPath(day: string, stream: string): string {
+  return stream === 'audit'
+    ? `agent-observability/audit/${day}.jsonl`
+    : `agent-observability/diagnostics/${stream}/${day}.jsonl`;
+}
+
+describe('diagnostics for a heavy observability history (CAN-9083)', () => {
+  it(
+    'attaches the newest days and lists every older day as too large',
+    async () => {
+      for (const day of DAYS) {
+        await sized(
+          getAgentObservabilitySessionEventsDayFilePath(day),
+          16 * MiB,
+        );
+        await sized(getAgentObservabilityAppEventsDayFilePath(day), 1 * MiB);
+        await sized(getAgentObservabilityAuditDayFilePath(day), 5 * MiB);
+      }
+
+      const snapshot = await prepareFeedbackDiagnostics(HEAVY_HISTORY_OWNER, {
+        context: { activePage: 'usage' },
+      });
+      try {
+        const included = new Set(snapshot.entries.map((entry) => entry.path));
+        const tooLarge = new Set(
+          snapshot.skippedEntries
+            .filter((entry) => entry.reason === 'too-large')
+            .map((entry) => entry.path),
+        );
+        const streams = ['session-events', 'app-events', 'audit'];
+        const kept = DAYS.filter((day) =>
+          streams.every((stream) => included.has(dayZipPath(day, stream))),
+        );
+        // An unbroken run of the newest days, inside the 48 MiB budget.
+        expect(kept).toEqual(['2026-11-30', '2026-12-01']);
+        for (const day of DAYS.filter((item) => !kept.includes(item)))
+          for (const stream of streams) {
+            expect(included.has(dayZipPath(day, stream))).toBe(false);
+            expect(tooLarge.has(dayZipPath(day, stream))).toBe(true);
+          }
+      } finally {
+        await releaseFeedbackDiagnostics(HEAVY_HISTORY_OWNER, snapshot.id);
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'leaves out a whole day when only part of it fits the budget',
+    async () => {
+      // 40 MiB newest day leaves 8 MiB: the older day's audit and app events
+      // (6 MiB) would fit on their own, its session events (15 MiB) would not.
+      await sized(
+        getAgentObservabilitySessionEventsDayFilePath(DAYS[6]),
+        20 * MiB,
+      );
+      await sized(getAgentObservabilityAuditDayFilePath(DAYS[6]), 20 * MiB);
+      await sized(getAgentObservabilityAuditDayFilePath(DAYS[5]), 1 * MiB);
+      await sized(getAgentObservabilityAppEventsDayFilePath(DAYS[5]), 5 * MiB);
+      await sized(
+        getAgentObservabilitySessionEventsDayFilePath(DAYS[5]),
+        15 * MiB,
+      );
+      await sized(getAgentObservabilityAuditDayFilePath(DAYS[4]), 1 * MiB);
+
+      const builder = new FeedbackBundleBuilder(true);
+      await feedbackLogsForTests.includeCoreDiagnostics(builder);
+      const included = builder.includedFiles();
+      expect(included).toEqual([
+        dayZipPath(DAYS[6], 'audit'),
+        dayZipPath(DAYS[6], 'session-events'),
+      ]);
+      expect(
+        builder
+          .skippedFiles()
+          .filter((entry) => entry.reason === 'too-large')
+          .map((entry) => entry.path)
+          .sort(),
+      ).toEqual(
+        [
+          dayZipPath(DAYS[4], 'audit'),
+          dayZipPath(DAYS[5], 'audit'),
+          dayZipPath(DAYS[5], 'app-events'),
+          dayZipPath(DAYS[5], 'session-events'),
+        ].sort(),
+      );
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  // Root reads a mode 000 folder; Windows ignores the mode.
+  (process.platform === 'win32' || process.getuid?.() === 0 ? it.skip : it)(
+    'still budgets the readable logs next to an unreadable folder',
+    async () => {
+      for (const day of DAYS) {
+        await sized(getAgentObservabilitySessionEventsDayFilePath(day), MiB);
+        await sized(getAgentObservabilityAppEventsDayFilePath(day), 6 * MiB);
+        await sized(getAgentObservabilityAuditDayFilePath(day), 10 * MiB);
+      }
+      const sessionEvents = dirname(
+        getAgentObservabilitySessionEventsDayFilePath(DAYS[0]),
+      );
+      await chmod(sessionEvents, 0o000);
+      try {
+        const builder = new FeedbackBundleBuilder(true);
+        await feedbackLogsForTests.includeCoreDiagnostics(builder);
+        const included = new Set(builder.includedFiles());
+        const streams = ['app-events', 'audit'];
+        // 16 MiB a day: the newest three fill the 48 MiB budget exactly.
+        const kept = DAYS.slice(4);
+        for (const day of DAYS)
+          for (const stream of streams)
+            expect(included.has(dayZipPath(day, stream))).toBe(
+              kept.includes(day),
+            );
+        expect(
+          builder
+            .skippedFiles()
+            .filter((entry) => entry.reason === 'inaccessible')
+            .map((entry) => entry.path),
+        ).toEqual(['agent-observability/diagnostics/session-events']);
+      } finally {
+        await chmod(sessionEvents, 0o755);
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'charges nothing for a symlinked log folder the archive refuses',
+    async () => {
+      const audit = dirname(getAgentObservabilityAuditDayFilePath(DAYS[0]));
+      const elsewhere = join(root, 'elsewhere-audit');
+      for (const day of DAYS) {
+        await sized(
+          getAgentObservabilitySessionEventsDayFilePath(day),
+          16 * MiB,
+        );
+        await sized(join(elsewhere, `${day}.jsonl`), 20 * MiB);
+      }
+      await mkdir(dirname(audit), { recursive: true });
+      await symlink(elsewhere, audit, 'dir');
+
+      const builder = new FeedbackBundleBuilder(true);
+      await feedbackLogsForTests.includeCoreDiagnostics(builder);
+      const included = new Set(builder.includedFiles());
+      // As if the audit folder were absent: 16 MiB a day, newest three fit.
+      for (const day of DAYS)
+        expect(included.has(dayZipPath(day, 'session-events'))).toBe(
+          DAYS.slice(4).includes(day),
+        );
+      expect(
+        builder
+          .skippedFiles()
+          .filter((entry) => entry.reason === 'symlink')
+          .map((entry) => entry.path),
+      ).toEqual(['agent-observability/audit']);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'keeps the current day when a rewrite temporary sits next to it',
+    async () => {
+      const current = getAgentObservabilitySessionEventsDayFilePath(DAYS[6]);
+      // Each at the 25 MiB per-file limit: together past the 48 MiB budget.
+      await sized(current, 25 * MiB);
+      await sized(`${current}.tmp`, 25 * MiB);
+      await sized(
+        getAgentObservabilitySessionEventsDayFilePath(DAYS[5]),
+        10 * MiB,
+      );
+
+      const builder = new FeedbackBundleBuilder(true);
+      await feedbackLogsForTests.includeCoreDiagnostics(builder);
+      expect(builder.includedFiles()).toEqual([
+        dayZipPath(DAYS[5], 'session-events'),
+        dayZipPath(DAYS[6], 'session-events'),
+      ]);
+      expect(
+        builder
+          .skippedFiles()
+          .filter((entry) => entry.reason === 'too-large')
+          .map((entry) => entry.path),
+      ).toEqual([`${dayZipPath(DAYS[6], 'session-events')}.tmp`]);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'keeps every day in an unbounded collection',
+    async () => {
+      for (const day of DAYS) {
+        await sized(
+          getAgentObservabilitySessionEventsDayFilePath(day),
+          16 * MiB,
+        );
+        await sized(getAgentObservabilityAppEventsDayFilePath(day), 1 * MiB);
+        await sized(getAgentObservabilityAuditDayFilePath(day), 5 * MiB);
+      }
+
+      const builder = new FeedbackBundleBuilder();
+      await feedbackLogsForTests.includeCoreDiagnostics(builder);
+      const included = new Set(builder.includedFiles());
+      for (const day of DAYS)
+        for (const stream of ['session-events', 'app-events', 'audit'])
+          expect(included.has(dayZipPath(day, stream))).toBe(true);
+      expect(
+        builder.skippedFiles().filter((entry) => entry.reason === 'too-large'),
+      ).toEqual([]);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it('a too-large failure reaches the report dialog as too large in a stable build', async () => {
+    const channel = IPC_CHANNELS.feedbackDiagnosticsPrepare;
+    const rejection = toIpcRejection(
+      channel,
+      new FeedbackArchiveSizeLimitError('archive'),
+    );
+    // Electron's invoke: the handler's rejection behind its own prefix.
+    const invoked = new Error(
+      `Error invoking remote method '${channel}': ${String(rejection)}`,
+    );
+    const prepareFeedbackDiagnostics = jest.fn(() => Promise.reject(invoked));
+    Object.assign(globalThis, {
+      window: { api: { prepareFeedbackDiagnostics } },
+    });
+    try {
+      const client = createDesktopFeedbackReportClient();
+      await expect(
+        client.prepareDiagnostics?.({ context: { activePage: 'usage' } }),
+      ).rejects.toBeInstanceOf(FeedbackDiagnosticsTooLargeError);
+      expect(prepareFeedbackDiagnostics).toHaveBeenCalledTimes(1);
+    } finally {
+      Reflect.deleteProperty(globalThis, 'window');
+    }
+  });
+
+  it('a size failure keeps its name and reason through app-error classification', () => {
+    const appError = toAppError(new FeedbackArchiveSizeLimitError('contents'));
+    expect(appError?.detail).toMatchObject({
+      name: 'FeedbackArchiveSizeLimitError',
+      message: 'Diagnostics contents exceed the size limit',
+    });
+  });
 });

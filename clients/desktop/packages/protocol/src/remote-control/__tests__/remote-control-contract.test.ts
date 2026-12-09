@@ -1947,7 +1947,12 @@ it("reads a background process's output only under its own capability, by its ta
     chatId: 'chat-1',
     taskId: 'toolu_01AbC.task-2',
   };
-  for (const args of [[read], [{ ...read, fromOffset: 4096 }]])
+  for (const args of [
+    [read],
+    [{ ...read, fromOffset: 4096 }],
+    // With the output file the offset came from (CAN-9783).
+    [{ ...read, fromOffset: 4096, generation: '0123456789abcdef' }],
+  ])
     expect(oneWindowInvocationAllowed(channel, args)).toBe(true);
   expect(oneWindowInvocationAllowed(channel, [read], older)).toBe(false);
   expect(oneWindowSendAllowed(channel, [read])).toBe(false);
@@ -1962,6 +1967,9 @@ it("reads a background process's output only under its own capability, by its ta
     [{ ...read, fromOffset: -1 }],
     [{ ...read, fromOffset: 1.5 }],
     [{ ...read, fromOffset: '0' }],
+    [{ ...read, generation: '0123456789ABCDEF' }],
+    [{ ...read, generation: '0123456789abcde' }],
+    [{ ...read, generation: 42 }],
     [{ ...read, chatId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:chat-1' }],
     [{ ...read, projectId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:shop' }],
     [{ ...read, projectId: 'app-advisor' }],

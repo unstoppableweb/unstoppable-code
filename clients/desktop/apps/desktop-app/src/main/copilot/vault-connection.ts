@@ -19,7 +19,14 @@ import {
   copilotInstallationStatus,
 } from './legacy-connection';
 import { readCopilotSelectionPreferences } from './selection-receipt';
-import { CopilotPolicyError } from './service-errors';
+import { atCopilotSetupStep } from '@canopy/desktop-shared/node/copilot/setup-step';
+import {
+  CopilotPolicyError,
+  copilotAccessCheckFailedError,
+  copilotAccessRefusedError,
+  copilotPolicyBlockedError,
+  copilotSetupInProgressError,
+} from './service-errors';
 import { CopilotSignInExpiredError } from './credential-broker';
 import { initCopilotModels } from '@canopy/desktop-shared/types';
 import { notifyCopilotUsageChanged } from './usage-events';
@@ -348,8 +355,7 @@ export function createCopilotVaultConnection(options: {
     ) {
       admit();
       signal.throwIfAborted();
-      if (settingUp)
-        throw new Error('Copilot account setup is already in progress.');
+      if (settingUp) throw copilotSetupInProgressError();
       settingUp = true;
       let ownedSetup: SetupOutcome | undefined;
       try {
@@ -384,20 +390,26 @@ export function createCopilotVaultConnection(options: {
             progress,
           );
           signal.throwIfAborted();
-          const result = await port.setup(
-            grant,
-            preferences.copilotVaultSelection?.pinGeneration ?? null,
-            signal,
+          const result = await atCopilotSetupStep(
+            'copilot-access-and-save',
+            () =>
+              port.setup(
+                grant,
+                preferences.copilotVaultSelection?.pinGeneration ?? null,
+                signal,
+              ),
           );
           ownedSetup = result;
           signal.throwIfAborted();
           if (result.kind === 'probe-failed') {
-            if (result.reason === 'policy') throw new CopilotPolicyError();
-            throw new Error(
-              result.reason === 'network'
-                ? "Couldn't check Copilot access. Check your connection and try again."
-                : "This GitHub account doesn't have Copilot access.",
-            );
+            if (result.reason === 'policy')
+              throw copilotPolicyBlockedError(new CopilotPolicyError());
+            // The probe's closed reason can't tell a missing seat from a probe
+            // that failed for another reason, so no-access stays a reported
+            // defect until the vault's probe classifier separates them.
+            throw result.reason === 'network'
+              ? copilotAccessCheckFailedError(undefined, true)
+              : copilotAccessRefusedError(undefined, false);
           }
           state = result;
         }

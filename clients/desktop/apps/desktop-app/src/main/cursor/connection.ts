@@ -1,6 +1,7 @@
 import { withProviderConnectionAttempt } from '../lib/provider-connection-events';
 import { revokeDelegationLifecycle } from '../agents/delegation/lifecycle';
 import { stripVTControlCharacters } from 'node:util';
+import { classifyError } from '@canopy/protocol/app-errors';
 import type {
   CursorAccount,
   CursorAccountIntent,
@@ -176,16 +177,7 @@ async function connectCursorImpl(
     getCursorRuntimeStateDir(),
     cursorBaseEnvironment(),
   );
-  const version = await runCursorRuntimeCommand(
-    launch,
-    ['--version'],
-    env,
-    AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
-  );
-  if (version.code !== 0 || version.stdout.trim() !== CURSOR_RUNTIME_VERSION)
-    throw new Error(
-      'Cursor runtime version verification failed. Try connecting again.',
-    );
+  await verifyInstalledVersion(launch, env, signal);
   // Setup replaces whoever was signed in, so no read that began before it may
   // commit afterwards.
   invalidateCursorAccountCache();
@@ -214,7 +206,9 @@ async function connectCursorImpl(
     // report authentication before this app records the runtime as connected.
     signIn = await readCursorSignIn(launch, env, signal);
     if (signIn.state !== 'signed-in')
-      throw new Error('Cursor sign-in did not finish. Try connecting again.');
+      throw signInDidNotFinish(
+        'Cursor sign-in did not finish. Try connecting again.',
+      );
   }
   signal.throwIfAborted();
   await updatePreferencesFile(() => ({
@@ -238,6 +232,53 @@ async function connectCursorImpl(
   }
   progress(connected);
   return connected;
+}
+
+/** The version probe's tries: a cold first launch, then one longer retry. */
+const VERSION_PROBE_TIMEOUTS_MS = [10_000, 30_000] as const;
+
+/**
+ * The freshly installed runtime must run and report the pinned version before
+ * it signs anyone in. A runtime that cannot run at all (it fails to start,
+ * exits non-zero or hangs) is the sign-in program failing to launch, which
+ * security software commonly causes; a wrong version from a runtime that did
+ * run stays unexpected, since the installer verified its files.
+ */
+async function verifyInstalledVersion(
+  launch: CursorLaunch,
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+): Promise<void> {
+  const message =
+    'Cursor runtime version verification failed. Try connecting again.';
+  const launchFailed = (): Error =>
+    classifyError(new Error(message), 'external.sign_in_launch_failed');
+  // A cold launch can take longer than ten seconds, so a probe that times out
+  // gets one longer try before it counts as a failed launch, as
+  // `verifyCursorRuntimeVersion` does. A caller that has already cancelled
+  // makes `runCursorRuntimeCommand` throw before it returns a promise; that
+  // cancel stays unclassified.
+  let version: { code: number | null; stdout: string } | undefined;
+  for (const timeoutMs of VERSION_PROBE_TIMEOUTS_MS) {
+    const probe = AbortSignal.timeout(timeoutMs);
+    try {
+      version = await runCursorRuntimeCommand(
+        launch,
+        ['--version'],
+        env,
+        AbortSignal.any([signal, probe]),
+      );
+      break;
+    } catch (error) {
+      if (signal.aborted) throw error;
+      if (!probe.aborted) throw launchFailed();
+    }
+  }
+  if (!version) throw launchFailed();
+  if (version.code !== 0)
+    throw classifyError(new Error(message), 'external.sign_in_launch_failed');
+  if (version.stdout.trim() !== CURSOR_RUNTIME_VERSION)
+    throw new Error(message);
 }
 
 /** What `status --format json` says about the shared Cursor sign-in. */
@@ -306,6 +347,9 @@ async function readCursorSignIn(
   );
 }
 
+/** How long the CLI's browser sign-in may wait for the person. */
+const LOGIN_TIMEOUT_MS = 5 * 60_000;
+
 /** Runs the CLI's browser sign-in, opening the first cursor.com URL it prints. */
 async function signInWithBrowser(
   launch: CursorLaunch,
@@ -317,15 +361,12 @@ async function signInWithBrowser(
   let openFailed = false;
   let opening: Promise<void> | undefined;
   const loginAbort = new AbortController();
-  const result = await runCursorRuntimeCommand(
+  const deadline = AbortSignal.timeout(LOGIN_TIMEOUT_MS);
+  const login = runCursorRuntimeCommand(
     launch,
     ['login'],
     env,
-    AbortSignal.any([
-      signal,
-      AbortSignal.timeout(5 * 60_000),
-      loginAbort.signal,
-    ]),
+    AbortSignal.any([signal, deadline, loginAbort.signal]),
     (output) => {
       if (opened || signal.aborted) return;
       // `output` is the retained stdout buffer, not a single chunk, so the
@@ -345,13 +386,65 @@ async function signInWithBrowser(
       });
     },
   );
+  // The CLI rejects every abort alike, so which signal fired decides the
+  // failure. A caller's cancel wins and stays unclassified. Otherwise: a
+  // browser that would not open, a deadline (the sign-in's own, or the
+  // caller's overall setup limit), or a `login` that could not start.
+  const result = await login.catch(async (error: unknown): Promise<never> => {
+    await opening;
+    if (signal.aborted && !isTimeout(signal.reason)) throw error;
+    if (openFailed) throw browserUnavailable();
+    if (deadline.aborted || signal.aborted)
+      throw classifyError(
+        new Error('Cursor sign-in timed out. Try connecting again.'),
+        'external.sign_in_timed_out',
+      );
+    if (isSystemError(error))
+      throw classifyError(
+        new Error('Cursor sign-in could not start. Try connecting again.'),
+        'external.sign_in_launch_failed',
+      );
+    throw error;
+  });
   await opening;
-  if (openFailed)
-    throw new Error(
-      'Could not open the browser for Cursor sign-in. Try connecting again.',
-    );
+  if (openFailed) throw browserUnavailable();
   if (result.code !== 0)
-    throw new Error('Cursor sign-in did not finish. Try connecting again.');
+    throw signInDidNotFinish(
+      'Cursor sign-in did not finish. Try connecting again.',
+    );
+}
+
+/** An `AbortSignal.timeout` reason, as opposed to an explicit abort. */
+function isTimeout(reason: unknown): boolean {
+  return reason instanceof DOMException && reason.name === 'TimeoutError';
+}
+
+/** A spawn failure such as ENOENT or EACCES, which carries a system code. */
+function isSystemError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    'code' in error &&
+    typeof error.code === 'string' &&
+    /^E[A-Z]+$/.test(error.code)
+  );
+}
+
+function browserUnavailable(): Error {
+  return classifyError(
+    new Error(
+      'Could not open the browser for Cursor sign-in. Try connecting again.',
+    ),
+    'external.browser_unavailable',
+  );
+}
+
+/**
+ * The sign-in ended without a session before its deadline (CAN-8343). The
+ * message stays for builds that show raw detail; stable builds show the
+ * catalog copy instead of "Something went wrong".
+ */
+function signInDidNotFinish(message: string): Error {
+  return classifyError(new Error(message), 'external.sign_in_incomplete');
 }
 
 /** RFC 5321 caps an address at 254 characters. */
@@ -574,7 +667,7 @@ async function changeCursorAccountImpl(
   );
   const signIn = await readCursorSignIn(launch, env, signal);
   if (signIn.state !== 'signed-in')
-    throw new Error('Cursor sign-in did not finish. Try again.');
+    throw signInDidNotFinish('Cursor sign-in did not finish. Try again.');
   signal.throwIfAborted();
   const connected: CursorConnectionStatus = {
     ...status,

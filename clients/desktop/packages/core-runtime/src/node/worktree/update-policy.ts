@@ -1,5 +1,5 @@
 import { WORKSPACE_ROOT_REPO_ID } from '@canopy/protocol/ui-labels';
-import { validateId } from '../identifiers';
+import { isValidId } from '../identifiers';
 
 /**
  * The patch policy of `core.worktree.update` and the move arithmetic of
@@ -144,7 +144,11 @@ export function admitWorktreeMetadataPatch(
     for (const [repoId, base] of Object.entries(bases)) {
       // Source-backed workspaces address the workspace root through the
       // synthetic root repository id, which is not a plain slug.
-      if (repoId !== WORKSPACE_ROOT_REPO_ID) validateId(repoId, 'repoId');
+      if (repoId !== WORKSPACE_ROOT_REPO_ID && !isValidId(repoId))
+        refuse(
+          'invalid-patch',
+          'Invalid repoId: must be lowercase alphanumeric with hyphens',
+        );
       admittedBases[repoId] = requireBaseBranch(base);
     }
     admitted.trackedRepoBaseBranches = admittedBases;

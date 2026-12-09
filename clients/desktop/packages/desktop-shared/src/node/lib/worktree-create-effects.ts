@@ -26,7 +26,11 @@ import type {
   WorkspaceWorktreeRepairIssue,
 } from '../../types';
 import type { CreateWorktreeServiceOptions } from './worktree-service';
-import { readCanopyJson, writeCanopyJson } from './canopy-json';
+import {
+  getCanopyJsonPath,
+  readCanopyJson,
+  writeCanopyJson,
+} from './canopy-json';
 import { refuseOptionLikeWorktreePath } from './worktree-path-refusal';
 import {
   isProjectInstructionFileReadable,
@@ -184,12 +188,14 @@ async function validateWorkspaceRootWorktree(
     });
   }
 
+  // The brand's project config file name (CAN-9604).
+  const configFile = path.basename(getCanopyJsonPath(worktreeRoot));
   try {
     const manifest = await readCanopyJson(worktreeRoot);
     if (manifest === null) {
       issues.push({
         code: 'missing-canopy-json',
-        message: 'canopy.json is missing from the project root',
+        message: `${configFile} is missing from the project root`,
         blocking: true,
       });
     }
@@ -199,7 +205,7 @@ async function validateWorkspaceRootWorktree(
       message:
         error instanceof Error
           ? error.message
-          : 'canopy.json is invalid in the project root',
+          : `${configFile} is invalid in the project root`,
       blocking: true,
     });
   }

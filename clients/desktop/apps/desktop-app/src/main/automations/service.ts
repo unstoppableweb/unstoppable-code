@@ -156,6 +156,7 @@ import {
   type AutomationTrigger,
   type AutomationRemoteMetadata,
   type AutomationRunNowRequest,
+  type AutomationFailureReason,
   type AutomationSkipReason,
   type AutomationUpdateRequest,
   type AutomationsListResponse,
@@ -177,6 +178,7 @@ import {
   isSavedWorktreeReference,
   worktreeIdForSavedReference,
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import { isAutomationFailureReason } from '@canopy/protocol/agent-artifacts';
 import { CLOUD_MODEL_UNCONFIRMED_CODE } from '@canopy/protocol/canopy-core';
 import type {
   CloudModelPreflightResult,
@@ -346,6 +348,7 @@ import { isCursorRuntimeAvailable } from '../cursor/runtime-availability';
 import { rebindAgentSenderRequest } from '../agent-messaging/sender-context';
 import {
   AUTOMATION_WORK_ENTRY_UNAVAILABLE_MESSAGE,
+  AutomationRunFailure,
   automationSendCaller,
   automationSendIds,
   dispatchAutomationAction,
@@ -1895,6 +1898,12 @@ function isPersistedRun(value: unknown): value is ScheduledActivityRun {
   if (value.skipReason !== undefined && !isKnownSkipReason(value.skipReason)) {
     return false;
   }
+  // A reason this build doesn't know is dropped, keeping the run and its error.
+  if (
+    value.failureReason !== undefined &&
+    !isAutomationFailureReason(value.failureReason)
+  )
+    delete value.failureReason;
   if (
     value.idempotencyKey !== undefined &&
     typeof value.idempotencyKey !== 'string'
@@ -8174,7 +8183,11 @@ export class AutomationsService {
           ...(ifCommandOutput === undefined ? {} : { ifCommandOutput }),
         });
       }
-      if (!(error instanceof SharedPipelineReviewRequiredError)) {
+      // A known refusal is the app working as set up, not a defect to report.
+      if (
+        !(error instanceof SharedPipelineReviewRequiredError) &&
+        !(error instanceof AutomationRunFailure)
+      ) {
         reportMainAppError(error, { source: 'automation.run' });
       }
       return await this.completeRun(activityId, runId, {
@@ -8183,6 +8196,9 @@ export class AutomationsService {
           error instanceof SharedPipelineReviewRequiredError
             ? SHARED_PIPELINE_REVIEW_MESSAGE
             : getErrorMessage(error),
+        ...(error instanceof AutomationRunFailure
+          ? { failureReason: error.reason }
+          : {}),
         ...(error instanceof SharedPipelineReviewRequiredError
           ? {
               sharedPipelineReview: {
@@ -8217,6 +8233,7 @@ export class AutomationsService {
       | {
           status: 'failure';
           error: string;
+          failureReason?: AutomationFailureReason;
           sharedPipelineReview?: SharedPipelineReviewOutcome;
           ifCommandOutput?: string;
           ifCommandError?: string;
@@ -8262,12 +8279,17 @@ export class AutomationsService {
             ...(resolvedChatId ? { chatId: resolvedChatId } : {}),
           };
           delete archived.error;
+          delete archived.failureReason;
           delete archived.skipReason;
         } else if (outcome.status === 'failure') {
           archived.error = outcome.error;
+          if (outcome.failureReason)
+            archived.failureReason = outcome.failureReason;
+          else delete archived.failureReason;
           delete archived.skipReason;
         } else {
           archived.error = outcome.message;
+          delete archived.failureReason;
           archived.skipReason = outcome.skipReason;
         }
         if (activity) {
@@ -8325,12 +8347,16 @@ export class AutomationsService {
           ...(resolvedChatId ? { chatId: resolvedChatId } : {}),
         };
         delete run.error;
+        delete run.failureReason;
         delete run.skipReason;
       } else if (outcome.status === 'failure') {
         run.error = outcome.error;
+        if (outcome.failureReason) run.failureReason = outcome.failureReason;
+        else delete run.failureReason;
         delete run.skipReason;
       } else {
         run.error = outcome.message;
+        delete run.failureReason;
         run.skipReason = outcome.skipReason;
       }
       if (activity) {
@@ -10018,6 +10044,8 @@ export class AutomationsService {
           executionContext,
           result.error,
         );
+      if (isAutomationFailureReason(result.errorCode))
+        throw new AutomationRunFailure(result.error, result.errorCode);
       throw new Error(result.error);
     }
     return result.data.id;
@@ -10373,13 +10401,16 @@ export class AutomationsService {
             executionContext,
           ).catch(() => null)
         : null;
-    throw new Error(
-      backgroundExecutionDeniedMessage(decision.reason, {
-        ...(turnedOff ? { turnedOff } : {}),
-        ...(mismatch ? { mismatch } : {}),
-        ...(decision.subject ? { subject: decision.subject } : {}),
-      }),
-    );
+    const message = backgroundExecutionDeniedMessage(decision.reason, {
+      ...(turnedOff ? { turnedOff } : {}),
+      ...(mismatch ? { mismatch } : {}),
+      ...(decision.subject ? { subject: decision.subject } : {}),
+    });
+    // The owner can no longer reach the target; other denials aren't access.
+    throw decision.reason === 'access-removed' ||
+      decision.reason === 'context-mismatch'
+      ? new AutomationRunFailure(message, 'access_removed')
+      : new Error(message);
   }
 
   /**

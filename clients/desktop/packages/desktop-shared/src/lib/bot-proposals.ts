@@ -1,6 +1,7 @@
 import type { BotGlyph } from '@canopy/protocol/bot-glyph';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 import type { ChatTabPluginSelections } from '../types';
+import type { BotShareApi } from './bot-share';
 
 /**
  * The Bot proposal card's window route (CAN-8133). An agent proposes a Bot
@@ -310,7 +311,7 @@ export type BotSettingsSaveResponse =
       enabled: boolean;
     };
 
-export interface BotsApi extends BotsEventsApi {
+export interface BotsApi extends BotsEventsApi, BotShareApi {
   /** Creates a Bot as this computer's person; never reachable remotely. */
   create(request: BotCreateRequest): Promise<BotCreateResponse>;
   /** Moves a legacy Orchestrator task into a new Bot; never reachable remotely. */

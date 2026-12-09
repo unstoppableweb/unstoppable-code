@@ -278,6 +278,12 @@ export const HelloParamsSchema = z.object({
    * `REMOTE_CORE_OPERATIONS` (CAN-4182). Without it the host refuses them.
    */
   expiries: z.boolean().optional(),
+  /**
+   * This controller sends a channel over `core.call` when the host lists the
+   * channel's operation (CAN-8398 2b), so the host refuses that channel to
+   * the session. Hosts released before it strip the field.
+   */
+  coreCalls: z.boolean().optional(),
 });
 export type HelloParams = z.infer<typeof HelloParamsSchema>;
 
@@ -573,14 +579,30 @@ export type RemoteCoreOperation = keyof typeof REMOTE_CORE_OPERATIONS;
  * The core operations a host serves a browser controller (CAN-8398 1a, and
  * search in 1c): the file tree reads, as its `remote-device:<id>` principal
  * with exactly `worker.filesystem.read`. Unlike `REMOTE_CORE_OPERATIONS` they
- * all meet the per-call gate. Search runs in `name` mode with no preview, and
- * link resolution in `transcript` mode only.
+ * all meet the per-call gate. Search runs in `name` mode with no preview and
+ * patterns only in the bounded search glob grammar (CAN-8946), and link
+ * resolution in `transcript` mode only.
  */
 export const REMOTE_BROWSER_CORE_OPERATIONS = {
   'worker.filesystem.roots.list': 1,
   'worker.filesystem.directory.list': 1,
   'worker.filesystem.search': 1,
   'worker.filesystem.link.resolve': 1,
+} as const;
+
+/**
+ * The core operations a host serves a desktop controller's windows beyond
+ * `REMOTE_CORE_OPERATIONS` (CAN-8398 2a, CAN-6501 PR 8): the Share dialog's
+ * preview and scope save, and the recipient's accepted list and fork
+ * provenance, each with exactly the grants it requires. All of them meet the
+ * per-call gate. Run status stays on its channel until `run.get` answers
+ * within the core deadline (CAN-9515).
+ */
+export const REMOTE_DESKTOP_CORE_OPERATIONS = {
+  'core.publication.preview.get': 1,
+  'core.publication.fileScope.update': 1,
+  'core.sharedContainer.acceptance.list': 1,
+  'core.sharedContainer.forkProvenance.get': 1,
 } as const;
 
 /**

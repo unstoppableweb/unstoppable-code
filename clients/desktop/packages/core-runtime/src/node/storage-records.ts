@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, rename, rm } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { dirname, join, posix, resolve } from 'node:path';
 
 import {
@@ -56,7 +56,21 @@ export async function readOwnerFlipRecord(
 ): Promise<OwnerFlipRecordRead> {
   let text: string;
   try {
-    text = await readFile(ownerFlipRecordFile(dataRoot, namespaceId), 'utf8');
+    // Below the data root, only what the record's writer makes: folders, then
+    // a regular file. A link would let a record elsewhere decide this row.
+    const parts = ownerFlipRecordPath(namespaceId).split(posix.sep);
+    let at = dataRoot;
+    for (const [index, part] of parts.entries()) {
+      at = join(at, part);
+      const stats = await lstat(at);
+      if (index < parts.length - 1 ? !stats.isDirectory() : !stats.isFile())
+        return {
+          kind: 'unreadable',
+          reason:
+            'The owner record is not a regular file inside the data root.',
+        };
+    }
+    text = await readFile(at, 'utf8');
   } catch (error) {
     if (errorCode(error) === 'ENOENT') return { kind: 'absent' };
     return {

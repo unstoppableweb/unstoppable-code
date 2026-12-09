@@ -20,9 +20,29 @@ import {
 import type { BackgroundTaskHostActions } from './background-tasks-section';
 import { backgroundTaskStopAccessibleLabel } from './BackgroundProcessesSectionBody';
 import { TaskStopAction } from './TaskStopAction';
-import { Surface } from '@canopy/ui-shared/components';
+import { MAX_ANSI_LINE_CHARS, Surface } from '@canopy/ui-shared/components';
 
 const MAX_DETAIL_OUTPUT_LINES = 5000;
+const MAX_DETAIL_OUTPUT_CHARS = 4_000_000;
+
+/**
+ * `lines` then `added`, as the dialog keeps them: the newest 5,000 lines
+ * within 4,000,000 characters, oldest first out. A newest line longer than
+ * that alone keeps the end a row shows whole (CAN-9783).
+ */
+export function appendDetailOutput(
+  lines: readonly string[],
+  added: readonly string[],
+): string[] {
+  const next = [...lines, ...added].slice(-MAX_DETAIL_OUTPUT_LINES);
+  let start = next.length;
+  let chars = 0;
+  while (start > 0 && chars + next[start - 1].length <= MAX_DETAIL_OUTPUT_CHARS)
+    chars += next[--start].length;
+  if (start === next.length && start > 0)
+    return [next[start - 1].slice(-MAX_ANSI_LINE_CHARS)];
+  return start === 0 ? next : next.slice(start);
+}
 
 /**
  * How long the modal keeps listening for output after the task reaches a
@@ -156,7 +176,7 @@ export function BackgroundTaskDetailModal({
           setTruncated(false);
           setCapturedOnly(false);
         } else if (response.lines.length > 0) {
-          setLines(response.lines);
+          setLines(appendDetailOutput([], response.lines));
           setTruncated(response.truncated);
           setCapturedOnly(false);
         } else {
@@ -206,12 +226,7 @@ export function BackgroundTaskDetailModal({
     const subscribeOutput = actionsRef.current?.subscribeOutput;
     if (!outputStreamKey || !streaming || !subscribeOutput) return;
     return subscribeOutput(outputStreamKey, (newLines) => {
-      setLines((prev) => {
-        const next = [...prev, ...newLines];
-        return next.length > MAX_DETAIL_OUTPUT_LINES
-          ? next.slice(-MAX_DETAIL_OUTPUT_LINES)
-          : next;
-      });
+      setLines((prev) => appendDetailOutput(prev, newLines));
     });
   }, [outputStreamKey, streaming]);
 

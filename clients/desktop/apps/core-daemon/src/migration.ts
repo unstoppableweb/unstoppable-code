@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import {
   createRuntimeProfileGraph,
   defineRuntimeModule,
@@ -407,16 +409,90 @@ export function prepareDaemonMigration(options: {
 
 /**
  * The identity facts the device key's composition admits by (CAN-9055).
- * Production has no source for any of them yet, so main passes none.
+ * `daemonMigrationFacts` is production's source.
  */
 export interface DaemonMigrationFacts {
   readonly expected: MigrationLauncherExpectation;
-  readonly host: () => MigrationHostFacts;
+  readonly host: (identity: CanopyRuntimeIdentity) => MigrationHostFacts;
   readonly missingPrerequisites: () => readonly string[];
   /** The device key slot's epoch; never taken from the launcher. */
   readonly epoch: () => number;
   /** This daemon's place in release order, for a copy resumed across builds. */
   readonly buildOrder: MigrationBuildOrder;
+}
+
+/**
+ * Prerequisites with no production source yet (CAN-9055 Q3). While any is
+ * listed, admission refuses every launcher, even with the switch on.
+ */
+export const DEVICE_KEY_MIGRATION_PREREQUISITES: readonly string[] =
+  Object.freeze(['va-3-injection-closure', 'can-4507-entitlements']);
+
+/**
+ * Release order from the build number (CAN-9055 Q9a): the release workflow's
+ * counter, compiled in. Missing or malformed has none, so it never migrates.
+ */
+export function migrationBuildOrder(
+  buildNumber: string,
+): MigrationBuildOrder | undefined {
+  const number = /^[1-9]\d*$/.test(buildNumber) ? Number(buildNumber) : NaN;
+  // The counter alone orders; a fixed version keeps the journal's shape.
+  return Number.isSafeInteger(number) ? { version: '0', number } : undefined;
+}
+
+/**
+ * The device key composition's production facts (CAN-9055 5w-3d), or none
+ * unless this is a release build with its signing team and a release order.
+ */
+export function daemonMigrationFacts(build: {
+  readonly buildId: string;
+  readonly flavorId: string;
+  readonly secureMode: string;
+  readonly teamId: string;
+  readonly buildVersion: string;
+  readonly buildNumber: string;
+  readonly executablePath: string;
+}): DaemonMigrationFacts | undefined {
+  const buildOrder = migrationBuildOrder(build.buildNumber);
+  if (
+    !build.buildId ||
+    !build.flavorId ||
+    !build.secureMode ||
+    !build.teamId ||
+    !buildOrder
+  )
+    return undefined;
+  let digest: string | undefined;
+  const coreDigest = (): string =>
+    (digest ??= createHash('sha256')
+      .update(readFileSync(build.executablePath))
+      .digest('hex'));
+  return {
+    expected: {
+      teamId: build.teamId,
+      flavorId: build.flavorId,
+      buildId: build.buildId,
+      secureMode: build.secureMode,
+    },
+    // shortcut: coreDigest hashes the executable, not its cdhash, and the package digest and update epoch reuse it and the version; Q1's answer replaces them.
+    host: ({ authorityId, runtimeId }) => {
+      // Admission reads a throw as host-unavailable and refuses.
+      if (!authorityId) throw new Error('Migration host unavailable.');
+      return {
+        authorityId,
+        coreAuthority: authorityId,
+        coreIncarnation: runtimeId,
+        coreDigest: coreDigest(),
+        buildId: build.buildId,
+        packageDigest: coreDigest(),
+        updateEpoch: build.buildVersion,
+      };
+    },
+    missingPrerequisites: () => DEVICE_KEY_MIGRATION_PREREQUISITES,
+    // shortcut: one epoch for the slot until P4 has a source for it (Q4).
+    epoch: () => 1,
+    buildOrder,
+  };
 }
 
 /** What the daemon hands its migration hook once the vault and control plane exist. */
@@ -468,7 +544,7 @@ export function daemonDeviceKeyMigration(options: {
       admission: {
         os: 'darwin',
         expected: facts.expected,
-        host: facts.host,
+        host: () => facts.host(identity),
         missingPrerequisites: facts.missingPrerequisites,
       },
       migrations: [

@@ -35,6 +35,20 @@ export const STEER_REQUEUE_INTENT = 'steer-requeue:';
 export const isSteerRestoreIntent = (commandId: string): boolean =>
   commandId.startsWith(STEER_RESTORE_INTENT) ||
   commandId.startsWith(STEER_REQUEUE_INTENT);
+/**
+ * Follows either prefix above on a typed steer's intent. Its row returns to
+ * the queue head, also after a restart (CAN-8967).
+ */
+export const TYPED_STEER_INTENT_MARK = 'typed:';
+export const isTypedSteerRestoreIntent = (commandId: string): boolean =>
+  isSteerRestoreIntent(commandId) &&
+  commandId
+    .slice(
+      commandId.startsWith(STEER_RESTORE_INTENT)
+        ? STEER_RESTORE_INTENT.length
+        : STEER_REQUEUE_INTENT.length,
+    )
+    .startsWith(TYPED_STEER_INTENT_MARK);
 
 /**
  * Whether the chat still owes delivery work and must not close: a send in

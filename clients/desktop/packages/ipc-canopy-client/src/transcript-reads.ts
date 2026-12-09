@@ -63,11 +63,19 @@ function readPage(value: unknown): TranscriptReadResult<DelegationPage> {
   return page ? { ok: true, value: page } : FAILED;
 }
 
+// A read asks for at most 64 KiB and a byte decodes to at most one
+// character. Once sliced, that computer can still end the page with its
+// 22-character "Kept on this computer." in place of a cut-off Bot memory
+// block; anything longer isn't its (CAN-9785).
+const CONTENT_TEXT_LIMIT = 65_536 + 22;
+
 function readContent(
   value: unknown,
 ): TranscriptReadResult<TranscriptContentRange> {
   const parsed = CoreChatContentReadResultSchema.safeParse(value);
-  return parsed.success ? { ok: true, value: parsed.data } : FAILED;
+  return parsed.success && parsed.data.text.length <= CONTENT_TEXT_LIMIT
+    ? { ok: true, value: parsed.data }
+    : FAILED;
 }
 
 function readBlocks(

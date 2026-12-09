@@ -222,6 +222,41 @@ export interface Observed {
   receiptRevision: number | undefined;
 }
 
+/**
+ * The writer the crash workload drives. The in-app host binds the desktop
+ * repository; the daemon writer's pass supplies a host that drives the daemon
+ * over a client session instead.
+ */
+export interface R0Writer {
+  command(step: Step): Promise<{ applied: boolean; revision: number }>;
+  observe(): Promise<Observed>;
+  holds(mutationId: string): Promise<boolean>;
+  lifecycle(): ReturnType<ChatStateV2Repository['getLifecycle']>;
+  drain(): Promise<void>;
+}
+
+export interface R0WriterHost {
+  open(
+    at: string,
+    format: Format,
+    onBoundary?: (point: DeltaJournalBoundary) => Promise<void>,
+  ): R0Writer;
+}
+
+export const inAppWriterHost: R0WriterHost = {
+  open(at, format, onBoundary) {
+    const repository = openAt(at, format, onBoundary);
+    return {
+      command: (step) =>
+        repository.transact(scope, step.mutations, step.options),
+      observe: () => observe(repository),
+      holds: (mutationId) => repository.hasMutation(scope, mutationId),
+      lifecycle: () => repository.getLifecycle(scope),
+      drain: () => repository.drainAll(),
+    };
+  },
+};
+
 /** A fresh data root per test, with every repository drained after it. */
 export function useR0Root(): () => string {
   let root = '';
@@ -280,8 +315,9 @@ export async function observe(
 export async function referenceStates(
   at: string,
   format: Format,
+  host: R0WriterHost = inAppWriterHost,
 ): Promise<Observed[]> {
-  const repository = openAt(at, format);
+  const writer = host.open(at, format);
   const states: Observed[] = [
     {
       revision: 0,
@@ -291,10 +327,10 @@ export async function referenceStates(
     },
   ];
   for (const step of STEPS) {
-    await repository.transact(scope, step.mutations, step.options);
-    states.push(await observe(repository));
+    await writer.command(step);
+    states.push(await writer.observe());
   }
-  await repository.drainAll();
+  await writer.drain();
   return states;
 }
 
@@ -325,16 +361,17 @@ async function journalSizes(at: string): Promise<Map<string, number>> {
 export async function expectCoverage(
   at: string,
   format: Format,
+  host: R0WriterHost = inAppWriterHost,
 ): Promise<void> {
   const hits: { step: string; point: DeltaJournalBoundary }[] = [];
   let current = '';
-  const repository = openAt(at, format, (point) => {
+  const writer = host.open(at, format, (point) => {
     hits.push({ step: current, point });
     return Promise.resolve();
   });
   for (const step of STEPS) {
     current = step.id;
-    await repository.transact(scope, step.mutations, step.options);
+    await writer.command(step);
   }
   for (const crash of crashCases(format))
     expect(hits).toContainEqual({ step: crash.step, point: crash.boundary });
@@ -352,6 +389,7 @@ export async function expectCrashImage(
   root: string,
   { format, step: crashStep, boundary, image }: CrashCase,
   expected: readonly Observed[],
+  host: R0WriterHost = inAppWriterHost,
 ): Promise<void> {
   const live = join(root, 'live');
   const crash = join(root, 'crash');
@@ -359,7 +397,7 @@ export async function expectCrashImage(
   let current = '';
   let injected = false;
   let sizesAtStepStart = new Map<string, number>();
-  const repository = openAt(live, format, async (point) => {
+  const writer = host.open(live, format, async (point) => {
     if (injected || current !== crashStep || point !== boundary) return;
     injected = true;
     await cp(live, crash, { recursive: true });
@@ -371,13 +409,9 @@ export async function expectCrashImage(
     current = step.id;
     if (step.id === crashStep) {
       sizesAtStepStart = await journalSizes(live);
-      await expect(
-        repository.transact(scope, step.mutations, step.options),
-      ).rejects.toThrow(`fault:${boundary}`);
+      await expect(writer.command(step)).rejects.toThrow(`fault:${boundary}`);
     } else {
-      acknowledged = (
-        await repository.transact(scope, step.mutations, step.options)
-      ).revision;
+      acknowledged = (await writer.command(step)).revision;
     }
   }
   expect(injected).toBe(true);
@@ -390,33 +424,30 @@ export async function expectCrashImage(
     }
   // The crashed process is gone; its image reopens where it was written,
   // since format 4 checkpoint markers name absolute paths.
-  await repository.drainAll().catch(() => undefined);
+  await writer.drain().catch(() => undefined);
   await rm(live, { recursive: true, force: true });
   await rename(crash, live);
 
   // A dropped image loses the in-flight record. A kept image holds it whole:
   // complete at record-written, durable from record-synced on.
   const recovered = image === 'dropped' ? acknowledged : acknowledged + 1;
-  const first = openAt(live, format);
-  expect(await observe(first)).toEqual(expected[recovered]);
-  expect(first.getLifecycle(scope)).toBe('ready');
-  expect(await first.hasMutation(scope, crashStep)).toBe(
-    recovered > acknowledged,
-  );
-  await first.drainAll();
+  const first = host.open(live, format);
+  expect(await first.observe()).toEqual(expected[recovered]);
+  expect(first.lifecycle()).toBe('ready');
+  expect(await first.holds(crashStep)).toBe(recovered > acknowledged);
+  await first.drain();
   const settled = await treeDigests(live, readPopulatedCache);
 
-  const second = openAt(live, format);
-  expect(await observe(second)).toEqual(expected[recovered]);
-  await second.drainAll();
+  const second = host.open(live, format);
+  expect(await second.observe()).toEqual(expected[recovered]);
+  await second.drain();
   expect(await treeDigests(live, readPopulatedCache)).toEqual(settled);
 
-  const retried = openAt(live, format);
-  const step = STEPS[stepIndex];
-  const commit = await retried.transact(scope, step.mutations, step.options);
+  const retried = host.open(live, format);
+  const commit = await retried.command(STEPS[stepIndex]);
   expect(commit.applied).toBe(recovered === acknowledged);
   expect(commit.revision).toBe(acknowledged + 1);
-  expect(await observe(retried)).toEqual(expected[acknowledged + 1]);
+  expect(await retried.observe()).toEqual(expected[acknowledged + 1]);
 }
 
 /** Whether `promise` settles once pending I/O callbacks have run. */

@@ -46,6 +46,7 @@ export function WorkflowAgentTranscript({
   ) => Promise<ActivityReadWorkflowAgentTranscriptResponse>;
 }): JSX.Element {
   const [lines, setLines] = useState<string[] | null>(null);
+  const [tooLarge, setTooLarge] = useState(false);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -67,6 +68,7 @@ export function WorkflowAgentTranscript({
       .then((res) => {
         if (cancelled) return;
         setLines(res.lines);
+        setTooLarge(res.tooLarge === true);
         setLoading(false);
       })
       .catch(() => {
@@ -98,7 +100,12 @@ export function WorkflowAgentTranscript({
       />
     );
   }
-  return <WorkflowAgentTranscriptFallback resultPreview={resultPreview} />;
+  return (
+    <WorkflowAgentTranscriptFallback
+      resultPreview={resultPreview}
+      tooLarge={tooLarge}
+    />
+  );
 }
 
 /**

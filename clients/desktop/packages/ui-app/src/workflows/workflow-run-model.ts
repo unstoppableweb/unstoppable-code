@@ -161,8 +161,10 @@ export const WORKFLOW_RUN_STARTER_LABELS: Readonly<
 };
 
 /**
- * Actions a row can offer. `respond`, `cancel` and `retry` are the row's
- * button; the rest sit in its More menu. `hide` is offered only where the
+ * Actions a row can offer. `respond`, `cancel`, `edit-limit` and `retry` are
+ * the row's button; the rest sit in its More menu. `edit-limit` opens the
+ * setting that refused the run, so it comes before a retry that would fail
+ * the same way. `hide` is offered only where the
  * host already keeps a per-run dismiss state. A host lists only what applies
  * to the row and what it can perform, so an action it cannot do is absent,
  * not disabled.
@@ -170,6 +172,7 @@ export const WORKFLOW_RUN_STARTER_LABELS: Readonly<
 export type WorkflowRunAction =
   | 'respond'
   | 'cancel'
+  | 'edit-limit'
   | 'retry'
   | 'rerun'
   | 'open-library'
@@ -183,6 +186,7 @@ export const WORKFLOW_RUN_ACTION_LABELS: Readonly<
 > = {
   respond: 'Respond',
   cancel: 'Cancel',
+  'edit-limit': 'Edit limit',
   retry: 'Try again',
   rerun: 'Rerun',
   'open-library': 'Open in Library',
@@ -195,6 +199,7 @@ export const WORKFLOW_RUN_ACTION_LABELS: Readonly<
 const PRIMARY_RUN_ACTIONS: readonly WorkflowRunAction[] = [
   'respond',
   'cancel',
+  'edit-limit',
   'retry',
 ];
 
@@ -423,6 +428,7 @@ export function menuWorkflowRunActions(
     'inspect',
     'open-workflow',
     'open-library',
+    'edit-limit',
     'rerun',
     'retry',
     'respond',

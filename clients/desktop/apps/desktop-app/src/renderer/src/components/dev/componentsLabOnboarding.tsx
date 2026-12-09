@@ -29,6 +29,7 @@ import {
 } from '@canopy/ui-shared/components';
 import {
   CodeIcon,
+  ForkSplitIcon,
   GlobeIcon,
   LogoutIcon,
   KeyIcon,
@@ -39,6 +40,7 @@ import {
 } from '@canopy/ui-shared/icons/AppIcons';
 import { ClaudeLogo } from '@canopy/ui-shared/icons/ClaudeLogo';
 import { CodexLogo } from '@canopy/ui-shared/icons/CodexLogo';
+import { OpenCodeLogo } from '@canopy/ui-shared/icons/OpenCodeLogo';
 import { TERMINAL_BG_COLOR, TERMINAL_THEME } from '@canopy/ui-app/terminal';
 import {
   SpecimenCell,
@@ -66,19 +68,33 @@ const MENU = [
   },
 ];
 
-/** Every state an agent row can be in, as first run's agents step draws it. */
-const AGENT_STATES: readonly (readonly [string, OnboardingAgentRowState])[] = [
+/**
+ * Every state an agent row can be in, as first run's agents step draws it.
+ * A state marked `download` shows OpenCode: Codex ships with the app, so
+ * only agents like OpenCode add support on the first press.
+ */
+const AGENT_STATES: readonly (readonly [
+  string,
+  OnboardingAgentRowState,
+  'download'?,
+])[] = [
   ['Checking whether it is signed in', { kind: 'checking' }],
   ['Not connected', { kind: 'idle', onConnect: noop }],
+  [
+    'Not connected, and a press downloads its support first',
+    { kind: 'idle', onConnect: noop, line: 'Add OpenCode support · 48 MB' },
+    'download',
+  ],
   [
     'Connecting by itself: a download with its progress',
     {
       kind: 'connecting',
-      status: 'Downloading the Codex CLI…',
+      status: 'Adding OpenCode support…',
       asks: false,
       progress: 0.4,
       cancel: noop,
     },
+    'download',
   ],
   [
     'Needs the person: lifted onto a card, with a code and its action',
@@ -124,6 +140,21 @@ const AGENT_STATES: readonly (readonly [string, OnboardingAgentRowState])[] = [
               </CodeBlock>
             </div>
           </AuthLoginTerminalFrame>
+        </div>
+      ),
+    },
+  ],
+  [
+    'A form under the row: a press on the header folds it back',
+    {
+      kind: 'connecting',
+      status: 'Choose a gateway and add your key',
+      asks: true,
+      collapsible: true,
+      cancel: noop,
+      expanded: (
+        <div className="pb-4 text-xs fg-secondary">
+          The AI gateway setup form opens here.
         </div>
       ),
     },
@@ -433,7 +464,10 @@ function WelcomePointsSpecimen({
           We never sell or train on your data
         </OnboardingPoint>
         <OnboardingPoint icon={<KeyIcon size="md" aria-hidden />}>
-          Bring your own subscription
+          <span className="flex flex-col gap-0.5">
+            <span>Bring your own subscription</span>
+            <span className="text-xs fg-tertiary">Claude, Codex and more</span>
+          </span>
         </OnboardingPoint>
         <OnboardingDataChoices
           rows={USAGE_DATA_GROUP_ROWS}
@@ -515,15 +549,23 @@ export function OnboardingSpecimen(): JSX.Element {
   return (
     <SpecimenPanel>
       <SpecimenGrid min={360}>
-        {AGENT_STATES.map(([label, state]) => (
+        {AGENT_STATES.map(([label, state, download]) => (
           <SpecimenCell key={label} label={label}>
             <div className="w-96 px-4 pt-4">
               <OnboardingAgentList aria-label={label}>
                 <OnboardingAgentRow
-                  name={state.kind === 'connected' ? 'Claude' : 'Codex'}
+                  name={
+                    state.kind === 'connected'
+                      ? 'Claude'
+                      : download
+                        ? 'OpenCode'
+                        : 'Codex'
+                  }
                   mark={
                     state.kind === 'connected' ? (
                       <ClaudeLogo className="size-5" />
+                    ) : download ? (
+                      <OpenCodeLogo className="size-5" />
                     ) : (
                       <CodexLogo className="size-5" />
                     )
@@ -535,9 +577,28 @@ export function OnboardingSpecimen(): JSX.Element {
             </div>
           </SpecimenCell>
         ))}
-        <SpecimenCell label="Two lists: the agents, then the account set apart with its subtitle">
+        <SpecimenCell label="Two lists: API billing, then the subscriptions a person brings">
           <div className="flex w-96 flex-col gap-6 px-4 pt-4">
-            <OnboardingAgentList aria-label="Agents">
+            <OnboardingAgentList aria-label="API billing" title="API billing">
+              <OnboardingAgentRow
+                name="Unstoppable Code"
+                mark={<CodeIcon size="md" />}
+                state={{
+                  kind: 'idle',
+                  onConnect: noop,
+                  line: 'Pay as you go with AI Credits',
+                }}
+              />
+              <OnboardingAgentRow
+                name="AI gateway"
+                mark={<ForkSplitIcon size="lg" aria-hidden />}
+                state={{ kind: 'idle', onConnect: noop }}
+              />
+            </OnboardingAgentList>
+            <OnboardingAgentList
+              aria-label="Bring your own subscription"
+              title="Bring your own subscription"
+            >
               <OnboardingAgentRow
                 name="Claude"
                 mark={<ClaudeLogo className="size-5" />}
@@ -553,15 +614,14 @@ export function OnboardingSpecimen(): JSX.Element {
                 mark={<CodexLogo className="size-5" />}
                 state={{ kind: 'idle', onConnect: noop }}
               />
-            </OnboardingAgentList>
-            <OnboardingAgentList
-              aria-label="Account"
-              title="Pay as you go with AI Credits"
-            >
               <OnboardingAgentRow
-                name="Unstoppable Code"
-                mark={<CodeIcon size="md" />}
-                state={{ kind: 'idle', onConnect: noop }}
+                name="OpenCode"
+                mark={<OpenCodeLogo className="size-5" />}
+                state={{
+                  kind: 'idle',
+                  onConnect: noop,
+                  line: 'Add OpenCode support · 48 MB',
+                }}
               />
             </OnboardingAgentList>
           </div>

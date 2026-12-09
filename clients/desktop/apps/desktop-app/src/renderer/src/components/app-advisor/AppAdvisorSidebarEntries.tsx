@@ -15,7 +15,10 @@
  * archive runs there (main forwards `archiveWorkEntryId` as an
  * `archive_entry` command): its open chat moves to the next chat or the
  * Primary, and the chat lands in its Archived and deleted list. Pin,
- * rename, delete and groups are not offered here.
+ * rename, delete and groups are not offered here. Under the Bots section a
+ * row's hover shows an Archive button instead of ••• (CAN-9556), disabled
+ * with the reason while the chat has live work; the menu stays on
+ * right-click and touch.
  *
  * A custom Bot's row lists its Tasks the same way, from its own workspace,
  * and choosing one opens that Bot on it (CAN-8614).
@@ -238,10 +241,12 @@ function AppAdvisorSidebarEntryRow({
   botId,
   entry,
   selected,
+  archiveOnHover,
 }: {
   botId: BotId;
   entry: CoworkWorkEntryMeta;
   selected: boolean;
+  archiveOnHover: boolean;
 }): JSX.Element {
   const { working, unread } = useEntryStatus(botId, entry);
   const rowTestId = `sidebar-app-advisor-entry-${entry.id}`;
@@ -296,6 +301,15 @@ function AppAdvisorSidebarEntryRow({
             )
         }
         {...(archivable ? { renderMenuItems, menuLabel: entry.title } : {})}
+        {...(archivable && archiveOnHover
+          ? {
+              hoverActions: 'compact' as const,
+              onArchive: (): void => begin('archive'),
+              ...(removalDisabledReason === undefined
+                ? {}
+                : { archiveDisabledReason: removalDisabledReason }),
+            }
+          : {})}
       />
       {archivable && confirmingRemoval !== null && (
         <WorkEntryRemovalConfirmDialog
@@ -324,6 +338,7 @@ export function AppAdvisorSidebarEntries({
   docked,
   botId = APP_ADVISOR_BOT_ID,
   maxEntries,
+  archiveOnHover = false,
 }: {
   entries: readonly CoworkWorkEntryMeta[];
   /** This Bot's page shows in this window: its chat is selected. */
@@ -336,6 +351,11 @@ export function AppAdvisorSidebarEntries({
    * when omitted.
    */
   maxEntries?: number;
+  /**
+   * Hover shows Archive instead of ••• on the Orchestrator's chats, as the
+   * Bots section does (CAN-9556). Unset, rows keep their ••• on hover.
+   */
+  archiveOnHover?: boolean;
 }): JSX.Element | null {
   const activeWorkEntryId = useAppAdvisorActiveEntryId();
   const selectedId = useMemo(
@@ -369,6 +389,7 @@ export function AppAdvisorSidebarEntries({
           botId={botId}
           entry={entry}
           selected={entry.id === selectedId}
+          archiveOnHover={archiveOnHover}
         />
       ))}
       {maxEntries !== undefined && (showAll || hiddenCount > 0) && (

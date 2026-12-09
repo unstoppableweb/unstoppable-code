@@ -59,6 +59,7 @@ import type {
 } from '@canopy/desktop-shared/types';
 import type { ChatMutationOptions, ChatScopeKey } from './chat-state-contracts';
 import type { CanonicalChatState } from './chat-state-reducer';
+import { typedSteerMatchesTurn } from '../agents/typed-steer-turn-model-config';
 import type { AgentSession, SteeringTarget } from '../agents/types';
 import {
   claimDelegationDelivery,
@@ -108,6 +109,7 @@ import {
   resolveInputHistoryNotDelivered,
   STEER_REQUEUE_INTENT,
   STEER_RESTORE_INTENT,
+  TYPED_STEER_INTENT_MARK,
   type ChatPickupVerdict,
   type InputDeliveryObservation,
   type InputHistoryVerdict,
@@ -134,6 +136,31 @@ type SteerClaim = Receipt & {
   precedingQueueIds?: string[];
 };
 type CommandReceipt = NonNullable<ChatMutationOptions['commandResult']>;
+
+/** A typed send's automatic steer into the turn it named (CAN-8967). */
+export interface TypedSteer {
+  readonly steerTurnId: string;
+  /**
+   * The queue's admission. The coordinator combines it with the turn match
+   * and re-reads both inside the claim, at its publication and in the
+   * provider's final pre-send callback (CAN-9617).
+   */
+  readonly stillAdmitted: () => boolean;
+}
+const TYPED_STEER_UNMATCHED =
+  'The running turn no longer matches this message. It stays queued.';
+
+function isSameSteeringTarget(
+  live: SteeringTarget | undefined,
+  pinned: SteeringTarget | undefined,
+): boolean {
+  return (
+    live !== undefined &&
+    pinned !== undefined &&
+    live.sessionId === pinned.sessionId &&
+    live.turnId === pinned.turnId
+  );
+}
 
 type SteerRefusalReceipt = Pick<Receipt, 'commandId'> & {
   outcome: 'not_found';
@@ -222,6 +249,8 @@ interface SteerRestore {
   /** The remote sender's check; `undefined` for this computer's own row. */
   readonly rowCanCommit: ChatPairingCheck | undefined;
   readonly lateSettlement?: boolean;
+  /** A typed send's steer: a refusal restores it at the head (CAN-8967). */
+  readonly typed?: boolean;
 }
 
 function steerPairingCheck(
@@ -1621,6 +1650,8 @@ export class ChatInputDeliveryCoordinator {
     pairing?: SteerPairing,
     /** The host queue row this steer takes; its claim owns that copy. */
     takenQueueId?: string,
+    /** A typed send's automatic steer (CAN-8967, CAN-9617). */
+    typed?: TypedSteer,
   ): Promise<boolean> {
     return this.steerQueuedInternal(
       request,
@@ -1634,6 +1665,7 @@ export class ChatInputDeliveryCoordinator {
       undefined,
       pairing,
       takenQueueId,
+      typed,
     );
   }
 
@@ -1649,6 +1681,7 @@ export class ChatInputDeliveryCoordinator {
     onWatcherHeld?: (held: ChatWatcherHeldOutcome) => void,
     pairing?: SteerPairing,
     takenQueueId?: string,
+    typed?: TypedSteer,
   ): Promise<boolean> {
     const {
       commandAttempt = 0,
@@ -1725,6 +1758,24 @@ export class ChatInputDeliveryCoordinator {
       if (checkLiveEligibility) throw new SteeringEligibilityLostError();
       throw new OrdinarySteerFallbackError();
     }
+    // A typed steer joins only the Codex turn whose settings and effort its
+    // check read; that native turn is pinned as the steer target (CAN-8967).
+    const typedAdmission =
+      typed && caps.provider === 'codex'
+        ? await typedSteerMatchesTurn(session, typed.steerTurnId, request)
+        : undefined;
+    const typedTarget = typedAdmission?.target;
+    // The one typed admission: the follow-up still matches the pinned turn and
+    // the queue still admits it. The claim, its publication and Codex's final
+    // pre-send callback all read this, so no condition is checked at only some
+    // of them (CAN-9617).
+    const admittedTyped: TypedSteer | undefined = typed && {
+      steerTurnId: typed.steerTurnId,
+      stillAdmitted: () =>
+        typedAdmission?.stillMatches() === true && typed.stillAdmitted(),
+    };
+    if (admittedTyped && (!typedTarget || !admittedTyped.stillAdmitted()))
+      throw new Error(TYPED_STEER_UNMATCHED);
     // A refused approval check still transfers the input to ordinary delivery.
     const steeringRead = this.steerable(request, tab, session, read)
       ? read
@@ -1761,7 +1812,7 @@ export class ChatInputDeliveryCoordinator {
         : undefined;
     const now = Date.now();
     const steeringTarget: SteeringTarget | undefined =
-      session.getSteeringTarget?.();
+      typedTarget ?? session.getSteeringTarget?.();
     let epoch = 0;
     let claimCapabilities = caps;
     let hostClaimed = false;
@@ -1813,6 +1864,27 @@ export class ChatInputDeliveryCoordinator {
             throw new Error(
               'Stop or Interrupt superseded the steering request',
             );
+          // Still the named turn and the native turn its check read, with no
+          // other input in flight (CAN-8967).
+          if (
+            admittedTyped &&
+            (!isSameSteeringTarget(
+              session.getSteeringTarget?.(),
+              typedTarget,
+            ) ||
+              current.runtimeByChatId[request.chatId]?.activeTurn
+                ?.userMessageId !== admittedTyped.steerTurnId ||
+              ledger.rows.some(
+                (row) =>
+                  row.id !== request.userMessageId &&
+                  (row.queueIntent !== undefined ||
+                    row.state === 'sending' ||
+                    row.state === 'pending' ||
+                    row.state === 'cancelling'),
+              ) ||
+              !admittedTyped.stillAdmitted())
+          )
+            throw new Error(TYPED_STEER_UNMATCHED);
           if (
             ledger.rows.some(
               (row) =>
@@ -1927,6 +1999,11 @@ export class ChatInputDeliveryCoordinator {
               throw new SteeringEligibilityLostError();
             if (deliveryOwner && !deliveryOwner.isActive())
               throw new SteeringEligibilityLostError();
+            // The checks above ran while the transaction was built; its write
+            // was awaited since. A send queued or a turn adopted meanwhile
+            // refuses the claim here, so the row stays queued (CAN-9617).
+            if (admittedTyped && !admittedTyped.stillAdmitted())
+              throw new Error(TYPED_STEER_UNMATCHED);
           },
         },
       );
@@ -1974,6 +2051,7 @@ export class ChatInputDeliveryCoordinator {
         onWatcherHeld,
         pairing,
         workflowReceipt,
+        admittedTyped,
       );
       if (workflowSteer) {
         const row = submitted
@@ -2032,6 +2110,7 @@ export class ChatInputDeliveryCoordinator {
     onWatcherHeld?: (held: ChatWatcherHeldOutcome) => void,
     pairing?: SteerPairing,
     workflowReceipt?: CommandReceipt,
+    typed?: TypedSteer,
   ): Promise<boolean> {
     const canCommit = steerPairingCheck(pairing);
     const presentationOrigin = {
@@ -2050,6 +2129,30 @@ export class ChatInputDeliveryCoordinator {
       refusal: ChatInputRefusal | undefined,
       receipt?: SteerRefusalReceipt,
     ): Promise<void> => {
+      // Every refusal of a typed steer returns its row to the queue head while
+      // its attempt and epoch still hold; the restore checks both (CAN-8967).
+      if (typed) {
+        let restored: boolean;
+        try {
+          restored = await this.restoreRejectedAsOrdinary(
+            target,
+            rowId,
+            attemptId,
+            epoch,
+            reason,
+            ordinaryFallback,
+            refusal,
+            { site: 'not-steerable', rowCanCommit: pairing?.row, typed: true },
+          );
+        } catch (error) {
+          deliveryOwner?.retire();
+          throw new RefusedSteerSettlementError(error);
+        }
+        if (restored) {
+          deliveryOwner?.release();
+          return;
+        }
+      }
       try {
         await this.markNeverSent(
           target,
@@ -2110,7 +2213,11 @@ export class ChatInputDeliveryCoordinator {
             heldReason,
             ordinaryFallback,
             undefined,
-            { site: 'watcher-held', rowCanCommit: pairing?.row },
+            {
+              site: 'watcher-held',
+              rowCanCommit: pairing?.row,
+              typed: typed !== undefined,
+            },
           );
           if (!restored)
             await this.markNeverSent(
@@ -2159,7 +2266,11 @@ export class ChatInputDeliveryCoordinator {
             'agent_send:not_found',
             ordinaryFallback,
             undefined,
-            { site: 'steering-actor', rowCanCommit: pairing?.row },
+            {
+              site: 'steering-actor',
+              rowCanCommit: pairing?.row,
+              typed: typed !== undefined,
+            },
           );
           if (!restored)
             await this.markNeverSent(
@@ -2239,7 +2350,11 @@ export class ChatInputDeliveryCoordinator {
                 reason,
                 ordinaryFallback,
                 undefined,
-                { site: 'workflow-author', rowCanCommit: pairing?.row },
+                {
+                  site: 'workflow-author',
+                  rowCanCommit: pairing?.row,
+                  typed: typed !== undefined,
+                },
               )
             ) {
               deliveryOwner?.release();
@@ -2310,7 +2425,11 @@ export class ChatInputDeliveryCoordinator {
           reason,
           ordinaryFallback,
           notSteerable,
-          { site: 'approval-mismatch', rowCanCommit: pairing?.row },
+          {
+            site: 'approval-mismatch',
+            rowCanCommit: pairing?.row,
+            typed: typed !== undefined,
+          },
         );
         if (restored) {
           deliveryOwner?.release();
@@ -2337,7 +2456,11 @@ export class ChatInputDeliveryCoordinator {
           CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
           ordinaryFallback,
           refusal,
-          { site: 'pairing-revoked', rowCanCommit: pairing?.row },
+          {
+            site: 'pairing-revoked',
+            rowCanCommit: pairing?.row,
+            typed: typed !== undefined,
+          },
         );
         if (restored) {
           deliveryOwner?.release();
@@ -2355,12 +2478,16 @@ export class ChatInputDeliveryCoordinator {
     };
     if (canCommit && !canCommit()) return settleRevokedSteer();
     // Buffered workflow and remote steers stay bound to the captured turn.
-    const needsTurnFence = Boolean(workflowReceipt || canCommit);
+    // So do typed steers, which re-read their whole admission, turn match
+    // included, in Codex's final pre-send callback (CAN-8967, CAN-9617).
+    const needsTurnFence = Boolean(workflowReceipt || canCommit || typed);
     const handoff =
       needsTurnFence && attempt.rootUserMessageId !== undefined
         ? {
             expectedTurnId: attempt.rootUserMessageId,
-            canHandoff: canCommit ?? ((): boolean => true),
+            canHandoff: typed
+              ? (): boolean => (canCommit?.() ?? true) && typed.stillAdmitted()
+              : (canCommit ?? ((): boolean => true)),
           }
         : undefined;
     const steerable =
@@ -2388,7 +2515,11 @@ export class ChatInputDeliveryCoordinator {
           reason,
           ordinaryFallback,
           refusal,
-          { site: 'not-steerable', rowCanCommit: pairing?.row },
+          {
+            site: 'not-steerable',
+            rowCanCommit: pairing?.row,
+            typed: typed !== undefined,
+          },
         );
         if (restored) {
           deliveryOwner?.release();
@@ -2588,7 +2719,11 @@ export class ChatInputDeliveryCoordinator {
             result.reason,
             ordinaryFallback,
             result.refusal,
-            { site: 'provider-refusal', rowCanCommit: pairing?.row },
+            {
+              site: 'provider-refusal',
+              rowCanCommit: pairing?.row,
+              typed: typed !== undefined,
+            },
           );
           if (restored) {
             deliveryOwner?.release();
@@ -2650,6 +2785,7 @@ export class ChatInputDeliveryCoordinator {
               resolution.admission,
               deliveryOwner,
               pairing?.row,
+              typed !== undefined,
             );
           })
           .catch(() => {
@@ -2732,6 +2868,7 @@ export class ChatInputDeliveryCoordinator {
     deliveryOwner?: DelegationDeliveryOwnership,
     /** A remote row's sender check, re-attached if the row goes back (CAN-7947). */
     rowCanCommit?: ChatPairingCheck,
+    typed = false,
   ): Promise<void> {
     if (result.attemptId !== attemptId) return;
 
@@ -2751,6 +2888,7 @@ export class ChatInputDeliveryCoordinator {
               site: 'late-settlement',
               rowCanCommit,
               lateSettlement: true,
+              typed,
             },
           );
           if (restored) {
@@ -2927,16 +3065,19 @@ export class ChatInputDeliveryCoordinator {
     reason: string,
     ordinaryFallback: 'restore' | 'requeue',
     refusal: ChatInputRefusal | undefined,
-    { rowCanCommit, lateSettlement = false }: SteerRestore,
+    { rowCanCommit, lateSettlement = false, typed = false }: SteerRestore,
   ): Promise<boolean> {
     if (rowCanCommit && !rowCanCommit()) return false;
     // This method restores the row on 'restore' and on a late settlement. Its
-    // intent stays on the row until that restore lands (CAN-8517).
+    // intent stays on the row until that restore lands (CAN-8517). A typed
+    // steer's intent is marked, so it returns to the head, and a late one
+    // returns ordinary-only (CAN-8967).
+    const mark = typed ? TYPED_STEER_INTENT_MARK : '';
     const commandId =
-      ordinaryFallback === 'restore'
-        ? `${STEER_RESTORE_INTENT}${attemptId}`
+      ordinaryFallback === 'restore' && !(typed && lateSettlement)
+        ? `${STEER_RESTORE_INTENT}${mark}${attemptId}`
         : lateSettlement
-          ? `${STEER_REQUEUE_INTENT}${attemptId}`
+          ? `${STEER_REQUEUE_INTENT}${mark}${attemptId}`
           : undefined;
     const intentKey = `${this.key(target)}:${rowId}:${commandId}`;
     // A workflow steer's refusal is recorded with the cancellation and its
@@ -2963,8 +3104,9 @@ export class ChatInputDeliveryCoordinator {
           ledger.epoch !== epoch ||
           this.isSuspended(target) ||
           // Ordinary delivery re-reads approval authority when its turn starts,
-          // so a message narrower than the chat still goes that way.
-          !inputRequestMatchesNonApprovalSettings(row.payload, tab)
+          // so a message narrower than the chat still goes that way. A typed
+          // send keeps its own settings and goes back either way (CAN-8967).
+          (!typed && !inputRequestMatchesNonApprovalSettings(row.payload, tab))
         ) {
           return ledger;
         }

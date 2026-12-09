@@ -28,6 +28,7 @@ import {
   DESKTOP_ONE_WINDOW_MODE,
   HOSTED_DELEGATION_MAX_MS,
   PAIR_PROOF_LABEL,
+  type REMOTE_DESKTOP_CORE_OPERATIONS,
   VOICE_CALL_EVENT_CHANNEL,
   VOICE_CALL_SIGNAL_CHANNEL,
   decodeCanonicalBase64url,
@@ -43,6 +44,7 @@ import type {
   ClaudeModSurfaceUpdate,
 } from '@canopy/protocol/extension-ui';
 import type { RemoteChannelDisposition } from '@canopy/desktop-shared/remote-control/channel-dispositions';
+import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { importEd25519PublicKey } from '../crypto/device-key';
 
 /**
@@ -74,6 +76,45 @@ const CALL_CLIENT_CHANNELS: ReadonlySet<string> = new Set([
   VOICE_CALL_SIGNAL_CHANNEL,
   VOICE_CALL_EVENT_CHANNEL,
 ]);
+
+/**
+ * Channels a paired window reaches as core operations (CAN-8398 2b), by the
+ * operation that replaces each: the window's `SHARED_CONTAINER_CORE_ROUTES`.
+ */
+const CORE_ROUTED_CHANNELS: ReadonlyMap<
+  string,
+  keyof typeof REMOTE_DESKTOP_CORE_OPERATIONS
+> = new Map([
+  [IPC_CHANNELS.sharedContainersPreview, 'core.publication.preview.get'],
+  [
+    IPC_CHANNELS.sharedContainersSaveFileScope,
+    'core.publication.fileScope.update',
+  ],
+  [
+    IPC_CHANNELS.sharedContainersListAccepted,
+    'core.sharedContainer.acceptance.list',
+  ],
+  [
+    IPC_CHANNELS.sharedContainersReadForkProvenance,
+    'core.sharedContainer.forkProvenance.get',
+  ],
+]);
+
+/**
+ * Whether a session whose controller declared `coreCalls` is refused
+ * `channel`: the channel's operation is one the session's hello listed, so
+ * the controller reaches it over `core.call`.
+ * shortcut: hygiene, not a security boundary: a controller that doesn't
+ * declare keeps these channels, with their own checks. Make it one with a
+ * protocol floor when CAN-8398 retires the channels.
+ */
+export function channelRoutedToCore(
+  channel: string,
+  coreCallOperations: ReadonlySet<string>,
+): boolean {
+  const operation = CORE_ROUTED_CHANNELS.get(channel);
+  return operation !== undefined && coreCallOperations.has(operation);
+}
 
 const RESTRICTED_CHANNELS: Readonly<
   Record<Exclude<DeviceKind, 'desktop'>, ReadonlySet<string>>

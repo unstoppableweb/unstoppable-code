@@ -1,4 +1,8 @@
 import { AGENT_SECRET_REDACTION_MIN_LENGTH } from '@canopy/protocol/agent-secrets';
+import {
+  PAIRED_AGENT_TRANSCRIPT_CHAR_LIMIT,
+  PAIRED_TASK_OUTPUT_BYTE_LIMIT,
+} from '@canopy/protocol/remote-control/workflow-run-reply';
 import { getChatSecretStore } from '../../agent-secrets/chat-secret-store';
 import { secretSafeView } from '../../agent-secrets/view-redaction';
 
@@ -22,6 +26,59 @@ function valuesForgotten(chat: unknown): boolean {
   });
 }
 
+function strings(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((line): line is string => typeof line === 'string')
+    : [];
+}
+
+/**
+ * The newest whole lines within `limit` as `size` counts them, or null when
+ * the newest line alone is past it. Redacting can lengthen what was read
+ * past what a paired window takes (CAN-9791).
+ */
+function newestLinesWithin(
+  lines: readonly string[],
+  limit: number,
+  size: (line: string) => number,
+): string[] | null {
+  let start = lines.length;
+  let total = 0;
+  while (start > 0) {
+    total += size(lines[start - 1]);
+    if (total > limit) break;
+    start -= 1;
+  }
+  return start === lines.length && lines.length > 0 ? null : lines.slice(start);
+}
+
+/**
+ * A workflow agent's transcript as another computer receives it: redacted,
+ * then its newest whole records within what a paired window takes, marked
+ * truncated as a tail is. When even the newest record is past that, no
+ * lines and `tooLarge` (CAN-9791). Any other session (the separate window,
+ * a browser), which has no such cap, gets it redacted only (`paired` false).
+ */
+export async function secretSafeAgentTranscript(
+  result: unknown,
+  stillServed?: () => Promise<boolean>,
+  chat?: unknown,
+  paired = true,
+): Promise<unknown> {
+  const safe = await redactedTranscript(result, stillServed, chat);
+  if (!paired || !isRecord(safe) || !Array.isArray(safe.lines)) return safe;
+  const all = strings(safe.lines);
+  const lines = newestLinesWithin(
+    all,
+    PAIRED_AGENT_TRANSCRIPT_CHAR_LIMIT,
+    (line) => line.length,
+  );
+  if (lines === null) return { lines: [], tooLarge: true };
+  return lines.length === all.length
+    ? safe
+    : { ...safe, lines, truncated: true };
+}
+
 /**
  * A workflow agent's transcript as another computer receives it (CAN-9286):
  * every agent secret value in its lines and first task message replaced, as
@@ -33,7 +90,7 @@ function valuesForgotten(chat: unknown): boolean {
  * request's `chat`, nothing is handed over either for one whose values were
  * forgotten, expired or ended, or for a request naming no chat (CAN-9622).
  */
-export async function secretSafeAgentTranscript(
+async function redactedTranscript(
   result: unknown,
   stillServed: () => Promise<boolean> = () => Promise.resolve(true),
   chat?: unknown,
@@ -79,19 +136,40 @@ export async function secretSafeAgentTranscript(
 
 /**
  * A background process's output as another computer receives it (CAN-8752),
- * screened as a workflow agent's transcript is. Output that can't be handed
- * over safely reads as not found, a reply the other computer knows.
+ * screened as a workflow agent's transcript is, then its newest whole lines
+ * within the UTF-8 a paired window takes, marked truncated (CAN-9791).
+ * Output that can't be handed over safely, or whose newest line alone is
+ * past that, reads as not found, a reply the other computer knows. The
+ * separate window gets it screened only (`paired` false).
  */
 export async function secretSafeTaskOutput(
   result: unknown,
   stillServed?: () => Promise<boolean>,
   chat?: unknown,
+  paired = true,
 ): Promise<unknown> {
   if (!isRecord(result) || result.status !== 'ok') return result;
-  const safe = await secretSafeAgentTranscript(result, stillServed, chat);
-  return isRecord(safe) && safe.status === 'ok' && !holdsShortValueLine()
+  const safe = await redactedTranscript(result, stillServed, chat);
+  if (!isRecord(safe) || safe.status !== 'ok' || holdsShortValueLine())
+    return { status: 'not_found' };
+  if (!paired) return safe;
+  const all = strings(safe.lines);
+  const lines = newestLinesWithin(all, PAIRED_TASK_OUTPUT_BYTE_LIMIT, (line) =>
+    line.length > PAIRED_TASK_OUTPUT_BYTE_LIMIT
+      ? line.length
+      : Buffer.byteLength(line, 'utf8'),
+  );
+  // A read after an offset can't leave lines out: its next read would skip
+  // them, so it reads as not found instead.
+  // A reset answers with the file's tail, which may leave lines out as any
+  // tail does (CAN-9783).
+  const afterOffset =
+    isRecord(chat) && chat.fromOffset !== undefined && safe.reset !== true;
+  if (lines === null || (afterOffset && lines.length !== all.length))
+    return { status: 'not_found' };
+  return lines.length === all.length
     ? safe
-    : { status: 'not_found' };
+    : { ...safe, lines, truncated: true };
 }
 
 /**

@@ -2,7 +2,6 @@ import { useId, useRef, useState, type JSX, type ReactNode } from 'react';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type { PreferencesSavePatch } from '@canopy/desktop-shared/types';
 import type { ProfileRoleId } from '@canopy/protocol/plugin-catalog';
-import { agentConnectionsIntro } from '@canopy/ui-app/onboarding';
 import {
   FieldError,
   OnboardingDataChoices,
@@ -92,7 +91,10 @@ const STEP_COPY: Readonly<
   },
   agents: {
     title: 'Connect an agent',
-    description: `${agentConnectionsIntro({ appName: brand.displayName })} Nothing can run without one.`,
+    // Says why an agent matters and what each way of paying gets you; the
+    // shared intro (agentConnectionsIntro) stays on the other surfaces.
+    description:
+      'Agents read your code, make changes and run commands for you. Use a Claude or Codex subscription you already pay for at no extra cost, or pay as you go with AI Credits.',
   },
   projects: {
     title: 'Import your projects',

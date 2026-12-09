@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { isArchivedContainerManifest } from '@canopy/desktop-shared/lib/archived-container-contracts';
 import { deleteRoutedCliWorktree } from '@canopy/desktop-shared/node/w5-routed-writes/worktree-delete';
 import { settleDetachedWork } from '@canopy/desktop-shared/node/lib/detached-work';
+import { W5_UNREACHABLE_READ_MESSAGE } from '@canopy/core-runtime/node/w5/file-store';
+import { toAppError } from '@canopy/protocol/app-errors';
 import {
   startPolling,
   stopPolling,
@@ -98,6 +100,11 @@ import {
 } from 'node:fs/promises';
 import os from 'node:os';
 import * as worktreeGit from '../git';
+import * as workspacePersistence from '../workspace-persistence';
+import * as worktreeGitSetup from '../worktree-git-setup';
+import * as adhocMultiRepoWorkspaces from '../adhoc-multi-repo-workspaces';
+import * as worktreeCreationDecisionPort from '../worktree-creation-decision-port';
+import { isWorktreeSetupCancellationRequested } from '../worktree-setup-cancellation';
 import { createGitBranch } from '@canopy/core-runtime/node/git';
 import path from 'node:path';
 import { AutomationsService } from '../../automations/service';
@@ -146,7 +153,10 @@ import {
   projectWorktreeCreationRecord,
   type WorktreeCreationRecord,
 } from '../worktree-creation';
-import { archiveMultiRepoWorktree } from '../worktree-service';
+import {
+  archiveMultiRepoWorktree,
+  archiveSingleRepoWorktree,
+} from '../worktree-service';
 import { validateWorktreeHealth } from '../worktree-health';
 import { IdentifierValidationError } from '../validation';
 import {
@@ -2368,6 +2378,33 @@ exec git "$@"
       expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
     });
 
+    // CAN-7900: a held store read once posed as a multi-repo project.
+    it('refuses as settings unavailable, keeping the cause, when the project read is not authoritative', async () => {
+      const held = new W5AuthorityUnreachableError('refused', 'held');
+      const read = jest
+        .spyOn(workspacePersistence.getWorkspaceManifestRepository(), 'read')
+        .mockResolvedValue({ authority: 'unreadable', error: held });
+      try {
+        const refusal: unknown = await createWorktreeFromSelection({
+          workspaceId: SINGLE,
+          workspaceKind: 'single-repo',
+          branch: { kind: 'default' },
+          base: { kind: 'repository-default' },
+        }).catch((error: unknown) => error);
+        expect(refusal).toMatchObject({
+          reason: 'configuration-unavailable',
+          message: W5_UNREACHABLE_READ_MESSAGE,
+          cause: held,
+        });
+        expect(toAppError(refusal)).toMatchObject({
+          code: 'external.service_unavailable',
+        });
+      } finally {
+        read.mockRestore();
+      }
+      expect(await readWorkspaceWorktrees(SINGLE)).toEqual([]);
+    });
+
     it('denies the read-only shared-container scope before reading it', async () => {
       await expect(
         createWorktreeFromSelection({
@@ -2451,6 +2488,13 @@ exec git "$@"
         'Invalid per-repository base branches',
       ],
       [
+        // A key the wire's pattern admits but the repository id charset does
+        // not (CAN-9606).
+        'a per-repository base key',
+        { patch: { trackedRepoBaseBranches: { Repo_A: 'main' } } },
+        'Invalid repoId: must be lowercase alphanumeric with hyphens',
+      ],
+      [
         'an empty patch',
         { patch: {} },
         'A worktree update needs at least one field',
@@ -2474,10 +2518,6 @@ exec git "$@"
 
     it.each<[string, Record<string, unknown>]>([
       ['a worktree id', { worktreeId: 'Bad Id', patch: { pinned: true } }],
-      [
-        'a per-repository base key',
-        { patch: { trackedRepoBaseBranches: { 'Bad Id': 'main' } } },
-      ],
       [
         'a worktree order entry',
         { patch: { pinned: true }, worktreeOrder: ['Bad Id'] },
@@ -2581,6 +2621,14 @@ exec git "$@"
         { trackedRepoBaseBranches: { app: null } },
         {},
         ['trackedRepoBaseBranches'],
+      ],
+      [
+        // The workspace root's synthetic id is not a plain slug (CAN-9606).
+        'sets the workspace root base by its synthetic repository id',
+        {},
+        { trackedRepoBaseBranches: { __workspace_root__: 'develop' } },
+        { trackedRepoBaseBranches: { __workspace_root__: 'develop' } },
+        [],
       ],
     ])('%s', async (_case, seed, patch, set, unset) => {
       const target = row(seed);
@@ -3120,6 +3168,631 @@ exec git "$@"
           TEST_TIMEOUT_MS,
         );
       });
+    });
+
+    // CAN-9065: a deferred create cancelled by an archive while a Git add is
+    // held, by default at the check right after its source-backed root is
+    // added. `app` stands in as the source repository; its root has none of
+    // the managed files, so it would need repair.
+    describe('a create archived while its deferred Git add is held', () => {
+      beforeEach(async () => {
+        await writeJson(getWorkspaceConfigPath(MULTI), {
+          version: 1,
+          type: 'multi-repo',
+          sourceRepoPath: singleRepo,
+          repos: [{ id: 'api', name: 'api', repoPath: apiRepo }],
+        });
+      });
+      afterEach(() => setDeleteBranchOnArchive(false));
+
+      /**
+       * Archives the create while its add on `holdRepo` is held, then lets it
+       * run; `deleteBranch` is the archive request's own choice. With
+       * `failedKeepFirst`, an earlier archive asking to keep the branch fails
+       * after it marks the setup cancelled, before any effect. `archiveFails`
+       * makes the archive itself fail: before it removes the row, after the
+       * setup has cleaned up and before the row removal, right after the row
+       * write, or after the row removal has committed. `afterSetupCleanup`
+       * runs once the setup has cleaned up, before the archive's row removal.
+       */
+      async function archiveDuringAdd({
+        workspaceKind,
+        holdRepo,
+        branchName,
+        existingBranch = false,
+        deleteBranch: deleteBranchChoice,
+        failedKeepFirst = false,
+        archiveFails,
+        afterSetupCleanup,
+      }: {
+        workspaceKind: 'single-repo' | 'multi-repo';
+        holdRepo: string;
+        branchName: string;
+        existingBranch?: boolean;
+        deleteBranch?: boolean;
+        failedKeepFirst?: boolean;
+        archiveFails?:
+          | 'before-row-removal'
+          | 'after-setup-cleanup'
+          | 'after-row-write'
+          | 'after-row-removal';
+        afterSetupCleanup?: () => void;
+      }): Promise<{
+        settled: string;
+        added: string[];
+        deleted: string[];
+      }> {
+        const workspaceId = workspaceKind === 'single-repo' ? SINGLE : MULTI;
+        const archive =
+          workspaceKind === 'single-repo'
+            ? archiveSingleRepoWorktree
+            : archiveMultiRepoWorktree;
+        const source = realpathSync(holdRepo);
+        const createWorktree = worktreeGit.createWorktree;
+        const added: string[] = [];
+        let rootHeld: () => void = () => {};
+        const held = new Promise<void>((resolve) => {
+          rootHeld = resolve;
+        });
+        let release: () => void = () => {};
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const hold = async (repoPath: string): Promise<void> => {
+          added.push(realpathSync(repoPath));
+          if (realpathSync(repoPath) === source) {
+            rootHeld();
+            await gate;
+          }
+        };
+        const addSpy = jest
+          .spyOn(worktreeGit, 'createWorktree')
+          .mockImplementation(async (...args) => {
+            await hold(args[0]);
+            return createWorktree(...args);
+          });
+        const addExisting = worktreeGit.createWorktreeForExistingBranch;
+        const addExistingSpy = jest
+          .spyOn(worktreeGit, 'createWorktreeForExistingBranch')
+          .mockImplementation(async (...args) => {
+            await hold(args[0]);
+            return addExisting(...args);
+          });
+        const deleteBranch = worktreeGit.deleteBranch;
+        const deleted: string[] = [];
+        const deleteSpy = jest
+          .spyOn(worktreeGit, 'deleteBranch')
+          .mockImplementation((repoPath, name, ...rest) => {
+            deleted.push(name);
+            return deleteBranch(repoPath, name, ...rest);
+          });
+        let settle: (outcome: string) => void = () => {};
+        const settled = new Promise<string>((resolve) => {
+          settle = resolve;
+        });
+        const failureSpies: Array<{ mockRestore(): void }> = [];
+        try {
+          const outcome = await createWorktreeFromSelection({
+            workspaceId,
+            workspaceKind,
+            branch: { kind: existingBranch ? 'existing' : 'new', branchName },
+            base: { kind: 'repository-default' },
+            deferGitSetup: true,
+            onGitSetupSettled: (event) => settle(event.outcome),
+          });
+          if (outcome.status !== 'created')
+            throw new Error('Expected a create');
+          await Promise.race([
+            held,
+            settled.then((early) => {
+              throw new Error(`Git setup settled ${early} before the held add`);
+            }),
+          ]);
+          if (failedKeepFirst) {
+            // Only the single-repo archive takes the repository it expects.
+            await expect(
+              archiveSingleRepoWorktree({
+                workspaceId,
+                worktreeId: outcome.record.worktreeId,
+                retainAsArchivedContainer: false,
+                deleteBranch: false,
+                repoPath: path.join(root, 'not-the-project-repository'),
+              }),
+            ).rejects.toThrow('requested repository does not match');
+          }
+          const failure = new Error('Simulated archive failure');
+          if (archiveFails === 'after-setup-cleanup' || afterSetupCleanup) {
+            // The setup cancels and cleans up while the archive is still
+            // before its row removal.
+            const symlinks =
+              adhocMultiRepoWorkspaces.cleanupCompatibilitySymlinks;
+            failureSpies.push(
+              jest
+                .spyOn(adhocMultiRepoWorkspaces, 'cleanupCompatibilitySymlinks')
+                .mockImplementationOnce(async (...args) => {
+                  release();
+                  await settled;
+                  afterSetupCleanup?.();
+                  return symlinks(...args);
+                }),
+            );
+          }
+          if (
+            archiveFails === 'before-row-removal' ||
+            archiveFails === 'after-setup-cleanup'
+          ) {
+            failureSpies.push(
+              jest
+                .spyOn(workspacePersistence, 'removeWorkspaceWorktrees')
+                .mockRejectedValueOnce(failure),
+            );
+          }
+          if (archiveFails === 'after-row-write') {
+            // The row is gone, then the step fails before its journal.
+            const removeRow =
+              worktreeCreationDecisionPort.applyReservedWorktreeRemoval;
+            failureSpies.push(
+              jest
+                .spyOn(
+                  worktreeCreationDecisionPort,
+                  'applyReservedWorktreeRemoval',
+                )
+                .mockImplementationOnce(async (...args) => {
+                  await removeRow(...args);
+                  throw failure;
+                }),
+            );
+          }
+          if (archiveFails === 'after-row-removal') {
+            failureSpies.push(
+              jest
+                .spyOn(worktreeGitSetup, 'endWorktreeGitSetup')
+                .mockImplementationOnce(() => {
+                  throw failure;
+                }),
+            );
+          }
+          const archived = archive({
+            workspaceId,
+            worktreeId: outcome.record.worktreeId,
+            retainAsArchivedContainer: false,
+            ...(deleteBranchChoice === undefined
+              ? {}
+              : { deleteBranch: deleteBranchChoice }),
+          });
+          if (archiveFails) {
+            await expect(archived).rejects.toThrow(failure.message);
+          } else {
+            await archived;
+            // Count only what the cancelled setup does from here.
+            deleted.length = 0;
+          }
+          release();
+          const result = { settled: await settled, added, deleted };
+          await settleDetachedWork();
+          return result;
+        } finally {
+          for (const spy of failureSpies) spy.mockRestore();
+          release();
+          addSpy.mockRestore();
+          addExistingSpy.mockRestore();
+          deleteSpy.mockRestore();
+        }
+      }
+
+      it(
+        'deletes the root branch it added under the delete-branch preference',
+        async () => {
+          await setDeleteBranchOnArchive(true);
+          const branchName = 'feature/root-cancelled';
+          const { settled, added, deleted } = await archiveDuringAdd({
+            workspaceKind: 'multi-repo',
+            holdRepo: singleRepo,
+            branchName,
+          });
+          expect(settled).toBe('cancelled');
+          // Cancelled before any member is added.
+          expect(added).toEqual([realpathSync(singleRepo)]);
+          expect(deleted).toEqual([branchName]);
+          expect(git(singleRepo, ['branch', '--list', branchName])).toBe('');
+          expect(git(singleRepo, ['worktree', 'list'])).not.toContain(
+            branchName,
+          );
+          expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
+        },
+        TEST_TIMEOUT_MS,
+      );
+
+      it(
+        'keeps the root branch without the delete-branch preference',
+        async () => {
+          await setDeleteBranchOnArchive(false);
+          const branchName = 'feature/root-cancelled-kept';
+          const { settled, deleted } = await archiveDuringAdd({
+            workspaceKind: 'multi-repo',
+            holdRepo: singleRepo,
+            branchName,
+          });
+          expect(settled).toBe('cancelled');
+          expect(deleted).toEqual([]);
+          expect(git(singleRepo, ['branch', '--list', branchName])).toContain(
+            branchName,
+          );
+          expect(git(singleRepo, ['worktree', 'list'])).not.toContain(
+            branchName,
+          );
+        },
+        TEST_TIMEOUT_MS,
+      );
+
+      // The archive request's own deleteBranch: false wins over the
+      // preference for what a cancelled setup added, as it does for the
+      // archive's own branch deletion.
+      it.each([
+        {
+          added: 'a source-backed root',
+          workspaceKind: 'multi-repo' as const,
+          sourced: true,
+          repo: (): string => singleRepo,
+        },
+        {
+          added: 'a member after the root',
+          workspaceKind: 'multi-repo' as const,
+          sourced: false,
+          repo: (): string => apiRepo,
+        },
+        {
+          added: 'a single-repo checkout',
+          workspaceKind: 'single-repo' as const,
+          sourced: false,
+          repo: (): string => singleRepo,
+        },
+      ])(
+        'keeps the branch of $added when the archive asks to keep it',
+        async ({ workspaceKind, sourced, repo }) => {
+          await setDeleteBranchOnArchive(true);
+          if (!sourced) {
+            await writeJson(getWorkspaceConfigPath(MULTI), {
+              version: 1,
+              type: 'multi-repo',
+              repos: [{ id: 'api', name: 'api', repoPath: apiRepo }],
+            });
+          }
+          const branchName = `feature/kept-by-request-${workspaceKind}-${sourced}`;
+          const { settled, added, deleted } = await archiveDuringAdd({
+            workspaceKind,
+            holdRepo: repo(),
+            branchName,
+            deleteBranch: false,
+          });
+          expect(settled).toBe('cancelled');
+          expect(added).toEqual([realpathSync(repo())]);
+          expect(deleted).toEqual([]);
+          expect(git(repo(), ['branch', '--list', branchName])).toContain(
+            branchName,
+          );
+          expect(git(repo(), ['worktree', 'list'])).not.toContain(branchName);
+        },
+        TEST_TIMEOUT_MS,
+      );
+
+      it(
+        'drops the keep of an archive that failed, so a later archive follows the preference',
+        async () => {
+          await setDeleteBranchOnArchive(true);
+          const branchName = 'feature/failed-keep-then-archive';
+          const { settled, deleted } = await archiveDuringAdd({
+            workspaceKind: 'single-repo',
+            holdRepo: singleRepo,
+            branchName,
+            failedKeepFirst: true,
+          });
+          expect(settled).toBe('cancelled');
+          expect(deleted).toEqual([branchName]);
+          expect(git(singleRepo, ['branch', '--list', branchName])).toBe('');
+        },
+        TEST_TIMEOUT_MS,
+      );
+
+      // A cancelled setup deletes branches only once the cancelling archive
+      // has removed the row: an archive that fails first keeps them.
+      // The multi-repo create has no source repository here, so the resumed
+      // setup does not detour into the root's repair.
+      it.each([
+        {
+          workspaceKind: 'multi-repo' as const,
+          workspaceId: (): string => MULTI,
+          repo: (): string => apiRepo,
+        },
+        {
+          workspaceKind: 'single-repo' as const,
+          workspaceId: (): string => SINGLE,
+          repo: (): string => singleRepo,
+        },
+      ])(
+        'a $workspaceKind archive failing before its row removal leaves the setup running and the branch',
+        async ({ workspaceKind, workspaceId, repo }) => {
+          await setDeleteBranchOnArchive(true);
+          await writeJson(getWorkspaceConfigPath(MULTI), {
+            version: 1,
+            type: 'multi-repo',
+            repos: [{ id: 'api', name: 'api', repoPath: apiRepo }],
+          });
+          const branchName = `feature/archive-failed-${workspaceKind}`;
+          const { settled, deleted } = await archiveDuringAdd({
+            workspaceKind,
+            holdRepo: repo(),
+            branchName,
+            archiveFails: 'before-row-removal',
+          });
+          expect(settled).toBe('ready');
+          expect(deleted).toEqual([]);
+          expect(git(repo(), ['branch', '--list', branchName])).toContain(
+            branchName,
+          );
+          const rows = await readWorkspaceWorktrees(workspaceId());
+          expect(rows).toHaveLength(1);
+          expect(rows[0]?.setupPhase).not.toBe('git-pending');
+        },
+        TEST_TIMEOUT_MS,
+      );
+
+      it(
+        'a retry that asks to keep the branch keeps it while an earlier failed archive left a cleanup in flight',
+        async () => {
+          await setDeleteBranchOnArchive(true);
+          const branchName = 'feature/retry-keeps-after-failed-archive';
+          let releaseAdd: () => void = () => {};
+          const addGate = new Promise<void>((resolve) => {
+            releaseAdd = resolve;
+          });
+          let addHeld: () => void = () => {};
+          const addHolding = new Promise<void>((resolve) => {
+            addHeld = resolve;
+          });
+          let releaseCleanup: () => void = () => {};
+          const cleanupGate = new Promise<void>((resolve) => {
+            releaseCleanup = resolve;
+          });
+          let cleanupHeld: () => void = () => {};
+          const cleanupHolding = new Promise<void>((resolve) => {
+            cleanupHeld = resolve;
+          });
+          let holdNextRemoval = false;
+          const createWorktree = worktreeGit.createWorktree;
+          const withRemovalLock = worktreeGit.withWorktreeRemovalLock;
+          const readConfig = workspacePersistence.readWorkspaceConfig;
+          let cancelled: () => boolean = () => false;
+          const spies = [
+            jest
+              .spyOn(worktreeGit, 'createWorktree')
+              .mockImplementation(async (...args) => {
+                // Held once the checkout exists, so both archives see it.
+                const branch = await createWorktree(...args);
+                addHeld();
+                await addGate;
+                return branch;
+              }),
+            // The setup's cancel cleanup is held inside its checkout removal,
+            // after it has started and before it deletes any branch.
+            jest
+              .spyOn(worktreeGit, 'withWorktreeRemovalLock')
+              .mockImplementation(async (repoPath, operation) => {
+                if (holdNextRemoval) {
+                  holdNextRemoval = false;
+                  cleanupHeld();
+                  await cleanupGate;
+                }
+                return withRemovalLock(repoPath, operation);
+              }),
+            // The first archive, once it has cancelled the setup, waits for
+            // the setup's cleanup to start, then fails before any effect.
+            jest
+              .spyOn(workspacePersistence, 'readWorkspaceConfig')
+              .mockImplementation(async (...args) => {
+                if (cancelled()) {
+                  cancelled = (): boolean => false;
+                  holdNextRemoval = true;
+                  releaseAdd();
+                  await cleanupHolding;
+                }
+                return readConfig(...args);
+              }),
+          ];
+          let settle: (outcome: string) => void = () => {};
+          const settled = new Promise<string>((resolve) => {
+            settle = resolve;
+          });
+          try {
+            const outcome = await createWorktreeFromSelection({
+              workspaceId: SINGLE,
+              workspaceKind: 'single-repo',
+              branch: { kind: 'new', branchName },
+              base: { kind: 'repository-default' },
+              deferGitSetup: true,
+              onGitSetupSettled: (event) => settle(event.outcome),
+            });
+            if (outcome.status !== 'created')
+              throw new Error('Expected a create');
+            const { worktreeId } = outcome.record;
+            const { createdAt } = await persistedRow(SINGLE, worktreeId);
+            await addHolding;
+            cancelled = (): boolean =>
+              isWorktreeSetupCancellationRequested({
+                workspaceId: SINGLE,
+                worktreeId,
+                createdAt,
+              });
+            await expect(
+              archiveSingleRepoWorktree({
+                workspaceId: SINGLE,
+                worktreeId,
+                retainAsArchivedContainer: false,
+                repoPath: path.join(root, 'not-the-project-repository'),
+              }),
+            ).rejects.toThrow('requested repository does not match');
+            await archiveSingleRepoWorktree({
+              workspaceId: SINGLE,
+              worktreeId,
+              retainAsArchivedContainer: false,
+              deleteBranch: false,
+            });
+            releaseCleanup();
+            expect(await settled).toBe('cancelled');
+            await settleDetachedWork();
+            expect(git(singleRepo, ['branch', '--list', branchName])).toContain(
+              branchName,
+            );
+            expect(await readWorkspaceWorktrees(SINGLE)).toEqual([]);
+          } finally {
+            releaseAdd();
+            releaseCleanup();
+            for (const spy of spies) spy.mockRestore();
+          }
+        },
+        TEST_TIMEOUT_MS,
+      );
+
+      it(
+        'keeps the branch of a setup that cleaned up before its archive failed',
+        async () => {
+          await setDeleteBranchOnArchive(true);
+          const branchName = 'feature/cleaned-up-then-archive-failed';
+          const { settled, deleted } = await archiveDuringAdd({
+            workspaceKind: 'multi-repo',
+            holdRepo: singleRepo,
+            branchName,
+            archiveFails: 'after-setup-cleanup',
+          });
+          expect(settled).toBe('cancelled');
+          expect(deleted).toEqual([]);
+          expect(git(singleRepo, ['branch', '--list', branchName])).toContain(
+            branchName,
+          );
+        },
+        TEST_TIMEOUT_MS,
+      );
+
+      it(
+        'still deletes the branch when the archive fails after its row removal',
+        async () => {
+          await setDeleteBranchOnArchive(true);
+          const branchName = 'feature/archive-failed-after-commit';
+          const { settled, deleted } = await archiveDuringAdd({
+            workspaceKind: 'multi-repo',
+            holdRepo: singleRepo,
+            branchName,
+            archiveFails: 'after-row-removal',
+          });
+          expect(settled).toBe('cancelled');
+          expect(deleted).toEqual([branchName]);
+          expect(git(singleRepo, ['branch', '--list', branchName])).toBe('');
+        },
+        TEST_TIMEOUT_MS,
+      );
+
+      it(
+        'still deletes the branch when the archive fails right after its row write',
+        async () => {
+          await setDeleteBranchOnArchive(true);
+          const branchName = 'feature/archive-failed-after-row-write';
+          const { settled, deleted } = await archiveDuringAdd({
+            workspaceKind: 'multi-repo',
+            holdRepo: singleRepo,
+            branchName,
+            archiveFails: 'after-row-write',
+          });
+          expect(settled).toBe('cancelled');
+          expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
+          expect(deleted).toEqual([branchName]);
+          expect(git(singleRepo, ['branch', '--list', branchName])).toBe('');
+        },
+        TEST_TIMEOUT_MS,
+      );
+
+      it(
+        'keeps a branch recreated at another merged commit before the archive commits',
+        async () => {
+          await setDeleteBranchOnArchive(true);
+          const branchName = 'feature/recreated-before-commit';
+          let recreatedTip = '';
+          const { settled } = await archiveDuringAdd({
+            workspaceKind: 'multi-repo',
+            holdRepo: singleRepo,
+            branchName,
+            afterSetupCleanup: () => {
+              git(singleRepo, ['commit', '--allow-empty', '-m', 'advance']);
+              git(singleRepo, ['branch', '-D', branchName]);
+              git(singleRepo, ['branch', branchName, 'HEAD']);
+              recreatedTip = git(singleRepo, ['rev-parse', 'HEAD']);
+            },
+          });
+          expect(settled).toBe('cancelled');
+          expect(recreatedTip).not.toBe('');
+          expect(
+            git(singleRepo, ['rev-parse', `refs/heads/${branchName}`]),
+          ).toBe(recreatedTip);
+        },
+        TEST_TIMEOUT_MS,
+      );
+
+      // Parity with a normal archive and with each member: under the
+      // preference a cancelled setup deletes the root branch it checked out,
+      // merged only, whether it created or reused it.
+      it(
+        'deletes a reused, merged root branch under the delete-branch preference',
+        async () => {
+          await setDeleteBranchOnArchive(true);
+          const branchName = 'feature/root-reused-merged';
+          git(singleRepo, ['branch', branchName, 'main']);
+          const { settled, added, deleted } = await archiveDuringAdd({
+            workspaceKind: 'multi-repo',
+            holdRepo: singleRepo,
+            branchName,
+            existingBranch: true,
+          });
+          expect(settled).toBe('cancelled');
+          expect(added).toEqual([realpathSync(singleRepo)]);
+          expect(deleted).toEqual([branchName]);
+          expect(git(singleRepo, ['branch', '--list', branchName])).toBe('');
+        },
+        TEST_TIMEOUT_MS,
+      );
+
+      it(
+        'keeps the checkout and branch of a root that needs repair',
+        async () => {
+          await setDeleteBranchOnArchive(true);
+          const branchName = 'feature/root-needs-repair';
+          const deleteSpy = jest.spyOn(worktreeGit, 'deleteBranch');
+          const repairs: unknown[] = [];
+          const settled: string[] = [];
+          try {
+            const outcome = await createWorktreeFromSelection({
+              workspaceId: MULTI,
+              workspaceKind: 'multi-repo',
+              branch: { kind: 'new', branchName },
+              base: { kind: 'repository-default' },
+              deferGitSetup: true,
+              onNeedsRepair: (event) => repairs.push(event),
+              onGitSetupSettled: (event) => settled.push(event.outcome),
+            });
+            if (outcome.status !== 'created')
+              throw new Error('Expected a create');
+            await settleDetachedWork();
+            expect(repairs).toHaveLength(1);
+            expect(settled).toEqual([]);
+            expect(deleteSpy).not.toHaveBeenCalled();
+            expect(git(singleRepo, ['branch', '--list', branchName])).toContain(
+              branchName,
+            );
+            expect(git(singleRepo, ['worktree', 'list'])).toContain(branchName);
+          } finally {
+            deleteSpy.mockRestore();
+          }
+        },
+        TEST_TIMEOUT_MS,
+      );
     });
 
     it('refuses an unknown included repository before reserving', async () => {

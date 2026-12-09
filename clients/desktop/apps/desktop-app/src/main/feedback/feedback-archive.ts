@@ -40,11 +40,13 @@ export const MAX_FEEDBACK_MANIFEST_BYTES = 1024 * 1024;
 const MAX_COLLECTION_PATHS = 5000;
 
 export class FeedbackArchiveSizeLimitError extends Error {
-  constructor(readonly kind: 'contents' | 'archive' | 'entries') {
+  // Not `kind`: toAppError reads an error with a `kind` key as a malformed
+  // AppError and drops this name and message (CAN-9083).
+  constructor(readonly limit: 'contents' | 'archive' | 'entries') {
     super(
-      kind === 'entries'
+      limit === 'entries'
         ? 'Diagnostics contain too many entries'
-        : kind === 'archive'
+        : limit === 'archive'
           ? 'Diagnostics archive exceeds the size limit'
           : 'Diagnostics contents exceed the size limit',
     );
@@ -157,12 +159,14 @@ export interface FeedbackManifest {
   withheldContent?: WithheldContent[];
 }
 
-interface AddFileOptions {
+export interface AddFileOptions {
   sourceRoot: string;
   allowChatContent?: boolean;
   allowTranscript?: boolean;
   omitForSize?: boolean;
   excludedZipPathPrefixes?: readonly string[];
+  /** Files left out to fit a size budget, recorded as too large. */
+  overBudgetZipPaths?: ReadonlySet<string>;
   /** Withhold credential-shaped units as the file is written (CAN-7620). */
   scrub?: FeedbackScrubMode;
   /** Extra scrub rules, such as account path segments (CAN-6895). */
@@ -202,7 +206,7 @@ export class FeedbackBundleBuilder {
   private sourceBytes = 0;
   private retainedBytes = 0;
   constructor(
-    private readonly bounded = false,
+    readonly bounded = false,
     private readonly reduceChatDetails = false,
   ) {}
 
@@ -252,6 +256,20 @@ export class FeedbackBundleBuilder {
 
   includedFiles(): string[] {
     return Array.from(this.included).sort();
+  }
+
+  /** Each admitted file's size, as reserved at its admission. */
+  includedFileSizes(): Map<string, number> {
+    const sizes = new Map<string, number>();
+    for (const entry of this.entries)
+      if (this.included.has(entry.path))
+        sizes.set(
+          entry.path,
+          entry.kind === 'file'
+            ? entry.stats.size
+            : (entry.stats?.size ?? entry.bytes.length),
+        );
+    return sizes;
   }
 
   skippedFiles(): SkippedFile[] {
@@ -310,7 +328,10 @@ export class FeedbackBundleBuilder {
       this.releasePath(normalizedZipPath);
       return;
     }
-    if (fileStat.size > MAX_FILE_BYTES) {
+    if (
+      fileStat.size > MAX_FILE_BYTES ||
+      options.overBudgetZipPaths?.has(normalizedZipPath)
+    ) {
       this.releasePath(normalizedZipPath);
       this.recordSkipped(normalizedZipPath, 'too-large');
       return;

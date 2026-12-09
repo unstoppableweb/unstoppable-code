@@ -1,5 +1,4 @@
 import { randomBytes } from 'node:crypto';
-import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { app, type IpcMainInvokeEvent, type WebContents } from 'electron';
 import { getModelDisplayName } from '@canopy/execution-engine/model-catalog';
 import type { VoiceCallEvent } from '@canopy/protocol/remote-control';
@@ -121,9 +120,7 @@ async function installedModels(): Promise<{
 function readConfig(): Promise<VoiceCallConfig> {
   return resolveVoiceCallConfig({
     enabled: phoneVoiceCallsEnabled(),
-    // Not on Linux yet: its recognition model serves the dictation helper,
-    // which voice mode's speech engine can't read (CAN-8468).
-    localEnabled: hostPlatformOperatingSystem() !== 'linux',
+    localEnabled: true,
     models: installedModels,
   });
 }

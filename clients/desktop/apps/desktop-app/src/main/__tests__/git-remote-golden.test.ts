@@ -18,7 +18,10 @@ import type * as FsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { IpcMainInvokeEvent } from 'electron';
-import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import type {
+  CanopyCallerDescriptor,
+  WorkerGitRemoteGetResult,
+} from '@canopy/protocol/canopy-core';
 import {
   IPC_CHANNELS,
   type WorkspaceReferenceRepoStatusEvent,
@@ -46,6 +49,10 @@ jest.mock('../ipc/register', () => ({
 }));
 
 import { registerRepoHandlers } from '../ipc/repos';
+import { getRepoSlugForIpc } from '../canopy-runtime/github-pull-request-dispatch';
+import { __resetRepoSlugCacheForTests } from '../lib/github-pr-listing';
+import type { DaemonGitRoute } from '../canopy-runtime/daemon-git-route';
+import type { GitReadRouteRequest } from '../canopy-runtime/worker-git-dispatch';
 import { getResolvedGitExecutableForSpawn } from '../lib/git-executable';
 import { inspectReferenceRepo } from '../lib/workspace-reference-repo-health';
 import {
@@ -745,6 +752,165 @@ describe('repo:add-remote and repo:init-local', () => {
       'scratch-2',
       'scratch-3',
     ]);
+  });
+});
+
+// CAN-9796: the window's `github:get-repo-slug` route. Its daemon origin
+// reads answer `reads` in order, so a test can hold or fail one.
+function routedRemoteReads(
+  answers: (() => Promise<WorkerGitRemoteGetResult>)[],
+): { routing: GitReadRouteRequest; reads: () => number } {
+  let reads = 0;
+  const notRouted = (): Promise<never> =>
+    Promise.reject(new Error('not routed in this test'));
+  const route: DaemonGitRoute = {
+    branchList: notRouted,
+    worktreeHealth: notRouted,
+    changeSet: notRouted,
+    remoteGet: () => {
+      const answer = answers[reads];
+      reads += 1;
+      return answer ? answer() : notRouted();
+    },
+    mergeBase: notRouted,
+    branchPublication: notRouted,
+    ownerFor: () => new AbortController().signal,
+    dispose: () => undefined,
+  };
+  const sender = {
+    id: 1,
+    isDestroyed: (): boolean => false,
+    on: (): undefined => undefined,
+    removeListener: (): undefined => undefined,
+  };
+  return { routing: { route, sender }, reads: () => reads };
+}
+
+/** A routed origin read the test settles, and when it started. */
+function heldRead(): {
+  read: () => Promise<WorkerGitRemoteGetResult>;
+  started: Promise<void>;
+  settle: (answer: Promise<WorkerGitRemoteGetResult>) => void;
+} {
+  let markStarted: () => void = () => undefined;
+  const started = new Promise<void>((resolve) => {
+    markStarted = resolve;
+  });
+  let settle: (answer: Promise<WorkerGitRemoteGetResult>) => void = () =>
+    undefined;
+  const answer = new Promise<WorkerGitRemoteGetResult>((resolve) => {
+    settle = resolve;
+  });
+  return {
+    started,
+    settle,
+    read: () => {
+      markStarted();
+      return answer;
+    },
+  };
+}
+
+function githubOrigin(repo: string): WorkerGitRemoteGetResult {
+  return {
+    origin: {
+      state: 'configured',
+      endpoint: {
+        kind: 'network',
+        url: `https://github.com/octocat/${repo}.git`,
+      },
+    },
+  };
+}
+
+function routedSlug(
+  routing: GitReadRouteRequest,
+): (fresh?: boolean) => Promise<unknown> {
+  return (fresh) =>
+    getRepoSlugForIpc(
+      runtime,
+      () => desktopCaller,
+      { repoPath: repos.single, ...(fresh === undefined ? {} : { fresh }) },
+      routing,
+    );
+}
+
+// CAN-9787: an agent's link create re-reads origins past the slug cache
+// before it leaves the selected project.
+describe('github:get-repo-slug with fresh', () => {
+  it('reads origin through worker.git.remote.get again and replaces the cached slug', async () => {
+    __resetRepoSlugCacheForTests();
+    const repoPath = join(dir, 'slug-fresh');
+    mkdirSync(repoPath);
+    git(repoPath, ['init', '-q']);
+    git(repoPath, [
+      'remote',
+      'add',
+      'origin',
+      'git@github.com:octocat/before.git',
+    ]);
+    const slug = (fresh?: boolean): Promise<unknown> =>
+      getRepoSlugForIpc(runtime, () => desktopCaller, {
+        repoPath,
+        ...(fresh === undefined ? {} : { fresh }),
+      });
+
+    expect(await slug()).toEqual({ owner: 'octocat', repo: 'before' });
+    git(repoPath, [
+      'remote',
+      'set-url',
+      'origin',
+      'https://github.com/octocat/after.git',
+    ]);
+    expect(await slug()).toEqual({ owner: 'octocat', repo: 'before' });
+    expect(await slug(true)).toEqual({ owner: 'octocat', repo: 'after' });
+    expect(await slug()).toEqual({ owner: 'octocat', repo: 'after' });
+  });
+
+  // CAN-9796: the window's route, where a daemon read can reject. A fresh
+  // read keeps the entry while it runs and evicts it only when it fails, so
+  // later reads don't answer the old slug.
+  it('evicts the cached slug when a fresh routed read fails', async () => {
+    __resetRepoSlugCacheForTests();
+    const fresh = heldRead();
+    const { routing, reads } = routedRemoteReads([
+      (): Promise<WorkerGitRemoteGetResult> =>
+        Promise.resolve(githubOrigin('before')),
+      fresh.read,
+      (): Promise<WorkerGitRemoteGetResult> =>
+        Promise.resolve(githubOrigin('after')),
+    ]);
+    const slug = routedSlug(routing);
+
+    expect(await slug()).toEqual({ owner: 'octocat', repo: 'before' });
+    const freshSlug = slug(true);
+    await fresh.started;
+    expect(await slug()).toEqual({ owner: 'octocat', repo: 'before' });
+    expect(reads()).toBe(2);
+    fresh.settle(Promise.reject(new Error('daemon unavailable')));
+    expect(await freshSlug).toBeNull();
+    expect(await slug()).toEqual({ owner: 'octocat', repo: 'after' });
+    expect(reads()).toBe(3);
+  });
+
+  // CAN-9796: a slower read that started first can't overwrite a newer slug.
+  it('keeps the newest slug when routed reads overlap', async () => {
+    __resetRepoSlugCacheForTests();
+    const older = heldRead();
+    const { routing, reads } = routedRemoteReads([
+      older.read,
+      (): Promise<WorkerGitRemoteGetResult> =>
+        Promise.resolve(githubOrigin('after')),
+    ]);
+    const slug = routedSlug(routing);
+
+    const olderSlug = slug();
+    await older.started;
+    expect(await slug(true)).toEqual({ owner: 'octocat', repo: 'after' });
+    older.settle(Promise.resolve(githubOrigin('before')));
+    expect(await olderSlug).toEqual({ owner: 'octocat', repo: 'before' });
+    expect(await slug()).toEqual({ owner: 'octocat', repo: 'after' });
+    expect(reads()).toBe(2);
   });
 });
 

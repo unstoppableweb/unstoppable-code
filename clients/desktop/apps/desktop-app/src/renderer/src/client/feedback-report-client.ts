@@ -2,6 +2,7 @@ import { showsRawErrorDetail } from '@canopy/protocol/app-errors';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
   FeedbackDiagnosticsExpiredError,
+  FeedbackDiagnosticsTooLargeError,
   FeedbackOutcomeUnknownError,
   FeedbackReportResultSchema,
   FeedbackSubmissionConflictError,
@@ -156,6 +157,7 @@ const SNAPSHOT_GONE_PATTERN =
 // By name: the remote tunnel wraps the rejection again, so it isn't always first.
 const OUTCOME_UNKNOWN_PATTERN = /\bFeedbackOutcomeUnknownError\b/;
 const SUBMISSION_CONFLICT_PATTERN = /\bFeedbackSubmissionConflictError\b/;
+const DIAGNOSTICS_TOO_LARGE_PATTERN = /\bFeedbackArchiveSizeLimitError\b/;
 const ERROR_REPORT_UNAVAILABLE_COPY =
   'Error reporting is unavailable. Reconnect or update the app, then try again.';
 
@@ -163,6 +165,7 @@ const ERROR_REPORT_UNAVAILABLE_COPY =
 function toReportError(error: unknown): Error {
   if (
     error instanceof FeedbackDiagnosticsExpiredError ||
+    error instanceof FeedbackDiagnosticsTooLargeError ||
     error instanceof FeedbackOutcomeUnknownError ||
     error instanceof FeedbackSubmissionConflictError
   )
@@ -175,6 +178,8 @@ function toReportError(error: unknown): Error {
     return new FeedbackOutcomeUnknownError(message);
   if (SUBMISSION_CONFLICT_PATTERN.test(raw))
     return new FeedbackSubmissionConflictError(message);
+  if (DIAGNOSTICS_TOO_LARGE_PATTERN.test(raw))
+    return new FeedbackDiagnosticsTooLargeError();
   return new Error(message);
 }
 

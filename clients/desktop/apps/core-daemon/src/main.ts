@@ -44,6 +44,7 @@ import {
 } from '@canopy/core-runtime/node/git';
 import {
   daemonDeviceKeyMigration,
+  daemonMigrationFacts,
   MIGRATION_PRODUCTION_ENABLED,
   prepareDaemonMigration,
 } from './migration';
@@ -93,6 +94,8 @@ declare const __CANOPY_DAEMON_BUILD_ID__: string | undefined;
 declare const __CANOPY_DAEMON_BUILD_FLAVOR__: string | undefined;
 declare const __CANOPY_DAEMON_BUILD_LAUNCHER_IDENTIFIER__: string | undefined;
 declare const __CANOPY_DAEMON_BUILD_SECURE_MODE__: string | undefined;
+declare const __CANOPY_DAEMON_BUILD_TEAM_ID__: string | undefined;
+declare const __CANOPY_DAEMON_BUILD_NUMBER__: string | undefined;
 
 const EXIT_USAGE = 64;
 
@@ -248,29 +251,30 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
     os,
     nativePath: join(dirname(process.execPath), PEER_IDENTITY_FILE),
   });
+  const releaseBuild = {
+    buildId:
+      typeof __CANOPY_DAEMON_BUILD_ID__ === 'string'
+        ? __CANOPY_DAEMON_BUILD_ID__
+        : '',
+    flavor:
+      typeof __CANOPY_DAEMON_BUILD_FLAVOR__ === 'string'
+        ? __CANOPY_DAEMON_BUILD_FLAVOR__
+        : 'development',
+    launcherIdentifier:
+      typeof __CANOPY_DAEMON_BUILD_LAUNCHER_IDENTIFIER__ === 'string'
+        ? __CANOPY_DAEMON_BUILD_LAUNCHER_IDENTIFIER__
+        : '',
+    secureMode:
+      typeof __CANOPY_DAEMON_BUILD_SECURE_MODE__ === 'string'
+        ? __CANOPY_DAEMON_BUILD_SECURE_MODE__
+        : '',
+  };
   const migration = prepareDaemonMigration({
     requested: parsed.migrationChannel === true,
     os,
     peerIdentity,
     enabled: MIGRATION_PRODUCTION_ENABLED,
-    build: {
-      buildId:
-        typeof __CANOPY_DAEMON_BUILD_ID__ === 'string'
-          ? __CANOPY_DAEMON_BUILD_ID__
-          : '',
-      flavor:
-        typeof __CANOPY_DAEMON_BUILD_FLAVOR__ === 'string'
-          ? __CANOPY_DAEMON_BUILD_FLAVOR__
-          : 'development',
-      launcherIdentifier:
-        typeof __CANOPY_DAEMON_BUILD_LAUNCHER_IDENTIFIER__ === 'string'
-          ? __CANOPY_DAEMON_BUILD_LAUNCHER_IDENTIFIER__
-          : '',
-      secureMode:
-        typeof __CANOPY_DAEMON_BUILD_SECURE_MODE__ === 'string'
-          ? __CANOPY_DAEMON_BUILD_SECURE_MODE__
-          : '',
-    },
+    build: releaseBuild,
   });
   if (
     parsed.migrationChannel &&
@@ -294,8 +298,21 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
   const deviceKeyMigration = daemonDeviceKeyMigration({
     prepared: migration,
     migrationAuth,
-    // shortcut: no production source for the identity facts yet; CAN-9055 5w-3d supplies them.
-    facts: undefined,
+    facts: daemonMigrationFacts({
+      buildId: releaseBuild.buildId,
+      flavorId: releaseBuild.launcherIdentifier,
+      secureMode: releaseBuild.secureMode,
+      teamId:
+        typeof __CANOPY_DAEMON_BUILD_TEAM_ID__ === 'string'
+          ? __CANOPY_DAEMON_BUILD_TEAM_ID__
+          : '',
+      buildVersion,
+      buildNumber:
+        typeof __CANOPY_DAEMON_BUILD_NUMBER__ === 'string'
+          ? __CANOPY_DAEMON_BUILD_NUMBER__
+          : '',
+      executablePath: process.execPath,
+    }),
     peerIdentity,
     dataRoot: parsed.dataRoot,
     brand: buildIdentity.brandId,

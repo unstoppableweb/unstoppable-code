@@ -315,4 +315,87 @@ describe('Copilot connection reads (CAN-9459)', () => {
         jest.dontMock(name);
     }
   });
+
+  // CAN-7884: a connect that GitHub declined crosses IPC as its own code and
+  // copy, not the generic defect, and a cancelled one as a cancellation.
+  it('rejects a declined or cancelled connect with its own outcome', async () => {
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const { copilotSignInDeclinedError } =
+          await import('@canopy/desktop-shared/node/copilot/setup-flow');
+        const { CopilotSetupCancelledError } =
+          await import('../copilot/service-errors');
+        const outcomes: Error[] = [
+          copilotSignInDeclinedError(),
+          new CopilotSetupCancelledError(),
+        ];
+        jest.doMock('electron', () => ({
+          BrowserWindow: { fromWebContents: (): object => ({}) },
+        }));
+        jest.doMock('../lib/web-contents-send', () => ({
+          sendToWebContents: (): boolean => true,
+        }));
+        jest.doMock('../models/model-registry', () => ({
+          broadcastModelRegistryUpdated: (): void => undefined,
+        }));
+        jest.doMock('../remote-projection/agent-catalog-compatibility', () => ({
+          notifyModelCatalogChanged: (): Promise<void> => Promise.resolve(),
+        }));
+        // Stable builds, which show catalog copy instead of the message.
+        jest.doMock('../ipc/app-error-policy', () => ({
+          ipcShowsRawErrorDetail: (): boolean => false,
+        }));
+        jest.doMock('../copilot/connection', () => ({
+          COPILOT_SETUP_TIMEOUT_MS: 60_000,
+          connectCopilot: (): Promise<never> =>
+            Promise.reject(outcomes.shift() ?? new Error('unexpected call')),
+          listCopilotModels: (): Promise<unknown[]> => Promise.resolve([]),
+        }));
+        const shared = await import('@canopy/desktop-shared/types');
+        const { toIpcRejection } = await import('../ipc/app-error-rejection');
+        const { registerCopilotConnectionHandlers } =
+          await import('../ipc/copilot-connection');
+        registerCopilotConnectionHandlers();
+        const connect = mockHandlers.get(
+          shared.IPC_CHANNELS.copilotConnectionConnect,
+        );
+        if (!connect) throw new Error('Missing copilot-connection:connect');
+        const crossing = async (): Promise<unknown> => {
+          const thrown = await connect(sender(), undefined).then(
+            () => new Error('connected'),
+            (error: unknown) => error,
+          );
+          return JSON.parse(
+            toIpcRejection(IPC_CHANNELS.copilotConnectionConnect, thrown)
+              .message,
+          );
+        };
+
+        await expect(crossing()).resolves.toMatchObject({
+          appError: {
+            code: 'external.sign_in_declined',
+            kind: 'external',
+            copy: { title: 'Sign-in was declined.' },
+          },
+          legacy:
+            'Error: Sign-in was declined. Connect again and approve access to continue.',
+        });
+        const cancelled = await crossing();
+        expect(cancelled).toMatchObject({
+          legacy: 'AbortError: Copilot setup was cancelled.',
+        });
+        expect(cancelled).not.toHaveProperty('appError');
+      });
+    } finally {
+      for (const name of [
+        'electron',
+        '../lib/web-contents-send',
+        '../models/model-registry',
+        '../remote-projection/agent-catalog-compatibility',
+        '../ipc/app-error-policy',
+        '../copilot/connection',
+      ])
+        jest.dontMock(name);
+    }
+  });
 });

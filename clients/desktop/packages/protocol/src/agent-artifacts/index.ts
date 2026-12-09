@@ -309,6 +309,25 @@ export type AutomationSkipReason =
   | 'if_command_exit'
   | 'idempotency'
   | 'already_running';
+/**
+ * Why a run failed, when the cause is known and has a fix the app can point
+ * to. Absent for any other failure, which keeps only its error message.
+ * `access_removed`: the automation's owner can no longer reach its project,
+ * chat or bot.
+ */
+export type AutomationFailureReason =
+  | 'workflow_limit'
+  | 'memory_pressure'
+  | 'access_removed';
+export function isAutomationFailureReason(
+  value: unknown,
+): value is AutomationFailureReason {
+  return (
+    value === 'workflow_limit' ||
+    value === 'memory_pressure' ||
+    value === 'access_removed'
+  );
+}
 export const AGENT_ARTIFACT_CHANGED_FIELDS = [
   'name',
   'description',

@@ -1,6 +1,6 @@
 /**
  * Streaming speech recognition with Moonshine Voice, for the speech worker:
- * a voice call's turns, and the composer's dictation takes (macOS).
+ * a voice call's turns, and the composer's dictation takes (macOS and Linux).
  * Its streaming models punctuate and capitalize, and on everyday speech make
  * roughly half the mistakes of the small Zipformer this replaced. Model files
  * come from `AsrModelFiles.root`.
@@ -11,6 +11,7 @@
  * never answered half way through a sentence. A dictation take is every
  * line from its start until its audio ends ({@link loadMoonshineDictation}).
  */
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import type {
   Stream as MoonshineStream,
   Transcriber as MoonshineTranscriber,
@@ -18,6 +19,7 @@ import type {
 import type { AsrModelFiles } from './config';
 import { loadMoonshine, readModelFiles } from './moonshine-runtime';
 import { ASR_SAMPLE_RATE } from './speech-protocol';
+import { joinSegments, SEGMENT_JOIN_PLATFORMS } from './segment-joiner';
 
 const LANGUAGE = 'en';
 /** Quiet after the last line, with no new one, that ends the person's turn. */
@@ -44,6 +46,9 @@ export class TurnAssembler {
   constructor(
     private readonly gapSamples: number,
     private readonly events: TurnEvents,
+    private readonly join: (lines: readonly string[]) => string = (
+      lines,
+    ): string => lines.join(' '),
   ) {}
 
   lineStarted(): void {
@@ -72,14 +77,14 @@ export class TurnAssembler {
     if (this.open || this.done.length === 0) return;
     this.quiet += samples;
     if (this.quiet < this.gapSamples) return;
-    const turn = this.done.join(' ');
+    const turn = this.join(this.done);
     this.reset();
     this.events.final(turn);
   }
 
   /** Every line heard so far, the open one included. */
   text(): string {
-    return [...this.done, this.current].filter(Boolean).join(' ');
+    return this.join([...this.done, this.current].filter(Boolean));
   }
 
   /** Drops the turn in progress (mute, or the worker stops listening). */
@@ -203,10 +208,13 @@ export async function loadMoonshineDictation(
   return {
     begin() {
       end();
-      const lines = new TurnAssembler(Number.POSITIVE_INFINITY, {
-        partial: interim,
-        final: (): void => undefined,
-      });
+      const lines = new TurnAssembler(
+        Number.POSITIVE_INFINITY,
+        { partial: interim, final: (): void => undefined },
+        SEGMENT_JOIN_PLATFORMS.includes(hostPlatformOperatingSystem())
+          ? joinSegments
+          : undefined,
+      );
       const stream = transcriber.createStream();
       stream.addListener({
         onLineStarted: () => lines.lineStarted(),

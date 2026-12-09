@@ -665,6 +665,10 @@ const ACTIVE_TURN_STATUSES: ReadonlySet<ChatRuntimeStatus> = new Set([
   'completing',
 ]);
 
+// The host serves a saved image of at most 5 MiB as a base64 data URL; 64
+// covers its `data:<type>;base64,` prefix (CAN-9785).
+const PAIRED_IMAGE_DATA_URL_LIMIT = 4 * Math.ceil((5 * 1024 * 1024) / 3) + 64;
+
 function isByteCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
@@ -2537,6 +2541,8 @@ export function createPairedComputerChatBackendCore(
         pairedDeviceReadFence(chat.deviceId) !== deviceFence ||
         !isRecord(raw) ||
         typeof raw.text !== 'string' ||
+        // The host decodes at most the bytes asked for (CAN-9785).
+        raw.text.length > request.limit ||
         !isByteCount(raw.byteLength) ||
         (raw.nextOffset !== undefined &&
           (!isByteCount(raw.nextOffset) || raw.nextOffset <= request.offset))
@@ -2612,7 +2618,11 @@ export function createPairedComputerChatBackendCore(
       // The image block checks the data URL before it shows it.
       if (isRecord(raw) && raw.busy === true) return PAIRED_IMAGE_BUSY;
       return requireConfirmedAccount(
-        isRecord(raw) && typeof raw.dataUrl === 'string' ? raw.dataUrl : null,
+        isRecord(raw) &&
+          typeof raw.dataUrl === 'string' &&
+          raw.dataUrl.length <= PAIRED_IMAGE_DATA_URL_LIMIT
+          ? raw.dataUrl
+          : null,
       );
     });
   }

@@ -242,6 +242,10 @@ export interface AgentSession {
   /** Window selection on the live Codex thread, when a steerable turn is known. */
   getAppliedCodexContextWindow?(): CodexContextWindowSetting | undefined;
   getAppliedCodexThinkingLevel?(turnId: string): ThinkingLevel | undefined;
+  /** Whether Codex started the running `turnId` through AI Credits. */
+  getAppliedCodexAiCreditsRouted?(turnId: string): boolean | undefined;
+  /** The service tier Codex started the running `turnId` with. */
+  getAppliedCodexServiceTier?(turnId: string): string | undefined;
   getSteeringWorkingDirectory?(): string;
   /**
    * Where a steer submitted now would land: the provider session (Claude SDK

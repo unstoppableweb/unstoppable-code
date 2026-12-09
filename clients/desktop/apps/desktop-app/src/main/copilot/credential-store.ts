@@ -1,3 +1,4 @@
+import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { copilotCleanupClaim, type CopilotClaimStep } from './cleanup-claim';
 import { constants } from 'node:fs';
 import {
@@ -220,9 +221,12 @@ async function install(credential: CopilotCredential): Promise<void> {
   } catch (error) {
     const secureStorageFailure = getSecureStorageFailure(error);
     if (secureStorageFailure)
-      throw Object.assign(new Error(STORAGE_UNAVAILABLE), {
-        secureStorageFailure,
-      });
+      throw classifyError(
+        Object.assign(new Error(STORAGE_UNAVAILABLE), {
+          secureStorageFailure,
+        }),
+        'external.credential_store_unavailable',
+      );
     throw error;
   }
 }

@@ -13,7 +13,8 @@ import type {
 
 export function createHomeLinkResolveDeps(): HomeLinkResolveDeps {
   return {
-    getRepoSlug: (repoPath) => window.api.getRepoSlug({ repoPath }),
+    getRepoSlug: (repoPath, options) =>
+      window.api.getRepoSlug(options ? { repoPath, ...options } : { repoPath }),
     resolvePullRequest: (repoPath, reference) =>
       window.api.resolvePullRequest({ repoPath, reference }),
     searchLinearIssues: (query) => window.api.searchLinearIssues(query),

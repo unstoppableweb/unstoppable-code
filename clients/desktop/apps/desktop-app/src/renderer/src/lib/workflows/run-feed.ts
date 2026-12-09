@@ -3,6 +3,7 @@ import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import type {
   AppAdvisorWatcherSummary,
   AutomationAction,
+  AutomationFailureReason,
   ScheduledActivity,
   ScheduledActivityRun,
 } from '@canopy/desktop-shared/types';
@@ -359,6 +360,19 @@ function describeSkip(run: ScheduledActivityRun): string {
   }
 }
 
+/**
+ * A refused start in place of the raw guard message, which tells someone
+ * watching to wait; nobody waits on a scheduled run (CAN-9578). A lost
+ * access keeps its error, which already names the fix and says whether the
+ * automation was turned off.
+ */
+const FAILURE_REASON_DETAIL: Readonly<
+  Partial<Record<AutomationFailureReason, string>>
+> = {
+  workflow_limit: "Couldn't start: too many workflows were running at once",
+  memory_pressure: "Couldn't start: memory was low",
+};
+
 function describeMissed(run: ScheduledActivityRun): string {
   const omitted = run.omittedCount ?? 0;
   if (omitted <= 0) return 'The app was not running';
@@ -395,9 +409,15 @@ function automationRunDetail(
       status,
       names,
     );
-    parts.push(
-      status === 'failure' && run.error ? `${action}: ${run.error}` : action,
-    );
+    const reasonDetail =
+      status === 'failure' && run.failureReason
+        ? FAILURE_REASON_DETAIL[run.failureReason]
+        : undefined;
+    if (reasonDetail) parts.push(action, reasonDetail);
+    else
+      parts.push(
+        status === 'failure' && run.error ? `${action}: ${run.error}` : action,
+      );
   }
   if (outputGone) parts.push('The run output is no longer kept');
   return parts.join(' · ');
@@ -510,6 +530,9 @@ function buildAutomationRow(
             .filter((action) => action !== 'hide')
         : [],
       run.cancellable === true && run.status === 'running' ? ['cancel'] : [],
+      status === 'failure' && run.failureReason === 'workflow_limit'
+        ? ['edit-limit']
+        : [],
       // The row opens its execution, so the chat it sent to is an action.
       execution && input.automationRunOpensChat?.(run) === true
         ? ['go-to-chat']

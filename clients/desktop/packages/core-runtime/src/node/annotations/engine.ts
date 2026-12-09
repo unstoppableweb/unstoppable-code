@@ -17,6 +17,7 @@ import {
   validAnnotationCommentThreads,
   validFileAnnotations,
   type FileAnnotationsStateV1,
+  type FileAnnotationsStateVersion,
   type StoredFileAnnotationDocument,
 } from './document';
 import {
@@ -50,6 +51,12 @@ export interface FileAnnotationEngineOptions {
    * throws to refuse. The desktop host checks storage ownership here (CAN-4735).
    */
   admitWrite?(this: void, scope: AnnotationScope): void;
+  /**
+   * The version each write saves, and the newest it writes over (default 1).
+   * The daemon passes 2 once it owns file_annotations (CAN-4735), so a v1
+   * file it writes becomes version 2.
+   */
+  stateVersion?: FileAnnotationsStateVersion;
   now?(this: void): Date;
   randomId?(this: void): string;
 }
@@ -260,6 +267,7 @@ export function createFileAnnotationEngine(
   options: FileAnnotationEngineOptions,
 ): FileAnnotationEngine {
   const now = options.now ?? ((): Date => new Date());
+  const stateVersion = options.stateVersion ?? 1;
   const randomId = options.randomId ?? ((): string => randomUUID());
 
   const readState = async (
@@ -317,7 +325,7 @@ export function createFileAnnotationEngine(
       copiedBytes.delete(statePath);
       return { version: 1, files: [] };
     }
-    const read = readFileAnnotationsState(bytes.toString('utf8'));
+    const read = readFileAnnotationsState(bytes.toString('utf8'), stateVersion);
     if (read.kind === 'ok' && read.unreadableEntries === 0) {
       copiedBytes.delete(statePath);
       return read.state;
@@ -348,7 +356,10 @@ export function createFileAnnotationEngine(
       try {
         await writeAnnotationStateText(
           statePath,
-          serializeFileAnnotationsState(replaceDocument(state, document)),
+          serializeFileAnnotationsState(
+            replaceDocument(state, document),
+            stateVersion,
+          ),
           options.dataRoot(),
           options.flushDirectory,
         );

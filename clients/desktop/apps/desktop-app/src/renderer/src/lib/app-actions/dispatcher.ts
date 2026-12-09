@@ -52,6 +52,7 @@ import {
   resolveHomeLink,
   homeLinkPromptWithIssueContext,
   selectHomeLink,
+  type HomeLinkAction,
 } from '@/components/home/homeLinkTarget';
 import {
   createHomeLinkMaterializeDeps,
@@ -531,6 +532,24 @@ function worktreeFailureAgentText(
   failure: InlineFailure | null,
 ): string | null {
   return inlineFailureReason(failure) ?? inlineFailureText(failure);
+}
+
+/**
+ * A link block only the person can settle: it offers a project or context
+ * choice and no retry. The agent asks instead of picking a project itself
+ * and creating through another action (CAN-9806).
+ */
+function homeLinkBlockAsksUser(actions: readonly HomeLinkAction[]): boolean {
+  return (
+    !actions.some((action) => action.kind === 'retry') &&
+    actions.some(
+      (action) =>
+        action.kind === 'use-project' ||
+        action.kind === 'add-new-project' ||
+        action.kind === 'choose-project' ||
+        action.kind === 'switch-context',
+    )
+  );
 }
 
 interface CacheEntry {
@@ -11481,10 +11500,23 @@ async function routeAction(
         selectHomeLink(action.url, [], null),
         {
           ...currentHomeLinkResolveContext(selectedProjectId, explicitProject),
+          selectionYieldsToRepositoryMatch: true,
           chosenAttachmentKey: null,
         },
         createHomeLinkResolveDeps(),
       );
+      if (
+        resolution.status === 'blocked' &&
+        homeLinkBlockAsksUser(resolution.actions)
+      )
+        return {
+          ok: false,
+          error: {
+            code: 'surface_unavailable',
+            message: `${resolution.message} Nothing was created. Ask the user which project to use. Don’t retry through another create action, such as worktree.create_from.`,
+            retryable: false,
+          },
+        };
       if (resolution.status !== 'ready')
         return {
           ok: false,

@@ -881,7 +881,7 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     id: 'onboarding',
     name: 'First-run onboarding',
     group: 'Unified',
-    note: 'The split-step onboarding parts: agent rows in each connection state (an AI gateway’s inline setup form needs a live client and is not shown), the project list from searching to failed, step dots, the Git step, role bubbles and the welcome picture.',
+    note: 'The split-step onboarding parts: agent rows in each connection state (an AI gateway’s setup form needs a live client, so a stand-in marks where it opens), the project list from searching to failed, step dots, the Git step, role bubbles and the welcome picture.',
     source: 'packages/ui-shared/src/components/onboarding/index.ts',
     components: [
       'OnboardingAgentRow',

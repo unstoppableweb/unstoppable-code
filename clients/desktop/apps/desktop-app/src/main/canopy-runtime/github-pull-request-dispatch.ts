@@ -285,7 +285,8 @@ export async function resolvePullRequestForIpc(
 }
 
 /**
- * `github:get-repo-slug`: today's 5-minute per-path cache; a miss reads
+ * `github:get-repo-slug`: today's 5-minute per-path cache, skipped when the
+ * request sets `fresh` (CAN-9787); a miss reads
  * `origin` as `repo:get-remote-url` does, through `worker.git.remote.get`
  * for a recorded path (D5), answering `null` on any failure. With the daemon
  * Git route, a recorded path the route selects reads the daemon's endpoint
@@ -301,22 +302,28 @@ export async function getRepoSlugForIpc(
   const remoteUrl = async (repoPath: string): Promise<string | null> =>
     (await readRepositoryRemoteUrl(dispatcher, resolveCaller(), repoPath))
       .remoteUrl;
-  if (!routing) return getRepoSlugForRepoPath(request.repoPath, remoteUrl);
+  const fresh = request.fresh === true;
+  if (!routing)
+    return getRepoSlugForRepoPath(request.repoPath, remoteUrl, fresh);
   try {
-    return await getCachedRepoSlug(request.repoPath, async (repoPath) => {
-      const routed = await readRoutedRepositoryRemote(
-        resolveCaller(),
-        repoPath,
-        routing,
-      );
-      // A local remote's URL stays with the host, so main reads it itself.
-      const local =
-        routed?.origin.state === 'configured' &&
-        routed.origin.endpoint.kind === 'local';
-      return routed === null || local
-        ? repoSlugOfRemoteUrl(await remoteUrl(repoPath))
-        : repoSlugOfRemoteOrigin(routed.origin);
-    });
+    return await getCachedRepoSlug(
+      request.repoPath,
+      async (repoPath) => {
+        const routed = await readRoutedRepositoryRemote(
+          resolveCaller(),
+          repoPath,
+          routing,
+        );
+        // A local remote's URL stays with the host, so main reads it itself.
+        const local =
+          routed?.origin.state === 'configured' &&
+          routed.origin.endpoint.kind === 'local';
+        return routed === null || local
+          ? repoSlugOfRemoteUrl(await remoteUrl(repoPath))
+          : repoSlugOfRemoteOrigin(routed.origin);
+      },
+      fresh,
+    );
   } catch {
     return null;
   }

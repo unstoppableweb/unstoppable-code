@@ -239,11 +239,13 @@ import {
 } from './chat-message-link-actions';
 import {
   estimateTranscriptSectionHeight,
+  presentVirtualItems,
   progressiveTranscriptRange,
   recalledTranscriptViewportRect,
   rememberTranscriptViewportRect,
   shouldPreloadTranscriptFileIndex,
   shouldVirtualizeTranscript,
+  transcriptIndexesInRange,
   transcriptOverscanLimits,
   type TranscriptOverscanLimits,
   type TranscriptViewportRect,
@@ -2279,7 +2281,7 @@ export function ChatMessageList({
       if (transcriptAnchorSectionIndex !== null) {
         indexes.add(transcriptAnchorSectionIndex);
       }
-      return Array.from(indexes).sort((left, right) => left - right);
+      return transcriptIndexesInRange(indexes, range.count);
     },
     // `transcriptOverscanPass` only changes the callback's identity, which is
     // what makes the virtualizer extract its range again.
@@ -4039,9 +4041,16 @@ export function ChatMessageList({
     'virtual_range',
     { sections: stickySections.length },
   );
-  const transcriptVirtualItems = virtualizationEnabled
-    ? transcriptVirtualizer.getVirtualItems()
-    : NO_VIRTUAL_ITEMS;
+  // Widened: the virtualizer returns a missing row for an extracted index it
+  // has no measurement for (CAN-7888).
+  const extractedTranscriptVirtualItems: readonly (VirtualItem | undefined)[] =
+    virtualizationEnabled
+      ? transcriptVirtualizer.getVirtualItems()
+      : NO_VIRTUAL_ITEMS;
+  const transcriptVirtualItems = useMemo(
+    () => presentVirtualItems(extractedTranscriptVirtualItems),
+    [extractedTranscriptVirtualItems],
+  );
   const renderedTranscriptVirtualItems = transcriptRowsMounted
     ? transcriptVirtualItems
     : NO_VIRTUAL_ITEMS;

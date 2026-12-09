@@ -29,6 +29,12 @@ interface Dependencies {
   discardOutput?: (outputPath: string) => Promise<void>;
   env?: (watcher: AppAdvisorWatcher) => NodeJS.ProcessEnv;
   validateExecutionScope?: (watcher: AppAdvisorWatcher) => Promise<boolean>;
+  /**
+   * CAN-9632: admits the row right before its command starts, after the
+   * attempt write. False means the row was refused (and ended), so the
+   * command does not run.
+   */
+  admitLaunch?: (watcher: AppAdvisorWatcher) => Promise<boolean>;
 }
 
 export class LocalWatcherAggregateError extends Error {
@@ -204,10 +210,15 @@ export class LocalWatcherScheduler {
             'watcher-output',
             row.id,
           );
-          // BOTS-49: a custom Bot watcher runs only for an active Bot, its
-          // stored cwd stays in its own folder (never the Orchestrator home),
-          // and its output paths never reach through a link.
-          await guardBotEntry(projectId, [cwd]);
+          // BOTS-49: a custom Bot watcher runs only for an active Bot, a
+          // command run in a custom Bot's scope keeps its cwd in that Bot's
+          // folder (never the Orchestrator home), and its output paths never
+          // reach through a link. CAN-9632: the cwd belongs to the execution
+          // scope, the output and its Bot to the destination.
+          await guardBotEntry(
+            (row.executionScope ?? row.destination).projectId,
+            [cwd],
+          );
           await guardBotEntryPaths(projectId, [directory]);
           const outputPath = await this.deps.outputPath(row, attempt);
           await guardBotEntryPaths(projectId, [
@@ -265,6 +276,13 @@ export class LocalWatcherScheduler {
           let result: Awaited<ReturnType<typeof runWatcherCommand>>;
           try {
             const outputPath = await guardedOutputPath(state.attempts);
+            if (!live()) return;
+            if (
+              !recovered &&
+              this.deps.admitLaunch &&
+              !(await this.deps.admitLaunch(started))
+            )
+              return;
             if (!live()) return;
             result =
               recovered ??

@@ -7,6 +7,11 @@ const namedContracts: readonly { channel: RegExp; name: RegExp }[] = [
     channel: /^feedback:(?:report-submit|submit)$/,
     name: /^(?:FeedbackOutcomeUnknownError|FeedbackSubmissionConflictError):/,
   },
+  // feedback-report-client.ts says diagnostics were too large to attach.
+  {
+    channel: /^feedback:diagnostics-prepare$/,
+    name: /^FeedbackArchiveSizeLimitError:/,
+  },
   // renderer/client/ipc-canopy-client.ts: stale-save recovery.
   {
     channel: /^file:save-content$/,

@@ -13,6 +13,8 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as paths from 'node:path';
 import type * as filesystem from 'node:fs/promises';
+import picomatch from 'picomatch';
+import { matchSearchGlob, parseSearchGlob } from '@canopy/protocol/canopy-core';
 import type { WorkspaceFileRead } from '../../workspace/read-formats';
 import {
   readFilesystemScope,
@@ -362,6 +364,435 @@ try {
     }
   },
 );
+
+describe('search include and exclude patterns (CAN-8946)', () => {
+  const home = (): string =>
+    paths.join(dataRoot, 'workspaces/project/worktrees/task');
+
+  async function files(relativePaths: readonly string[]): Promise<void> {
+    for (const relativePath of relativePaths) {
+      await mkdir(paths.dirname(paths.join(home(), relativePath)), {
+        recursive: true,
+      });
+      await writeFile(paths.join(home(), relativePath), relativePath);
+    }
+  }
+
+  async function searchPaths(
+    globs: { include?: string[]; exclude?: string[] },
+    policyCaseSensitive = true,
+    signal?: AbortSignal,
+  ): Promise<string[]> {
+    const roots = await listFilesystemScopeRoots({ scope }, dependencies);
+    const catalogRevision = requireFilesystemCatalogRevision(roots, 'roots');
+    const engine = createFilesystemSearchEngine();
+    const found: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await searchFilesystemScope(
+        {
+          scope,
+          fileRootId: 'project',
+          mode: 'name',
+          query: '',
+          ...globs,
+          catalogRevision,
+          ...(cursor ? { cursor } : {}),
+        },
+        dependencies,
+        {
+          engine,
+          inputs: () =>
+            Promise.resolve({
+              matcher: options.matchingRules,
+              policy: { caseSensitive: policyCaseSensitive },
+            }),
+          ...(signal ? { signal } : {}),
+        },
+      );
+      for (const match of page.matches)
+        if (match.kind === 'file') found.push(match.path);
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor);
+    return found.sort();
+  }
+
+  it('matches the patterns local callers already send as before', async () => {
+    await files([
+      'src/a.ts',
+      'src/b.tsx',
+      'src/b1.ts',
+      'src/bz.ts',
+      'src/.env.ts',
+      'src/lib/c.ts',
+      'node_modules/x/d.ts',
+      'logs/e.log',
+      'Docs/Guide.MD',
+      'app/[id]/page.tsx',
+      'tmp/.eslintcache',
+      'out/report.',
+      'notes/README.md',
+      'C+ guide.md',
+      'x$$y',
+    ]);
+    const typescript = [
+      'src/.env.ts',
+      'src/a.ts',
+      'src/b1.ts',
+      'src/bz.ts',
+      'src/lib/c.ts',
+    ];
+    // `*` and `**` match dot files, as picomatch's `dot: true` did.
+    expect(await searchPaths({ include: ['src/**/*.ts'] })).toEqual(typescript);
+    expect(
+      await searchPaths({
+        include: ['**/*.ts'],
+        exclude: ['**/node_modules/**'],
+      }),
+    ).toEqual(typescript);
+    expect(await searchPaths({ include: ['!**/*.log'] })).not.toContain(
+      'logs/e.log',
+    );
+    expect(await searchPaths({ exclude: ['!**/*.log'] })).toEqual([
+      'logs/e.log',
+    ]);
+    expect(await searchPaths({ include: ['src/b?.ts'] })).toEqual([
+      'src/b1.ts',
+      'src/bz.ts',
+    ]);
+    expect(await searchPaths({ include: ['src/b[0-9].ts'] })).toEqual([
+      'src/b1.ts',
+    ]);
+    expect(await searchPaths({ include: ['src/b[^0-9].ts'] })).toEqual([
+      'src/bz.ts',
+    ]);
+    expect(await searchPaths({ include: ['**'] })).toHaveLength(15);
+    // A class range that spans `/`, a doubled `+` and a doubled `$` keep
+    // picomatch here (and are refused to a browser): its class matches the
+    // separator, and it escapes only the first of a doubled `+`, `$` or `^`.
+    expect(await searchPaths({ include: ['notes[ -~]README.md'] })).toEqual([
+      'notes/README.md',
+    ]);
+    expect(
+      await searchPaths({ include: ['*.md'], exclude: ['C++*.md'] }),
+    ).toEqual([]);
+    expect(await searchPaths({ include: ['x$$*'] })).toEqual([]);
+    // picomatch's `**/*.*` fast path needs a character after the dot; the
+    // pattern keeps picomatch here (and is refused to a browser).
+    const dotted = await searchPaths({ include: ['**/*.*'] });
+    expect(dotted).toContain('src/a.ts');
+    expect(dotted).not.toContain('out/report.');
+    // A last `**` after a segment that doesn't end in `*` also matches zero
+    // segments, as in picomatch, so the cache file is found and excluded.
+    expect(await searchPaths({ include: ['**/*cache/**'] })).toEqual([
+      'tmp/.eslintcache',
+    ]);
+    expect(
+      await searchPaths({ include: ['tmp/**'], exclude: ['**/*cache/**'] }),
+    ).toEqual([]);
+    // picomatch also reads `[id]` as its literal text, so such a class keeps
+    // picomatch here (and is refused to a browser).
+    expect(await searchPaths({ include: ['app/[id]/page.tsx'] })).toEqual([
+      'app/[id]/page.tsx',
+    ]);
+    expect(
+      await searchPaths({ include: ['app/**'], exclude: ['app/[id]/**'] }),
+    ).toEqual([]);
+    expect(await searchPaths({ include: ['docs/*.md'] }, true)).toEqual([]);
+    expect(await searchPaths({ include: ['docs/*.md'] }, false)).toEqual([
+      'Docs/Guide.MD',
+    ]);
+  });
+
+  // The guard that local callers see no change: in-grammar patterns match
+  // exactly as picomatch with `dot: true` matched them, under both case rules.
+  it('matches every bounded pattern as picomatch does', () => {
+    const patterns = [
+      '*',
+      '**',
+      '*.ts',
+      '**/*.ts',
+      'src/**',
+      'src/**/*.ts',
+      '**/node_modules/**',
+      '!**/*.log',
+      'a?c',
+      '[a-c]*',
+      '[^a-c]*',
+      '*[0-9].ts',
+      '**/.*',
+      'a/**/b',
+      'A*.TS',
+      '[-a]x',
+      '[a-]x',
+      '[^.]*',
+      'é*',
+      // picomatch's quirks: a path equal to its pattern matches, and a last
+      // `**` right after a `*` needs one more segment (`**/**` reads as `**`).
+      '[a-c]',
+      'x/[a-c]',
+      '![a-c]',
+      '*/**',
+      'src/*/**',
+      '**/*/**',
+      '?/**',
+      '[._]x',
+      '*.ts/**',
+      'src/*.ts/**',
+      '**/*cache/**',
+      '*a/**',
+      '*?/**',
+      'src/*/**/**',
+      '*/**/**',
+      'src/**/**',
+      // A case-insensitive class: `İ` lowercases to two units, never `i`.
+      '**/[a-z]*.md',
+      // Only the whole patterns `*.*` and `**/*.*` take picomatch's fast path.
+      'x/*.*',
+      // A single `$` or `^`, or a mixed pair, is literal in picomatch too, and
+      // so is a class range that stays on one side of `/`.
+      'Foo$Bar.class',
+      '*$Bar.class',
+      'a$^b?',
+      '[ -.]x',
+      '[0-~]x',
+    ];
+    const relativePaths = [
+      'a.ts',
+      'src/a.ts',
+      'src/lib/c.ts',
+      '.env',
+      'src/.hidden/x.ts',
+      'x/node_modules/y',
+      'logs/e.log',
+      'abc',
+      'Abc',
+      'dc',
+      'a/b',
+      'a/x/y/b',
+      'b1.ts',
+      'A.TS',
+      '-x',
+      'ax',
+      'src',
+      'É.TS',
+      '[a-c]',
+      'x/[a-c]',
+      '![a-c]',
+      'src/b',
+      'abc/d',
+      '_x',
+      'a.ts/x',
+      'src/app.ts',
+      '.eslintcache',
+      'xa',
+      'docs/İstanbul.md',
+      'docs/istanbul.md',
+      'x/a.',
+      'x/a.b',
+      'Foo$Bar.class',
+      'a$^bc',
+      ' x',
+      '~x',
+    ];
+    for (const pattern of patterns) {
+      const glob = parseSearchGlob(pattern);
+      expect([pattern, glob === null]).toEqual([pattern, false]);
+      if (!glob) continue;
+      for (const policyCaseSensitive of [true, false]) {
+        const reference = picomatch(pattern, {
+          dot: true,
+          nocase: !policyCaseSensitive,
+        });
+        for (const relativePath of relativePaths)
+          expect([
+            pattern,
+            relativePath,
+            policyCaseSensitive,
+            matchSearchGlob(glob, relativePath, policyCaseSensitive),
+          ]).toEqual([
+            pattern,
+            relativePath,
+            policyCaseSensitive,
+            reference(relativePath),
+          ]);
+      }
+    }
+    // Classes picomatch also reads as their literal text, and `[!`, which it
+    // reads as `[`, stay outside the grammar.
+    // So do quoted text, which picomatch unquotes, and picomatch's
+    // whole-pattern fast paths `*.*` and `**/*.*`. So do `+`, a doubled `$` or
+    // `^`, which picomatch escapes only once, and a class range spanning `/`,
+    // which there matches the separator.
+    for (const pattern of [
+      '[id]',
+      '[ab]*',
+      'pages/[id].tsx',
+      '[!a-c]',
+      'src/"my file.ts"',
+      '*.*',
+      '**/*.*',
+      '!*.*',
+      '!**/*.*',
+      'docs[ -~]README.md',
+      '[^.-0]x',
+      'C++*.md',
+      'a+b',
+      '[+]',
+      'a$$b?',
+      '^^*',
+    ])
+      expect([pattern, parseSearchGlob(pattern)]).toEqual([pattern, null]);
+
+    // Seeded sweep, mulberry32 seed 8946: printable-ASCII patterns of at most 8 characters and 2 `*` a segment, walk-shaped paths of at most 12.
+    let seed = 8946;
+    const random = (below: number): number => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let mixed = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+      return ((mixed ^ (mixed >>> 14)) >>> 0) % below;
+    };
+    const characters = Array.from({ length: 95 }, (_, at) =>
+      String.fromCharCode(0x20 + at),
+    ).filter((character) => character !== '/');
+    const pick = (from: readonly string[]): string => from[random(from.length)];
+    const atom = (): string => {
+      const kind = random(8);
+      if (kind < 2) return '*';
+      if (kind < 3) return '?';
+      if (kind < 4)
+        return `[${random(3) === 0 ? '^' : ''}${pick(characters)}${random(2) === 0 ? '' : '-'}${pick(characters)}]`;
+      if (kind < 5) return pick(['+', '$', '^', '.', '!', '++', '$$', '^^']);
+      return pick(characters);
+    };
+    const sweepPattern = (): string =>
+      (random(8) === 0 ? '!' : '') +
+      Array.from({ length: 1 + random(3) }, () =>
+        random(6) === 0
+          ? '**'
+          : Array.from({ length: 1 + random(3) }, atom).join(''),
+      ).join('/');
+    const walkShaped = (path: string): boolean =>
+      path.length <= 12 &&
+      path
+        .split('/')
+        .every((name) => name !== '' && name !== '.' && name !== '..');
+    // Half the paths fill the pattern's wildcards (a class with one of its
+    // characters or `/`), so they often match; the rest are random.
+    const sweepPath = (pattern: string): string => {
+      const filled = pattern
+        .replace(/^!/, '')
+        .replace(/\*\*|\[[^\]]*\]|[*?]/g, (wildcard) =>
+          wildcard === '**'
+            ? pick(['a', 'a/b'])
+            : wildcard === '*'
+              ? Array.from({ length: random(3) }, () => pick(characters)).join(
+                  '',
+                )
+              : wildcard === '?'
+                ? pick(characters)
+                : random(3) === 0
+                  ? '/'
+                  : pick([...wildcard.slice(1, -1).replace(/^\^/, '')]),
+        );
+      if (random(2) === 0 && walkShaped(filled)) return filled;
+      const other = Array.from({ length: 1 + random(2) }, () =>
+        Array.from({ length: 1 + random(4) }, () => pick(characters)).join(''),
+      ).join('/');
+      return walkShaped(other) ? other : 'a';
+    };
+    const mismatches: string[] = [];
+    let pairs = 0;
+    let matched = 0;
+    while (pairs < 4_000) {
+      const pattern = sweepPattern();
+      const glob = parseSearchGlob(pattern);
+      if (
+        pattern.length > 8 ||
+        pattern
+          .split('/')
+          .some((part) => part !== '**' && part.split('*').length > 3) ||
+        !glob
+      )
+        continue;
+      for (const policyCaseSensitive of [true, false]) {
+        const reference = picomatch(pattern, {
+          dot: true,
+          nocase: !policyCaseSensitive,
+          // Walked paths are '/'-joined; picomatch reads `\` as a separator on Windows.
+          windows: false,
+        });
+        for (let at = 0; at < 4; at += 1) {
+          const relativePath = sweepPath(pattern);
+          const ours = matchSearchGlob(glob, relativePath, policyCaseSensitive);
+          pairs += 1;
+          if (ours) matched += 1;
+          if (ours !== reference(relativePath))
+            mismatches.push(
+              `${JSON.stringify(pattern)} on ${JSON.stringify(relativePath)}, case-sensitive ${policyCaseSensitive}`,
+            );
+        }
+      }
+    }
+    expect(mismatches).toEqual([]);
+    // The sweep only shows something when its paths often match.
+    expect(matched).toBeGreaterThan(pairs / 10);
+  });
+
+  // Patterns from the CAN-8398 1c review that backtracked in picomatch for
+  // seconds on ordinary names (about 16 s each here). Bounded, each search
+  // fills a few thousand cells; 5 s leaves room for a slow runner.
+  it('finishes the patterns that froze earlier rounds within the bound', async () => {
+    const name = 'a'.repeat(100);
+    await files([[name, name, name, name, 'b'].join('/')]);
+    for (const pattern of [
+      '*a*a/*a*a/*a*a/*a*a/z',
+      '**/*a*/**/*a*/**/*a*/**/*a*/z',
+    ]) {
+      const started = Date.now();
+      expect(await searchPaths({ include: [pattern] }, false)).toEqual([]);
+      expect([pattern, Date.now() - started < 5_000]).toEqual([pattern, true]);
+    }
+  }, 30_000);
+
+  // Each file matches synchronously, about a million cells here, so this
+  // directory takes over a second to match. The walk gives the event loop a
+  // turn every 25 ms of work, so timers run and an abort lands mid-directory.
+  it('gives the event loop a turn while it matches a large directory', async () => {
+    await files(
+      Array.from(
+        { length: 800 },
+        (_, at) => `big/${'a'.repeat(246)}${String(at).padStart(4, '0')}`,
+      ),
+    );
+    // `?` runs keep picomatch linear too, so no mutation can hang this row.
+    const include = Array.from({ length: 16 }, () => `big/${'?'.repeat(250)}x`);
+    let last = Date.now();
+    let longest = 0;
+    const ticks = setInterval(() => {
+      longest = Math.max(longest, Date.now() - last);
+      last = Date.now();
+    }, 10);
+    try {
+      expect(await searchPaths({ include })).toEqual([]);
+      longest = Math.max(longest, Date.now() - last);
+    } finally {
+      clearInterval(ticks);
+    }
+    expect(longest).toBeLessThan(500);
+    const controller = new AbortController();
+    const abort = setTimeout(() => controller.abort(), 100);
+    const started = Date.now();
+    try {
+      await expect(
+        searchPaths({ include }, true, controller.signal),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+    } finally {
+      clearTimeout(abort);
+    }
+    expect(Date.now() - started).toBeLessThan(1_000);
+  }, 30_000);
+});
 
 (process.platform === 'win32' ? it.skip : it)(
   'worker.filesystem.directory.list and worker.filesystem.file.read round-trip literal POSIX filenames with catalog revisions',

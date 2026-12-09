@@ -52,10 +52,11 @@ import { validateAbsolutePath } from './validation';
 import { WORKTREE_LIST_STORAGE, withStorageAdmission } from './w5-storage';
 import {
   admitWorktreeBeforeCheckout,
-  readWorkspaceConfig,
+  readWorkspaceConfigDetailed,
   readWorkspaceWorktrees,
   type WorktreeSandboxAdmission,
 } from './workspace-persistence';
+import { workspaceConfigUnavailable } from './workspace-config-unavailable';
 import {
   applyWorktreeListRemoval,
   applyWorktreeListUpdate,
@@ -393,7 +394,19 @@ async function applyAdmittedProjectSourceChanges(
   onApplied?: (event: ProjectSourceChangesAppliedEvent) => void,
   transition?: SourceChangesTransition<ProjectApplySourceChangesResponse>,
 ): Promise<ProjectApplySourceChangesResponse> {
-  const config = await readWorkspaceConfig(request.projectId);
+  const read = await readWorkspaceConfigDetailed(request.projectId);
+  if (read.authority === 'unreadable')
+    throw workspaceConfigUnavailable(
+      read.unserved,
+      "Couldn't apply these changes because this project's settings couldn't be read.",
+      (message, cause) =>
+        new WorkspaceSourceChangesRefusedError(
+          'configuration-unavailable',
+          message,
+          { cause },
+        ),
+    );
+  const { config } = read;
   if (config.type !== 'single-repo' || !config.repoPath) {
     throw new WorkspaceSourceChangesRefusedError(
       'not-single-repo',

@@ -22,9 +22,9 @@ import {
 } from '@canopy/core-runtime/dictation';
 
 /*
- * Stores speech models: the recognition model the Linux dictation helper
- * and voice features share (CAN-7231), and the synthesis model voice
- * features speak with (CAN-8467):
+ * Stores speech models: one recognition model for dictation and voice mode
+ * (CAN-8627), legacy Linux helper copies during migration (CAN-7231), and
+ * the synthesis model voice features speak with (CAN-8467):
  *
  *   <models dir>/<model id>/            a verified model, with .verified.json
  *   <models dir>/.staging/<model id>/   a download in progress
@@ -53,8 +53,8 @@ export type SpeechModelFetch = (
 
 export interface DesktopDictationHostOptions {
   /**
-   * Whether a feature on this host needs the store's model now: Linux
-   * dictation, or voice features while they are on.
+   * Whether a feature on this host needs the store's model now: dictation
+   * on macOS/Linux, or voice features while they are on.
    */
   readonly supported: () => boolean;
   /** `<data dir>/dictation/models`, shared by every speech model. */

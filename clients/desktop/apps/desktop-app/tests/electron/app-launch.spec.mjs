@@ -163,10 +163,11 @@ test('launches the built Electron shell', async ({}, testInfo) => {
       }, fakeHelper);
       // A verified speech model in this run's data dir: sparse files at the
       // manifest's sizes and the marker the store writes after its check.
-      const { DEFAULT_SPEECH_MODEL: speechModel } = tsRequire(
+      const { DEFAULT_SPEECH_MODEL, LEGACY_LINUX_DICTATION_MODELS } = tsRequire(
         '../../../../packages/core-runtime/src/dictation/manifest.ts',
         import.meta.url,
       );
+      const speechModel = LEGACY_LINUX_DICTATION_MODELS[0];
       const modelDir = path.join(
         userDataDir,
         'dictation',
@@ -229,7 +230,11 @@ test('launches the built Electron shell', async ({}, testInfo) => {
             support,
             microphone,
             access,
-            model: { state: model.state, model: model.model?.id ?? null },
+            model: {
+              state: model.state,
+              model: model.model?.id ?? null,
+              extraFilesStored: model.extraFilesStored,
+            },
             events: events.map(({ type, text }) => ({ type, text })),
             audio: await capture({ audio: true }),
             video: await capture({ video: true }),
@@ -239,8 +244,9 @@ test('launches the built Electron shell', async ({}, testInfo) => {
         expect(dictation.microphone).toBe('granted');
         expect(dictation.access).toEqual({ microphone: 'granted' });
         expect(dictation.model).toEqual({
-          state: 'installed',
-          model: speechModel.id,
+          state: 'notInstalled',
+          model: DEFAULT_SPEECH_MODEL.id,
+          extraFilesStored: true,
         });
         expect(dictation.events.map((event) => event.type)).toEqual([
           'interim',

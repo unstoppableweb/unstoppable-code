@@ -112,8 +112,9 @@ async function assertCustomBotActive(
   botId: BotId,
   allowArchived = false,
   allowDeleted = false,
+  checkLabsGate = true,
 ): Promise<BotRecord> {
-  if (!isBotsExperimentEnabled())
+  if (checkLabsGate && !isBotsExperimentEnabled())
     throw new BotHomeUnavailableError('experiment_off');
   const store = getBotRegistryStore();
   await store.loadForRead();
@@ -159,11 +160,45 @@ export async function assertBotTurnHomeAvailable(
   return botId;
 }
 
+export interface BotHomeAvailabilityOptions {
+  /**
+   * CAN-9525: an archived Bot passes too. Only for cleanup that starts
+   * nothing, such as clearing a stopped share's record during a delete.
+   */
+  readonly allowArchived?: boolean;
+}
+
 /** A custom Bot is active and its folder link-free: before any read or write of it. */
 export async function assertCustomBotHomeAvailable(
   botId: BotId,
+  options?: BotHomeAvailabilityOptions,
 ): Promise<BotRecord> {
-  const record = await assertCustomBotActive(botId);
+  const record = await assertCustomBotActive(
+    botId,
+    options?.allowArchived === true,
+  );
+  await assertCustomBotFolderLinkFree(botId);
+  return record;
+}
+
+/**
+ * CAN-9525 rule N: {@link assertCustomBotHomeAvailable} without the Labs
+ * gate; the Bot must still exist (active, or archived when allowed) and its
+ * folder be link-free. Only for `recordBotShare`, the settings write that
+ * records a cloud share write that already landed, or undoes one: Bots
+ * turned off in Labs while that cloud call was in flight must not leave the
+ * record disagreeing with the cloud.
+ */
+export async function assertCustomBotHomeAvailableForShareRecord(
+  botId: BotId,
+  options?: BotHomeAvailabilityOptions,
+): Promise<BotRecord> {
+  const record = await assertCustomBotActive(
+    botId,
+    options?.allowArchived === true,
+    false,
+    false,
+  );
   await assertCustomBotFolderLinkFree(botId);
   return record;
 }

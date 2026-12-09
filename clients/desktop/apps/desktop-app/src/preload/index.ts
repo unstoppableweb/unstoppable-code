@@ -6574,6 +6574,13 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.botsSettingsLoad, request),
     saveSettings: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsSettingsSave, request),
+    // CAN-9525: Share a Bot; main admits only this computer's own windows.
+    shareGetState: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botsShareGetState, request),
+    sharePublish: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botsSharePublish, request),
+    shareStop: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botsShareStop, request),
   },
   // CAN-8133: main admits only this computer's own app windows.
   botProposals: {

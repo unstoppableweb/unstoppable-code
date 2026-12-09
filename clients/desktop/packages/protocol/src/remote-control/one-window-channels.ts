@@ -1731,6 +1731,7 @@ const ONE_WINDOW_TASK_OUTPUT_FIELDS: ReadonlySet<string> = new Set([
   'chatId',
   'taskId',
   'fromOffset',
+  'generation',
 ]);
 /** A provider's task id, as the host's `validateTaskId` takes it, bounded. */
 const ONE_WINDOW_TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -1755,6 +1756,12 @@ function oneWindowTaskOutputReadAllowed(args: readonly unknown[]): boolean {
         typeof offset === 'number' &&
         Number.isSafeInteger(offset) &&
         offset >= 0,
+    ) &&
+    // The output file the offset came from (CAN-9783).
+    isOptional(
+      request.generation,
+      (generation) =>
+        typeof generation === 'string' && /^[0-9a-f]{16}$/.test(generation),
     )
   );
 }
