@@ -61,7 +61,6 @@ import {
 } from '@canopy/desktop-shared/lib/app-advisor-tools';
 import { isClaudeChainUuid } from '@canopy/desktop-shared/lib/claude-fork-resume-point';
 import { brandEnvName } from '@canopy/execution-engine/brand/env';
-import type { BrowserWindow } from 'electron';
 import type { AgentInterfacePort } from './agent-interface-port';
 import { managedDelegationEnabled } from './delegation/gate';
 import type { ManagedDelegationSession } from './delegation/service';
@@ -190,10 +189,7 @@ import {
   CLAUDE_PLAN_MODE_BOOKKEEPING_CONTEXT,
   isClaudePlanModeBookkeepingTool,
 } from './claude-approval-adapter';
-import {
-  createApprovalSession,
-  type ApprovalSessionHandle,
-} from '../approvals/approval-service';
+import { type ApprovalSessionHandle } from '../approvals/approval-service';
 import { resolvePlugins } from '../plugins/plugin-resolver';
 import { resolveEffectiveChatPluginContext } from '../plugins/global-plugin-overlay';
 import {
@@ -240,7 +236,6 @@ import {
   searchLocalMemory,
   searchChats,
   readChatExcerpt,
-  requestAnswersFromRenderer,
   respondToFileCommentInSession,
 } from '../canopy-tools/session-runtime';
 import { claudeNativeMemoryOptions } from '@canopy/execution-engine/node/lib/native-memory';
@@ -313,6 +308,7 @@ import { hasInterfaceTool } from './interface-tool-binding';
 import { claudeQueryFailureState, turnEndStateStamp } from './turn-end-state';
 import { createE2eClaudeQueryWithPrelude } from '../lib/e2e-claude-query-prelude';
 import { assertAgentWorkerContext } from '../agent-runs/agent-worker-context';
+import { ambientTurnClaudeToolRefusal } from '../app-advisor/ambient-turn-policy';
 
 const SUBAGENT_SECRET_REQUEST_DENIAL =
   'RequestSecrets, RunWithSecrets and WriteSecretsFile are not available to subagents. Use them from the main conversation instead.';
@@ -3219,7 +3215,6 @@ export class ClaudeCodeProvider implements AgentProvider {
     setAccountProxyConnectionId?: (connectionId: string | undefined) => void,
     turnSignal?: () => AbortSignal,
   ): Promise<void> {
-    const getWindow = (): BrowserWindow | null => interfacePort.legacyWindow();
     let terminalEmitted = false;
     let accountProxyConnectionId: string | undefined;
     /** Ends the transcript's account switch lines for this query (CAN-4021). */
@@ -3725,13 +3720,12 @@ export class ClaudeCodeProvider implements AgentProvider {
         // question text because the Claude Agent SDK does not expose `tool_use_id` in
         // the MCP `tool()` handler's `extra` argument.
         requestUserAnswers: (questions) =>
-          requestAnswersFromRenderer({
+          interfacePort.broker.requestUserAnswers({
             sessionKey: key,
             projectId: opts.projectId,
             worktreeId: opts.worktreeId,
             chatId: opts.chatId,
             questions,
-            getWindow,
             providerType: 'claude',
             model: opts.model,
             onAwaitingUser: (): void => ownedKey.markTurnAwaitingUser(),
@@ -3814,7 +3808,6 @@ export class ClaudeCodeProvider implements AgentProvider {
                   threadId,
                   body,
                   resolve,
-                  getWindow,
                 }),
             }
           : {}),
@@ -3822,15 +3815,13 @@ export class ClaudeCodeProvider implements AgentProvider {
         opts.assistantMode !== 'app-advisor' &&
         opts.assistantMode !== 'pipeline-editor'
           ? {
-              worktreeActionRuntime: {
+              worktreeActionRuntime: interfacePort.worktreeActionRuntime({
                 projectId: opts.projectId,
                 worktreeId: opts.worktreeId,
                 chatId: opts.chatId,
                 cwd: opts.cwd,
                 ...(opts.selectedRepoId ? { repoId: opts.selectedRepoId } : {}),
-                getWindow,
-                interfacePort,
-              },
+              }),
               worktreeWatcherRuntime: {
                 projectId: opts.projectId,
                 worktreeId: opts.worktreeId,
@@ -4234,7 +4225,7 @@ export class ClaudeCodeProvider implements AgentProvider {
       let latestConnectorLaunch: ConnectorLaunch | undefined;
 
       const approvalMode = getApprovalMode();
-      approvalSession = createApprovalSession({
+      approvalSession = interfacePort.broker.createApprovalSession({
         sessionKey: key,
         getTurnUserMessageId: () => getForegroundTurn()?.userMessageId,
         projectId: opts.projectId,
@@ -4244,7 +4235,6 @@ export class ClaudeCodeProvider implements AgentProvider {
         workspaceRoot: opts.cwd,
         mode: approvalMode,
         sessionRules: opts.sessionApprovalRules ?? [],
-        getWindow,
         onAwaitingUser: () => ownedKey.markTurnAwaitingUser(),
       });
       setApprovalSessionRef(approvalSession);
@@ -4268,6 +4258,28 @@ export class ClaudeCodeProvider implements AgentProvider {
         }
       >();
 
+      /**
+       * An ambient Slack turn's tool gate (CAN-9801), before any mode: only
+       * the turn's read-only Orchestrator tools run; null allows the call on
+       * to the ordinary checks.
+       */
+      const ambientTurnDenial = (
+        toolName: string,
+        toolInput: unknown,
+      ): string | null =>
+        opts.assistantMode === 'app-advisor'
+          ? ambientTurnClaudeToolRefusal(
+              {
+                projectId: opts.projectId,
+                worktreeId: opts.worktreeId,
+                chatId: opts.chatId,
+              },
+              getForegroundTurn()?.userMessageId,
+              toolName,
+              toolInput,
+            )
+          : null;
+
       const authorizeClaudeTool = async (
         toolName: string,
         input: Record<string, unknown>,
@@ -4278,6 +4290,10 @@ export class ClaudeCodeProvider implements AgentProvider {
           signal?: AbortSignal;
         },
       ): Promise<PermissionResult> => {
+        const ambientDenial = ambientTurnDenial(toolName, input);
+        if (ambientDenial !== null) {
+          return { behavior: 'deny', message: ambientDenial };
+        }
         // Native subagents don't get the secret tools in v1 (CONTRACTS.md §5).
         if (
           authorizationOptions.agentID &&
@@ -4459,14 +4475,13 @@ export class ClaudeCodeProvider implements AgentProvider {
           });
         }
         try {
-          const answers = await requestAnswersFromRenderer({
+          const answers = await interfacePort.broker.requestUserAnswers({
             sessionKey: key,
             projectId: opts.projectId,
             worktreeId: opts.worktreeId,
             chatId: opts.chatId,
             questions: claudeModHotReloadQuestions(input),
             personOnly: true,
-            getWindow,
             providerType: 'claude',
             model: opts.model,
             onAwaitingUser: (): void => ownedKey.markTurnAwaitingUser(),
@@ -4588,12 +4603,22 @@ export class ClaudeCodeProvider implements AgentProvider {
         toolUseID: string | undefined,
         hookOptions: { signal: AbortSignal },
       ): Promise<HookJSONOutput> => {
-        if (
-          input.hook_event_name !== 'PreToolUse' ||
-          input.tool_name === 'ExitPlanMode'
-        ) {
-          return { continue: true };
+        if (input.hook_event_name !== 'PreToolUse') return { continue: true };
+        // Before every mode, Full Access and Plan mode included (CAN-9801).
+        const ambientDenial = ambientTurnDenial(
+          input.tool_name,
+          input.tool_input,
+        );
+        if (ambientDenial !== null) {
+          return {
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: ambientDenial,
+            },
+          };
         }
+        if (input.tool_name === 'ExitPlanMode') return { continue: true };
         // A main-thread tool call proves a root turn is running even when the
         // query loop has not read its init yet. Start it before the per-turn
         // skill and Code Graph state below is read.

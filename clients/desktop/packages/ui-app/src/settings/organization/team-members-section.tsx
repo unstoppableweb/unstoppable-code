@@ -316,6 +316,10 @@ export function TeamMembersSection({
       setLeaving(true);
       setError(null);
       await leaveOrganization(client, detail.id);
+      // Closed here, not by leaving the page: desktop keeps a page it
+      // leaves mounted, so its dialog would stay busy.
+      setPendingAction(null);
+      setLeaving(false);
       onLeft();
     } catch (err) {
       setError(
@@ -759,6 +763,7 @@ function AddMemberDialog({
   const webOrigin = useSettingsHost().webOrigin();
   const { blockClassName } = useSettingsPrivacy();
   const fieldId = useId();
+  const formId = `${fieldId}-form`;
   // Only owners may grant ADMIN, so admins don't see it as an option (the
   // server enforces this too).
   const roleOptions: AddableRole[] = canAssignAdmin
@@ -827,12 +832,66 @@ function AddMemberDialog({
     }
   };
 
+  const footer = outcome ? (
+    <>
+      <Button
+        size="compact"
+        onClick={() => {
+          setOutcome(null);
+          setEmail('');
+          setRole('MEMBER');
+          setGroupId('');
+          setError(null);
+        }}
+      >
+        Add another
+      </Button>
+      <Button
+        size="compact"
+        variant="primary"
+        onClick={onClose}
+        data-testid="add-member-done"
+      >
+        Done
+      </Button>
+    </>
+  ) : (
+    <>
+      <Button
+        size="compact"
+        variant="secondary"
+        onClick={onClose}
+        disabled={submitting}
+        data-testid="add-member-cancel"
+      >
+        Cancel
+      </Button>
+      <Button
+        size="compact"
+        variant="primary"
+        type="submit"
+        form={formId}
+        disabled={!email.trim()}
+        loading={submitting}
+        loadingLabel="Adding…"
+        loadingSpinnerOnly
+        data-testid="add-member-submit"
+      >
+        Add member
+      </Button>
+    </>
+  );
+
   return (
     <DialogModal
       onClose={onClose}
       title="Add member"
       subtitle={`Add someone by email. We'll send them an invitation to join ${teamName}.`}
       maxWidth="md"
+      footer={footer}
+      // Closing mid-submit would hide the result without stopping the request.
+      closeOnBackdrop={!submitting}
+      closeButtonDisabled={submitting}
       dataTestId="add-member-dialog"
     >
       {outcome ? (
@@ -910,31 +969,13 @@ function AddMemberDialog({
               )}
             </Stack>
           </Surface>
-          <div className="flex items-center justify-end gap-2">
-            <Button
-              size="compact"
-              onClick={() => {
-                setOutcome(null);
-                setEmail('');
-                setRole('MEMBER');
-                setGroupId('');
-                setError(null);
-              }}
-            >
-              Add another
-            </Button>
-            <Button
-              size="compact"
-              variant="primary"
-              onClick={onClose}
-              data-testid="add-member-done"
-            >
-              Done
-            </Button>
-          </div>
         </div>
       ) : (
-        <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+        <form
+          id={formId}
+          onSubmit={handleSubmit}
+          className="flex flex-col gap-4"
+        >
           <ErrorBanner
             errorSource="add-member-dialog"
             error={error?.copy}
@@ -997,23 +1038,6 @@ function AddMemberDialog({
                 </FormField>
               </div>
             )}
-          </div>
-
-          {/* No Cancel: the dialog closes from its X, Escape, or the
-              backdrop, including while a submit is in flight. */}
-          <div className="flex items-center justify-end gap-2">
-            <Button
-              size="compact"
-              variant="primary"
-              type="submit"
-              disabled={!email.trim()}
-              loading={submitting}
-              loadingLabel="Adding…"
-              loadingSpinnerOnly
-              data-testid="add-member-submit"
-            >
-              Add member
-            </Button>
           </div>
         </form>
       )}

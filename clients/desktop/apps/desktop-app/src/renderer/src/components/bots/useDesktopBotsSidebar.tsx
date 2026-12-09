@@ -57,6 +57,8 @@ import {
 } from '@/stores/chatSidebarStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useMirroredShownCustomBotRead } from '@/lib/bots/shown-bot-read';
+import { useBotShareDialogStore } from '@/stores/botShareDialogStore';
+import { BotShareDialogHost } from './share/BotShareDialogHost';
 
 const NO_STATUS: BotRowStatus = {};
 const WORKING = 1;
@@ -296,6 +298,10 @@ export function useDesktopBotsSidebar(
       openSettings: true,
     });
   }, []);
+  // CAN-9525: Share opens the dialog only; the person confirms in it.
+  const onShareBot = useCallback((botId: string): void => {
+    useBotShareDialogStore.getState().open(botId);
+  }, []);
   const newBot = useNewBotDialog(
     client?.capabilities.bots === true ? client.bots : undefined,
     snapshot,
@@ -331,6 +337,7 @@ export function useDesktopBotsSidebar(
         onOpenBot={onOpenBot}
         onOpenBotsList={onOpenBotsList}
         onOpenBotSettings={onOpenBotSettings}
+        onShareBot={onShareBot}
         statusFor={statusFor}
         renderBotChildren={renderBotChildren}
         actions={actions}
@@ -340,6 +347,7 @@ export function useDesktopBotsSidebar(
         {...(newBot.available ? { onNewBot } : {})}
       />
       <NewBotDialog dialog={newBot} projects={projects} />
+      <BotShareDialogHost />
     </>
   ) : null;
   return {

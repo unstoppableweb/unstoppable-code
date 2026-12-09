@@ -267,10 +267,11 @@ export function HostedSettingsNav({
       LinkComponent={host.Link}
       testIdPrefix={HOSTED_SETTINGS_NAV_TEST_ID_PREFIX}
       loading={rail.kind === 'combined' && rail.loading}
+      loadingOrganization={rail.nav.organization}
     />
   );
   if (rail.kind === 'combined')
-    // Your account, the organization under its picker, then this computer.
+    // The organization under its picker, your account, then this computer.
     // A search lists the organization's rows with the rest.
     return (
       <>

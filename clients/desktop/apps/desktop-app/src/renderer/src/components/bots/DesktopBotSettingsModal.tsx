@@ -5,15 +5,22 @@
  * as soon as they change, as the Orchestrator's do; the rest saves with Save.
  */
 import { useCallback, useEffect, useMemo, useState, type JSX } from 'react';
+import {
+  BotsWriteRefusedError,
+  type BotsWriteFailureReason,
+} from '@canopy/app-core';
 import { useOptionalCanopyClient } from '@canopy/app-state/CanopyClientProvider';
 import {
   useBotSettingsDialog,
   useSharedBotsSnapshot,
+  type BotSettingsDialogControls,
 } from '@canopy/app-state/bots';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
 import {
+  BotPluginsSaveFailure,
   BotProposalAutoApplySetting,
   BotSettingsDialog,
+  type BotDeleteStopSharing,
 } from '@canopy/ui-app/bots';
 import type { BotProposalStandingScope } from '@canopy/desktop-shared/lib/bot-proposals';
 import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
@@ -24,6 +31,8 @@ import {
 } from '@canopy/ui-shared/lib';
 import { SettingsPluginPicker } from '@/components/settings/SettingsPluginPicker';
 import { useBotPinProjects } from '@/components/bots/useBotPinProjects';
+import { useStopSharingFirst } from '@/components/bots/useStopSharingFirst';
+import { saveDesktopBotPluginSelections } from '@/lib/bots/desktop-bots-client';
 
 export interface DesktopBotSettingsModalProps {
   readonly botId: string;
@@ -53,6 +62,8 @@ function BotPluginsPicker({ botId }: { readonly botId: string }): JSX.Element {
     null,
   );
   const [saving, setSaving] = useState(false);
+  // Why the last save failed; the picker keeps the earlier selection.
+  const [failure, setFailure] = useState<BotsWriteFailureReason | null>(null);
   useEffect(() => {
     let cancelled = false;
     void window.api.bots
@@ -66,23 +77,31 @@ function BotPluginsPicker({ botId }: { readonly botId: string }): JSX.Element {
     };
   }, [botId]);
   return (
-    <SettingsPluginPicker
-      label={BOT_PLUGINS_LABEL}
-      selectionCopy={BOT_PLUGINS_SELECTION_COPY}
-      description="Loaded when this Bot starts a new chat."
-      selections={selections ?? NO_PLUGINS}
-      disabled={selections === null || saving}
-      onChange={(next): void => {
-        setSaving(true);
-        void window.api.bots
-          .saveSettings({ botId, kind: 'plugins', pluginSelections: next })
-          .then((saved) => {
-            if (saved.kind === 'plugins') setSelections(saved.pluginSelections);
-          })
-          .catch((error: unknown) => reportClientAppError(error))
-          .finally(() => setSaving(false));
-      }}
-    />
+    <>
+      <SettingsPluginPicker
+        label={BOT_PLUGINS_LABEL}
+        selectionCopy={BOT_PLUGINS_SELECTION_COPY}
+        description="Loaded when this Bot starts a new chat."
+        selections={selections ?? NO_PLUGINS}
+        disabled={selections === null || saving}
+        onChange={(next): void => {
+          setSaving(true);
+          setFailure(null);
+          void saveDesktopBotPluginSelections(botId, next)
+            .then((saved) => setSelections(saved))
+            .catch((error: unknown) => {
+              reportClientAppError(error);
+              setFailure(
+                error instanceof BotsWriteRefusedError
+                  ? error.reason
+                  : 'storage_failed',
+              );
+            })
+            .finally(() => setSaving(false));
+        }}
+      />
+      <BotPluginsSaveFailure reason={failure} />
+    </>
   );
 }
 
@@ -145,6 +164,58 @@ function BotProposalAutoApplyControl({
   );
 }
 
+/**
+ * CAN-9525: deleting a shared Bot stops its share first, as archiving does,
+ * with no opt-out, behind the same share-read gate (`useStopSharingFirst`):
+ * Delete waits while the share state is read, and a failed read says Delete
+ * also stops any sharing. If the share can't be stopped, nothing is deleted and the
+ * confirm shows why, in the share dialog's words (an unreachable cloud reads
+ * as "Could not reach … Cloud", not "fetch failed"; a refusal such as "Log in
+ * to share Bots." keeps the cloud's text). Every Delete asks main to stop
+ * first, whatever the earlier read said: stopping an unshared Bot's share is
+ * a no-op, and main can stop it after a partial delete archived the Bot.
+ */
+function useDeleteStopSharing(dialog: BotSettingsDialogControls): {
+  dialog: BotSettingsDialogControls;
+  stopSharing: BotDeleteStopSharing;
+} {
+  const confirmingBotId =
+    dialog.deletePhase === 'confirming' ? (dialog.bot?.botId ?? null) : null;
+  const {
+    reading,
+    offer,
+    stopping,
+    error,
+    forgetOffered,
+    clearError,
+    stopThen,
+  } = useStopSharingFirst(confirmingBotId);
+  const { cancelDelete, requestDelete, confirmDelete: deleteNow } = dialog;
+  const confirmDelete = useCallback((): void => {
+    if (confirmingBotId !== null) stopThen(confirmingBotId, deleteNow);
+  }, [confirmingBotId, deleteNow, stopThen]);
+  const wrapped = useMemo(
+    (): BotSettingsDialogControls => ({
+      ...dialog,
+      confirmDelete,
+      requestDelete: (): void => {
+        clearError();
+        requestDelete();
+      },
+      cancelDelete: (): void => {
+        if (stopping) return;
+        clearError();
+        cancelDelete();
+      },
+    }),
+    [cancelDelete, clearError, confirmDelete, dialog, requestDelete, stopping],
+  );
+  return {
+    dialog: wrapped,
+    stopSharing: { reading, offer, stopping, error, forgetOffered },
+  };
+}
+
 export function DesktopBotSettingsModal({
   botId,
   onClose,
@@ -153,7 +224,9 @@ export function DesktopBotSettingsModal({
   const client = useOptionalCanopyClient();
   const bots = client?.capabilities.bots === true ? client.bots : undefined;
   const snapshot = useSharedBotsSnapshot();
-  const dialog = useBotSettingsDialog(bots, snapshot, botId, { onDeleted });
+  const { dialog, stopSharing } = useDeleteStopSharing(
+    useBotSettingsDialog(bots, snapshot, botId, { onDeleted }),
+  );
   const settingsClient = useMemo(
     () => bots?.botSettings?.(botId),
     [bots, botId],
@@ -170,6 +243,7 @@ export function DesktopBotSettingsModal({
       proposalAutoApply={
         dialog.editable ? <BotProposalAutoApplyControl botId={botId} /> : null
       }
+      deleteStopSharing={stopSharing}
       onClose={close}
     />
   );

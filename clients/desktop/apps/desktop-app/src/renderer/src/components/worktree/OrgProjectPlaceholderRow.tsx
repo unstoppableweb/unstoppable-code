@@ -95,9 +95,9 @@ export function OrgProjectPlaceholderRow({
       <Tooltip label={statusText}>
         {/*
           The dash is the point — it reads as "not on this machine yet" — and
-          `ring-*` cannot be dashed, so this one stays a border. No
-          `border-<color>` utility though: those are inert (CAN-2734), and the
-          unlayered base style already paints `--line-base` here.
+          `ring-*` cannot be dashed, so this one stays a border. It names no
+          `border-<color>` utility: the base-layer default already draws it in
+          `--line-base`.
         */}
         <Surface
           as="span"

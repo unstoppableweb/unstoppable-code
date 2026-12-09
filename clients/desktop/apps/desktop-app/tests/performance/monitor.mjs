@@ -1909,11 +1909,12 @@ export async function startPerformanceMonitor({
 }
 
 /** Renderer clock boundaries in the primary collector, also retained without profiling. */
-export async function markRendererTask(page, label) {
+export async function markRendererTask(page, label, payload = label) {
   const nodeBeforeMs = nodePerformance.now();
   let event;
   try {
-    event = await page.evaluate((label) => {
+    event = await page.evaluate((input) => {
+      const label = input.label ?? input;
       const event = {
         label,
         atMs: performance.now(),
@@ -1923,10 +1924,88 @@ export async function markRendererTask(page, label) {
         activeElement: document.activeElement?.tagName ?? null,
       };
       window.__CANOPY_DESKTOP_PERF__?.taskEvents.push(event);
-      return event;
-    }, label);
+      if (!input.label) return event;
+      const query = window.__CANOPY_REACT_WORK__;
+      const render = input.start
+        ? query?.beginAction?.(input.id)
+        : JSON.stringify(query?.endAction?.(input.token));
+      return { ...event, render };
+    }, payload);
+    if (payload?.label && !payload.start && typeof event.render === 'string')
+      event.render = JSON.parse(event.render);
   } catch (error) {
     event = { label, error: String(error) };
   }
   return { ...event, nodeBeforeMs, nodeAfterMs: nodePerformance.now() };
+}
+
+export function createReactRenderReader() {
+  const pending = [],
+    actions = [];
+  const ending = new Set();
+  let finalized;
+  const bytes = (action) => {
+    const json = JSON.stringify(action, null, 2);
+    return Buffer.byteLength(json.replaceAll('\n', '\n            ')) + 14;
+  };
+  let used = 256,
+    occurrence = 0,
+    omittedActions = 0,
+    summariesOnly = false;
+  const budget = 4 * 1024 * 1024;
+  function trim(action) {
+    if (action.commitDetails?.length) {
+      action.commitDetails = [];
+      action.truncated = true;
+    }
+    return bytes(action);
+  }
+  function keep(action) {
+    let size = summariesOnly ? trim(action) : bytes(action);
+    if (!summariesOnly && used + size > budget) {
+      summariesOnly = true;
+      used = actions.reduce((size, item) => size + trim(item), 256);
+      size = trim(action);
+    }
+    if (used + size > budget) omittedActions++;
+    else {
+      used += size;
+      actions.push(action);
+    }
+  }
+  return {
+    async mark(page, label, completed = true) {
+      if (finalized) return markRendererTask(page, label);
+      const [kind, edge, ...rest] = label.split(':');
+      const start = edge === 'start';
+      if (!start && kind === 'task') completed = rest.pop() === 'ok';
+      const key = [kind, ...rest].join(':');
+      const index = pending.findLastIndex((entry) => entry.key === key);
+      const entry =
+        !start && index >= 0
+          ? pending.splice(index, 1)[0]
+          : { key, id: `${key.slice(0, 480)}:${++occurrence}` };
+      if (start) pending.push(entry);
+      else ending.add(entry);
+      const mark = { label, start, id: entry.id, token: entry.token };
+      const { render, ...event } = await markRendererTask(page, label, mark);
+      if (finalized) return event;
+      if (start) entry.token = render;
+      else {
+        ending.delete(entry);
+        if (render && !completed) render.status = 'partial';
+        keep(render ?? { id: entry.id, status: 'unavailable' });
+      }
+      return event;
+    },
+    result() {
+      if (finalized) return finalized;
+      for (const { id } of pending.splice(0))
+        keep({ id, status: 'unavailable' });
+      for (const { id } of ending) keep({ id, status: 'unavailable' });
+      ending.clear();
+      finalized = { version: 1, actions: actions.slice(), omittedActions };
+      return finalized;
+    },
+  };
 }

@@ -3,7 +3,10 @@ import {
   type WorkspaceContext,
   type WorkspaceContextOrganization,
 } from '@canopy/protocol/workspace-context';
-import { settingsRouteToPath } from '@canopy/protocol/settings/route-paths';
+import {
+  isReadingSettingsPath,
+  settingsRouteToPath,
+} from '@canopy/protocol/settings/route-paths';
 import {
   invitableOrganization,
   organizationCreatePath,
@@ -36,12 +39,12 @@ export interface SidebarContextActions {
   /** Statistics: the selected context's usage statistics. */
   readonly statisticsPath: string | null;
   /**
-   * Digests: the selected organization's digests. Never for Personal, which
-   * has no digests page.
+   * Digests: the selected organization's digests, or in Personal your own
+   * (`/account/digests`), each while its digests are on.
    */
   readonly digestsPath: string | null;
   /**
-   * Invite people: Personal becomes an organization first (`create-team`);
+   * Invite teammates: Personal becomes an organization first (`create-team`);
    * an organization the viewer owns or administers takes invitations.
    */
   readonly invite:
@@ -96,6 +99,7 @@ export function resolveSidebarContextActions({
   personalOrganizationId,
   creditsVisible,
   digestsVisible = false,
+  personalDigestsVisible = false,
   authenticated = true,
 }: {
   readonly context: WorkspaceContext;
@@ -105,6 +109,8 @@ export function resolveSidebarContextActions({
   readonly creditsVisible: boolean;
   /** Organization digests are on for this viewer. */
   readonly digestsVisible?: boolean;
+  /** Your own digests are on for this viewer: Personal gets the Digests row. */
+  readonly personalDigestsVisible?: boolean;
   /** A host with independently loaded account state must fence stale memberships. */
   readonly authenticated?: boolean;
 }): SidebarContextActions {
@@ -117,7 +123,10 @@ export function resolveSidebarContextActions({
     return {
       feedPath: organizationPagePath(id, 'feed'),
       statisticsPath: organizationPagePath(id, 'statistics'),
-      digestsPath: null,
+      // Personal's digests are your own, which live under your account.
+      digestsPath: personalDigestsVisible
+        ? settingsRouteToPath({ scope: 'account', page: 'digests' })
+        : null,
       invite: { kind: 'create-team', personalOrganizationId: id },
       creditsOrganizationId: null,
       // A Personal organization's settings page answers 404 by design (it is
@@ -164,4 +173,37 @@ function organizationPagePath(
   page: 'feed' | 'statistics' | 'digests',
 ): string {
   return settingsRouteToPath({ scope: 'organization', organizationId, page });
+}
+
+/** A switcher page: one of the reading pages its actions open. */
+export type SidebarContextPage = 'feed' | 'statistics' | 'digests';
+
+/**
+ * Which of the switcher's pages `currentPath` shows for the selected
+ * context, or `null` when it shows none of them (another page, another
+ * context's page, or a page that context does not offer). Item permalinks
+ * count as Timeline and a digest as Digests. Hosts mark the switcher
+ * current while it answers one, since nothing else in the sidebar does.
+ */
+export function currentSidebarContextPage(
+  actions: Pick<
+    SidebarContextActions,
+    'feedPath' | 'statisticsPath' | 'digestsPath'
+  >,
+  currentPath: string | null | undefined,
+): SidebarContextPage | null {
+  if (!currentPath || !isReadingSettingsPath(currentPath)) return null;
+  const path = (currentPath.split(/[?#]/, 1)[0] ?? '').replace(/\/+$/, '');
+  const within = (base: string | null): boolean =>
+    base !== null && (path === base || path.startsWith(`${base}/`));
+  // Statistics and Digests sit under the organization's Timeline path, so
+  // they are matched before it, and Timeline only by itself or a permalink.
+  if (within(actions.statisticsPath)) return 'statistics';
+  if (within(actions.digestsPath)) return 'digests';
+  if (
+    actions.feedPath !== null &&
+    (path === actions.feedPath || path.startsWith(`${actions.feedPath}/feed/`))
+  )
+    return 'feed';
+  return null;
 }

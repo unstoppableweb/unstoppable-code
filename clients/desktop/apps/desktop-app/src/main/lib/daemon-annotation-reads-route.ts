@@ -8,10 +8,8 @@ import {
   createAnnotationPathProjection,
   type AnnotationFileRoot,
 } from '@canopy/core-runtime/node/annotations';
-import {
-  evaluateStorageWrite,
-  STORAGE_OWNERSHIP,
-} from '@canopy/core-runtime/storage';
+import { isDaemonAnnotationsWriter } from '@canopy/core-runtime/node/annotations/daemon-writer-row';
+import { STORAGE_OWNERSHIP } from '@canopy/core-runtime/storage';
 import {
   ANNOTATION_ERROR_CODES,
   ANNOTATION_GRANTS,
@@ -210,10 +208,12 @@ export async function readAnnotationsInDaemon<T>(
     : answer;
 }
 
-/** Whether the rows name the daemon file_annotations' writer; no build's do yet. */
+/** Whether the daemon writes annotations on this host; no build's rows name it yet. */
 function daemonOwnsAnnotations(): boolean {
-  return evaluateStorageWrite('file_annotations', 'daemon', STORAGE_OWNERSHIP)
-    .allowed;
+  return isDaemonAnnotationsWriter(
+    STORAGE_OWNERSHIP,
+    hostPlatformOperatingSystem(),
+  );
 }
 
 /** The daemon owns the store and this caller can't write through it. */

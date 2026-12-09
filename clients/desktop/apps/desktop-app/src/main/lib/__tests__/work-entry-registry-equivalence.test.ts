@@ -3923,3 +3923,29 @@ describe('CAN-4727: work-entries:reorder through the desktop dispatcher', () => 
     });
   });
 });
+
+// CAN-9256: a work entry's id names its chat storage folder, so an explicit
+// id over 128 characters is refused before the registry is written.
+describe('explicit work entry ids over the 128-character cap (CAN-9256)', () => {
+  beforeAll(() => {
+    setWorkEntryRegistryReconciler((_workspaceId, entries) =>
+      Promise.resolve({ rows: entries, ...reconciler.plan }),
+    );
+  });
+
+  test('refuses an explicit id longer than 128 characters before any write, and creates one of exactly 128', async () => {
+    const ws = workspace('cowork');
+    const long = 'w'.repeat(129);
+    const refused = await rejection(createWorkEntry(ws.id, { id: long }));
+    expect(refused).toMatch(/work entry id/);
+    expect(refused).not.toContain(long);
+    await expect(stat(registryPath(ws))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    expect(listChanged).toEqual([]);
+
+    const id = 'w'.repeat(128);
+    const created = await createWorkEntry(ws.id, { id });
+    expect(created.entry.id).toBe(id);
+  });
+});

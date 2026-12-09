@@ -1,3 +1,4 @@
+import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   ANNOTATION_GRANTS,
@@ -14,10 +15,9 @@ import {
 import { CanopyOperationError } from '../../runtime/errors';
 import {
   assertStorageWriteAllowed,
-  evaluateStorageWrite,
-  STORAGE_OWNERSHIP,
   type StorageOwnershipRow,
 } from '../../storage';
+import { whenMissing } from '../file-set-backup';
 import {
   readFilesystemScope,
   type FilesystemScopeCatalog,
@@ -49,6 +49,7 @@ export {
   activateFileAnnotationsOwnerFlip,
   opensFileAnnotationWrites,
 } from './owner-flip-activation';
+export { isDaemonAnnotationsWriter } from './daemon-writer-row';
 
 /** The grants a daemon client needs for the annotation reads. */
 export const CORE_ANNOTATION_READ_CALLER_GRANTS = [
@@ -59,13 +60,6 @@ export const CORE_ANNOTATION_READ_CALLER_GRANTS = [
 export const CORE_ANNOTATION_WRITE_CALLER_GRANTS = [
   ANNOTATION_GRANTS.write,
 ] as const;
-
-/** Whether `ownership` makes the daemon file_annotations' writer. */
-export function isDaemonAnnotationsWriter(
-  ownership: readonly StorageOwnershipRow[] = STORAGE_OWNERSHIP,
-): boolean {
-  return evaluateStorageWrite('file_annotations', 'daemon', ownership).allowed;
-}
 
 export interface DaemonAnnotationReadHostOptions {
   /** The canonical data root the daemon serves. */
@@ -104,6 +98,25 @@ function unavailable(
     },
     cause,
   );
+}
+
+/**
+ * Whether each part of `parts` below `root` that exists is a real folder, and
+ * the last a regular file: the flip's scan rule, so a link never leads out.
+ */
+async function confinedBelow(
+  root: string,
+  parts: readonly string[],
+): Promise<boolean> {
+  let at = root;
+  for (const [index, part] of parts.entries()) {
+    at = join(at, part);
+    const stats = await lstat(at).catch(whenMissing(undefined));
+    if (stats === undefined) return true;
+    if (index < parts.length - 1 ? !stats.isDirectory() : !stats.isFile())
+      return false;
+  }
+  return true;
 }
 
 /** Builds each call's host only once its scope resolves. */
@@ -150,14 +163,18 @@ export function createDaemonAnnotationReadHost(
         ? scope.worktreeId
         : undefined;
     if (!isValidId(storageKey)) throw unavailable('state path');
-    const statePath = join(
-      dataRoot,
+    const parts = [
       'workspaces',
       scope.projectId,
       'worktree-data',
       storageKey,
       'file-annotations.json',
-    );
+    ];
+    // A writer touches only what the owner flip's scan backs up (gate item 7).
+    // A read-only host reads as Electron main's in-process read does.
+    if (writeOwnership && !(await confinedBelow(dataRoot, parts)))
+      throw unavailable('state path');
+    const statePath = join(dataRoot, ...parts);
     const roots = catalog.roots.map((root) => ({
       id: root.id,
       absolutePath: root.absolutePath,

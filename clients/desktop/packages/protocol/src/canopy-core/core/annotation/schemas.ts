@@ -190,11 +190,34 @@ export const FileAnnotationSchema = z
   .looseObject({ ...annotationShape, filePath: AnnotationEntityPathSchema })
   .refine(hasValidAnnotationLines, ANNOTATION_LINES_MESSAGE);
 
+/** The most annotations or comment threads one request may carry (CAN-9223). */
+export const ANNOTATION_REQUEST_MAX_ITEMS = 1_000;
+/** The most comments one thread in a request may carry (CAN-9223). */
+export const ANNOTATION_REQUEST_MAX_THREAD_COMMENTS = 500;
+
+/**
+ * A comment thread as a request carries it. Stored documents and results keep
+ * the uncapped thread, so a document already on disk still reads.
+ */
+const AnnotationCommentThreadInputSchema = AnnotationCommentThreadSchema.extend(
+  {
+    comments: z
+      .array(AnnotationCommentSchema)
+      .max(ANNOTATION_REQUEST_MAX_THREAD_COMMENTS),
+  },
+);
+const annotationsInput = z
+  .array(FileAnnotationSchema)
+  .max(ANNOTATION_REQUEST_MAX_ITEMS);
+const commentThreadsInput = z
+  .array(AnnotationCommentThreadInputSchema)
+  .max(ANNOTATION_REQUEST_MAX_ITEMS);
+
 /** A file's document as a caller submits it; the store owns the revision. */
 export const FileAnnotationDocumentInputSchema = z.strictObject({
   file: AnnotationFileRefSchema,
-  annotations: z.array(FileAnnotationSchema),
-  commentThreads: z.array(AnnotationCommentThreadSchema),
+  annotations: annotationsInput,
+  commentThreads: commentThreadsInput,
 });
 
 export const FileAnnotationDocumentSchema = z.strictObject({
@@ -218,15 +241,15 @@ export const AnnotationDocumentSaveParamsSchema = z.strictObject({
   scope: AnnotationScopeSchema,
   document: FileAnnotationDocumentInputSchema,
   /** Thread ids the caller's edit started from; others are concurrent. */
-  baseCommentThreadIds: z.array(z.string()),
+  baseCommentThreadIds: z.array(z.string()).max(ANNOTATION_REQUEST_MAX_ITEMS),
   expectedRevision: revision.optional(),
 });
 
 export const AnnotationDocumentAppendParamsSchema = z.strictObject({
   scope: AnnotationScopeSchema,
   file: AnnotationFileRefSchema,
-  annotations: z.array(FileAnnotationSchema),
-  commentThreads: z.array(AnnotationCommentThreadSchema),
+  annotations: annotationsInput,
+  commentThreads: commentThreadsInput,
   expectedRevision: revision.optional(),
 });
 

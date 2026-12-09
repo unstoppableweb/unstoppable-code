@@ -12,6 +12,7 @@ import {
 } from 'react';
 import { MapIcon, MessageIcon } from '../../icons/AppIcons';
 import { Notice } from '../../primitives/Notice';
+import { implementPlanPromptTitle } from '../../lib/planImplementCopy';
 import { ComposerIconButton } from './ComposerIconButton';
 import {
   COMPOSER_PROMPT_BOX_CLASS,
@@ -114,8 +115,9 @@ export const PLAN_APPROVAL_EDITOR_CONTAINER_CLASS =
  * feedback, so it leads with a message icon in the warning ink, beside the
  * text row's pen. Implement stays available; the row warns, not gates.
  *
- * With `revised`, the plan is a revision the agent made after feedback, and
- * the prompt asks `Implement the revised plan?` instead (CAN-5431).
+ * With `revisionNumber`, the prompt names the waiting revision of a tracked
+ * plan, `Implement Revision N?`; without a known whole number from 1 up it
+ * asks `Implement this plan?` (CAN-9481, replacing CAN-5431's revised title).
  *
  * With `readOnlyHint`, this viewer can't answer: the prompt says where to,
  * as the question prompt does, the host offers no answers, and the text row
@@ -123,7 +125,7 @@ export const PLAN_APPROVAL_EDITOR_CONTAINER_CLASS =
  */
 export function PlanApprovalPrompt({
   options,
-  revised = false,
+  revisionNumber,
   expanded = true,
   onOpenPlan,
   planCopy,
@@ -133,8 +135,12 @@ export function PlanApprovalPrompt({
   children,
 }: {
   readonly options: readonly PlanApprovalOption[];
-  /** The waiting plan is revision 2 or later of the tracked plan. */
-  readonly revised?: boolean;
+  /**
+   * The tracked plan's waiting revision. Omit it when unknown (Ledger,
+   * gallery and untracked proposals), never inferring it from an earlier
+   * proposal; the prompt then asks generically.
+   */
+  readonly revisionNumber?: number;
   /** Collapse only the controls, retaining the mounted draft editor. */
   readonly expanded?: boolean;
   /** Opens the plan to read; absent until the plan is tracked. */
@@ -231,7 +237,7 @@ export function PlanApprovalPrompt({
               id={titleId}
               className="min-w-0 flex-1 truncate text-s font-medium fg-primary"
             >
-              {revised ? 'Implement the revised plan?' : 'Implement this plan?'}
+              {implementPlanPromptTitle(revisionNumber)}
             </p>
           </ComposerPromptHeader>
           <div

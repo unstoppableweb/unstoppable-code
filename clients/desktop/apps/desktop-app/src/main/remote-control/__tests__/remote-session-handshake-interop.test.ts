@@ -17,8 +17,11 @@ import {
   HOSTED_DELEGATION_MAX_MS,
   PAIR_PROOF_LABEL,
   PAIRED_SESSION_REFRESH_RESOURCE,
+  REMOTE_METHODS,
+  REMOTE_PROTOCOL_VERSION,
   RemoteTransportDisconnectedError,
   hostedDelegationSigningBytes,
+  type BrowserRemoteIpcTransport,
   type HelloResult,
   type HostedDelegation,
 } from '@canopy/protocol/remote-control';
@@ -34,6 +37,7 @@ import {
   RemoteSessionError,
   RemoteSessionManager,
   RpcClosedError,
+  MAX_PENDING_RPC_REQUESTS,
   RpcPeer,
   computePairProof,
   decodeBase64Url,
@@ -47,12 +51,14 @@ import {
   signHostedDelegation,
   signWithIdentity,
   verifyHostedDelegation,
+  webControllerProfile,
   type ControllerProfile,
   type DeviceIdentity,
   type HandshakeResult,
   type IncomingSessionAuthorization,
   type RelaySocket,
   type RelaySocketHandlers,
+  type SchedulerPort,
   type SecureSession,
 } from '@canopy/remote-session';
 import {
@@ -97,6 +103,15 @@ import type { AppError } from '@canopy/protocol/app-errors';
 import * as preloadAppErrors from '../../../preload/ipc-app-errors';
 import * as rendererAppErrors from '../../../renderer/src/lib/ipc-app-error';
 import type * as RpcPeerModule from '../transport/rpc-peer';
+import type * as HostSessionModule from '../host/host-session';
+import type * as UploadsModule from '../host/uploads';
+import type * as CoreAccessModule from '../host/remote-core-access';
+import type { HostBridge } from '../host/bridge-window';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { z } from 'zod';
+import { createCanopyDispatcher } from '@canopy/core-runtime';
+import { WORKER_FILESYSTEM_QUERY_DEFINITIONS } from '@canopy/protocol/canopy-core';
 import {
   ManualScheduler,
   MemoryRelayHub,
@@ -1461,6 +1476,8 @@ describe('controller connection and pairing against a desktop host', () => {
     features?: HelloResult['features'];
     servesPairHello?: boolean;
     pairingSecret?: Buffer;
+    /** The host holds each hello until `releaseHello`. */
+    holdHello?: boolean;
   }
 
   interface HostHarness {
@@ -1482,6 +1499,7 @@ describe('controller connection and pairing against a desktop host', () => {
     controllerSessions: RemoteSessionManager;
     profile: ControllerProfile;
     releaseSlow: () => void;
+    releaseHello: () => void;
   }
 
   async function hostHarness(options: HostOptions = {}): Promise<HostHarness> {
@@ -1499,7 +1517,9 @@ describe('controller connection and pairing against a desktop host', () => {
       sas: string;
     }> = [];
     const hostPeers: DesktopRpcPeer[] = [];
-    let release: (() => void) | null = null;
+    // Held 'slow' calls, released oldest first.
+    const releases: Array<() => void> = [];
+    const helloReleases: Array<() => void> = [];
     const hello = (): HelloResult => ({
       name: 'Host',
       platform: 'darwin',
@@ -1525,6 +1545,10 @@ describe('controller connection and pairing against a desktop host', () => {
               (session.purpose === 'control' || options.servesPairHello)
             ) {
               hellos.push(params);
+              if (options.holdHello)
+                await new Promise<void>((resolve) => {
+                  helloReleases.push(resolve);
+                });
               return hello();
             }
             if (method === 'pair.request' && session.purpose === 'pair') {
@@ -1570,7 +1594,7 @@ describe('controller connection and pairing against a desktop host', () => {
               invokes.push({ channel, args });
               if (channel === 'slow') {
                 await new Promise<void>((resolve) => {
-                  release = resolve;
+                  releases.push(resolve);
                 });
               }
               return { channel, args };
@@ -1605,7 +1629,8 @@ describe('controller connection and pairing against a desktop host', () => {
       host,
       controllerSessions,
       profile,
-      releaseSlow: (): void => release?.(),
+      releaseSlow: (): void => releases.shift()?.(),
+      releaseHello: (): void => helloReleases.shift()?.(),
     };
   }
 
@@ -1641,6 +1666,7 @@ describe('controller connection and pairing against a desktop host', () => {
         version: { protocolVersion: 17, appVersion: '1.0.0' },
         controller: { kind: 'browser', minVersion: 17 },
         secretRequestSettleReason: true,
+        expiries: true,
       },
     ]);
     harness.scheduler.advance(120_000);
@@ -1847,6 +1873,464 @@ describe('controller connection and pairing against a desktop host', () => {
     connection.close();
     harness.controllerSessions.dispose();
     harness.host.dispose();
+  });
+
+  // CAN-9494 design rows 6-12: a timed invoke leaves the controller's queue
+  // at its deadline, its late answer is dropped, never given to a newer
+  // call, and it settles only when it really ends. Each row waits on what it
+  // checks: a recorded settle time or the settled list, never flush counts.
+  describe('timed invokes (CAN-9494)', () => {
+    interface Timed {
+      value: unknown;
+      /** The scheduler's time when the call resolved or rejected. */
+      at: number | undefined;
+    }
+    function timedCall(
+      transport: BrowserRemoteIpcTransport,
+      scheduler: ManualScheduler,
+      settled: string[],
+      label: string,
+      expiresIn = 20_000,
+    ): Timed {
+      const box: Timed = { value: 'pending', at: undefined };
+      const deadline = {
+        expiresAt: scheduler.now() + expiresIn,
+        onSettled: (): void => {
+          settled.push(label);
+        },
+      };
+      const done = (value: unknown): void => {
+        box.value = value;
+        box.at = scheduler.now();
+      };
+      void (
+        transport.invokeWithDeadline
+          ? transport.invokeWithDeadline('slow', [label], deadline)
+          : transport.invoke('slow', label)
+      ).then(done, done);
+      return box;
+    }
+    const answered = (box: Timed): true | undefined =>
+      box.at === undefined ? undefined : true;
+
+    it('drops a timed invoke at its deadline, and settles it when it ends', async () => {
+      const harness = await hostHarness({ features: fullFeatures });
+      const connection = new RemoteControllerConnection({
+        sessions: harness.controllerSessions,
+        host: {
+          deviceId: harness.hostKey.deviceId,
+          publicKey: harness.hostKey.publicKey,
+        },
+        controller: harness.profile,
+        scheduler: harness.scheduler,
+      });
+      await connection.connect();
+      const { transport } = connection;
+      const settled: string[] = [];
+      const timed = (label: string, expiresIn?: number): Timed =>
+        timedCall(transport, harness.scheduler, settled, label, expiresIn);
+      const slowCalls = (): number =>
+        harness.invokes.filter((call) => call.channel === 'slow').length;
+      const start = harness.scheduler.now();
+      // Row 6 (K2, K7): out until its deadline, then `timeout`, and the
+      // controller's queue is empty.
+      const first = timed('first');
+      await waitFor(() => (slowCalls() === 1 ? true : undefined), 'first');
+      // Checked synchronously at each step, so an early timer is caught.
+      harness.scheduler.advance(19_999);
+      expect(connection.pendingCalls).toBe(1);
+      harness.scheduler.advance(1);
+      expect(connection.pendingCalls).toBe(0);
+      await waitFor(() => answered(first), 'first timeout');
+      expect(first.at).toBe(start + 20_000);
+      expect(first.value).toMatchObject({ code: 'timeout' });
+      expect(connection.pendingCalls).toBe(0);
+      expect(settled).toEqual([]);
+      // Row 7 (K8): a newer call is out when the first one's late answer
+      // arrives. The late answer settles the first and goes nowhere else.
+      let second: unknown = 'pending';
+      const secondCall = transport.invoke('slow', 'second').then((value) => {
+        second = value;
+        return value;
+      });
+      await waitFor(() => (slowCalls() === 2 ? true : undefined), 'second');
+      harness.releaseSlow();
+      await waitFor(
+        () => (settled.includes('first') ? true : undefined),
+        'first settled',
+      );
+      expect(second).toBe('pending');
+      expect(connection.pendingCalls).toBe(1);
+      harness.releaseSlow();
+      expect(await secondCall).toEqual({ channel: 'slow', args: ['second'] });
+      // Row 8 (K3): no time left once the session is open: not sent, and it
+      // rejects and settles at once.
+      const expired = timed('expired', 0);
+      await waitFor(() => answered(expired), 'expired');
+      expect(expired.value).toMatchObject({ code: 'timeout' });
+      expect(settled).toEqual(['first', 'expired']);
+      expect(slowCalls()).toBe(2);
+      // Row 9 (K2): the time left bounds the call, not a fixed 20 s.
+      const third = timed('third', 5_000);
+      const thirdStart = harness.scheduler.now();
+      await waitFor(() => (slowCalls() === 3 ? true : undefined), 'third');
+      harness.scheduler.advance(4_999);
+      expect(connection.pendingCalls).toBe(1);
+      harness.scheduler.advance(1);
+      expect(connection.pendingCalls).toBe(0);
+      await waitFor(() => answered(third), 'third timeout');
+      expect(third.at).toBe(thirdStart + 5_000);
+      expect(third.value).toMatchObject({ code: 'timeout' });
+      expect(settled).toEqual(['first', 'expired']);
+      // Row 12 (K9): a timed-out call still out settles when the session
+      // closes.
+      connection.close();
+      await waitFor(
+        () => (settled.includes('third') ? true : undefined),
+        'third settled',
+      );
+      harness.controllerSessions.dispose();
+      harness.host.dispose();
+    });
+
+    // Row 10 (K4, #12445 finding 1): the deadline holds while the session is
+    // still opening, and the open goes on for other callers.
+    it('rejects and settles at the deadline while the session is still opening', async () => {
+      const harness = await hostHarness({
+        features: fullFeatures,
+        holdHello: true,
+      });
+      const connection = new RemoteControllerConnection({
+        sessions: harness.controllerSessions,
+        host: {
+          deviceId: harness.hostKey.deviceId,
+          publicKey: harness.hostKey.publicKey,
+        },
+        controller: harness.profile,
+        scheduler: harness.scheduler,
+      });
+      let open = false;
+      void connection.connect().then(() => {
+        open = true;
+      });
+      await waitFor(
+        () => (harness.hellos.length === 1 ? true : undefined),
+        'hello held',
+      );
+      const settled: string[] = [];
+      const start = harness.scheduler.now();
+      const held = timedCall(
+        connection.transport,
+        harness.scheduler,
+        settled,
+        'held',
+        5_000,
+      );
+      harness.scheduler.advance(4_999);
+      // Nothing is sent while the session opens, so give the rejection a
+      // moment of real time to show up if it came early.
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+      expect(held.value).toBe('pending');
+      harness.scheduler.advance(1);
+      await waitFor(() => answered(held), 'held timeout');
+      expect(held.at).toBe(start + 5_000);
+      expect(held.value).toMatchObject({ code: 'timeout' });
+      expect(settled).toEqual(['held']);
+      expect(open).toBe(false);
+      // The session opens for everyone else; the expired call is never sent.
+      harness.releaseHello();
+      await waitFor(() => (open ? true : undefined), 'session open');
+      await expect(
+        connection.transport.invoke('fast', 'after'),
+      ).resolves.toEqual({ channel: 'fast', args: ['after'] });
+      expect(harness.invokes.map((call) => call.channel)).toEqual(['fast']);
+      connection.close();
+      harness.controllerSessions.dispose();
+      harness.host.dispose();
+    });
+
+    // Row 11 (K5): nothing to open: the call rejects and settles at once.
+    it('settles a timed invoke with no session to send it on', async () => {
+      const harness = await hostHarness({ features: fullFeatures });
+      const connection = new RemoteControllerConnection({
+        sessions: harness.controllerSessions,
+        host: {
+          deviceId: harness.hostKey.deviceId,
+          publicKey: harness.hostKey.publicKey,
+        },
+        controller: harness.profile,
+        scheduler: harness.scheduler,
+      });
+      const settled: string[] = [];
+      const lone = timedCall(
+        connection.transport,
+        harness.scheduler,
+        settled,
+        'lone',
+      );
+      await waitFor(() => answered(lone), 'lone');
+      expect(lone.value).toMatchObject({ code: 'not_connected' });
+      expect(settled).toEqual(['lone']);
+      expect(harness.invokes).toEqual([]);
+      harness.controllerSessions.dispose();
+      harness.host.dispose();
+    });
+  });
+
+  // CAN-9494 design rows 24, 25, 27 and 28 ([r2.2]): rpc-peer itself, on a
+  // session the test drives, so it can fill its queue, answer out of order
+  // and close. Each row waits on what it checks, never on flush counts.
+  describe('rpc-peer settle, cap and deadline (CAN-9494)', () => {
+    interface Driven {
+      peer: RpcPeer;
+      /** Request ids in the order they were sent. */
+      sent: number[];
+      answer: (id: number | undefined) => void;
+      close: () => void;
+    }
+    function drivenPeer(scheduler: SchedulerPort): Driven {
+      let deliver: (value: unknown) => void = () => undefined;
+      const closeListeners: Array<(reason: string) => void> = [];
+      const sent: number[] = [];
+      const session = {
+        lastReceivedAt: 0,
+        onMessage: (listener: (value: unknown) => void): (() => void) => {
+          deliver = listener;
+          return () => undefined;
+        },
+        onClose: (listener: (reason: string) => void): (() => void) => {
+          closeListeners.push(listener);
+          return () => undefined;
+        },
+        send: (message: { id?: unknown }): Promise<void> => {
+          if (typeof message.id === 'number') sent.push(message.id);
+          return Promise.resolve();
+        },
+        enqueue: () => ({ accepted: true, sent: Promise.resolve() }),
+        close: (reason: string): void => {
+          for (const listener of closeListeners.splice(0)) listener(reason);
+        },
+      } as unknown as SecureSession;
+      const peer = new RpcPeer(session, {
+        onRequest: (): Promise<unknown> => Promise.resolve(null),
+        onEvent: (): void => undefined,
+        scheduler,
+      });
+      return {
+        peer,
+        sent,
+        answer: (id): void => {
+          deliver({ kind: 'response', id, ok: true, value: id });
+        },
+        close: (): void => {
+          session.close('peer_closed');
+        },
+      };
+    }
+    /** A request's outcome and the scheduler time it came. */
+    interface Outcome {
+      value: unknown;
+      at: number | undefined;
+    }
+    function track(call: Promise<unknown>, scheduler: SchedulerPort): Outcome {
+      const box: Outcome = { value: 'pending', at: undefined };
+      const done = (value: unknown): void => {
+        box.value = value;
+        box.at = scheduler.now();
+      };
+      call.then(done, done);
+      return box;
+    }
+    const came = (box: Outcome): true | undefined =>
+      box.at === undefined ? undefined : true;
+
+    // Row 24 (K13): every timed-out request still out counts against the
+    // cap, with or without a callback, until its late answer or close.
+    it('counts every timed-out request against the cap until it ends', async () => {
+      const scheduler = new ManualScheduler();
+      const { peer, sent, answer, close } = drivenPeer(scheduler);
+      const settled: number[] = [];
+      const calls: Outcome[] = [];
+      for (let i = 0; i < MAX_PENDING_RPC_REQUESTS; i += 1) {
+        // Even ones ask to be settled; odd ones don't.
+        const onSettled =
+          i % 2 === 0
+            ? (): void => {
+                settled.push(i);
+              }
+            : undefined;
+        calls.push(
+          track(
+            peer.request('read', i, {
+              timeoutMs: 1_000,
+              ...(onSettled ? { onSettled } : {}),
+            }),
+            scheduler,
+          ),
+        );
+      }
+      // Checked synchronously at each step, so an early timer is caught.
+      scheduler.advance(999);
+      expect(peer.pendingRequests).toBe(MAX_PENDING_RPC_REQUESTS);
+      scheduler.advance(1);
+      expect(peer.pendingRequests).toBe(0);
+      expect(peer.outstandingRequests).toBe(MAX_PENDING_RPC_REQUESTS);
+      await waitFor(
+        () => (calls.every((call) => came(call)) ? true : undefined),
+        'all timed out',
+      );
+      expect(calls[0]?.value).toMatchObject({ code: 'timeout' });
+      expect(peer.outstandingRequests).toBe(MAX_PENDING_RPC_REQUESTS);
+      expect(settled).toEqual([]);
+      let refusedSettled = false;
+      const refused = track(
+        peer.request('read', 'over', {
+          timeoutMs: 1_000,
+          onSettled: (): void => {
+            refusedSettled = true;
+          },
+        }),
+        scheduler,
+      );
+      await waitFor(() => came(refused), 'refused');
+      // The caller gets the typed cap error at once: no time passed, and
+      // nothing was sent. Only a late answer or close frees a slot.
+      expect(refused.value).toBeInstanceOf(RemoteSessionError);
+      expect(refused.value).toMatchObject({ code: 'queue_full' });
+      expect(refused.at).toBe(scheduler.now());
+      expect(refusedSettled).toBe(true);
+      expect(sent).toHaveLength(MAX_PENDING_RPC_REQUESTS);
+      // A late answer to one without a callback frees its slot.
+      answer(sent[1]);
+      expect(peer.outstandingRequests).toBe(MAX_PENDING_RPC_REQUESTS - 1);
+      const admitted = track(
+        peer.request('read', 'admitted', { timeoutMs: 1_000 }),
+        scheduler,
+      );
+      await waitFor(
+        () => (sent.length === MAX_PENDING_RPC_REQUESTS + 1 ? true : undefined),
+        'admitted sent',
+      );
+      answer(sent[MAX_PENDING_RPC_REQUESTS]);
+      await waitFor(() => came(admitted), 'admitted answered');
+      expect(admitted.value).toBe(sent[MAX_PENDING_RPC_REQUESTS]);
+      // A late answer to one with a callback settles it and frees its slot.
+      answer(sent[0]);
+      expect(settled).toEqual([0]);
+      expect(peer.outstandingRequests).toBe(MAX_PENDING_RPC_REQUESTS - 2);
+      // Closing ends every one still out, settling those that asked.
+      close();
+      expect(peer.outstandingRequests).toBe(0);
+      expect(settled).toHaveLength(MAX_PENDING_RPC_REQUESTS / 2);
+    });
+
+    // Row 25 (K14): the caller's own expiresAt decides. A reply exactly at
+    // it, before the timer has run, is a timeout, settled once.
+    it("rejects a reply that lands exactly at the caller's expiresAt", async () => {
+      const clock = new ManualScheduler();
+      let skew = 0;
+      const scheduler: SchedulerPort = {
+        now: () => clock.now() + skew,
+        setTimeout: (callback, ms) => clock.setTimeout(callback, ms),
+        clearTimeout: (handle) => clock.clearTimeout(handle),
+        setInterval: (callback, ms) => clock.setInterval(callback, ms),
+        clearInterval: (handle) => clock.clearInterval(handle),
+        random: () => 0.5,
+      };
+      const { peer, sent, answer } = drivenPeer(scheduler);
+      // The caller set its deadline 1 s ahead, then took 300 ms to send.
+      const expiresAt = scheduler.now() + 1_000;
+      skew = 300;
+      let settles = 0;
+      const call = track(
+        peer.request('read', 'x', {
+          expiresAt,
+          onSettled: (): void => {
+            settles += 1;
+          },
+        }),
+        scheduler,
+      );
+      await waitFor(() => (sent.length === 1 ? true : undefined), 'sent');
+      // Exactly the caller's deadline; the timer (at 700 ms on its clock)
+      // hasn't run.
+      skew = 1_000;
+      answer(sent[0]);
+      await waitFor(() => came(call), 'answered');
+      expect(call.value).toMatchObject({ code: 'timeout' });
+      expect(settles).toBe(1);
+      expect(peer.outstandingRequests).toBe(0);
+      clock.advance(1_000);
+      expect(settles).toBe(1);
+    });
+
+    // Row 27 (K7, K8): a request given expiresAt times out at it, and its
+    // late answer settles it without reaching a newer request.
+    it('times out at expiresAt and drops the late answer', async () => {
+      const scheduler = new ManualScheduler();
+      const { peer, sent, answer } = drivenPeer(scheduler);
+      const settled: string[] = [];
+      const start = scheduler.now();
+      const first = track(
+        peer.request('read', 'first', {
+          expiresAt: start + 20_000,
+          onSettled: (): void => {
+            settled.push('first');
+          },
+        }),
+        scheduler,
+      );
+      // Checked synchronously at each step, so an early timer is caught.
+      scheduler.advance(19_999);
+      expect(peer.pendingRequests).toBe(1);
+      scheduler.advance(1);
+      expect(peer.pendingRequests).toBe(0);
+      expect(peer.outstandingRequests).toBe(1);
+      await waitFor(() => came(first), 'first timeout');
+      expect(first.at).toBe(start + 20_000);
+      expect(first.value).toMatchObject({ code: 'timeout' });
+      expect(settled).toEqual([]);
+      const second = track(peer.request('read', 'second'), scheduler);
+      await waitFor(() => (sent.length === 2 ? true : undefined), 'second');
+      answer(sent[0]);
+      await waitFor(
+        () => (settled.includes('first') ? true : undefined),
+        'first settled',
+      );
+      expect(second.value).toBe('pending');
+      answer(sent[1]);
+      await waitFor(() => came(second), 'second answered');
+      expect(second.value).toBe(sent[1]);
+      expect(peer.outstandingRequests).toBe(0);
+    });
+
+    // Row 28 (K9): closing settles every late request.
+    it('settles every late request when the session closes', async () => {
+      const scheduler = new ManualScheduler();
+      const { peer, close } = drivenPeer(scheduler);
+      const settled: string[] = [];
+      const calls = ['a', 'b'].map((label) =>
+        track(
+          peer.request('read', label, {
+            timeoutMs: 1_000,
+            onSettled: (): void => {
+              settled.push(label);
+            },
+          }),
+          scheduler,
+        ),
+      );
+      scheduler.advance(1_000);
+      await waitFor(
+        () => (calls.every((call) => came(call)) ? true : undefined),
+        'timed out',
+      );
+      expect(settled).toEqual([]);
+      expect(peer.outstandingRequests).toBe(2);
+      close();
+      expect(settled).toEqual(['a', 'b']);
+      expect(peer.outstandingRequests).toBe(0);
+    });
   });
 
   it('pairs with a transcript-bound proof or with SAS comparison', async () => {
@@ -2570,4 +3054,696 @@ it("carries a bridged failure's app error code over remote-bridge:result", async
 it('keeps the remote session error vocabulary typed', () => {
   expect(new RemoteSessionError('queue_full', 'x').code).toBe('queue_full');
   expect(decodeBase64Url(FIXED_PUBLIC_KEY)).toHaveLength(32);
+});
+
+describe("a portable controller's core calls (CAN-8398 4a)", () => {
+  const SEARCH = {
+    scope: { chatId: 'chat-1' },
+    fileRootId: 'project',
+    query: '',
+    mode: 'name',
+  };
+  const BROWSER_GRANT: SessionGrant = {
+    kind: 'browser',
+    kindAuthenticated: true,
+    rootDeviceId: null,
+    expiresAt: null,
+  };
+
+  interface CoreHost {
+    connection: RemoteControllerConnection;
+    scheduler: ManualScheduler;
+    /** The searches the host's worker ran. */
+    searches: unknown[];
+    /** The host's clocks, which the test moves. */
+    time: { wall: number; monotonic: number; resumes: number };
+    /** This device's monotonic clock, which the test moves; the scheduler is its wall. */
+    local: { monotonic: number };
+    /** Runs on the host's next clock read: a read the controller asked for is in flight. */
+    onHostClock: (() => void) | null;
+    /** Runs as the host builds its hello reply: the controller's hello is in flight. */
+    onHostHello: (() => void) | null;
+    /** Runs on each status the controller's connection reports. */
+    onStatus: ((status: string) => void) | null;
+    /** `core.call` and `session.clock` requests the controller sent. */
+    sent: () => Array<{ method: string; params: unknown }>;
+    /** The host ends its sessions. */
+    dropHost: () => void;
+    /** The relay reports the host offline, closing this device's session at once. */
+    dropHostDevice: () => void;
+    close: () => Promise<void>;
+  }
+
+  let current: CoreHost | null = null;
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    await current?.close();
+    current = null;
+  });
+
+  interface HostModules {
+    RemoteHostSession: typeof HostSessionModule.RemoteHostSession;
+    RemoteUploadStore: typeof UploadsModule.RemoteUploadStore;
+    createRemoteCoreAccess: typeof CoreAccessModule.createRemoteCoreAccess;
+  }
+
+  /** The host session's modules, with observability stubbed as its own tests do. */
+  function hostModules(): HostModules {
+    const loaded: { modules?: HostModules } = {};
+    jest.isolateModules(() => {
+      jest.doMock('../../observability', () => ({
+        getObservabilityService: (): { recordAppDiagnostic: () => void } => ({
+          recordAppDiagnostic: (): void => undefined,
+        }),
+      }));
+      loaded.modules = {
+        RemoteHostSession: jest.requireActual<typeof HostSessionModule>(
+          '../host/host-session',
+        ).RemoteHostSession,
+        RemoteUploadStore:
+          jest.requireActual<typeof UploadsModule>('../host/uploads')
+            .RemoteUploadStore,
+        createRemoteCoreAccess: jest.requireActual<typeof CoreAccessModule>(
+          '../host/remote-core-access',
+        ).createRemoteCoreAccess,
+      };
+    });
+    if (!loaded.modules) throw new Error('The host modules did not load.');
+    return loaded.modules;
+  }
+
+  /**
+   * A browser's portable connection to a real host session over the
+   * in-memory relay, whose worker records each search.
+   */
+  async function coreHost(
+    options: { resumes?: () => number; kind?: 'desktop' } = {},
+  ): Promise<CoreHost> {
+    // A desktop session, whose hello also lists the update operations.
+    const desktop = options.kind === 'desktop';
+    const scheduler = new ManualScheduler();
+    const hub = new MemoryRelayHub();
+    const hostKey = generateDeviceKeyPair();
+    const controllerIdentity = await generateDeviceIdentity();
+    const searches: unknown[] = [];
+    const files = createCanopyDispatcher({
+      profile: 'worker',
+      definitions: {
+        queries: {
+          'worker.filesystem.search':
+            WORKER_FILESYSTEM_QUERY_DEFINITIONS['worker.filesystem.search'],
+        },
+        instructions: {},
+        streams: {},
+      },
+      handlers: {
+        queries: {
+          'worker.filesystem.search': (params) => {
+            searches.push(params);
+            return { matches: [], nextCursor: null, truncated: false };
+          },
+        },
+        instructions: {},
+        streams: {},
+      },
+    });
+    const time = { wall: 1_000_000, monotonic: 5_000, resumes: 0 };
+    const { RemoteHostSession, RemoteUploadStore, createRemoteCoreAccess } =
+      hostModules();
+    const hostSessions: HostSessionModule.RemoteHostSession[] = [];
+    const host = new DesktopSessionManager({
+      transport: hub.endpoint(hostKey.deviceId),
+      identity: (): DeviceKeyPair => hostKey,
+      authorize: ({ initiatorKey }): SessionGrant | null =>
+        initiatorKey === controllerIdentity.publicKey
+          ? desktop
+            ? DESKTOP_GRANT
+            : BROWSER_GRANT
+          : null,
+      onIncomingSession: (session): void => {
+        hostSessions.push(
+          new RemoteHostSession({
+            session,
+            kind: desktop ? 'desktop' : 'browser',
+            attributedDeviceId: session.peerDeviceId,
+            createBridge: (): Promise<HostBridge> =>
+              Promise.resolve({
+                getChatInterest: () => undefined,
+                window: null,
+                invoke: (): Promise<null> => Promise.resolve(null),
+                post: (): void => undefined,
+                onPush: () => (): void => undefined,
+                onClosed: () => (): void => undefined,
+                destroy: (): void => undefined,
+              }),
+            mainWindowPushes: {
+              subscribe: (): (() => void) => (): void => undefined,
+            },
+            uploads: new RemoteUploadStore(
+              join(tmpdir(), 'portable-core-uploads'),
+            ),
+            readFile: (): Promise<never> =>
+              Promise.reject(new Error('no reads in this test')),
+            disposition: (): 'tunnel' => 'tunnel',
+            isAuthorized: (): boolean => true,
+            version: {
+              protocolVersion: REMOTE_PROTOCOL_VERSION,
+              appVersion: '9.9.9',
+            },
+            hello: (): { name: string; platform: 'darwin' } => {
+              current?.onHostHello?.();
+              return { name: 'Host', platform: 'darwin' };
+            },
+            onClose: (): void => undefined,
+            core: createRemoteCoreAccess(() => files),
+            clock: {
+              wall: (): number => {
+                current?.onHostClock?.();
+                return time.wall;
+              },
+              monotonic: (): number => time.monotonic,
+              resumes: options.resumes ?? ((): number => time.resumes),
+            },
+          }),
+        );
+      },
+    });
+    const controllerSessions = new RemoteSessionManager({
+      transport: hub.endpoint(controllerIdentity.deviceId),
+      identity: (): DeviceIdentity => controllerIdentity,
+      scheduler,
+    });
+    const connection = new RemoteControllerConnection({
+      sessions: controllerSessions,
+      host: { deviceId: hostKey.deviceId, publicKey: hostKey.publicKey },
+      controller: desktop
+        ? {
+            kind: 'desktop',
+            version: {
+              protocolVersion: REMOTE_PROTOCOL_VERSION,
+              appVersion: '1.0.0',
+            },
+            minVersion: REMOTE_PROTOCOL_VERSION,
+          }
+        : webControllerProfile('browser', '1.0.0'),
+      scheduler,
+      onStatusChange: (status): void => current?.onStatus?.(status),
+    });
+    // Pinned, so only the test moves it: real time never reads as a sleep.
+    const local = { monotonic: 50_000 };
+    jest
+      .spyOn(performance, 'now')
+      .mockImplementation((): number => local.monotonic);
+    const request = jest.spyOn(RpcPeer.prototype, 'request');
+    current = {
+      connection,
+      scheduler,
+      searches,
+      time,
+      local,
+      onHostClock: null,
+      onHostHello: null,
+      onStatus: null,
+      dropHost: (): void => {
+        for (const session of hostSessions) session.close('closed');
+      },
+      dropHostDevice: (): void => hub.disconnect(hostKey.deviceId),
+      sent: (): Array<{ method: string; params: unknown }> =>
+        request.mock.calls
+          .filter(
+            ([method]) =>
+              method === REMOTE_METHODS.coreCall ||
+              method === REMOTE_METHODS.sessionClock,
+          )
+          .map(([method, params]) => ({ method, params })),
+      close: async (): Promise<void> => {
+        connection.close();
+        for (const session of hostSessions) session.close('closed');
+        controllerSessions.dispose();
+        host.dispose();
+        await files.shutdown();
+      },
+    };
+    return current;
+  }
+
+  // R1: the hello announces expiries, so the host serves the call.
+  it('runs an operation the host lists, with an expiry the host accepts', async () => {
+    const h = await coreHost();
+    await h.connection.connect();
+    expect(
+      await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
+        deadlineMs: 10_000,
+      }),
+    ).toEqual({
+      ok: true,
+      result: { matches: [], nextCursor: null, truncated: false },
+    });
+    expect(h.searches).toHaveLength(1);
+  });
+
+  // R2: on the host's clock from the hello, read again after this device slept.
+  it("stamps the expiry on the host's clock, and reads it again after a sleep", async () => {
+    const h = await coreHost();
+    const hello = await h.connection.connect();
+    const clock = hello.clock;
+    if (!clock) throw new Error('The host sent no session clock.');
+    await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
+      deadlineMs: 10_000,
+    });
+    const [first] = h.sent();
+    const expiry = z
+      .object({ expiry: z.object({ at: z.number(), generation: z.number() }) })
+      .parse(first?.params).expiry;
+    expect(expiry.generation).toBe(clock.generation);
+    expect(expiry.at - clock.reading).toBeGreaterThan(0);
+    expect(expiry.at - clock.reading).toBeLessThanOrEqual(11_000);
+    // This device slept: its wall clock moved on, its monotonic one stood still.
+    h.scheduler.advance(3_000);
+    await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
+      deadlineMs: 10_000,
+    });
+    expect(
+      h
+        .sent()
+        .slice(1)
+        .map((call) => call.method),
+    ).toEqual([REMOTE_METHODS.sessionClock, REMOTE_METHODS.coreCall]);
+    expect(h.searches).toHaveLength(2);
+  });
+
+  // R3: one stale clock is read again and the call resent once.
+  it('reads a stale clock again and resends once', async () => {
+    const h = await coreHost();
+    await h.connection.connect();
+    h.time.resumes += 1;
+    expect(
+      await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
+        deadlineMs: 10_000,
+      }),
+    ).toMatchObject({ ok: true });
+    expect(h.sent().map((call) => call.method)).toEqual([
+      REMOTE_METHODS.coreCall,
+      REMOTE_METHODS.sessionClock,
+      REMOTE_METHODS.coreCall,
+    ]);
+    expect(h.searches).toHaveLength(1);
+  });
+
+  // R3: a clock that is stale again is the answer, never a third send.
+  it('returns a second stale clock without sending again', async () => {
+    let resumes = 0;
+    const h = await coreHost({ resumes: () => (resumes += 1) });
+    await h.connection.connect();
+    expect(
+      await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
+        deadlineMs: 10_000,
+      }),
+    ).toMatchObject({ ok: false, error: { code: 'stale_clock' } });
+    expect(
+      h.sent().filter((call) => call.method === REMOTE_METHODS.coreCall),
+    ).toHaveLength(2);
+    expect(h.searches).toEqual([]);
+    // The generation refused twice isn't stamped again: the next call reads first.
+    const before = h.sent().length;
+    await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
+      deadlineMs: 10_000,
+    });
+    expect(h.sent()[before]?.method).toBe(REMOTE_METHODS.sessionClock);
+  });
+
+  // R4: an operation or version the hello didn't list is never sent.
+  it('refuses an operation the hello did not list without sending it', async () => {
+    const h = await coreHost();
+    await h.connection.connect();
+    for (const [operation, version] of [
+      ['worker.filesystem.search', 2],
+      ['core.chat.list', 1],
+    ] as const)
+      expect(
+        await h.connection.coreCall(operation, version, SEARCH, {
+          deadlineMs: 10_000,
+        }),
+      ).toMatchObject({ ok: false, error: { kind: 'capability_unavailable' } });
+    expect(h.sent()).toEqual([]);
+    expect(h.searches).toEqual([]);
+  });
+
+  // R5: a call out of time is refused here and never sent.
+  it('refuses a call out of time without sending it', async () => {
+    const h = await coreHost();
+    await h.connection.connect();
+    expect(
+      await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
+        deadlineMs: 0,
+      }),
+    ).toMatchObject({ ok: false, error: { kind: 'deadline_exceeded' } });
+    expect(h.sent()).toEqual([]);
+    expect(h.searches).toEqual([]);
+  });
+
+  // R6: waiting for the session to open counts against the deadline.
+  it('counts the wait for an opening session against the deadline', async () => {
+    const h = await coreHost();
+    const connecting = h.connection.connect();
+    const call = h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
+      deadlineMs: 1_000,
+    });
+    h.local.monotonic += 5_000;
+    await connecting;
+    expect(await call).toMatchObject({
+      ok: false,
+      error: { kind: 'deadline_exceeded' },
+    });
+    expect(h.sent()).toEqual([]);
+    expect(h.searches).toEqual([]);
+  });
+
+  // R7: a session that drops during a clock read is a disconnect, not a timeout.
+  it('rejects as disconnected when the session drops during a clock read', async () => {
+    const h = await coreHost();
+    await h.connection.connect();
+    h.scheduler.advance(3_000);
+    // The host ends the session as it reads its clock for the reply.
+    h.onHostClock = (): void => {
+      h.onHostClock = null;
+      h.dropHost();
+    };
+    await expect(
+      h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
+        deadlineMs: 10_000,
+      }),
+    ).rejects.toBeInstanceOf(RemoteTransportDisconnectedError);
+    expect(h.searches).toEqual([]);
+  });
+
+  // R8: a clock read that spans a sleep of this device is read again.
+  it('reads the clock again when this device slept during the read', async () => {
+    const h = await coreHost();
+    await h.connection.connect();
+    h.scheduler.advance(3_000);
+    // This device sleeps while the host reads its clock for the reply.
+    h.onHostClock = (): void => {
+      h.onHostClock = null;
+      h.scheduler.advance(3_000);
+    };
+    expect(
+      await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
+        deadlineMs: 10_000,
+      }),
+    ).toMatchObject({ ok: true });
+    expect(h.sent().map((call) => call.method)).toEqual([
+      REMOTE_METHODS.sessionClock,
+      REMOTE_METHODS.sessionClock,
+      REMOTE_METHODS.coreCall,
+    ]);
+    expect(h.searches).toHaveLength(1);
+  });
+
+  // R9: a hello this device slept through doesn't stand as the clock base.
+  it('reads the clock again when this device slept through the hello', async () => {
+    const h = await coreHost();
+    // This device sleeps while the host builds its hello reply.
+    h.onHostHello = (): void => {
+      h.onHostHello = null;
+      h.scheduler.advance(3_000);
+    };
+    await h.connection.connect();
+    // The host's clocks ran on through that sleep.
+    h.time.wall += 3_000;
+    h.time.monotonic += 3_000;
+    expect(
+      await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
+        deadlineMs: 1_000,
+      }),
+    ).toEqual({
+      ok: true,
+      result: { matches: [], nextCursor: null, truncated: false },
+    });
+    expect(h.sent().map((call) => call.method)).toEqual([
+      REMOTE_METHODS.sessionClock,
+      REMOTE_METHODS.coreCall,
+    ]);
+    expect(h.searches).toHaveLength(1);
+  });
+
+  // R10: after stale_clock, a clock read that fails never leads to a resend on the rejected generation.
+  it('resends after stale_clock only on a newer reading when the clock read fails', async () => {
+    const h = await coreHost();
+    await h.connection.connect();
+    h.time.resumes += 1;
+    // Read 1 is the host's gate on the call; read 2 is the session.clock
+    // that follows, which fails on the host while the session stays open.
+    let reads = 0;
+    h.onHostClock = (): void => {
+      reads += 1;
+      if (reads !== 2) return;
+      h.onHostClock = null;
+      throw new Error('The clock could not be read.');
+    };
+    expect(
+      await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
+        deadlineMs: 10_000,
+      }),
+    ).toEqual({
+      ok: true,
+      result: { matches: [], nextCursor: null, truncated: false },
+    });
+    expect(h.sent().map((call) => call.method)).toEqual([
+      REMOTE_METHODS.coreCall,
+      REMOTE_METHODS.sessionClock,
+      REMOTE_METHODS.sessionClock,
+      REMOTE_METHODS.coreCall,
+    ]);
+    const generations = h
+      .sent()
+      .filter((call) => call.method === REMOTE_METHODS.coreCall)
+      .map(
+        (call) =>
+          z
+            .object({ expiry: z.object({ generation: z.number() }) })
+            .parse(call.params).expiry.generation,
+      );
+    expect(generations).toHaveLength(2);
+    // The resend is on the newer reading, never the rejected generation.
+    const [first = Infinity, resent = -Infinity] = generations;
+    expect(resent).toBeGreaterThan(first);
+    expect(h.searches).toHaveLength(1);
+  });
+
+  // R11: a session that closes while it is being opened leaves the call unsent.
+  it('refuses a call whose session closes during the hello as not sent', async () => {
+    const h = await coreHost();
+    // The host ends the session as it builds its hello reply.
+    h.onHostHello = (): void => {
+      h.onHostHello = null;
+      h.dropHost();
+    };
+    const connecting = h.connection.connect();
+    const call = h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
+      deadlineMs: 10_000,
+    });
+    await expect(connecting).rejects.toBeDefined();
+    await expect(call).rejects.toMatchObject({
+      name: 'RemoteSessionError',
+      code: 'not_connected',
+    });
+    expect(h.sent()).toEqual([]);
+    expect(h.searches).toEqual([]);
+  });
+
+  // R12: a call that runs out of clock reads leaves no read behind it.
+  it('starts no clock read after its two reads fail', async () => {
+    const h = await coreHost();
+    // A hello this device slept through leaves no clock base.
+    h.onHostHello = (): void => {
+      h.onHostHello = null;
+      h.scheduler.advance(3_000);
+    };
+    await h.connection.connect();
+    // The host fails the next two clock reads, then reads normally.
+    let reads = 0;
+    h.onHostClock = (): void => {
+      reads += 1;
+      if (reads === 2) h.onHostClock = null;
+      throw new Error('The clock could not be read.');
+    };
+    expect(
+      await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
+        deadlineMs: 10_000,
+      }),
+    ).toMatchObject({ ok: false, error: { kind: 'deadline_exceeded' } });
+    expect(h.sent().map((call) => call.method)).toEqual([
+      REMOTE_METHODS.sessionClock,
+      REMOTE_METHODS.sessionClock,
+    ]);
+    // The next call starts its own read rather than reusing a late one.
+    expect(
+      await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
+        deadlineMs: 10_000,
+      }),
+    ).toMatchObject({ ok: true });
+    expect(
+      h
+        .sent()
+        .slice(2)
+        .map((call) => call.method),
+    ).toEqual([REMOTE_METHODS.sessionClock, REMOTE_METHODS.coreCall]);
+    expect(h.searches).toHaveLength(1);
+  });
+
+  // R13: a sleep while the call is out uses up its budget; nothing is resent after it.
+  it('resends nothing once a sleep has used up the deadline', async () => {
+    const h = await coreHost();
+    await h.connection.connect();
+    h.time.resumes += 1;
+    // This device sleeps 5 s while the host gates the call: its wall clock
+    // jumps, its monotonic clock and timers stand still.
+    h.onHostClock = (): void => {
+      h.onHostClock = null;
+      const woke = h.scheduler.now() + 5_000;
+      jest.spyOn(h.scheduler, 'now').mockReturnValue(woke);
+    };
+    // The host's stale_clock refusal lands after the wall deadline: the
+    // session's RPC peer treats a late answer as a timeout (CAN-9494).
+    await expect(
+      h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
+        deadlineMs: 1_000,
+      }),
+    ).rejects.toMatchObject({ name: 'RpcRemoteError', code: 'timeout' });
+    expect(h.sent().map((call) => call.method)).toEqual([
+      REMOTE_METHODS.coreCall,
+    ]);
+    expect(h.searches).toEqual([]);
+  });
+
+  // R14: a delivery_expired answer drops the lagging base it was stamped on.
+  it('reads the clock before the next call after delivery_expired', async () => {
+    const h = await coreHost();
+    await h.connection.connect();
+    // The hello's reading arrived late: the host's clocks are 3 s on.
+    h.time.wall += 3_000;
+    h.time.monotonic += 3_000;
+    expect(
+      await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
+        deadlineMs: 1_000,
+      }),
+    ).toMatchObject({ ok: false, error: { code: 'delivery_expired' } });
+    expect(
+      await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
+        deadlineMs: 1_000,
+      }),
+    ).toMatchObject({ ok: true });
+    expect(h.sent().map((call) => call.method)).toEqual([
+      REMOTE_METHODS.coreCall,
+      REMOTE_METHODS.sessionClock,
+      REMOTE_METHODS.coreCall,
+    ]);
+    expect(h.searches).toHaveLength(1);
+  });
+
+  // R15: an answer past this device's wall deadline is a timeout, never resent (CAN-9494).
+  it('treats an answer that arrives after the wall clock passed the deadline as a timeout', async () => {
+    const h = await coreHost();
+    await h.connection.connect();
+    // This device's wall clock jumps 5 s while the host gates the call. The
+    // host runs it, but its answer lands past the deadline: outcome unknown.
+    h.onHostClock = (): void => {
+      h.onHostClock = null;
+      const later = h.scheduler.now() + 5_000;
+      jest.spyOn(h.scheduler, 'now').mockReturnValue(later);
+    };
+    await expect(
+      h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
+        deadlineMs: 1_000,
+      }),
+    ).rejects.toMatchObject({ name: 'RpcRemoteError', code: 'timeout' });
+    expect(h.sent().map((call) => call.method)).toEqual([
+      REMOTE_METHODS.coreCall,
+    ]);
+    expect(h.searches).toHaveLength(1);
+  });
+
+  // R16: a session that drops as it connects leaves the call unsent.
+  it('refuses a call whose session drops as it connects as not sent', async () => {
+    const h = await coreHost();
+    h.onStatus = (status): void => {
+      if (status !== 'connected') return;
+      h.onStatus = null;
+      // Synchronous, no close(): the relay's offline report closes the session
+      // before open() returns it, so only the closed-peer check can catch it.
+      h.dropHostDevice();
+    };
+    const connecting = h.connection.connect().catch(() => undefined);
+    const call = h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
+      deadlineMs: 10_000,
+    });
+    await expect(call).rejects.toMatchObject({
+      name: 'RemoteSessionError',
+      code: 'not_connected',
+    });
+    await connecting;
+    expect(h.sent()).toEqual([]);
+    expect(h.searches).toEqual([]);
+  });
+
+  // R19: closing the connection while its session opens ends the call's wait at once.
+  it('refuses a call as not sent when the connection closes while its session opens', async () => {
+    const h = await coreHost();
+    const connecting = h.connection.connect().catch(() => undefined);
+    const call = h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
+      deadlineMs: 10_000,
+    });
+    // Before the session's handshake settles.
+    h.connection.close();
+    await expect(call).rejects.toMatchObject({
+      name: 'RemoteSessionError',
+      code: 'not_connected',
+    });
+    await connecting;
+    expect(h.sent()).toEqual([]);
+    expect(h.searches).toEqual([]);
+  });
+
+  // R17: an update operation, whose host skips the expiry gate, is never sent.
+  it("refuses an update operation a desktop session's hello lists without sending it", async () => {
+    const h = await coreHost({ kind: 'desktop' });
+    await h.connection.connect();
+    const answer = await h.connection
+      .coreCall('core.update.status.get', 1, {}, { deadlineMs: 10_000 })
+      .catch((error: unknown) => error);
+    expect(h.sent().map((call) => call.method)).toEqual([]);
+    expect(answer).toMatchObject({
+      ok: false,
+      error: { kind: 'capability_unavailable' },
+    });
+  });
+
+  // R18 (a pin): a budget used up during the clock read sends nothing.
+  it('sends nothing when its budget runs out during the clock read', async () => {
+    const h = await coreHost();
+    // A hello this device slept through: the call reads the clock first.
+    h.onHostHello = (): void => {
+      h.onHostHello = null;
+      h.scheduler.advance(3_000);
+    };
+    await h.connection.connect();
+    // Both of this device's clocks pass the deadline while the read is out,
+    // so the reading is kept but no budget is left.
+    h.onHostClock = (): void => {
+      h.onHostClock = null;
+      h.local.monotonic += 5_000;
+      const later = h.scheduler.now() + 5_000;
+      jest.spyOn(h.scheduler, 'now').mockReturnValue(later);
+    };
+    expect(
+      await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
+        deadlineMs: 1_000,
+      }),
+    ).toMatchObject({ ok: false, error: { kind: 'deadline_exceeded' } });
+    expect(h.sent().map((call) => call.method)).toEqual([
+      REMOTE_METHODS.sessionClock,
+    ]);
+    expect(h.searches).toEqual([]);
+  });
 });

@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import type { Stats } from 'node:fs';
 import { lstat, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import { dirname, join, posix, resolve } from 'node:path';
 
 import {
+  backupPathError,
   createNamespaceBackupRecord,
   validateNamespaceBackupRecord,
   type NamespaceBackupRecord,
@@ -49,6 +51,26 @@ function errorCode(error: unknown): unknown {
     : undefined;
 }
 
+/**
+ * The lstat of `relative` (a checked data-root-relative path) below
+ * `dataRoot`, walking only what a record's writer makes: folders, then the
+ * entry. A link on the way is `undefined`, so nothing elsewhere can stand
+ * in. Throws what lstat does.
+ */
+async function lstatBelow(
+  dataRoot: string,
+  relative: string,
+): Promise<Stats | undefined> {
+  let at = dataRoot;
+  let stats: Stats | undefined;
+  for (const part of relative.split(posix.sep)) {
+    if (stats && !stats.isDirectory()) return undefined;
+    at = join(at, part);
+    stats = await lstat(at);
+  }
+  return stats;
+}
+
 /** A row's owner record; a missing file is `absent`, anything else fails closed. */
 export async function readOwnerFlipRecord(
   dataRoot: string,
@@ -56,21 +78,14 @@ export async function readOwnerFlipRecord(
 ): Promise<OwnerFlipRecordRead> {
   let text: string;
   try {
-    // Below the data root, only what the record's writer makes: folders, then
-    // a regular file. A link would let a record elsewhere decide this row.
-    const parts = ownerFlipRecordPath(namespaceId).split(posix.sep);
-    let at = dataRoot;
-    for (const [index, part] of parts.entries()) {
-      at = join(at, part);
-      const stats = await lstat(at);
-      if (index < parts.length - 1 ? !stats.isDirectory() : !stats.isFile())
-        return {
-          kind: 'unreadable',
-          reason:
-            'The owner record is not a regular file inside the data root.',
-        };
-    }
-    text = await readFile(at, 'utf8');
+    if (
+      !(await lstatBelow(dataRoot, ownerFlipRecordPath(namespaceId)))?.isFile()
+    )
+      return {
+        kind: 'unreadable',
+        reason: 'The owner record is not a regular file inside the data root.',
+      };
+    text = await readFile(ownerFlipRecordFile(dataRoot, namespaceId), 'utf8');
   } catch (error) {
     if (errorCode(error) === 'ENOENT') return { kind: 'absent' };
     return {
@@ -78,7 +93,69 @@ export async function readOwnerFlipRecord(
       reason: `The owner record could not be read (${String(errorCode(error))}).`,
     };
   }
-  return parseOwnerFlipRecord(text, namespaceId);
+  const read = parseOwnerFlipRecord(text, namespaceId);
+  if (read.kind === 'record')
+    await warnIfCitedBackupMissing(dataRoot, read.record);
+  return read;
+}
+
+const checkedBackups = new Set<string>();
+
+/**
+ * Logs, once per process, a record naming a non-legacy owner (the one an
+ * activation writes; owner records carry no state field) whose cited backup
+ * record, or the copy it names, is gone. The read is unchanged: the recorded
+ * owner keeps writing (CAN-4735 gate 8b). Fixed text: no path or content.
+ */
+async function warnIfCitedBackupMissing(
+  dataRoot: string,
+  record: OwnerFlipRecord,
+): Promise<void> {
+  const key = `${dataRoot}\0${record.backupRecord}`;
+  if (record.toOwner === 'legacy' || checkedBackups.has(key)) return;
+  checkedBackups.add(key);
+  if (!(await citedBackupPresent(dataRoot, record)))
+    // eslint-disable-next-line no-console -- logged only; the read is unchanged
+    console.warn(
+      `Owner record for ${record.namespaceId}: the cited backup is missing.`,
+    );
+}
+
+function field(value: unknown, key: string): unknown {
+  return typeof value === 'object' && value !== null
+    ? Reflect.get(value, key)
+    : undefined;
+}
+
+async function citedBackupPresent(
+  dataRoot: string,
+  record: OwnerFlipRecord,
+): Promise<boolean> {
+  try {
+    const path = namespaceBackupRecordPath(record.namespaceId);
+    if (!(await lstatBelow(dataRoot, path))?.isFile()) return false;
+    const backup: unknown = JSON.parse(
+      await readFile(hostPath(dataRoot, path), 'utf8'),
+    );
+    const backupPath = field(backup, 'backupPath');
+    const digest = field(field(backup, 'verifiedBy'), 'digest');
+    // The writer's own path check: no backslash, colon or dot segment, so
+    // the walk can't step out of the data root on any host.
+    if (
+      typeof backupPath !== 'string' ||
+      typeof digest !== 'string' ||
+      backupPathError(backupPath) !== undefined
+    )
+      return false;
+    const copy = await lstatBelow(dataRoot, backupPath);
+    return (
+      record.backupRecord ===
+        backupRecordReference(record.namespaceId, digest) &&
+      (copy?.isFile() === true || copy?.isDirectory() === true)
+    );
+  } catch {
+    return false;
+  }
 }
 
 /**

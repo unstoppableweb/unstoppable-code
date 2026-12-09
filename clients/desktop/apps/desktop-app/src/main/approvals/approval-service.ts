@@ -65,6 +65,10 @@ import {
 import { isApprovalPromptDecision } from './approval-decision-validation';
 import { pauseOpenTurnTimer } from '@canopy/agent-transcript';
 import { releaseTurnTimerPause } from '../lib/settled-turn-timer-guard';
+import {
+  AMBIENT_TURN_APPROVAL_DENIAL,
+  isAmbientTurnActive,
+} from '../app-advisor/ambient-turn-policy';
 
 const RULES_CACHE_TTL_MS = 5000;
 
@@ -1208,6 +1212,27 @@ export function createApprovalSession(
           if (evaluation.outcome === 'deny') {
             cancellation.accept();
             return denyEvaluation(approvalCheck, display, evaluated, identity);
+          }
+
+          // An ambient Slack turn (CAN-9801) never asks the owner: a check
+          // that would prompt is denied at once, in every mode.
+          if (
+            isAmbientTurnActive(
+              {
+                projectId: ctx.projectId,
+                worktreeId: ctx.worktreeId,
+                chatId: ctx.chatId,
+              },
+              identity.turnUserMessageId,
+            )
+          ) {
+            cancellation.accept();
+            recordDecision({
+              decision: 'deny',
+              scope: 'once',
+              targetKind: approvalCheck.kind,
+            });
+            return { decision: 'deny', message: AMBIENT_TURN_APPROVAL_DENIAL };
           }
 
           // Only a check that needs a prompt joins this handle's queue.

@@ -1,6 +1,6 @@
 import type { BotGlyph } from '@canopy/protocol/bot-glyph';
 import type { BotRecord } from '@canopy/protocol/canopy-core/core';
-import type { ChatTabPluginSelections } from '../types';
+import type { ChatTabPluginSelections, PersistedChatTab } from '../types';
 import type { BotShareApi } from './bot-share';
 
 /**
@@ -166,37 +166,113 @@ export type BotCreateResponse =
 
 /**
  * Moves a legacy Orchestrator task into a new Bot (CAN-9530): creates the
- * Bot, sends the handoff into its Primary, then archives the task. A re-call
- * with the same `taskId` resumes; `bot` and `handoffText` are used on the
- * first call only.
+ * Bot, makes sure its Primary exists, then archives the task. Nothing is
+ * sent: `done` names the Primary chat, where the dialog leaves the handoff as
+ * a draft (CAN-9556). Each call names what the caller saw (Rule M): `start`
+ * asserts main holds no journal for the task and carries the fields;
+ * `resume` names the journal by its key. Main refuses a mismatch with no
+ * effect (`journal_exists`, `journal_changed`).
  */
-export interface LegacyTaskMigrationRequest {
-  taskId: string;
-  handoffText: string;
-  bot: Omit<BotCreateRequest, 'idempotencyKey'>;
-}
+export type LegacyTaskMigrationRequest =
+  | {
+      taskId: string;
+      mode: 'start';
+      handoffText: string;
+      bot: Omit<BotCreateRequest, 'idempotencyKey'>;
+    }
+  | { taskId: string; mode: 'resume'; key: string };
 
-/** The step a migration reached; `accept` confirms the send before archive. */
+/** The step a migration reached; `accept` admits the archive. */
 export type LegacyTaskMigrationStepName =
   | 'admission'
   | 'create'
   | 'primary'
-  | 'send'
   | 'accept'
   | 'archive';
 
 export type LegacyTaskMigrationResponse =
-  | { status: 'done'; botId: BotRecord['botId'] }
   /**
-   * At `admission`, `experiment_off` (Bots are off) or `invalid_request` (the
-   * request cannot be journaled). Other steps name the service's refusal as
-   * is: at `accept`, for example, `task_not_listed`, `not_accepted`,
-   * `bot_inactive`, `source_removed` or an admission refusal such as
-   * `task_busy`; at `archive`, `archive_failed`.
+   * `chatId` is the Bot's Primary chat, for the handoff draft. `handoffText`
+   * is the journal's summary (Rule B): draft exactly this text.
+   */
+  | {
+      status: 'done';
+      botId: BotRecord['botId'];
+      chatId: string;
+      handoffText: string;
+    }
+  /**
+   * At `admission`, `experiment_off` (Bots are off), `invalid_request` (the
+   * request cannot be journaled), `journal_exists` or `journal_changed`
+   * (Rule M). Other steps name the service's refusal as is: at `accept`, for
+   * example, `task_not_listed`, `bot_inactive`, `source_removed` or an
+   * admission refusal such as `task_busy`; at `archive`, `archive_failed`.
    */
   | { status: 'failed'; step: LegacyTaskMigrationStepName; reason: string }
   /** The outcome is unknown: call again with the same `taskId`. */
   | { status: 'pending'; step: LegacyTaskMigrationStepName };
+
+/**
+ * When a chat with history was last used, from what every listed chat
+ * carries: a task's list loads messages for its active chat only, and every
+ * other chat comes with its transcript descriptor and no messages. Null for
+ * a chat without history.
+ *
+ * With a descriptor, this never touches `messages`: main's stored-tabs read
+ * gives an unloaded chat a `messages` getter that throws. Only a chat
+ * without a descriptor reads `messages`.
+ */
+function lastUsedAt(tab: PersistedChatTab): number | null {
+  const transcript = tab.transcript;
+  const count =
+    transcript === undefined
+      ? tab.messages.length
+      : (transcript.messageCount ?? transcript.committedMessageCount);
+  if (count === 0) return null;
+  const at =
+    transcript === undefined
+      ? tab.messages.reduce(
+          (newest, message) => Math.max(newest, message.timestamp),
+          Number.NEGATIVE_INFINITY,
+        )
+      : (transcript.lastMessageAt ?? Number.NEGATIVE_INFINITY);
+  if (at !== Number.NEGATIVE_INFINITY) return at;
+  // A chat stored before its descriptor kept times: when it was made.
+  const created = Date.parse(tab.createdAt);
+  return Number.isNaN(created) ? Number.NEGATIVE_INFINITY : created;
+}
+
+/** The chat with history a person last used in a legacy task (CAN-9530). */
+export function latestTaskChatId(
+  tabs: readonly PersistedChatTab[],
+): string | null {
+  let latest: { readonly id: string; readonly at: number } | null = null;
+  for (const tab of tabs) {
+    if (tab.kind === 'file') continue;
+    const at = lastUsedAt(tab);
+    if (at === null) continue;
+    if (latest === null || at > latest.at) latest = { id: tab.id, at };
+  }
+  return latest?.id ?? null;
+}
+
+/**
+ * A task's migration journal as main reads it, without effects (CAN-9556):
+ * none, unreadable (the next call refuses it), or the journal's key, the
+ * request main resumes with and, once created, its Bot (Rule 2). A `resume`
+ * call names that key.
+ */
+export type LegacyTaskMigrationState =
+  | { state: 'none' }
+  | { state: 'unreadable' }
+  | {
+      state: 'journal';
+      key: string;
+      handoffText: string;
+      bot: Omit<BotCreateRequest, 'idempotencyKey'>;
+      /** Rule 2: the Bot this task migrates into, once created. */
+      botId?: BotRecord['botId'];
+    };
 
 /**
  * The person's Bot settings Save for a custom Bot (CAN-7405, BOTS-26): only
@@ -309,7 +385,12 @@ export type BotSettingsSaveResponse =
       kind: 'proposal_auto_apply';
       scope: BotProposalStandingScope;
       enabled: boolean;
-    };
+    }
+  /**
+   * CAN-9525: a retention or plugins save refused because the settings file
+   * couldn't be read (it may hold a share record). Nothing was written.
+   */
+  | { kind: 'refused'; reason: 'settings_unreadable' };
 
 export interface BotsApi extends BotsEventsApi, BotShareApi {
   /** Creates a Bot as this computer's person; never reachable remotely. */
@@ -318,6 +399,10 @@ export interface BotsApi extends BotsEventsApi, BotShareApi {
   migrateLegacyTask(
     request: LegacyTaskMigrationRequest,
   ): Promise<LegacyTaskMigrationResponse>;
+  /** Reads a task's migration journal, if any; no effects. Never remote. */
+  migrationState(request: {
+    taskId: string;
+  }): Promise<LegacyTaskMigrationState>;
   /** Edits a custom Bot as this computer's person; never reachable remotely. */
   edit(request: BotEditRequest): Promise<BotEditResponse>;
   /** Stops a custom Bot's activity, then deletes it; never reachable remotely. */

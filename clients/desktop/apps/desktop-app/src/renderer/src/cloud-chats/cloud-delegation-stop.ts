@@ -81,8 +81,8 @@ function isChatsOwnDelegate(
   );
 }
 
-const NOT_THIS_CHATS_DELEGATE = "That delegate isn't part of this chat.";
-const NOT_A_CLOUD_CHAT = "This chat's delegates can't be stopped here.";
+const NOT_THIS_CHATS_DELEGATE = "That helper agent isn't part of this chat.";
+const NOT_A_CLOUD_CHAT = "This chat's helper agents can't be stopped here.";
 
 /**
  * Stops one of a cloud chat's own delegates and the tasks it started, as the

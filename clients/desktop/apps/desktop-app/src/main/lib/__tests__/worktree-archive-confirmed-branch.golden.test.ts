@@ -99,6 +99,7 @@ import {
   getWorkspaceIndexFilePath,
   getWorktreeDataDir,
   getWorktreeDir,
+  getWorkspaceWorktreesFilePath,
   installDesktopWorktreeRowSource,
 } from '../paths';
 import { writeChatTabsSnapshotForTests } from '../chat-tabs';
@@ -1151,6 +1152,26 @@ describe('CAN-4098 worktree discard and archive revision', () => {
     );
 
     it(
+      'a deletion refused before the archive runs no teardown',
+      async () => {
+        const row = await createWorktree('removal/project-refused');
+
+        expect(
+          await rejectionOf(
+            withSplitClaim(row, () =>
+              invoke(IPC_CHANNELS.projectDelete, { projectId: PROJECT_ID }),
+            ),
+          ),
+        ).toContain(
+          'Cannot delete a project while one of its worktrees is being split.',
+        );
+        expect(effects).toEqual([]);
+        await expectUntouched(row);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
       'a failing member teardown still runs the others, then refuses before the root teardown and removes nothing',
       async () => {
         const MEMBERS = 'members';
@@ -1245,6 +1266,67 @@ describe('CAN-4098 worktree discard and archive revision', () => {
         expect((await archivedIds()).sort()).toEqual(
           [archived.uuid, deleted.uuid].sort(),
         );
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    /** The renderer's archive (locked) or Delete (unlocked). */
+    const appRemoval =
+      (lockAfterArchive: boolean) =>
+      (row: WorktreeData): Promise<unknown> =>
+        invoke(IPC_CHANNELS.worktreeArchive, {
+          projectId: PROJECT_ID,
+          worktreeId: row.uuid,
+          expectedCreatedAt: row.createdAt,
+          lockAfterArchive,
+        });
+    const wireArchive = async (row: WorktreeData): Promise<unknown> =>
+      archiveOnTheWire(row, await readForWire(row));
+    const removals: [string, (row: WorktreeData) => Promise<unknown>][] = [
+      ["the app's archive", appRemoval(true)],
+      ["the app's Delete", appRemoval(false)],
+      ['core.worktree.archive', wireArchive],
+      ['core.worktree.delete', deleteOnTheWire],
+    ];
+
+    it.each(removals)(
+      '%s, refused at admission, drains and removes nothing',
+      async (_, remove) => {
+        const row = await createWorktree('removal/refused-at-admission');
+
+        expect(
+          await rejectionOf(withSplitClaim(row, () => remove(row))),
+        ).toContain('reserved by an active project split');
+        expect(effects).toEqual([]);
+        await expectUntouched(row);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it.each([
+      ['core.worktree.archive', wireArchive, 'archived'],
+      ['core.worktree.delete', deleteOnTheWire, 'deleted'],
+    ] as const)(
+      '%s refuses a list written before the commit log, before any effect',
+      async (_, remove, verb) => {
+        const row = await createWorktree('removal/unlogged-list');
+        const refused = `This worktree's revision can't be verified yet, so it wasn't ${verb}.`;
+        // The same rows, rewritten outside the commit log ('diverged').
+        const list = getWorkspaceWorktreesFilePath(PROJECT_ID);
+        await writeFile(list, `${await readFile(list, 'utf8')}\n`);
+        expect(await rejectionOf(remove(row))).toContain(refused);
+        // A list the commit log has never seen ('untracked'), as one written
+        // before the log: the same list under an empty log.
+        await closeW5Store?.();
+        const log = path.join(root, 'data', 'w5', 'commit-log.sqlite');
+        for (const suffix of ['', '-wal', '-shm'])
+          await rm(`${log}${suffix}`, { force: true });
+        closeW5Store = await installRoutedW5GoldenStore();
+        expect(await rejectionOf(remove(row))).toContain(refused);
+
+        expect(effects).toEqual([]);
+        expect(await exists(checkoutOf(row))).toBe(true);
+        expect(await rowIds()).toContain(row.uuid);
       },
       TEST_TIMEOUT_MS,
     );
@@ -1658,6 +1740,13 @@ describe('CAN-4098 worktree discard and archive revision', () => {
             turnSignal: turn.signal,
             appAdvisorRuntime: {
               rememberInterfaceTools: (): void => undefined,
+              // As the real runtime: one destination for both (CAN-9801's
+              // ambient gate reads `watcherDestination`).
+              watcherDestination: {
+                projectId: 'app-advisor',
+                worktreeId: 'entry',
+                chatId: 'orchestrator-chat',
+              },
               worktreeWatcherRuntime: {
                 projectId: 'app-advisor',
                 worktreeId: 'entry',

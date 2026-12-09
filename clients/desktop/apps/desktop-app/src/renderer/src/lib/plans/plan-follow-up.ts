@@ -1,6 +1,7 @@
 import type { TrackedPlanData } from '@canopy/desktop-shared/types';
 import { CURSOR_PLAN_EXECUTION_UNAVAILABLE } from '@canopy/desktop-shared/plan-review';
 import { isCursorPlanExecutionUnavailable } from '@canopy/app-core/client';
+import { buildImplementPlanMessage } from '@canopy/ui-shared/lib';
 import {
   OWNING_CHAT_SEND_REJECTED_MESSAGE,
   OWNING_CHAT_UNAVAILABLE_MESSAGE,
@@ -15,11 +16,6 @@ import {
   PLAN_DISPATCH_BUSY_MESSAGE,
   updateTrackedPlanReview,
 } from '@/stores/chat/plan-utils';
-
-/** The chat message that asks the agent to implement a plan. */
-export function buildImplementPlanMessage(content: string): string {
-  return `Implement this plan:\n\n${content}`;
-}
 
 /** Shown when no chat a remote Execute could use is free for the plan. */
 export const REMOTE_PLAN_CHAT_UNAVAILABLE_MESSAGE =
@@ -110,11 +106,14 @@ async function implementLinkedPlan(
   options: ImplementTrackedPlanOptions,
 ): Promise<{ chatId: string }> {
   const { projectId, worktreeId } = plan;
-  // Snapshot the revision being implemented before any asynchronous step.
+  // Snapshot the revision being implemented, and the message naming it from
+  // the same plan, before any asynchronous step: a revision arriving midway
+  // must not pair one revision's number with another's body.
   const attempt = createTrackedPlanImplementation(
     plan.id,
     plan.latestRevisionNumber,
   );
+  const text = buildImplementPlanMessage(plan.content, attempt.revisionNumber);
   const chatId = isRemoteWindow()
     ? await resolveRemotePlanChatId(plan)
     : await resolveOwningWorktreeChatId({ projectId, worktreeId });
@@ -149,7 +148,7 @@ async function implementLinkedPlan(
       type: 'chat.send_message',
       chatId,
       userMessageId: attempt.userMessageId,
-      text: buildImplementPlanMessage(plan.content),
+      text,
       trackedPlanImplementation: attempt,
     },
     // The thrown refusal below is this follow-up's own report.

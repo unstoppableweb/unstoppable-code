@@ -17,6 +17,7 @@ import {
   visibleOrganizationSettingsSubtabs,
 } from '@canopy/protocol/settings/organization-permissions';
 import {
+  organizationReadingPageDescription,
   organizationSettingsSubtabItem,
   resolveOrganizationSettingsSubtab,
   teamNavItem,
@@ -100,7 +101,7 @@ export interface TeamPageProps {
   justJoined?: boolean;
   /**
    * Members route only: open the invite dialog on arrival (`?invite=1`, from
-   * the post-create redirect or the empty feed's "Invite people"), for viewers
+   * the post-create redirect or the empty feed's "Invite teammates"), for viewers
    * who can invite.
    */
   inviteOnLoad?: boolean;
@@ -442,12 +443,20 @@ export function TeamPage({
       )}
 
       {/* The title alone, as on every Settings page (docs/design/pages.md):
-          the rail names the page and its rows explain themselves. */}
+          the rail names the page and its rows explain themselves. A page to
+          read opens in the main window, with no rail naming the
+          organization, so its line does (Personal's header names Personal). */}
       <PageHeader
         inset="none"
         headingLevel={personal ? 'h2' : 'h1'}
         reserveActions
         title={pageNavItem.label}
+        description={
+          personal
+            ? undefined
+            : (organizationReadingPageDescription(activeTab, detail.name) ??
+              undefined)
+        }
         actions={headerActions}
       />
 

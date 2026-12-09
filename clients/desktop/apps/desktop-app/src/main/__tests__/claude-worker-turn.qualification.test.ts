@@ -352,6 +352,14 @@ import { windowAgentInterfacePort } from '../agents/agent-interface-port';
 import { sendToWindow } from '../lib/window-send';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type { AgentDelegationTranscript } from '@canopy/protocol/delegation';
+import { createApprovalSession } from '../approvals/approval-service';
+import * as sessionRuntime from '../canopy-tools/session-runtime';
+import * as agentSecretRequests from '../agent-secrets/request-secrets';
+import type {
+  BrokerApprovalSessionInput,
+  BrokerSecretsHost,
+  BrokerUserAnswersRequest,
+} from '../agents/agent-broker-port';
 
 const TURN: AgentWorkerContext = { kind: 'turn', runId: 'turn-1' };
 const CHAIN_UUID = '11111111-2222-4333-8444-555555555555';
@@ -1631,5 +1639,127 @@ describe('CAN-9134 delegate detached update on the agent interface port', () => 
       }),
     ]);
     expect(send.mock.calls[0]?.[2]).not.toHaveProperty('surface');
+  });
+});
+
+describe('CAN-9135 approvals, questions and secrets on the agent broker port', () => {
+  const spies: jest.SpyInstance[] = [];
+  afterEach(() => {
+    for (const spy of spies.splice(0)) spy.mockRestore();
+  });
+
+  it('opens an approval session with the session context and the window accessor the port was built with', () => {
+    const create = jest.mocked(createApprovalSession);
+    create.mockClear();
+    const getWindow = jest.fn(() => null);
+    const port = windowAgentInterfacePort(getWindow);
+    const sessionRules: BrokerApprovalSessionInput['sessionRules'] = [];
+    const input: BrokerApprovalSessionInput = {
+      sessionKey: 'ws:wt:chat',
+      projectId: 'ws',
+      worktreeId: 'wt',
+      chatId: 'chat',
+      provider: 'fixture' as unknown as BrokerApprovalSessionInput['provider'],
+      workspaceRoot: '/worktrees/ws',
+      mode: 'ask',
+      sessionRules,
+      onAwaitingUser: jest.fn(),
+    };
+    const handle = port.broker.createApprovalSession(input);
+    expect(create).toHaveBeenCalledTimes(1);
+    const context = create.mock.calls[0]?.[0];
+    expect(context).toEqual({ ...input, getWindow });
+    expect(context?.getWindow).toBe(getWindow);
+    // The live rule list is shared, not copied: the session narrows it in place.
+    expect(context?.sessionRules).toBe(sessionRules);
+    expect(handle).toBe(create.mock.results[0]?.value);
+    expect(getWindow).not.toHaveBeenCalled();
+    expect(jest.mocked(sendToWindow)).not.toHaveBeenCalled();
+  });
+
+  it('asks the chat with the request the session built and the port window accessor', async () => {
+    const answers = [{ questionIndex: 0, selected: ['yes'] }];
+    const ask = jest
+      .spyOn(sessionRuntime, 'requestAnswersFromRenderer')
+      .mockResolvedValue(
+        answers as unknown as Awaited<
+          ReturnType<typeof sessionRuntime.requestAnswersFromRenderer>
+        >,
+      );
+    spies.push(ask);
+    jest.mocked(sendToWindow).mockClear();
+    const getWindow = jest.fn(() => null);
+    const port = windowAgentInterfacePort(getWindow);
+    const signal = new AbortController().signal;
+    const request: BrokerUserAnswersRequest = {
+      sessionKey: 'ws:wt:chat',
+      projectId: 'ws',
+      worktreeId: 'wt',
+      chatId: 'chat',
+      questions: [{ question: 'Ship it?', options: ['yes', 'no'] }],
+      toolUseId: 'tool-1',
+      signal,
+    };
+    await expect(port.broker.requestUserAnswers(request)).resolves.toBe(
+      answers,
+    );
+    expect(ask).toHaveBeenCalledTimes(1);
+    const sent = ask.mock.calls[0]?.[0];
+    expect(sent).toEqual({ ...request, getWindow });
+    expect(sent?.getWindow).toBe(getWindow);
+    expect(sent?.questions).toBe(request.questions);
+    expect(sent?.signal).toBe(signal);
+    expect(jest.mocked(sendToWindow)).not.toHaveBeenCalled();
+  });
+
+  it('requests secrets with the session host, its input and options, and the port window accessor', async () => {
+    const outcome = { status: 'declined', secrets: [] };
+    const requestSecrets = jest
+      .spyOn(agentSecretRequests, 'requestSecrets')
+      .mockResolvedValue(
+        outcome as unknown as Awaited<
+          ReturnType<typeof agentSecretRequests.requestSecrets>
+        >,
+      );
+    spies.push(requestSecrets);
+    jest.mocked(sendToWindow).mockClear();
+    const getWindow = jest.fn(() => null);
+    const port = windowAgentInterfacePort(getWindow);
+    const host = {
+      scope: { projectId: 'ws', worktreeId: 'wt', chatId: 'chat' },
+      sessionKey: 'ws:wt:chat',
+      getApprovalMode: () => 'ask',
+    } as unknown as BrokerSecretsHost;
+    const input = {
+      reason: 'deploy',
+      secrets: [{ name: 'API_TOKEN' }],
+    } as unknown as Parameters<typeof port.broker.requestSecrets>[1];
+    const options = { toolUseId: 'tool-2' };
+    await expect(
+      port.broker.requestSecrets(host, input, options),
+    ).resolves.toBe(outcome);
+    expect(requestSecrets).toHaveBeenCalledTimes(1);
+    const [sentHost, sentInput, sentOptions] =
+      requestSecrets.mock.calls[0] ?? [];
+    expect(sentHost).toEqual({ ...host, getWindow });
+    expect(sentHost?.getWindow).toBe(getWindow);
+    expect(sentInput).toBe(input);
+    expect(sentOptions).toBe(options);
+    expect(jest.mocked(sendToWindow)).not.toHaveBeenCalled();
+  });
+
+  it('gives worktree actions the session fields with the port and its window accessor', () => {
+    const getWindow = jest.fn(() => null);
+    const port = windowAgentInterfacePort(getWindow);
+    const fields = {
+      projectId: 'ws',
+      worktreeId: 'wt',
+      chatId: 'chat',
+      cwd: '/worktrees/ws',
+    };
+    const runtime = port.worktreeActionRuntime(fields);
+    expect(runtime).toEqual({ ...fields, getWindow, interfacePort: port });
+    expect(runtime.getWindow).toBe(getWindow);
+    expect(runtime.interfacePort).toBe(port);
   });
 });

@@ -274,7 +274,7 @@ export const CORE_CATALOG_SNAPSHOT_GET_CAPABILITY_CATALOG_REVISION = 7;
 
 export const CatalogSnapshotGetParamsSchema = z.strictObject({
   scope: CanopyWorkspaceScopeSchema,
-  kinds: z.array(CatalogEntryKindSchema),
+  kinds: z.array(CatalogEntryKindSchema).max(CATALOG_ENTRY_KINDS.length),
   includeUnavailable: z.boolean(),
   revision: z
     .union([

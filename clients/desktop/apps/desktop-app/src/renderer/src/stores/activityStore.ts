@@ -59,6 +59,7 @@ import type {
   ShareRunResponse,
   ShareTrackedPlanRequest,
   TrackedPlanData,
+  TrackedPlanListEntry,
   UnshareRunResponse,
   TrackedPlanListWithSkippedResult,
   WorktreeSummaryLoadBatchResponse,
@@ -216,7 +217,7 @@ interface ActivityState {
   bgProcesses: Record<string, BackgroundProcess[]>;
   toolUses: Record<string, Record<string, ToolUseMeta>>;
   worktreeSummaries: Record<string, WorktreeSummaryData>;
-  trackedPlans: Record<string, TrackedPlanData[]>;
+  trackedPlans: Record<string, TrackedPlanListEntry[]>;
   /** Stored plan records each worktree's list left out (CAN-6666). */
   trackedPlanSkipped: Record<string, number>;
   /**
@@ -1548,8 +1549,8 @@ function trackedPlanRevisionsEqual(
 
 // Mirrors TrackedPlanData fields shown by the plans panel.
 function trackedPlanDataEqual(
-  left: TrackedPlanData,
-  right: TrackedPlanData,
+  left: TrackedPlanListEntry,
+  right: TrackedPlanListEntry,
 ): boolean {
   return (
     left.id === right.id &&
@@ -1562,6 +1563,7 @@ function trackedPlanDataEqual(
     left.createdAt === right.createdAt &&
     left.updatedAt === right.updatedAt &&
     left.latestRevisionNumber === right.latestRevisionNumber &&
+    left.latestProposalRequestId === right.latestProposalRequestId &&
     left.approvedAt === right.approvedAt &&
     left.dismissedAt === right.dismissedAt &&
     left.hidden === right.hidden &&

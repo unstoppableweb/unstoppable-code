@@ -448,10 +448,13 @@ function InviteMoreField({
   state,
   label,
   disabled = false,
+  primary = false,
 }: {
   readonly state: PersonalOrganizationUpgradeState;
   readonly label: string;
   readonly disabled?: boolean;
+  /** Inviting is the dialog's task, not a step after it: its one primary. */
+  readonly primary?: boolean;
 }): JSX.Element {
   const [draft, setDraft] = useState('');
   const draftValid = !disabled && isEmailRecipientValid(draft);
@@ -474,7 +477,7 @@ function InviteMoreField({
         />
       </div>
       <Button
-        variant="secondary"
+        variant={primary ? 'primary' : 'secondary'}
         size="lg"
         disabled={!draftValid}
         onClick={inviteMore}
@@ -795,6 +798,11 @@ function TeamInviteFrame({
   const invited = state.additionalInvites.some(
     (entry) => entry.status === 'done',
   );
+  const manage = (): void => {
+    state.acknowledge();
+    onManage?.(organizationId);
+    onClose();
+  };
   return (
     <ShareDialogFrame
       title={COPY.inviteTeamTitle}
@@ -815,18 +823,25 @@ function TeamInviteFrame({
             state={state}
             label={steps.length > 0 ? COPY.inviteMoreLabel : COPY.inviteLabel}
             disabled={!port.canInvite}
+            primary
           />
         </Stack>
       }
-      showSubmit={onManage !== undefined}
+      // Leaving for settings is a way out, not the task: a secondary, so
+      // Invite stays the one primary.
+      {...(onManage !== undefined
+        ? {
+            secondaryAction: {
+              label: COPY.manage,
+              onClick: manage,
+              testId: `${P}-manage`,
+            },
+          }
+        : {})}
+      showSubmit={false}
       submitLabel={COPY.manage}
       sharingLabel={COPY.manage}
-      submitTestId={`${P}-manage`}
-      onSubmit={() => {
-        state.acknowledge();
-        onManage?.(organizationId);
-        onClose();
-      }}
+      onSubmit={manage}
     />
   );
 }

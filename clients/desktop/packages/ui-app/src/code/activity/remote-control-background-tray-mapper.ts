@@ -56,7 +56,12 @@ export function remoteControlBackgroundTrayWatchers(
         details: [
           ...watcher.display.details,
           ...(watcher.display.ownerDelegate
-            ? [{ label: 'Delegate', value: watcher.display.ownerDelegate.name }]
+            ? [
+                {
+                  label: 'Helper agent',
+                  value: watcher.display.ownerDelegate.name,
+                },
+              ]
             : []),
         ],
         followUpInstruction: watcher.followUpInstruction,

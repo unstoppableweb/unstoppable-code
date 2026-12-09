@@ -49,7 +49,7 @@ const DEPTH_OPTIONS: readonly SettingsSelectOption[] = Array.from(
   { length: CLOUD_DELEGATION_MAX_DEPTH },
   (_, index) => ({
     value: String(index + 1),
-    label: index === 0 ? '1 (no nesting)' : String(index + 1),
+    label: index === 0 ? '1 (no, only the main agent)' : String(index + 1),
   }),
 );
 
@@ -79,8 +79,8 @@ function withoutField<T>(
   return next;
 }
 
-/** The "Cloud chats" card: the two limits and their pickers. */
-function CloudChatsCard({
+/** The Helper agents card: the two limits and their pickers. */
+function DelegationCard({
   value,
   onChange,
   error,
@@ -96,8 +96,10 @@ function CloudChatsCard({
   const depthLabelId = useId();
   return (
     <SettingsCard
-      title="Cloud chats"
-      subtitle="A change applies to the next delegate a chat starts. Chats on a computer use the delegation settings in the desktop app."
+      title="Helper agents"
+      // Plain words for delegation: what a helper is, why there are limits,
+      // and when a change takes effect.
+      subtitle="In a cloud chat, the agent can split a big task and hand parts to helper agents that work alongside it. These limits keep that in check. Changes apply the next time a helper starts. Chats that run on your computer have their own setting in the desktop app."
       testId="account-delegation-cloud-chats"
     >
       {error !== null && (
@@ -114,11 +116,11 @@ function CloudChatsCard({
       >
         <div className="min-w-0">
           <p id={concurrencyLabelId} className={ROW_LABEL_CLASS}>
-            Delegates at once
+            Helpers at once
           </p>
           <p className={ROW_DESCRIPTION_CLASS}>
-            The most delegates a chat and its delegates run at the same time.
-            Others wait for a free place.
+            How many helpers can work at the same time in one chat. Any extra
+            wait their turn.
           </p>
         </div>
         <SettingsSelect
@@ -139,11 +141,11 @@ function CloudChatsCard({
       >
         <div className="min-w-0">
           <p id={depthLabelId} className={ROW_LABEL_CLASS}>
-            Delegation levels
+            Helpers can hire helpers
           </p>
           <p className={ROW_DESCRIPTION_CLASS}>
-            How many levels of delegates can start below a chat. With 1, only
-            the chat starts delegates.
+            Whether helpers can hand work to helpers of their own, and how many
+            layers deep that can go.
           </p>
         </div>
         <SettingsSelect
@@ -163,14 +165,13 @@ function CloudChatsCard({
 }
 
 /**
- * `/account/delegation`: the owner's limits for delegates in their cloud
- * chats (CAN-7571), saved on the account for every workspace they own and
- * sent to Core with each new delegate. A pick shows while its save runs and
- * goes back if the save fails; the pickers wait while a save runs.
+ * The owner's limits for delegates in their cloud chats (CAN-7571), saved on
+ * the account for every workspace they own and sent to Core with each new
+ * delegate: the Delegation section of Cloud chats. A pick shows while its
+ * save runs and goes back if the save fails; the pickers wait while a save
+ * runs.
  */
-// `account.delegation` page data is empty, so the page takes no props (it
-// still satisfies the registry's `SettingsPageProps` component type).
-export function DelegationPage(): JSX.Element {
+export function DelegationSection(): JSX.Element {
   const client = useSettingsClient();
   const errorCopy = useSettingsErrorCopy(ACCOUNT_DELEGATION_ERROR_SCOPE);
   const [saved, setSaved] = useState<AccountDelegationSettings | null>(null);
@@ -289,10 +290,10 @@ export function DelegationPage(): JSX.Element {
         <DelayedLoadingPlaceholder>
           <Skeleton
             loading
-            label="Loading delegation settings"
+            label="Loading helper agent settings"
             testId="settings-skeleton-form"
           >
-            <CloudChatsCard
+            <DelegationCard
               value={DEFAULT_SETTINGS}
               onChange={noop}
               error={null}
@@ -301,7 +302,7 @@ export function DelegationPage(): JSX.Element {
           </Skeleton>
         </DelayedLoadingPlaceholder>
       ) : (
-        <CloudChatsCard
+        <DelegationCard
           value={shown}
           onChange={onChange}
           error={failure}
@@ -310,4 +311,15 @@ export function DelegationPage(): JSX.Element {
       )}
     </div>
   );
+}
+
+/**
+ * `/account/delegation`, from before Delegation became a section of Cloud
+ * chats. Both hosts now open Cloud chats for it; a server still answers its
+ * page data for older desktops, so the registry keeps a page for the kind.
+ */
+// `account.delegation` page data is empty, so the page takes no props (it
+// still satisfies the registry's `SettingsPageProps` component type).
+export function DelegationPage(): JSX.Element {
+  return <DelegationSection />;
 }

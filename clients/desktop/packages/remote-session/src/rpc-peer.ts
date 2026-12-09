@@ -91,6 +91,9 @@ interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timer: unknown;
+  settled: (() => void) | undefined;
+  /** The scheduler time its deadline falls at; an answer then is late. */
+  expiresAt: number | null;
 }
 
 const KEEPALIVE_EVENT = 'rpc.keepalive';
@@ -114,9 +117,14 @@ function errorCode(error: unknown): string | undefined {
   return undefined;
 }
 
+const tooLate = (): RpcRemoteError =>
+  new RpcRemoteError('The other computer took too long to answer.', 'timeout');
+
 export class RpcPeer {
   private nextId = 1;
   private readonly pending = new Map<number, PendingRequest>();
+  /** Timed-out requests still out on the other side, by id. */
+  private readonly late = new Map<number, (() => void) | undefined>();
   private keepalive: unknown = null;
   private lastInboundAt: number;
   private closed = false;
@@ -151,6 +159,13 @@ export class RpcPeer {
     }, interval);
   }
 
+  private settleLate(id: number): void {
+    if (!this.late.has(id)) return;
+    const settle = this.late.get(id);
+    this.late.delete(id);
+    settle?.();
+  }
+
   get isClosed(): boolean {
     return this.closed;
   }
@@ -160,6 +175,11 @@ export class RpcPeer {
     return this.pending.size;
   }
 
+  /** Pending requests plus timed-out ones still out; the cap applies to these. */
+  get outstandingRequests(): number {
+    return this.pending.size + this.late.size;
+  }
+
   onClose(listener: (reason: SessionCloseReason) => void): () => void {
     this.closeListeners.add(listener);
     return () => this.closeListeners.delete(listener);
@@ -167,15 +187,27 @@ export class RpcPeer {
 
   /**
    * Sends a request. `timeoutMs: null` waits indefinitely (a closing session
-   * still rejects with `RpcClosedError`). Never retried.
+   * still rejects with `RpcClosedError`); `expiresAt`, a scheduler time, wins
+   * over `timeoutMs`. Never retried. `onSettled` runs once when the request
+   * itself ends: with its answer, or, after it timed out for the caller,
+   * with its late answer or the session closing (CAN-9494).
    */
   request(
     method: string,
     params: unknown,
-    options: { timeoutMs?: number | null } = {},
+    options: {
+      timeoutMs?: number | null;
+      expiresAt?: number;
+      onSettled?: () => void;
+    } = {},
   ): Promise<unknown> {
-    if (this.closed) return Promise.reject(new RpcClosedError('closed'));
-    if (this.pending.size >= MAX_PENDING_RPC_REQUESTS) {
+    if (this.closed) {
+      options.onSettled?.();
+      return Promise.reject(new RpcClosedError('closed'));
+    }
+    // Timed-out requests still out count too, so the late map is bounded.
+    if (this.outstandingRequests >= MAX_PENDING_RPC_REQUESTS) {
+      options.onSettled?.();
       return Promise.reject(
         new RemoteSessionError(
           'queue_full',
@@ -190,27 +222,41 @@ export class RpcPeer {
         options.timeoutMs === undefined
           ? (this.options.requestTimeoutMs ?? RPC_REQUEST_TIMEOUT_MS)
           : options.timeoutMs;
+      const now = this.scheduler.now();
+      const expiresAt =
+        options.expiresAt ?? (timeoutMs === null ? null : now + timeoutMs);
       const timer =
-        timeoutMs === null
+        expiresAt === null
           ? null
-          : this.scheduler.setTimeout(() => {
-              this.pending.delete(id);
-              reject(
-                new RpcRemoteError(
-                  'The other computer took too long to answer.',
-                  'timeout',
-                ),
-              );
-            }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+          : this.scheduler.setTimeout(
+              () => {
+                this.pending.delete(id);
+                // Out of the queue, but still owed: it counts until it ends.
+                this.late.set(id, options.onSettled);
+                reject(tooLate());
+              },
+              Math.max(0, expiresAt - now),
+            );
+      this.pending.set(id, {
+        resolve,
+        reject,
+        timer,
+        settled: options.onSettled,
+        expiresAt,
+      });
       this.session
         .send({ kind: 'request', id, method, params })
         .catch((error: unknown) => {
           const pending = this.pending.get(id);
-          if (pending === undefined) return;
+          if (pending === undefined) {
+            // Timed out before the send failed: it never went out, so end it.
+            this.settleLate(id);
+            return;
+          }
           if (pending.timer !== null)
             this.scheduler.clearTimeout(pending.timer);
           this.pending.delete(id);
+          pending.settled?.();
           // Parameters that cannot be serialized fail only this request.
           reject(
             error instanceof MessageCodecError ||
@@ -252,10 +298,21 @@ export class RpcPeer {
         return;
       case 'response': {
         const pending = this.pending.get(message.id);
-        if (!pending) return;
+        if (!pending) {
+          // A timed-out request's late answer settles it and goes nowhere.
+          this.settleLate(message.id);
+          return;
+        }
         this.pending.delete(message.id);
         if (pending.timer !== null) this.scheduler.clearTimeout(pending.timer);
-        if (message.ok) pending.resolve(message.value);
+        pending.settled?.();
+        // Past its deadline but before its timer ran: still a timeout.
+        if (
+          pending.expiresAt !== null &&
+          this.scheduler.now() >= pending.expiresAt
+        )
+          pending.reject(tooLate());
+        else if (message.ok) pending.resolve(message.value);
         else
           pending.reject(
             new RpcRemoteError(
@@ -330,9 +387,11 @@ export class RpcPeer {
     this.keepalive = null;
     for (const pending of Array.from(this.pending.values())) {
       if (pending.timer !== null) this.scheduler.clearTimeout(pending.timer);
+      pending.settled?.();
       pending.reject(new RpcClosedError(reason));
     }
     this.pending.clear();
+    for (const id of Array.from(this.late.keys())) this.settleLate(id);
     for (const listener of Array.from(this.closeListeners)) listener(reason);
     this.closeListeners.clear();
   }

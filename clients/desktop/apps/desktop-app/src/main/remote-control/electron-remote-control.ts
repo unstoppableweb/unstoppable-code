@@ -722,10 +722,22 @@ export function initializeRemoteControl(options: {
           await import('./host/hosted-chat-desktop');
         return hostedSlackOrchestratorReads.readsChat(entryId, chatId);
       },
+      readProject: async (entryId, chatId): Promise<string | null> => {
+        const { hostedSlackOrchestratorReads } =
+          await import('./host/hosted-chat-desktop');
+        return hostedSlackOrchestratorReads.readProject(entryId, chatId);
+      },
       turnStatus: async (request): Promise<unknown> => {
         const { hostedSlackOrchestratorReads } =
           await import('./host/hosted-chat-desktop');
         return hostedSlackOrchestratorReads.turnStatus(request);
+      },
+      // How relevant an untagged Slack post is to this computer's owner
+      // (CAN-9803).
+      relevance: async (request): Promise<unknown> => {
+        const { serveSlackRelevance } =
+          await import('../slack-interest/relevance-desktop');
+        return serveSlackRelevance(request);
       },
     },
     hostedMessagingReads: (

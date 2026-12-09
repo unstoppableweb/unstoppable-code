@@ -85,7 +85,7 @@ import { readAllSidebarItems } from '../lib/sidebar-items';
 import {
   UNATTENDED_PROJECT_DISCOVERY_LIMITS,
   discoverProjectPipelines,
-  discoverProjectPipelinesBounded,
+  discoverProjectPipelinesBoundedWithDocuments,
   type DiscoverProjectPipelinesLimits,
   loadProjectPipelineFromDisk,
 } from '../pipelines/project-pipeline-discovery';
@@ -1290,7 +1290,7 @@ export async function listPipelinesStrict(
   // itself treats missing pipeline directories as an empty result, which
   // is only legitimate beneath a root that exists.
   await access(target.cwd);
-  const discovered = await discoverProjectPipelinesBounded(
+  const discovered = await discoverProjectPipelinesBoundedWithDocuments(
     target.cwd,
     STRICT_DISCOVERY_LIMITS,
   );
@@ -1323,6 +1323,7 @@ export async function listPipelinesStrict(
     definitionBudget: {
       remainingBytes: STRICT_DISCOVERY_LIMITS.maxSerializedBytes,
     },
+    checkoutDocuments: discovered.documents,
     // Stored definitions are parsed once per pass and shared read-only;
     // a project row (including one shadowing a stored id) reads its own
     // checkout file. The budget is still charged per worktree.
@@ -1484,12 +1485,37 @@ async function summarizePipelines(
     loadDefinition?: (
       pipeline: PipelineInfo,
     ) => Promise<{ pipeline: Pipeline; document?: string } | null>;
+    /**
+     * Checkout documents discovery already read, bounded and measured for
+     * this list, keyed by file path (CAN-9395). A checkout row is summarized
+     * from its entry and charged its recorded size, never read again; a row
+     * without an entry gets no definition, as a failed read does.
+     */
+    checkoutDocuments?: ReadonlyMap<
+      string,
+      { pipeline: Pipeline; serializedBytes: number }
+    >;
   } = {},
 ): Promise<(RemoteControlPipelineSummary | null)[]> {
   const load: (
     pipeline: PipelineInfo,
   ) => Promise<{ pipeline: Pipeline; document?: string } | null> =
     options.loadDefinition ?? loadDefinitionFromDisk;
+  const loadRow = (
+    pipeline: PipelineInfo,
+  ): Promise<{
+    pipeline: Pipeline;
+    document?: string;
+    serializedBytes?: number;
+  } | null> => {
+    if (options.checkoutDocuments && pipeline.source === 'project') {
+      const document = pipeline.filePath
+        ? options.checkoutDocuments.get(pipeline.filePath)
+        : undefined;
+      return Promise.resolve(document ?? null);
+    }
+    return load(pipeline);
+  };
   const owned = await ownedByAutomations();
   // The Portal never sees `workflow` (CAN-5782): a pipeline that can only
   // start from the Workflows page is left out, and the others report only
@@ -1505,7 +1531,7 @@ async function summarizePipelines(
           (pipeline.triggerTypes?.includes('dispatch') ||
             pipeline.triggerTypes?.includes('task_ready') ||
             pipeline.triggerTypes?.includes('plan_ready'))
-            ? await load(pipeline)
+            ? await loadRow(pipeline)
             : null;
         const definition = loaded?.pipeline ?? null;
         // The row's inputs and its revision come from the one document core
@@ -1520,10 +1546,11 @@ async function summarizePipelines(
             : undefined;
         if (definition && options.definitionBudget) {
           const budget = options.definitionBudget;
-          const measured = measureSerializedBytes(
-            definition,
-            budget.remainingBytes,
-          );
+          const recorded = loaded?.serializedBytes;
+          const measured =
+            recorded === undefined
+              ? measureSerializedBytes(definition, budget.remainingBytes)
+              : { bytes: recorded, exceeded: recorded > budget.remainingBytes };
           budget.remainingBytes = Math.max(
             0,
             budget.remainingBytes - measured.bytes,

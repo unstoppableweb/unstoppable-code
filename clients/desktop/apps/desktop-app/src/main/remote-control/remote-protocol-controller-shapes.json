@@ -17,9 +17,9 @@
     "app-advisor:settings-changed": "a6acea2f56761e521c52e486926c4ddf",
     "app-advisor:settings-patch": "8cdb3e4dad2b6167f689eee6bf754508",
     "app-advisor:settings-view": "40718d003d8f5ec5b7e9fba369f7d02c",
-    "app-advisor:tool-request": "f19131955310496a84f11132b8865450",
+    "app-advisor:tool-request": "de3f542bf8743bad5345d48ddcf49a86",
     "app-advisor:tool-request-cancelled": "eb6d99c177f13dd318ab7d48daf81ee3",
-    "app-advisor:tool-response": "112f672a38637c51ed33e2b9311d39c3",
+    "app-advisor:tool-response": "07c7676bcc19810124a96a41b30c1977",
     "app-advisor:watcher-delete": "0bd4c99f5b87e1d0543266030099b9d9",
     "app-advisor:watchers-changed": "f4de95736f68b3d9c700c84a46a500a9",
     "app-advisor:watchers-completed-list": "c3bd64889e0ba2e278bb589cad32f9cd",
@@ -42,7 +42,7 @@
     "chat:cancel": "c58fe62e00cb82b567c81d8028dcd164",
     "chat:command": "310847f0eb73cf9e86ffb7f2ead22734",
     "chat:event": "98c6f0df241b2d8b3a291c1b42eb0c0f",
-    "chat:get-state": "09841c3b305a400865fea2b07ee5116c",
+    "chat:get-state": "ca8d745a6b73c4e05e835490bf1659f0",
     "chat:get-transcript-page": "7e1c111e85a6b029520863df776ff6f4",
     "chat:queue-cancel": "3dc9775b61a06dccfe4782a505486c54",
     "chat:queue-edit": "c22c0e2847bb9448733246e541f23071",
@@ -55,7 +55,7 @@
     "chat:read-delegation-content": "c03b7f76cd15b395bf9c5b577b4e6a74",
     "chat:read-delegation-page": "c03b7f76cd15b395bf9c5b577b4e6a74",
     "chat:read-visual": "23e58d7a12b51ce12639d64678c68028",
-    "chat:send-message": "7a19ca9f76d74d4096a038a723d31df1",
+    "chat:send-message": "96ba3bfcfc5b1c45a8234eed6d4504bc",
     "chat:set-interest": "ed3f4e9c7ceaefb2d01241be6f7c614a",
     "chat:set-state-scopes": "ed3f4e9c7ceaefb2d01241be6f7c614a",
     "chat:state-changed": "5eab5a7a93dc446793f03b80c45c6435",
@@ -99,15 +99,15 @@
     "file-tree:directory": "88479ae44f8fa42573fa6d6cf17618c3",
     "file-tree:roots": "abb0e32e4da2cea4bd2173a0bbc28cdd",
     "file:read-content": "8d8490766f9c47f167c8201406f3a286",
-    "github:commit-and-push": "3ea069320a41fd7efc9836559ecaad99",
-    "github:create-pr": "2b29b00c356868d31e765312f4070586",
+    "github:commit-and-push": "aade847a7ecd2e9c3c5de79994291846",
+    "github:create-pr": "be943be6b31134a232b9e0e553da8497",
     "github:get-pr-state": "209a580acbc3bd7a184cf0e346af9a77",
-    "github:merge-pr": "f8504388403bec241be0f000ff6129b4",
+    "github:merge-pr": "4912c4f7d3fbe0b778c07c5435d8e4bc",
     "github:merge-pr-progress": "483c3dd62779014ec75c8c9a83e186c7",
     "github:pr-creation-progress": "02dcb26225d4bea00013a10334cbabdb",
     "github:pr-status-event": "ea2c0b796780a9da14fe8bb70c292106",
-    "github:pull": "6ebb8189464712f2084bd33d2c3bf58f",
-    "github:push-only": "2268bff6c8a4ee367691f479ab7adc7e",
+    "github:pull": "64b6e2c7b2160e09d94f467e54aafc99",
+    "github:push-only": "fa453b1706cba7fceeb016345dffef8f",
     "github:request-fast-refresh": "83142aa33c8349db1b27e623f3ab11ac",
     "github:request-refresh": "b15d988f3300d684a06f4a348b296673",
     "home:list-branch-targets": "136038dd9105deb1c45db4c6573e04c0",
@@ -167,8 +167,8 @@
     "pipelines:retry-execution": "34559b48792fa3470f554d31a995c20c",
     "pipelines:step-output-event": "b189b6d662881260d02fa9712d7719aa",
     "plugin-catalog:list": "7c4b93036038f30ff93220271a6c9c9f",
-    "plugins:install-built-in-plugin": "beb7e536a7fb5a922c31ebbc4319a2f0",
-    "plugins:install-plugin": "0845c83831eafb848a874c1f28170edf",
+    "plugins:install-built-in-plugin": "914f1974df30c4ef2c0f0512042e4fe5",
+    "plugins:install-plugin": "c3ceaed13306ae124930d3f2a209ca34",
     "plugins:loadCacheOnly": "21a9deee2d87e6e8408b350801b36213",
     "preferences:changed": "3279b2989130ee7aeea331eebc0201da",
     "preferences:load": "22185155de35c642f12b2bd54832b7fc",
@@ -207,7 +207,7 @@
     "skills:load": "8d793dd4599d00dbe35d7fd0da4d3128",
     "tracked-plans:delete": "4f614c1da3835370fd7e229344b88b00",
     "tracked-plans:get": "ebba3e25bdaa1eb13d6cadd834ec3112",
-    "tracked-plans:list": "d5f4e9624e162b7670e6040f863ac42a",
+    "tracked-plans:list": "1918f9d7d0a26e8f487b85cd5202e236",
     "tracked-plans:update": "439e9ed248be28330f6f721ae6683b81",
     "tracked-plans:updated": "3e0848032c8d15b37bc10ba22f5b73bd",
     "voice-call:event": "7992c54d0e170b6a226d4fb04320c1be",
@@ -243,7 +243,7 @@
     "worktree:discard": "fda92517d78a294893fa2317048a03c7",
     "worktree:discard-describe": "ecab621b58287935fd7f3d4d801bf1a5",
     "worktree:get-path": "a81177d1ca0e66c46fd12f1dc1821963",
-    "worktree:git-failed": "9ccf7fa1ca605223b74a938b4821a59e",
+    "worktree:git-failed": "a94641dcfaa8e9b805efffcc0cac198e",
     "worktree:git-ready": "48bb9e0db1777681dcfdcff13a0170b7",
     "worktree:list-repo-entries": "4beacccc2cc6a863986ab5aed7325432",
     "worktree:recovery-finish": "1864dd7c27b117343ae985400d33da09",
@@ -259,6 +259,7 @@
   },
   "unresolved": [
     "app-advisor:messaging-turn-status",
+    "app-advisor:slack-relevance",
     "app-advisor:slack-turn-status",
     "terminal:exit",
     "terminal:running-changed",
@@ -386,8 +387,8 @@
       },
       "chat:get-state": {
         "capability": "chats",
-        "shape": "09841c3b305a400865fea2b07ee5116c",
-        "fingerprint": "e751240c63c63dab1bb4563a131a2d38"
+        "shape": "ca8d745a6b73c4e05e835490bf1659f0",
+        "fingerprint": "7f520a39b5aaeedd7b94bc600b14dd8a"
       },
       "chat:get-transcript-page": {
         "capability": "chats",
@@ -577,8 +578,8 @@
       },
       "tracked-plans:list": {
         "capability": "activityReads",
-        "shape": "d5f4e9624e162b7670e6040f863ac42a",
-        "fingerprint": "6bf706eb43749c00420d13b1c7456b17"
+        "shape": "1918f9d7d0a26e8f487b85cd5202e236",
+        "fingerprint": "4bada774126c9ef450ee7e1f0cae8b32"
       },
       "tracked-plans:update": {
         "capability": "planReview",
@@ -814,8 +815,8 @@
           "schemaVersion",
           "worktreeId"
         ],
-        "shape": "4a670bfbd1b755e758a37a667b2e635d",
-        "fingerprint": "a0aaf448a1dead10b5df11ea75bfed27"
+        "shape": "35e4a8699e700ffe056999b6c63ac35e",
+        "fingerprint": "b4e72886604174b41c20f8423888b818"
       },
       "chat:command#chat.set_queued_message_edit_lock": {
         "capability": "queueEdit",
@@ -852,6 +853,11 @@
     },
     "reviews": [
       {
+        "channel": "tracked-plans:list",
+        "fingerprint": "4bada774126c9ef450ee7e1f0cae8b32",
+        "reason": "CAN-9481: one-window plan cards may include the request ID of their latest proposal revision, without revision history. Older controllers ignore the optional field, and newer controllers use generic approval copy when an older host omits it. Requests and required fields are unchanged."
+      },
+      {
         "channel": "chat:command#chat.answer_question",
         "fingerprint": "4e9961178f38c270d8bcb07d3abdadeb",
         "reason": "CAN-7722 (BOTS-04): the reply gains the optional refusal (code primary_chat_protected and the refused operation), set only beside outcome \"rejected\" and its reason. Older desktops read the outcome and reason and ignore the extra field; an older host never sends it."
@@ -865,11 +871,6 @@
         "channel": "chat:queue-updated",
         "fingerprint": "142a44e7e26a8d0c389b2a8e41163390",
         "reason": "CAN-7947 (PR 2) adds an optional waitingReason value 'remote_held' and an optional heldRemoteSenderLabel string to queued message views: a queued row another computer sent, held after a restart, and the name this computer's own pairing record gives that computer (display text only). It also adds a host-only optional remoteSenderLabel to the send request type, which the host strips from every chat channel before it reaches a controller (remote-control/host/controller-host-only.ts) and every ingress rejects. Older controllers ignore unknown keys: the web decoder drops an unknown waitingReason and the desktop paired view shows no reason for it, and the host refuses a remote Run now of a held row either way. Requests and required fields are unchanged; no protocol bump."
-      },
-      {
-        "channel": "chat:command#chat.send_message",
-        "fingerprint": "a0aaf448a1dead10b5df11ea75bfed27",
-        "reason": "Additive (CAN-8569 part 3a-2): a send may carry trackedPlanImplementation, held to the fixed approval text and its own message id, only under planReview. A controller sends it only to a host that announces planReview, which no older release does, so older hosts never receive it."
       },
       {
         "channel": "chat:command#chat.input_delivery_action",
@@ -922,11 +923,6 @@
         "reason": "CAN-9441: an optional `runId` on a live task, a `wf_` run id from its launch receipt. Older controllers keep only the fields they know, so they ignore it."
       },
       {
-        "channel": "chat:get-state",
-        "fingerprint": "e751240c63c63dab1bb4563a131a2d38",
-        "reason": "CAN-8967 adds one optional string, queueId, to ChatInputAttempt in a tab's inputDelivery ledger: the host queue row a steer's claim took, which only the host reads to keep that copy out of its own queue. No required field, union or request changes. Deployed controllers ignore it: isInputLedger type-checks only the attempt keys it lists, so an older validator still accepts the ledger; the paired desktop view and the web rebuild attempts from named fields and drop it; an older host never sends it."
-      },
-      {
         "channel": "chat:load-tabs",
         "fingerprint": "acb0dca06002f617f32dca2c7e0b2443",
         "reason": "CAN-8967 adds one optional string, queueId, to ChatInputAttempt in a tab's inputDelivery ledger: the host queue row a steer's claim took, which only the host reads to keep that copy out of its own queue. No required field, union or request changes. Deployed controllers ignore it: isInputLedger type-checks only the attempt keys it lists, so an older validator still accepts the ledger; the paired desktop view and the web rebuild attempts from named fields and drop it; an older host never sends it."
@@ -955,6 +951,16 @@
         "channel": "activity:read-task-output",
         "fingerprint": "8709922cc28df1870080585b3f7c674c",
         "reason": "CAN-9783 adds an optional generation: a reply field naming the output file read, and a request field naming the file fromOffset came from. Additive: an older desktop's decoder (a zod object) strips the reply field, and this computer sends the request field only to a host whose reply carried a generation, so a host that would refuse it never receives it. A mismatch reads as the existing reset."
+      },
+      {
+        "channel": "chat:get-state",
+        "fingerprint": "7f520a39b5aaeedd7b94bc600b14dd8a",
+        "reason": "Additive: NavigationPage gains 'hosted-page', the desktop main-window page for an organization's Timeline, Statistics and Digests and your own Digests. It reaches this channel only as the App Advisor UI snapshot's activePage, a plain string no controller validates against a page list; page availability comes from availablePages, which never lists hosted-page. No field, request or required value changes, so deployed controllers and hosts read it unchanged."
+      },
+      {
+        "channel": "chat:command#chat.send_message",
+        "fingerprint": "b4e72886604174b41c20f8423888b818",
+        "reason": "Additive: NavigationPage gains 'hosted-page', the desktop main-window page for an organization's Timeline, Statistics and Digests and your own Digests. It reaches this channel only as the App Advisor UI snapshot's activePage, a plain string no controller validates against a page list; page availability comes from availablePages, which never lists hosted-page. No field, request or required value changes, so deployed controllers and hosts read it unchanged."
       }
     ]
   },

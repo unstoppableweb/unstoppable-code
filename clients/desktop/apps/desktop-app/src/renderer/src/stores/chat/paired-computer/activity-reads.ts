@@ -9,6 +9,7 @@ import type {
   ActivityReadTaskOutputResponse,
   ActivityReadWorkflowAgentTranscriptResponse,
   TrackedPlanData,
+  TrackedPlanListEntry,
   TrackedPlanListWithSkippedResult,
   WorkflowRunState,
   WorktreeSummaryData,
@@ -174,7 +175,7 @@ const isPlanReviewStatus = (
  * A paired task's tracked plan: its content is dropped, not cut, when it
  * passes the limit, so the plan still lists (CAN-7777).
  */
-export type PairedTrackedPlan = TrackedPlanData & {
+export type PairedTrackedPlan = TrackedPlanListEntry & {
   readonly contentOmitted?: true;
 };
 
@@ -232,6 +233,14 @@ function pairedTrackedPlan(
   const dismissedAt = text(value.dismissedAt);
   if (dismissedAt !== null) plan.dismissedAt = dismissedAt;
   if (value.hidden === true) plan.hidden = true;
+  if (
+    typeof value.latestProposalRequestId === 'string' &&
+    isPairedLocalChatId(value.latestProposalRequestId)
+  )
+    plan.latestProposalRequestId = qualifyPairedId(
+      deviceId,
+      value.latestProposalRequestId,
+    );
   // Where that computer keeps the plan file stays there (CAN-7777).
   if (
     typeof value.proposalChatId === 'string' &&

@@ -5,6 +5,8 @@ import {
 import {
   HOSTED_MESSAGING_REQUESTS_OFF_REFUSALS,
   HOSTED_MESSAGING_REQUESTS_UNAVAILABLE_REFUSALS,
+  HOSTED_SLACK_AMBIENT_TURN,
+  isSlackAmbientMessageId,
 } from '@canopy/protocol/remote-control/channels';
 import {
   MESSAGING_CHANNELS,
@@ -102,6 +104,25 @@ export type HostedSlackTabOutcome =
   | { readonly status: 'refused'; readonly reason: string };
 
 /**
+ * The owner's custom Bot a Slack message was routed to (CAN-9804): its tab
+ * lives in that Bot's own Slack conversations entry, in its home, and its
+ * turn runs with that Bot's model and permissions.
+ */
+export interface HostedSlackAgent {
+  readonly botId: string;
+  /** The Bot's project, where its home and Slack conversations entry are. */
+  readonly projectId: string;
+}
+
+/** What the routing reads of a Slack message (CAN-9804). */
+export interface HostedSlackRoutingMessage {
+  readonly chatId: string;
+  readonly text: string;
+  /** Someone else's untagged message (CAN-9801): never routed by its text. */
+  readonly ambient: boolean;
+}
+
+/**
  * Whether this computer takes Slack requests: `unavailable` while the
  * feature flag is off (the setting isn't shown), else its Slack gate.
  */
@@ -121,7 +142,18 @@ export interface HostedOrchestratorDeps {
    * are on or off, or `home` beside the Orchestrator's Primary for a thread
    * an earlier build pinned there (CAN-9023).
    */
-  slackConversationsEntry(chatId: string): Promise<string>;
+  slackConversationsEntry(
+    chatId: string,
+    agent?: HostedSlackAgent,
+  ): Promise<string>;
+  /**
+   * Which agent answers a Slack message (CAN-9804): one of the owner's
+   * custom Bots, or null for the Orchestrator. Read after the gate, before
+   * the entry. Without it every Slack message goes to the Orchestrator.
+   */
+  slackAgent?(
+    message: HostedSlackRoutingMessage,
+  ): Promise<HostedSlackAgent | null>;
   /**
    * Readies the caller's tab in `entryId` for a new message: reuses it,
    * restores it from the entry's history under the same ID, or creates it on
@@ -143,6 +175,8 @@ export interface HostedOrchestratorDeps {
       readonly chatId: string;
       readonly userMessageId: string;
       readonly commandId: string;
+      /** The custom Bot whose home the entry is in; absent for the Orchestrator. */
+      readonly agent?: HostedSlackAgent;
     },
     attribution: HostedChatAttribution,
     send: () => Promise<ChatCommandResult>,
@@ -280,17 +314,44 @@ function refused(
   };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Takes a Slack send's `turn` off the raw request (CAN-9801), before the
+ * chat command validation, which has no such field. Only a Slack session's
+ * send may name it, and only as an ambient turn; anything else keeps the
+ * field, so the validation refuses it.
+ */
+function takeSlackTurn(
+  value: unknown,
+  attribution: HostedChatAttribution,
+): { readonly value: unknown; readonly ambient: boolean } {
+  if (
+    attribution.firstPartyClient !== 'slack' ||
+    !isRecord(value) ||
+    !isRecord(value.command) ||
+    value.command.turn !== HOSTED_SLACK_AMBIENT_TURN
+  )
+    return { value, ambient: false };
+  const { turn: _turn, ...command } = value.command;
+  void _turn;
+  return { value: { ...value, command }, ambient: true };
+}
+
 export function createHostedChatDispatcher(
   deps: HostedChatDispatchDeps,
 ): (
   request: unknown,
   attribution: HostedChatAttribution,
 ) => Promise<HostedChatCommandResult> {
-  return async (value, attribution) => {
+  return async (raw, attribution) => {
+    const { value, ambient } = takeSlackTurn(raw, attribution);
     const request = deps.validate(value);
     // A Bot is never an ordinary hosted chat (CAN-7604).
     if (isBotProjectId(request.projectId))
-      return sendToOrchestrator(deps, request, attribution);
+      return sendToOrchestrator(deps, request, attribution, ambient);
     // A first-party session only ever reaches the Orchestrator.
     if (attribution.firstPartyClient !== undefined)
       return refused(request, 'rejected', HOSTED_CHAT_COMMAND_REFUSAL);
@@ -506,7 +567,9 @@ export function createHostedChatDispatcher(
 /** One channel's gate, entry and tab, whichever channel the session is. */
 interface OrchestratorRoute {
   requests(): Promise<HostedSlackRequestsState>;
-  conversationsEntry(chatId: string): Promise<string>;
+  /** Slack's routing to a custom Bot (CAN-9804); absent for every other channel. */
+  agent?(message: HostedSlackRoutingMessage): Promise<HostedSlackAgent | null>;
+  conversationsEntry(chatId: string, agent?: HostedSlackAgent): Promise<string>;
   openTab: HostedOrchestratorDeps['openSlackTab'];
 }
 
@@ -525,14 +588,17 @@ function orchestratorRoute(
     !isHostedMessagingFirstPartyClient(client)
   )
     return null;
-  if (client === 'slack')
+  if (client === 'slack') {
+    const slackAgent = orchestrator.slackAgent?.bind(orchestrator);
     return {
       requests: () => orchestrator.slackRequests(),
-      conversationsEntry: (chatId) =>
-        orchestrator.slackConversationsEntry(chatId),
+      ...(slackAgent === undefined ? {} : { agent: slackAgent }),
+      conversationsEntry: (chatId, agent) =>
+        orchestrator.slackConversationsEntry(chatId, agent),
       openTab: (target, attribution, send) =>
         orchestrator.openSlackTab(target, attribution, send),
     };
+  }
   const channels = orchestrator.channels;
   if (channels === undefined) return null;
   return {
@@ -550,13 +616,17 @@ function orchestratorRoute(
  * conversations entry (or, for a thread an earlier build pinned there,
  * beside the Primary, CAN-9023), on the
  * Orchestrator's own model and approval mode,
- * attributed to the verified Slack sender. Anything else naming a Bot is
+ * attributed to the verified Slack sender. A Slack message routed to one of
+ * the owner's custom Bots (CAN-9804) lands in that Bot's own Slack
+ * conversations entry instead, on its model and permissions; the caller
+ * still names only the reserved target. Anything else naming a Bot is
  * refused before anything changes.
  */
 async function sendToOrchestrator(
   deps: HostedChatDispatchDeps,
   request: ChatCommandRequest,
   attribution: HostedChatAttribution,
+  ambient: boolean,
 ): Promise<HostedChatCommandResult> {
   const command = request.command;
   const client = attribution.firstPartyClient;
@@ -569,7 +639,10 @@ async function sendToOrchestrator(
     request.worktreeId !== MESSAGING_CHANNELS[client].conversationsTarget ||
     command.type !== 'chat.send_message' ||
     command.model !== undefined ||
-    command.planMode !== undefined
+    command.planMode !== undefined ||
+    // An ambient turn (CAN-9801) is read from its message ID, which the
+    // send's `turn` must agree with either way.
+    ambient !== isSlackAmbientMessageId(command.userMessageId)
   )
     return refused(request, 'rejected', HOSTED_CHAT_COMMAND_REFUSAL);
   const gate = await route.requests();
@@ -585,13 +658,28 @@ async function sendToOrchestrator(
       'rejected',
       HOSTED_MESSAGING_REQUESTS_OFF_REFUSALS[client],
     );
-  const entryId = await route.conversationsEntry(command.chatId);
+  // CAN-9804: the owner's best-suited agent answers, the Orchestrator unless
+  // one of their Bots fits. An ambient turn never picks one by its text.
+  const agent =
+    route.agent === undefined
+      ? null
+      : await route.agent({
+          chatId: command.chatId,
+          text: command.text,
+          ambient,
+        });
+  const projectId = agent?.projectId ?? APP_ADVISOR_PROJECT_ID;
+  const entryId = await route.conversationsEntry(
+    command.chatId,
+    agent ?? undefined,
+  );
   const tab = await route.openTab(
     {
       entryId,
       chatId: command.chatId,
       userMessageId: command.userMessageId,
       commandId: request.commandId,
+      ...(agent === null ? {} : { agent }),
     },
     attribution,
     () =>
@@ -599,7 +687,7 @@ async function sendToOrchestrator(
         {
           schemaVersion: request.schemaVersion,
           commandId: request.commandId,
-          projectId: APP_ADVISOR_PROJECT_ID,
+          projectId,
           worktreeId: entryId,
           origin: 'portal',
           command: {
@@ -636,7 +724,7 @@ async function sendToOrchestrator(
       ? {}
       : await deps.sendDelivery(
           {
-            projectId: APP_ADVISOR_PROJECT_ID,
+            projectId,
             worktreeId: entryId,
             chatId: command.chatId,
           },

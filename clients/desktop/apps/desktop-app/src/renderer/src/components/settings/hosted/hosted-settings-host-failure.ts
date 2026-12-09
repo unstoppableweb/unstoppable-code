@@ -1,7 +1,7 @@
 import { useEffect } from 'react';
 import { create } from 'zustand';
 import type { InlineFailure } from '@/lib/inline-app-error';
-import { useNavigationStore } from '@/stores/navigationStore';
+import { shownHostedLocation } from '@/stores/navigationStore';
 import type { HostedSettingsAccount } from './desktop-settings-host-context';
 import {
   hostedSettingsRouteKey,
@@ -58,10 +58,7 @@ export function hostedSettingsFailureScope(
 export function currentHostedSettingsFailureScope(
   account: HostedSettingsAccount | null,
 ): HostedSettingsFailureScope | null {
-  return hostedSettingsFailureScope(
-    useNavigationStore.getState().settingsHostedLocation,
-    account,
-  );
+  return hostedSettingsFailureScope(shownHostedLocation(), account);
 }
 
 /**
@@ -84,7 +81,7 @@ export function raiseHostedSettingsFailure(
   failure: InlineFailure,
 ): void {
   if (attempt !== latestAttempt || scope === null) return;
-  const showing = useNavigationStore.getState().settingsHostedLocation;
+  const showing = shownHostedLocation();
   if (
     showing === null ||
     hostedSettingsRouteKey(showing.route) !== scope.routeKey
@@ -110,8 +107,12 @@ export function clearHostedSettingsFailure(attempt?: number): void {
  * clears the failure in between, and the page would show it again when the
  * next session opens there.
  */
-export function useHostedSettingsFailureSession(sessionKey: number): void {
+export function useHostedSettingsFailureSession(
+  /** `null` for a host that starts no session (the main window's page). */
+  sessionKey: number | null,
+): void {
   useEffect(() => {
+    if (sessionKey === null) return;
     latestAttempt += 1;
     clearHostedSettingsFailure();
   }, [sessionKey]);

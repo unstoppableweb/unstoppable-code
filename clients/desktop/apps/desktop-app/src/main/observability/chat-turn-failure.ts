@@ -188,6 +188,9 @@ function categorizeProxyError(error: CanopyProxyError): ChatTurnFailure {
       return { category: 'organization_access' };
     case 'upstream_unavailable':
       return { category: 'upstream_unavailable' };
+    case 'local_connection_interrupted':
+      // Something on the user's computer cut the loopback (CAN-9084).
+      return { category: 'network' };
     case 'invalid_request':
     case 'proxy_internal_error':
       return { category: 'other' };

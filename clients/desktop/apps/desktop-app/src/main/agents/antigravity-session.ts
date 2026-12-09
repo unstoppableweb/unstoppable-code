@@ -36,7 +36,6 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import type { BrowserWindow } from 'electron';
 import type { AgentInterfacePort } from './agent-interface-port';
 import type {
   NewSessionResponse,
@@ -105,10 +104,7 @@ import { antigravityAdditionalDirectories } from '../antigravity/workspace-direc
 import { isAntigravityConnectionEnabled } from '../antigravity/connection';
 import { getAttentionTracker } from '../services/attention-tracker';
 import { commitPendingPlanExit } from '../services/chat-state-plan-exit';
-import {
-  createApprovalSession,
-  type ApprovalSessionHandle,
-} from '../approvals/approval-service';
+import { type ApprovalSessionHandle } from '../approvals/approval-service';
 import {
   buildSessionKey,
   drainChatSessionEvents,
@@ -240,7 +236,6 @@ export class AntigravityProvider implements AgentProvider {
     interfacePort: AgentInterfacePort,
   ): AgentSession {
     assertAgentWorkerContext('AntigravityProvider.createSession');
-    const getWindow = (): BrowserWindow | null => interfacePort.legacyWindow();
     const key = buildSessionKey(opts.projectId, opts.worktreeId, opts.chatId);
     const scope = {
       projectId: opts.projectId,
@@ -611,14 +606,13 @@ export class AntigravityProvider implements AgentProvider {
       // The last plan Gemini handed in as an artifact write this turn: plan
       // mode never writes the file, so the call's content is the plan.
       let planArtifact: { toolCallId: string; content: string } | undefined;
-      const currentApproval = createApprovalSession({
+      const currentApproval = interfacePort.broker.createApprovalSession({
         sessionKey: key,
         ...scope,
         provider: 'antigravity',
         workspaceRoot: opts.cwd,
         mode: approvalMode,
         sessionRules: opts.sessionApprovalRules ?? [],
-        getWindow,
         getTurnUserMessageId: () => send?.userMessageId,
         promptTimeoutMs: 240_000,
       });

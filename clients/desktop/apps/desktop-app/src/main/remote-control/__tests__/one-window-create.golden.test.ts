@@ -69,6 +69,7 @@ import {
   type PersistedChatMessage,
   type PersistedChatTab,
   type ChatTabsFile,
+  type ChatCommand,
   type ChatStateChange,
   type PersistedPendingQuestion,
   type PreferencesData,
@@ -650,7 +651,20 @@ import {
   REMOTE_SPEED_PROVIDER_REFUSAL,
   REMOTE_TERMINAL_MODES_REFUSAL,
 } from '../../lib/remote-chat-settings';
-import { setCoreChatSettingsHost } from '../../canopy-runtime/core-chat-command-adapter';
+import {
+  CHAT_COMMAND_ROUTES,
+  dispatchTrustedChatCommand,
+  setCoreChatSettingsHost,
+} from '../../canopy-runtime/core-chat-command-adapter';
+import { CHAT_MESSAGE_COMMAND_ROUTES } from '../../canopy-runtime/core-chat-message-command-adapter';
+import { assertNewChatIdsWithinCap } from '../../lib/new-id-cap';
+import {
+  CoreChatArchiveParamsSchema,
+  CoreChatCreateParamsSchema,
+  CoreChatDeleteParamsSchema,
+  CoreChatForkParamsSchema,
+  CoreChatUpdateParamsSchema,
+} from '@canopy/protocol/canopy-core';
 import { createCoreChatSettingsHost } from '../../services/chat-settings-host';
 import { getClaudeTerminalSessionService } from '../../integration/claude-terminal-session-service';
 import {
@@ -9896,5 +9910,598 @@ describe("another computer's read of an archived chat's visual (CAN-9383)", () =
     });
     await expect(read(2, 'chat-1')).rejects.toThrow();
     expect(query).toHaveBeenCalledTimes(1);
+  });
+});
+
+// CAN-9256: a new chat's id names its transcript files, so a create, fork,
+// replacement or archive restore asking for an id over 128 characters is
+// refused before anything is saved. Stored chats keep their ids.
+describe('new chat ids over the 128-character cap (CAN-9256)', () => {
+  let previousCatalog: ReturnType<typeof buildModelRegistrySnapshot>;
+  let hadGatewayCatalog = false;
+
+  beforeAll(() => {
+    previousCatalog = buildModelRegistrySnapshot();
+    hadGatewayCatalog = hasHydratedGatewayCatalog();
+    initClaudeModels([
+      {
+        id: DEFAULT_CLAUDE_MODEL,
+        label: 'Claude Default',
+        description: 'Default Claude model',
+      },
+    ]);
+    initCodexModels([
+      {
+        id: DEFAULT_CODEX_MODEL,
+        label: 'Codex Default',
+        description: 'Default Codex model',
+      },
+    ]);
+    initAiGatewayModels(
+      [],
+      [
+        {
+          modelId: DEFAULT_CLAUDE_MODEL,
+          gatewayId: `anthropic/${DEFAULT_CLAUDE_MODEL}`,
+          family: 'anthropic',
+          recommendedHarness: 'claude',
+          gatewayOnly: false,
+          contextWindow: 1_000_000,
+          supportsPromptCaching: true,
+          supportedThinkingLevels: ['off', 'medium', 'high'],
+          toolSchemaProfile: 'standard',
+        },
+        {
+          modelId: DEFAULT_CODEX_MODEL,
+          gatewayId: `openai/${DEFAULT_CODEX_MODEL}`,
+          family: 'openai',
+          recommendedHarness: 'codex',
+          gatewayOnly: false,
+          contextWindow: 200_000,
+          supportsPromptCaching: true,
+          supportedThinkingLevels: ['off', 'medium', 'high'],
+          toolSchemaProfile: 'standard',
+        },
+      ],
+    );
+    initAgentModels([{ ...INHERITING_AGENT_DEF, available: true }]);
+  });
+
+  afterAll(() => {
+    applyModelRegistrySnapshot(previousCatalog);
+    if (!hadGatewayCatalog) resetGatewayCatalogHydrationForTests();
+    initAgentModels([]);
+  });
+
+  let storageDir: string | undefined;
+  let activeState:
+    | {
+        service: ChatStateService;
+        repository: ChatStateV2Repository;
+        dispose: () => Promise<void>;
+      }
+    | undefined;
+  let activeRuntime: ReturnType<typeof createDesktopRuntime> | undefined;
+  let unregister: (() => void) | undefined;
+  let chatCommandHandler: (
+    event: IpcMainInvokeEvent,
+    value: unknown,
+  ) => Promise<ChatCommandResult>;
+  let currentPreferences: PreferencesData;
+  const service = (): ChatStateService => {
+    if (!activeState) throw new Error('chat state not initialized');
+    return activeState.service;
+  };
+  const dispatcher = (): ReturnType<typeof createDesktopRuntime> => {
+    if (!activeRuntime) throw new Error('runtime not initialized');
+    return activeRuntime;
+  };
+
+  const mountFromDisk = async (): Promise<void> => {
+    unregister?.();
+    unregister = undefined;
+    registeredHandlers.clear();
+    if (activeState) {
+      await activeState.dispose();
+      activeState = undefined;
+    }
+    if (!storageDir) throw new Error('storageDir not initialized');
+    const mounted = createDiskBackedChatState(storageDir);
+    activeState = mounted;
+    setChatStateCommandPort(mounted.service);
+    activeRuntime = createDesktopRuntime({
+      chatCommandPort: mounted.service,
+      getChatStatePort: () => mounted.service,
+    });
+    unregister = registerChatStateHandlers(activeState.service, () => [], {
+      dispatcher: activeRuntime,
+      resolveCaller: () => CALLER,
+    });
+    const handler = registeredHandlers.get(IPC_CHANNELS.chatCommand);
+    if (!handler) throw new Error('chat:command handler not registered');
+    chatCommandHandler = handler as typeof chatCommandHandler;
+  };
+
+  beforeEach(async () => {
+    registeredHandlers.clear();
+    oneWindowSenders.clear();
+    commitGuardBySender.clear();
+    holdOwnerBySender.clear();
+    registeredWorkspaces.clear();
+    registeredWorktrees.clear();
+    registeredWorkEntries.clear();
+    registeredWorkspaces.set(SCOPE.projectId, 'single-repo');
+    registeredWorktrees.set(SCOPE.projectId, new Set([SCOPE.worktreeId]));
+    registeredWorkspaces.set('cowork-1', 'cowork');
+    registeredWorkEntries.set('cowork-1', new Set(['entry-1']));
+    mockReadPreferencesFile.mockReset();
+    mockReadPreferencesFileDetailed.mockReset();
+    mockUpdatePreferencesFile.mockReset();
+    mockIsCoworkWorkspace
+      .mockReset()
+      .mockImplementation(
+        (projectId) => registeredWorkspaces.get(projectId) === 'cowork',
+      );
+    mockModelBlocked.mockReset().mockResolvedValue(false);
+    mockPolicyActive.mockReset().mockResolvedValue(false);
+    mockCursorAvailable.mockReset().mockResolvedValue(true);
+    mockAntigravityEnabled.mockReset().mockResolvedValue(true);
+    mockAntigravityRuntimeInstalled.mockReset().mockResolvedValue(true);
+    mockCheckModelGatewayRoute
+      .mockReset()
+      .mockResolvedValue({ ok: true, orgRoute: false });
+    mockNativeAuth.claude = false;
+    mockNativeAuth.codex = false;
+    mockNativeAuthCheck
+      .mockReset()
+      .mockImplementation((provider) =>
+        Promise.resolve(mockNativeAuth[provider] === true),
+      );
+    mockAccountProxyCredentials.mockReset().mockResolvedValue(null);
+    mockSaveAccountProxyCredentials.mockReset().mockResolvedValue(undefined);
+    mockMarkAccountProxyKeyRejected.mockReset().mockResolvedValue(undefined);
+    mockAccountProxyManagement.mockReset().mockResolvedValue({ body: {} });
+    mockCreditsContext.mockReset().mockResolvedValue({
+      context: { creditsEligibilityKnown: true, creditsEligible: true },
+      degraded: false,
+    });
+
+    currentPreferences = makePreferences();
+    mockReadPreferencesFile.mockImplementation(() =>
+      Promise.resolve(structuredClone(currentPreferences)),
+    );
+    mockReadPreferencesFileDetailed.mockImplementation(() =>
+      Promise.resolve({
+        preferences: structuredClone(currentPreferences),
+        authority: 'ok',
+      }),
+    );
+    mockUpdatePreferencesFile.mockImplementation((updater) => {
+      const patch = updater(structuredClone(currentPreferences));
+      currentPreferences = { ...currentPreferences, ...patch };
+      return Promise.resolve(structuredClone(currentPreferences));
+    });
+
+    mockApprovePlanReview
+      .mockReset()
+      .mockImplementation(() => Promise.resolve(true));
+    storageDir = mkdtempSync(join(tmpdir(), 'canopy-one-window-create-'));
+    await mountFromDisk();
+
+    oneWindowSenders.add(ONE_WINDOW_SENDER_ID);
+    commitGuardBySender.set(ONE_WINDOW_SENDER_ID, () => true);
+  });
+
+  afterEach(async () => {
+    unregister?.();
+    unregister = undefined;
+    activeRuntime = undefined;
+    setChatStateCommandPort(null);
+    if (activeState) {
+      await activeState.dispose();
+      activeState = undefined;
+    }
+    if (storageDir) {
+      rmSync(storageDir, { recursive: true, force: true });
+      storageDir = undefined;
+    }
+  });
+
+  const create = (
+    senderId: number,
+    tabId: string,
+    commandId = `cmd-${String(tabId.length)}`,
+  ): Promise<ChatCommandResult> =>
+    chatCommandHandler(
+      makeEvent(senderId),
+      commandEnvelope(commandId, {
+        type: 'chat.create_tab',
+        tabId,
+        model: DEFAULT_CLAUDE_MODEL,
+      }),
+    );
+  const tabIds = async (): Promise<string[]> =>
+    (await service().getState(SCOPE)).tabsFile.tabs.map((tab) => tab.id);
+  const refusal = async (
+    pending: Promise<unknown>,
+  ): Promise<Record<string, unknown>> => {
+    const error: unknown = await pending.then(
+      () => {
+        throw new Error('expected a refusal');
+      },
+      (caught: unknown) => caught,
+    );
+    if (!(error instanceof Error)) throw new Error('expected an Error');
+    return {
+      message: error.message,
+      payload: Reflect.get(error, 'payload'),
+    };
+  };
+  const tooLong = (field: string, length: number): Record<string, unknown> => ({
+    payload: {
+      kind: 'invalid_argument',
+      details: { reason: 'id-too-long', field, max: 128, length },
+      retry: { kind: 'never' },
+    },
+  });
+
+  it('refuses a paired one-window create whose new chat id is longer than 128 characters, before anything is saved, and never echoes the id', async () => {
+    const before = await tabIds();
+    for (const length of [129, 250]) {
+      const id = 'c'.repeat(length);
+      const refused = await refusal(create(ONE_WINDOW_SENDER_ID, id));
+      expect(refused).toMatchObject(tooLong('tabId', length));
+      expect(JSON.stringify(refused)).not.toContain(id);
+    }
+    expect(await tabIds()).toEqual(before);
+  });
+
+  it('creates a chat whose id is exactly 128 characters', async () => {
+    const id = 'c'.repeat(128);
+    await expect(create(ONE_WINDOW_SENDER_ID, id)).resolves.toMatchObject({
+      outcome: 'applied',
+    });
+    expect(await tabIds()).toContain(id);
+  });
+
+  it('keeps an existing chat whose stored id is longer than the cap usable: it is selected and closed as before', async () => {
+    const id = 's'.repeat(200);
+    await service().command({
+      schemaVersion: 1,
+      commandId: 'seed-200',
+      ...SCOPE,
+      command: { type: 'chat.create_tab', tabId: id },
+    });
+    expect(await tabIds()).toContain(id);
+    await expect(create(LOCAL_SENDER_ID, 'tab-other')).resolves.toMatchObject({
+      outcome: 'applied',
+    });
+    await expect(
+      chatCommandHandler(
+        makeEvent(LOCAL_SENDER_ID),
+        commandEnvelope('activate-200', {
+          type: 'chat.activate_tab',
+          tabId: id,
+        }),
+      ),
+    ).resolves.toMatchObject({ outcome: 'applied' });
+    await expect(
+      chatCommandHandler(
+        makeEvent(LOCAL_SENDER_ID),
+        commandEnvelope('close-200', {
+          type: 'chat.close_tab',
+          tabId: id,
+          mode: 'discard_empty',
+        }),
+      ),
+    ).resolves.toMatchObject({ outcome: 'applied' });
+    expect(await tabIds()).not.toContain(id);
+  });
+
+  it('refuses a fork, a close with a replacement, an archive restore and a session import that would make a chat whose id is over the cap', async () => {
+    await expect(create(LOCAL_SENDER_ID, 'tab-source')).resolves.toMatchObject({
+      outcome: 'applied',
+    });
+    await expect(
+      chatCommandHandler(
+        makeEvent(LOCAL_SENDER_ID),
+        commandEnvelope('archive-source', {
+          type: 'chat.archive_tab',
+          tabId: 'tab-source',
+        }),
+      ),
+    ).resolves.toMatchObject({ outcome: 'applied' });
+    await expect(create(LOCAL_SENDER_ID, 'tab-kept')).resolves.toMatchObject({
+      outcome: 'applied',
+    });
+    expect(
+      (await service().getState(SCOPE)).archives.map((entry) => entry.chatId),
+    ).toEqual(['tab-source']);
+    const before = await service().getState(SCOPE);
+    const long = 'c'.repeat(129);
+    const commands: [string, string, Record<string, unknown>][] = [
+      [
+        'fork',
+        'targetTabId',
+        { type: 'chat.fork_tab', sourceTabId: 'tab-kept', targetTabId: long },
+      ],
+      [
+        'close',
+        'replacementTabId',
+        {
+          type: 'chat.close_tab',
+          tabId: 'tab-kept',
+          mode: 'discard_empty',
+          replacementTabId: long,
+          replacementTab: { type: 'chat.create_tab', tabId: long },
+        },
+      ],
+      [
+        'restore',
+        'targetTabId',
+        {
+          type: 'chat.restore_archive',
+          archiveEntryId: 'tab-source',
+          targetTabId: long,
+        },
+      ],
+      [
+        'import',
+        'targetChatId',
+        {
+          type: 'chat.import_session',
+          targetChatId: long,
+          source: { kind: 'session_export', exportId: 'export-absent' },
+        },
+      ],
+    ];
+    for (const [name, field, command] of commands) {
+      const refused = await refusal(
+        chatCommandHandler(
+          makeEvent(ONE_WINDOW_SENDER_ID),
+          commandEnvelope(`over-cap-${name}`, command),
+        ),
+      );
+      expect(refused).toMatchObject(tooLong(field, 129));
+      expect(JSON.stringify(refused)).not.toContain(long);
+    }
+    const after = await service().getState(SCOPE);
+    expect(after.tabsFile.tabs.map((tab) => tab.id)).toEqual(
+      before.tabsFile.tabs.map((tab) => tab.id),
+    );
+    expect(after.archives.map((entry) => entry.chatId)).toEqual(
+      before.archives.map((entry) => entry.chatId),
+    );
+  });
+
+  it('refuses the same over-cap ids sent straight to the dispatcher as create, fork, delete and archive, as the renderer relay sends them', async () => {
+    const long = 'c'.repeat(129);
+    const options = (
+      commandId: string,
+    ): { caller: typeof CALLER; metadata: { idempotencyKey: string } } => ({
+      caller: CALLER,
+      metadata: { idempotencyKey: commandId },
+    });
+    const before = await tabIds();
+    expect(
+      await refusal(
+        dispatcher().instruction(
+          'core.chat.create',
+          CoreChatCreateParamsSchema.parse({
+            ...SCOPE,
+            commandId: 'relay-create',
+            action: { type: 'chat.create_tab', tabId: long },
+            _meta: { idempotencyKey: 'relay-create' },
+          }),
+          options('relay-create'),
+        ),
+      ),
+    ).toMatchObject(tooLong('tabId', 129));
+    expect(
+      await refusal(
+        dispatcher().instruction(
+          'core.chat.fork',
+          CoreChatForkParamsSchema.parse({
+            ...SCOPE,
+            commandId: 'relay-fork',
+            action: {
+              type: 'chat.fork_tab',
+              sourceTabId: 'tab-absent',
+              targetTabId: long,
+            },
+            _meta: { idempotencyKey: 'relay-fork' },
+          }),
+          options('relay-fork'),
+        ),
+      ),
+    ).toMatchObject(tooLong('targetTabId', 129));
+    expect(
+      await refusal(
+        dispatcher().instruction(
+          'core.chat.delete',
+          CoreChatDeleteParamsSchema.parse({
+            ...SCOPE,
+            commandId: 'relay-close',
+            action: {
+              type: 'chat.close_tab',
+              tabId: 'tab-absent',
+              mode: 'discard_empty',
+              replacementTabId: long,
+              replacementTab: { type: 'chat.create_tab', tabId: long },
+            },
+            _meta: { idempotencyKey: 'relay-close' },
+          }),
+          options('relay-close'),
+        ),
+      ),
+    ).toMatchObject(tooLong('replacementTabId', 129));
+    expect(
+      await refusal(
+        dispatcher().instruction(
+          'core.chat.archive',
+          CoreChatArchiveParamsSchema.parse({
+            ...SCOPE,
+            commandId: 'relay-restore',
+            action: {
+              type: 'chat.restore_archive',
+              archiveEntryId: 'tab-absent',
+              targetTabId: long,
+            },
+            _meta: { idempotencyKey: 'relay-restore' },
+          }),
+          options('relay-restore'),
+        ),
+      ),
+    ).toMatchObject(tooLong('targetTabId', 129));
+    expect(await tabIds()).toEqual(before);
+  });
+
+  it('classifies every chat command the protocol and the desktop define: each one that can make a chat is capped, and the rest are named here', () => {
+    // A chat command type added later fails to compile here until it is
+    // classified, and a protocol or route type fails the row.
+    const classified: Record<ChatCommand['type'], 'capped' | 'none'> = {
+      'chat.activate_tab': 'none',
+      'chat.answer_question': 'none',
+      'chat.archive_tab': 'none',
+      'chat.cancel_queued_message': 'none',
+      'chat.close_tab': 'capped',
+      'chat.close_tabs': 'capped',
+      'chat.commit_terminal_initial_prompt': 'none',
+      'chat.create_file_tab': 'capped',
+      'chat.create_tab': 'capped',
+      'chat.dismiss_attention': 'none',
+      'chat.dismiss_question': 'none',
+      'chat.edit_queued_message': 'none',
+      'chat.force_queued_message': 'none',
+      'chat.fork_tab': 'capped',
+      'chat.import_session': 'capped',
+      'chat.input_delivery_action': 'none',
+      'chat.mark_all_archives_read': 'none',
+      'chat.mark_archive_read': 'none',
+      'chat.mark_read': 'none',
+      'chat.mark_unread': 'none',
+      'chat.move_queued_message': 'none',
+      'chat.patch_tab_settings': 'none',
+      'chat.reject_plan_implementation_delivery': 'none',
+      'chat.reorder_tabs': 'none',
+      'chat.reset_to_point': 'none',
+      'chat.restore_archive': 'capped',
+      'chat.send_message': 'none',
+      'chat.set_approval_mode': 'none',
+      'chat.set_model': 'none',
+      'chat.set_queued_message_edit_lock': 'none',
+      'chat.set_scheduled_send_draft': 'none',
+      'chat.steer_queued_message': 'none',
+    };
+    const defined = new Set<string>([
+      ...Object.keys(classified),
+      ...CoreChatCreateParamsSchema.shape.action.options.map(
+        (option) => option.shape.type.value,
+      ),
+      ...CoreChatUpdateParamsSchema.shape.action.options.map(
+        (option) => option.shape.type.value,
+      ),
+      ...CoreChatArchiveParamsSchema.shape.action.options.map(
+        (option) => option.shape.type.value,
+      ),
+      ...CoreChatDeleteParamsSchema.shape.action.options.map(
+        (option) => option.shape.type.value,
+      ),
+      CoreChatForkParamsSchema.shape.action.shape.type.value,
+      ...Object.keys(CHAT_COMMAND_ROUTES),
+      ...Object.keys(CHAT_MESSAGE_COMMAND_ROUTES),
+    ]);
+    const classes = new Map<string, 'capped' | 'none'>(
+      Object.entries(classified),
+    );
+    const long = 'c'.repeat(129);
+    const capped = (type: string): boolean => {
+      try {
+        assertNewChatIdsWithinCap({
+          type,
+          tabId: long,
+          targetTabId: long,
+          replacementTabId: long,
+          replacementTab: { type: 'chat.create_tab', tabId: long },
+          destinationCreate: { type: 'chat.create_tab', tabId: long },
+          destinationTab: { id: long },
+          archiveEntryId: 'archived-chat',
+          chatId: long,
+          targetChatId: long,
+        });
+        return false;
+      } catch {
+        return true;
+      }
+    };
+    expect([...defined].filter((type) => !classes.has(type))).toEqual([]);
+    expect(
+      [...defined].sort().map((type) => ({ type, capped: capped(type) })),
+    ).toEqual(
+      [...defined]
+        .sort()
+        .map((type) => ({ type, capped: classes.get(type) === 'capped' })),
+    );
+    expect([...defined].filter(capped).sort()).toEqual([
+      'chat.close_tab',
+      'chat.close_tabs',
+      'chat.create_file_tab',
+      'chat.create_tab',
+      'chat.fork_tab',
+      'chat.import_session',
+      'chat.restore_archive',
+    ]);
+  });
+
+  it('counts a new chat id in bytes: an id of 64 three-byte characters sent straight to the dispatcher is refused, and never echoed', async () => {
+    const id = '\u754c'.repeat(64);
+    const commandId = 'relay-create-multibyte';
+    const before = await tabIds();
+    const refused = await refusal(
+      dispatcher().instruction(
+        'core.chat.create',
+        {
+          ...SCOPE,
+          commandId,
+          action: { type: 'chat.create_tab', tabId: id },
+          _meta: { idempotencyKey: commandId },
+        },
+        { caller: CALLER, metadata: { idempotencyKey: commandId } },
+      ),
+    );
+    expect(refused).toMatchObject(tooLong('tabId', 192));
+    expect(JSON.stringify(refused)).not.toContain(id);
+    expect(await tabIds()).toEqual(before);
+  });
+
+  it('refuses on the hosted dispatch and while the runtime shuts down, before the chat state or the dispatcher is called', async () => {
+    const command = jest.spyOn(service(), 'command');
+    const forward = jest.fn();
+    try {
+      for (const shuttingDown of [false, true]) {
+        const refused = await refusal(
+          dispatchTrustedChatCommand(
+            {
+              schemaVersion: 1,
+              commandId: `hosted-${String(shuttingDown)}`,
+              ...SCOPE,
+              command: { type: 'chat.create_tab', tabId: 'c'.repeat(129) },
+            },
+            {
+              port: service(),
+              caller: CALLER,
+              isShuttingDown: () => shuttingDown,
+              instruction: forward,
+            },
+          ),
+        );
+        expect(refused).toMatchObject(tooLong('tabId', 129));
+      }
+      expect(forward).not.toHaveBeenCalled();
+      expect(command).not.toHaveBeenCalled();
+    } finally {
+      command.mockRestore();
+    }
+    expect(await tabIds()).toEqual([]);
   });
 });

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isLatestUserMessageAmbient } from '../app-advisor/ambient-turn-policy';
 import type { BrowserWindow } from 'electron';
 import {
   CHAT_TRANSIENT_RETRY_DELAYS_MS,
@@ -593,7 +594,13 @@ async function dispatchScheduledRetry(
 
     const tab = await service.dependencies.readChatTab(entry.target);
     if (!isLiveEntry(key, generation, entry)) return;
-    if (!tab || isLatestUserMessageHidden(tab.messages)) {
+    // An ambient Slack message (CAN-9801) is never replayed: a retry would
+    // run someone else's text as an unrestricted turn.
+    if (
+      !tab ||
+      isLatestUserMessageHidden(tab.messages) ||
+      isLatestUserMessageAmbient(tab.messages)
+    ) {
       clearLiveEntry(key, entry);
       return;
     }

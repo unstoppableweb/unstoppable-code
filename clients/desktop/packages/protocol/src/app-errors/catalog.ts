@@ -196,6 +196,19 @@ export const APP_ERROR_CATALOG = {
     },
     summary: 'Network unavailable',
   },
+  // CAN-9084: the local loopback between the harness and the app's gateway
+  // proxy closed mid-stream. Shown on web transcripts too, so the copy names
+  // the computer running the chat, not "this computer".
+  'external.local_connection_interrupted': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: "Couldn't receive the full response.",
+      description:
+        'A proxy, VPN, or security app on the computer running this chat closed the connection. Allow localhost (127.0.0.1) through it.',
+    },
+    summary: 'Local connection to the model gateway interrupted',
+  },
   'external.service_unavailable': {
     kind: 'external',
     recovery: 'try_again',

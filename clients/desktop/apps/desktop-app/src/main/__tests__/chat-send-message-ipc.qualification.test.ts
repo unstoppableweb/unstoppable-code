@@ -4,12 +4,62 @@ import type * as ActiveChatInputModule from '../services/active-chat-input';
 import type { inlineTurnRunsModule } from './helpers/inline-agent-runs';
 import type * as BackgroundServiceRefusalModule from '../agent-runs/background-service-refusal';
 import type * as TurnRunsForRefusalModule from '../agent-runs/turn-runs';
+import type * as PipelineEditorChatServiceModule from '../pipeline-editor/chat-service';
 import type * as OperationsForRefusalModule from '@canopy/core-runtime/node/operations';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as approvalAuthority from '../lib/chat-turn-approval-authority';
 import * as mainProcessLogging from '../lib/main-process-logging';
 import { getWorktreeAttachmentsDir } from '../lib/paths';
 import { dispatchWorktreeChatTurn } from '../lib/worktree-chat-turn';
+import type {
+  WorkerAgentTurnEvent,
+  WorkerAgentTurnLaunch,
+  WorkerAgentTurnRunParams,
+} from '@canopy/protocol/canopy-core';
+import { windowAgentInterfacePort } from '../agents/agent-interface-port';
+import { serveTurn, type TurnServingHost } from '../agent-runs/served-turn';
+import { SERVED_TURN_SURFACES } from '../agent-runs/served-turn-surfaces';
+import { receiveTurnHostMembers } from '../agent-runs/turn-host-members';
+import {
+  desktopTurnRouteLifecycle,
+  registerServedRunRoute,
+  servedRunRouteCount,
+  withServedRunRoute,
+} from '../agent-runs/turn-route-registry';
+import { beginServedTurnHandle } from '../agent-runs/served-turn-handle';
+import {
+  PIPELINE_EDITOR_HOME_ROOT_ID,
+  WORKFLOW_ASSISTANT_HOME_ROOT_ID_PREFIX,
+  appManagedTurnRoot,
+  resolveAppManagedTurnRoot,
+} from '../agent-runs/app-managed-turn-root';
+import { workerRootPath } from '../agent-runs/worker-root-path';
+import type {
+  CoreChatTurnRun,
+  CoreChatTurnRunResult,
+} from '@canopy/core-runtime/node/agent/turns';
+import {
+  sampleRevisionThenRead,
+  type TurnGateAnswer,
+} from '../agent-runs/turn-serving-ports';
+import { chatTurnApprovalRevision } from '../agent-runs/turn-approval-revision';
+import {
+  markChatApprovalStateChanged,
+  markPreferencesAuthorityConfirmed,
+  markPreferencesAuthorityUnconfirmed,
+  markWorkspaceApprovalRulesChanged,
+  trackWorkspaceApprovalRulesSave,
+} from '../approvals/rule-revisions';
 import { setRemoteControllerNameResolver } from '../remote-control/host/remote-sender-label';
 const mockEditRetainedTerminalAgentInput = jest
   .fn<Promise<void>, [unknown]>()
@@ -7684,4 +7734,1414 @@ describe('the portable launch of a worktree-path turn (CAN-8929)', () => {
       expect((await launchOf(markers))?.prompt).toBeNull();
     },
   );
+});
+
+describe('a Pipeline Editor turn the worker serves from its launch (CAN-9113)', () => {
+  const editorRuntime = {
+    projectId: 'pipeline-editor',
+    worktreeId: 'wf-1',
+    chatId: 'chat-1',
+    providerType: 'claude',
+    model: null,
+    pluginSelections: null,
+    deferredToolsAllowed: true,
+  };
+  const members = {
+    nativeHistory: { persist: false, continuedUserMessageId: null },
+    pluginSelections: {
+      collectionIds: [],
+      skillRefs: [],
+      pluginRefs: [],
+      mcpServerRefs: [],
+    },
+    assistantMode: 'pipeline-editor',
+    toolProfileHash: 'hash',
+    pipelineEditorRuntime: editorRuntime,
+  };
+  const { pipelineEditorRuntime: _descriptor, ...workerMembers } = members;
+  void _descriptor;
+  const record = {
+    members: workerMembers,
+    send: { userInitiatedTurn: true, approval: {} },
+  };
+  const launch: WorkerAgentTurnLaunch = {
+    format: 'canopy.agent-turn-launch.v1',
+    cwdRootId: 'root',
+    repoId: null,
+    surface: 'pipeline_editor',
+    executionHarness: 'claude',
+    model: {
+      selectedModelId: null,
+      thinkingLevel: null,
+      speed: null,
+      contextWindow: null,
+    },
+    mode: { planMode: false, codexProposalMode: null },
+    approval: { mode: 'ask', policyRevision: 3, admissionId: 'admission' },
+    session: {
+      providerSessionId: null,
+      reconstructionSeedId: null,
+      fork: null,
+    },
+    instructions: {
+      systemPromptAppend: null,
+      globalInstructionsBlock: null,
+      globalInstructionsSnapshot: null,
+    },
+    capabilities: {
+      applyGlobalPluginDefaults: null,
+      deferredToolsAllowed: true,
+      codeGraphToolsAdvertised: null,
+      rtkEnabled: false,
+    },
+    delegation: null,
+    codex: null,
+    executionContext: null,
+    billing: {
+      routes: [],
+      subscriptionOverride: null,
+      accountProxy: null,
+      requiredAccountProxyConnectionId: null,
+    },
+    prompt: {
+      messageId: 'message',
+      blocks: [{ type: 'text', text: 'Add a step' }],
+    },
+  };
+  const params: WorkerAgentTurnRunParams = {
+    turnRunId: 'served-run',
+    scope: {
+      workspaceId: 'pipeline-editor',
+      worktreeId: 'wf-1',
+      chatId: 'chat-1',
+    },
+    turnId: 'message',
+    eventNamespace: 'initial',
+    providerId: 'claude',
+    model: null,
+    materializationId: null,
+    launch,
+  };
+  const route = {
+    acceptTurnRoot: () => Promise.resolve(true),
+    drainEventsBeforeRemoval: () => Promise.resolve(),
+    onRemoved: () => undefined,
+  };
+
+  function servingHost(
+    gates: {
+      approval?: () => TurnGateAnswer;
+      current?: () => TurnGateAnswer;
+    } = {},
+  ) {
+    const sent: string[] = [];
+    const events: WorkerAgentTurnEvent[] = [];
+    const created: unknown[] = [];
+    const failedBeforeSend: unknown[] = [];
+    let onEvent: ((data: unknown) => Promise<void>) | undefined;
+    let reads = 0;
+    const session = {
+      ...makeMockSession(),
+      sendMessage: jest.fn((text: string) => {
+        sent.push(text);
+        void Promise.resolve().then(() =>
+          onEvent?.({ type: 'result', subtype: 'success' }),
+        );
+      }),
+    };
+    const host: TurnServingHost = {
+      rootPath: () => Promise.resolve('/workspace/root'),
+      admittedApprovalRules: () => [],
+      gates: {
+        approvalStillCurrent: () =>
+          (gates.approval ?? (() => ({ kind: 'pass' })))(),
+        pipelineEditorTurnCurrent: () =>
+          (gates.current ?? (() => ({ kind: 'pass' })))(),
+      },
+      routes: {
+        forRun: (turnRunId) => {
+          const bound = desktopTurnRouteLifecycle.forRun(turnRunId);
+          return {
+            ...bound,
+            failedBeforeSend: (error) => {
+              failedBeforeSend.push(error);
+              bound.failedBeforeSend(error);
+            },
+          };
+        },
+      },
+      interfacePort: () => windowAgentInterfacePort(() => null),
+      recoverNativeHistory: () => Promise.resolve(''),
+      forgetNativeConversation: () => Promise.resolve(),
+      pipelineEditorRuntime: () => {
+        throw new Error('These rows serve no editor runtime.');
+      },
+      readApproval: () => {
+        reads += 1;
+        return Promise.resolve({
+          revisionBeforeRead: reads,
+          approvalMode: 'ask',
+          chatApprovalMode: 'ask',
+          sessionApprovalRules: [],
+        });
+      },
+      applyApproval: () => undefined,
+      createSession: (_ref, options, handler) => {
+        created.push(options);
+        onEvent = handler;
+        return Promise.resolve(session);
+      },
+      stop: () => Promise.resolve(),
+    };
+    const sink = (event: WorkerAgentTurnEvent): Promise<void> => {
+      events.push(event);
+      return Promise.resolve();
+    };
+    return {
+      host,
+      sink,
+      sent,
+      events,
+      created,
+      failedBeforeSend,
+      reads: () => reads,
+    };
+  }
+
+  describe('the worker side', () => {
+    let release: () => void;
+    beforeEach(() => {
+      release = registerServedRunRoute(params.turnRunId, route);
+    });
+    afterEach(() => {
+      release();
+    });
+
+    it('sends the launch prompt once after the gates, then accepted and terminal', async () => {
+      const h = servingHost();
+      await expect(
+        serveTurn(params, record, h.host, new AbortController().signal, h.sink),
+      ).resolves.toMatchObject({
+        turnRunId: 'served-run',
+        status: 'completed',
+      });
+      expect(h.sent).toEqual(['Add a step']);
+      expect(h.events.map((event) => event.kind)).toEqual([
+        'accepted',
+        'transcript',
+        'terminal',
+      ]);
+      expect(h.created).toEqual([
+        expect.objectContaining({
+          cwd: '/workspace/root',
+          assistantMode: 'pipeline-editor',
+          toolProfileHash: 'hash',
+        }),
+      ]);
+    });
+
+    it('a rebound editor chat never reaches the provider', async () => {
+      const h = servingHost({
+        current: () => ({ kind: 'refuse', reason: 'superseded' }),
+      });
+      await expect(
+        serveTurn(params, record, h.host, new AbortController().signal, h.sink),
+      ).rejects.toThrow('superseded');
+      expect(h.sent).toEqual([]);
+    });
+
+    it('a gate that throws sends nothing', async () => {
+      const h = servingHost({
+        approval: () => {
+          throw new Error('unreadable');
+        },
+      });
+      await expect(
+        serveTurn(params, record, h.host, new AbortController().signal, h.sink),
+      ).rejects.toThrow('its gate failed');
+      expect(h.sent).toEqual([]);
+    });
+
+    it('a stale approval is read again, and one still stale after 3 reads is refused', async () => {
+      let answers = 0;
+      const once = servingHost({
+        approval: () =>
+          answers++ === 0 ? { kind: 'stale' } : { kind: 'pass' },
+      });
+      await serveTurn(
+        params,
+        record,
+        once.host,
+        new AbortController().signal,
+        once.sink,
+      );
+      expect(once.reads()).toBe(2);
+      expect(once.sent).toEqual(['Add a step']);
+
+      const always = servingHost({ approval: () => ({ kind: 'stale' }) });
+      await expect(
+        serveTurn(
+          params,
+          record,
+          always.host,
+          new AbortController().signal,
+          always.sink,
+        ),
+      ).rejects.toThrow('kept changing');
+      expect(always.reads()).toBe(3);
+      expect(always.sent).toEqual([]);
+    });
+
+    it('fails before any session exists without route state, or with a function in its record', async () => {
+      const bad = {
+        ...record,
+        members: {
+          ...workerMembers,
+          nativeHistory: {
+            persist: false,
+            continuedUserMessageId: null,
+            recoverHistory: () => '',
+          },
+        },
+      };
+      const withFunction = servingHost();
+      await expect(
+        serveTurn(
+          params,
+          bad,
+          withFunction.host,
+          new AbortController().signal,
+          withFunction.sink,
+        ),
+      ).rejects.toBeDefined();
+      expect(withFunction.created).toEqual([]);
+
+      release();
+      const unrouted = servingHost();
+      await expect(
+        serveTurn(
+          params,
+          record,
+          unrouted.host,
+          new AbortController().signal,
+          unrouted.sink,
+        ),
+      ).rejects.toBeDefined();
+      expect(unrouted.created).toEqual([]);
+    });
+  });
+
+  it('the host-members record crosses as plain data only', () => {
+    expect(receiveTurnHostMembers(members)).toEqual({ ok: true, members });
+    class Runtime {
+      readonly projectId = editorRuntime.projectId;
+      readonly worktreeId = editorRuntime.worktreeId;
+      readonly chatId = editorRuntime.chatId;
+      readonly providerType = editorRuntime.providerType;
+      readonly model = null;
+      readonly pluginSelections = null;
+      readonly deferredToolsAllowed = true;
+    }
+    for (const value of [
+      {
+        ...members,
+        nativeHistory: { ...members.nativeHistory, recoverHistory: () => '' },
+      },
+      { ...members, pipelineEditorRuntime: new Runtime() },
+    ])
+      expect(receiveTurnHostMembers(value)).toEqual({
+        ok: false,
+        reason: 'the record holds more than plain data',
+      });
+    expect(receiveTurnHostMembers({ ...members, sessionToken: 'x' }).ok).toBe(
+      false,
+    );
+  });
+
+  it('route state is released on every way a run ends, and when begin fails', async () => {
+    for (const status of ['completed', 'failed', 'cancelled']) {
+      let settle: (value: { status: string }) => void = () => undefined;
+      const settled = new Promise<{ status: string }>((resolve) => {
+        settle = resolve;
+      });
+      await withServedRunRoute(`run-${status}`, route, () =>
+        Promise.resolve({ settled }),
+      );
+      expect(servedRunRouteCount()).toBe(1);
+      settle({ status });
+      await settled;
+      await Promise.resolve();
+      expect(servedRunRouteCount()).toBe(0);
+    }
+    await expect(
+      withServedRunRoute('run-refused', route, () =>
+        Promise.reject(new Error('refused')),
+      ),
+    ).rejects.toThrow('refused');
+    expect(servedRunRouteCount()).toBe(0);
+  });
+
+  it('only the Pipeline Editor is served from its launch', () => {
+    expect(
+      Object.entries(SERVED_TURN_SURFACES)
+        .filter(([, served]) => served)
+        .map(([surface]) => surface),
+    ).toEqual(['pipeline_editor']);
+  });
+  describe('the approval re-read the gate compares against (W14 G2)', () => {
+    const chat = {
+      projectId: 'project-g2',
+      worktreeId: 'wt-g2',
+      chatId: 'chat-g2',
+    };
+
+    it('samples the revision before the read starts, so a change during the read is seen', async () => {
+      let revision = 1;
+      const read = await sampleRevisionThenRead(
+        () => revision,
+        () => {
+          revision = 2;
+          return Promise.resolve({ approvalMode: 'ask' });
+        },
+      );
+      expect(read).toEqual({ approvalMode: 'ask', revisionBeforeRead: 1 });
+      expect(revision).not.toBe(read.revisionBeforeRead);
+    });
+
+    it('every writer of an input the re-read uses moves the revision', async () => {
+      const moves = async (write: () => unknown): Promise<boolean> => {
+        const before = chatTurnApprovalRevision(chat);
+        await write();
+        return chatTurnApprovalRevision(chat) !== before;
+      };
+      expect(await moves(() => markChatApprovalStateChanged(chat))).toBe(true);
+      expect(
+        await moves(() => markWorkspaceApprovalRulesChanged(chat.projectId)),
+      ).toBe(true);
+      let settleSave: () => void = () => undefined;
+      const save = new Promise<void>((resolve) => {
+        settleSave = resolve;
+      });
+      expect(
+        await moves(() => {
+          void trackWorkspaceApprovalRulesSave(chat.projectId, save);
+        }),
+      ).toBe(true);
+      expect(
+        await moves(async () => {
+          settleSave();
+          await save;
+          await Promise.resolve();
+        }),
+      ).toBe(true);
+      const { beginPendingApprovalDefaultWrite } = jest.requireActual<
+        typeof ApprovalModeResolutionModule
+      >('../lib/approval-mode-resolution');
+      let endDefaultWrite: () => void = () => undefined;
+      expect(
+        await moves(() => {
+          endDefaultWrite = beginPendingApprovalDefaultWrite('worktree');
+        }),
+      ).toBe(true);
+      expect(await moves(() => endDefaultWrite())).toBe(true);
+      expect(
+        await moves(() =>
+          markPreferencesAuthorityUnconfirmed({
+            globalApprovalRules: [],
+            approvalDefaults: {
+              worktree: 'ask',
+              cowork: 'ask',
+              appAdvisor: 'ask',
+            },
+          }),
+        ),
+      ).toBe(true);
+      expect(await moves(() => markPreferencesAuthorityConfirmed())).toBe(true);
+    });
+
+    it('chat state marks every tab key the re-read uses, selectedRepoId included', () => {
+      const repository = readFileSync(
+        join(__dirname, '../services/chat-state-v2-repository.ts'),
+        'utf8',
+      );
+      const keys =
+        /APPROVAL_STATE_PATCH_KEYS = \[([^\]]*)\]/.exec(repository)?.[1] ?? '';
+      const marked = new Set(
+        Array.from(keys.matchAll(/'([^']+)'/g), (match) => match[1]),
+      );
+      const authority = readFileSync(
+        join(__dirname, '../lib/chat-turn-approval-authority.ts'),
+        'utf8',
+      );
+      const readByReRead = new Set(
+        Array.from(authority.matchAll(/\btab\??\.(\w+)/g), (match) => match[1]),
+      );
+      readByReRead.add('selectedRepoId');
+      for (const key of readByReRead)
+        expect([key, marked.has(key)]).toEqual([key, true]);
+      for (const mutation of [
+        'tab.created',
+        'tab.metadata_patched',
+        'tab.removed',
+        'archive.upserted',
+      ])
+        expect(repository).toContain(`mutation.type === '${mutation}'`);
+    });
+  });
+  describe('a served run settles its dispatch at acceptance, or with its pre-send failure (E1)', () => {
+    class SignInExpiredError extends Error {
+      constructor() {
+        super('Sign in again to use this model.');
+        this.name = 'SignInExpiredError';
+      }
+    }
+    // The core's half, an accepted promise that settles on every end path,
+    // is pinned in the core chat-turn-runs golden.
+    function coreRun(
+      host: TurnServingHost,
+      signal: AbortSignal,
+    ): CoreChatTurnRun {
+      const ref = {
+        turnRunId: params.turnRunId,
+        operationId: 'served-operation',
+        scope: params.scope,
+        turnId: params.turnId,
+        eventNamespace: params.eventNamespace,
+      };
+      let accept: (outcome: 'accepted' | CoreChatTurnRunResult) => void = () =>
+        undefined;
+      const accepted = new Promise<'accepted' | CoreChatTurnRunResult>(
+        (resolve) => {
+          accept = resolve;
+        },
+      );
+      const settled = serveTurn(params, record, host, signal, (event) => {
+        if (event.kind === 'accepted') accept('accepted');
+        return Promise.resolve();
+      })
+        .then(
+          (result): CoreChatTurnRunResult =>
+            result.status === 'failed'
+              ? {
+                  status: 'failed',
+                  ref,
+                  error: {
+                    kind: 'internal',
+                    message: 'The turn failed.',
+                    retry: { kind: 'never' },
+                  },
+                  eventCount: result.eventCount,
+                }
+              : { status: result.status, ref, eventCount: result.eventCount },
+          (): CoreChatTurnRunResult => ({
+            status: 'failed',
+            ref,
+            error: {
+              kind: 'internal',
+              message: 'The turn failed.',
+              retry: { kind: 'never' },
+            },
+            eventCount: null,
+          }),
+        )
+        .then((result) => {
+          accept(result);
+          return result;
+        });
+      return { ref, settled, accepted };
+    }
+    function beginServed(host: TurnServingHost): {
+      handle: ReturnType<typeof beginServedTurnHandle>;
+      settled: () => Promise<unknown>;
+    } {
+      const controller = new AbortController();
+      let run: CoreChatTurnRun | undefined;
+      const handle = beginServedTurnHandle({
+        turnRunId: params.turnRunId,
+        route,
+        controller,
+        begin: () => {
+          run = coreRun(host, controller.signal);
+          return Promise.resolve(run);
+        },
+      });
+      return { handle, settled: () => run?.settled ?? Promise.resolve() };
+    }
+    function heldSession(h: ReturnType<typeof servingHost>): {
+      host: TurnServingHost;
+      open: () => void;
+    } {
+      let open: () => void = () => undefined;
+      const held = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      return {
+        open,
+        host: {
+          ...h.host,
+          routes: desktopTurnRouteLifecycle,
+          createSession: async (...args) => {
+            await held;
+            return h.host.createSession(...args);
+          },
+        },
+      };
+    }
+
+    it('a failure before the send rejects the dispatch with that same error, and keeps no route state', async () => {
+      const failure = new SignInExpiredError();
+      const h = servingHost();
+      const { handle, settled } = beginServed({
+        ...h.host,
+        routes: desktopTurnRouteLifecycle,
+        createSession: () => Promise.reject(failure),
+      });
+      const served = await handle;
+      await expect(served.untilAccepted()).rejects.toBe(failure);
+      await settled();
+      expect(servedRunRouteCount()).toBe(0);
+      expect(h.sent).toEqual([]);
+    });
+
+    it('the dispatch settles only once the turn is accepted', async () => {
+      const h = servingHost();
+      const { host, open } = heldSession(h);
+      const { handle, settled } = beginServed(host);
+      let accepted = false;
+      const until = (await handle).untilAccepted().then(() => {
+        accepted = true;
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(accepted).toBe(false);
+      open();
+      await until;
+      expect(h.sent).toEqual(['Add a step']);
+      await settled();
+      expect(servedRunRouteCount()).toBe(0);
+    });
+
+    it('a stop before acceptance settles the dispatch with the stop, never leaving it pending', async () => {
+      const h = servingHost();
+      const { host, open } = heldSession(h);
+      const { handle, settled } = beginServed(host);
+      const served = await handle;
+      const until = served.untilAccepted();
+      served.abandon();
+      open();
+      await expect(until).rejects.toMatchObject({ name: 'AbortError' });
+      expect(h.sent).toEqual([]);
+      await settled();
+      expect(servedRunRouteCount()).toBe(0);
+    });
+
+    it("a marker the core could not write rejects the dispatch with the writer's error", async () => {
+      const writeFailure = new Error('The marker was not written.');
+      const ref = {
+        turnRunId: 'marker-run',
+        operationId: 'marker-operation',
+        scope: params.scope,
+        turnId: params.turnId,
+        eventNamespace: params.eventNamespace,
+      };
+      const handle = await beginServedTurnHandle({
+        turnRunId: 'marker-run',
+        route,
+        controller: new AbortController(),
+        begin: () =>
+          Promise.resolve({
+            ref,
+            settled: Promise.resolve<CoreChatTurnRunResult>({
+              status: 'failed',
+              ref,
+              error: {
+                kind: 'internal',
+                message: 'The turn failed.',
+                retry: { kind: 'never' },
+              },
+              eventCount: 1,
+            }),
+            accepted: Promise.resolve({
+              status: 'accept_failed' as const,
+              error: writeFailure,
+            }),
+          }),
+      });
+      await expect(handle.untilAccepted()).rejects.toBe(writeFailure);
+      await Promise.resolve();
+      expect(servedRunRouteCount()).toBe(0);
+    });
+
+    const realTurnRuns = (): typeof TurnRunsForRefusalModule =>
+      jest.requireActual<typeof TurnRunsForRefusalModule>(
+        '../agent-runs/turn-runs',
+      );
+    const chatScope = {
+      projectId: params.scope.workspaceId,
+      worktreeId: params.scope.worktreeId,
+      chatId: params.scope.chatId,
+    };
+    const liveRequest = (
+      turnId: string,
+    ): TurnRunsForRefusalModule.BeginChatTurnRunRequest =>
+      ({
+        scope: params.scope,
+        turnId,
+        settleOn: 'root-terminal',
+      }) as TurnRunsForRefusalModule.BeginChatTurnRunRequest;
+
+    it('an ordinary Stop settles a served run whose provider stays silent, and leaves nothing live', async () => {
+      const turnRuns = realTurnRuns();
+      const h = servingHost();
+      const silent: TurnServingHost = {
+        ...h.host,
+        routes: desktopTurnRouteLifecycle,
+        createSession: async (...args) => ({
+          ...(await h.host.createSession(...args)),
+          sendMessage: jest.fn(),
+        }),
+      };
+      const controller = new AbortController();
+      let run: CoreChatTurnRun | undefined;
+      const settle = jest.fn();
+      const handle = await beginServedTurnHandle({
+        turnRunId: params.turnRunId,
+        route,
+        controller,
+        begin: () => {
+          run = coreRun(silent, controller.signal);
+          return Promise.resolve(run);
+        },
+        onBegun: (served) =>
+          turnRuns.registerServedRunLive(liveRequest(params.turnId), {
+            ...served,
+            settle: (outcome) => {
+              settle(outcome);
+              served.settle(outcome);
+            },
+          }),
+      });
+      await handle.untilAccepted();
+      const otherChat = { ...chatScope, chatId: 'another-chat' };
+      turnRuns.settleStoppedChatTurnRuns(otherChat, params.turnId);
+      turnRuns.settleStoppedChatTurnRuns(otherChat, undefined);
+      expect(settle).not.toHaveBeenCalled();
+      turnRuns.settleStoppedChatTurnRuns(chatScope, params.turnId);
+      await expect(run?.settled).resolves.toMatchObject({
+        status: 'cancelled',
+      });
+      expect(servedRunRouteCount()).toBe(0);
+      turnRuns.settleStoppedChatTurnRuns(chatScope, params.turnId);
+      expect(settle.mock.calls).toEqual([['cancelled']]);
+    });
+
+    it('a Stop before the provider send cancels a served run, so the prompt is never sent', async () => {
+      const h = servingHost();
+      const { host, open } = heldSession(h);
+      const accepted: unknown[] = [];
+      const controller = new AbortController();
+      let run: CoreChatTurnRun | undefined;
+      const served = await beginServedTurnHandle({
+        turnRunId: params.turnRunId,
+        route,
+        controller,
+        begin: () => {
+          run = coreRun(
+            {
+              ...host,
+              createSession: async (...args) => {
+                const session = await host.createSession(...args);
+                return {
+                  ...session,
+                  sendMessage: (
+                    ...send: Parameters<typeof session.sendMessage>
+                  ) => {
+                    accepted.push(send[0]);
+                    return session.sendMessage(...send);
+                  },
+                };
+              },
+            },
+            controller.signal,
+          );
+          return Promise.resolve(run);
+        },
+      });
+      const until = served.untilAccepted();
+      served.settle('cancelled');
+      open();
+      await expect(until).rejects.toMatchObject({ name: 'AbortError' });
+      await run?.settled;
+      expect(accepted).toEqual([]);
+      expect(h.sent).toEqual([]);
+      expect(servedRunRouteCount()).toBe(0);
+    });
+
+    it('a newer turn supersedes a served run as it supersedes a staged one', () => {
+      const turnRuns = realTurnRuns();
+      const served = (): {
+        handle: TurnRunsForRefusalModule.ChatTurnRunHandle;
+        settle: jest.Mock;
+      } => {
+        const settle = jest.fn();
+        return {
+          settle,
+          handle: {
+            turnRunId: 'run',
+            served: true,
+            signal: new AbortController().signal,
+            execute: () => Promise.reject(new Error('served')),
+            executeSync: () => {
+              throw new Error('served');
+            },
+            observe: () => {
+              throw new Error('served');
+            },
+            accepted: () => undefined,
+            settle,
+            abandon: () => undefined,
+            untilAccepted: () => Promise.resolve(),
+          },
+        };
+      };
+      const first = served();
+      const releaseFirst = turnRuns.registerServedRunLive(
+        liveRequest('turn-a'),
+        first.handle,
+      );
+      const second = served();
+      const releaseSecond = turnRuns.registerServedRunLive(
+        liveRequest('turn-b'),
+        second.handle,
+      );
+      expect(first.settle.mock.calls).toEqual([['cancelled']]);
+      releaseFirst();
+      const continuation = served();
+      const releaseContinuation = turnRuns.registerServedRunLive(
+        liveRequest('turn-b'),
+        continuation.handle,
+      );
+      expect(second.settle.mock.calls).toEqual([['completed']]);
+      releaseSecond();
+      releaseContinuation();
+    });
+
+    it('a session route kept after its served run settles still drains and accepts a root', async () => {
+      const h = servingHost();
+      let lifecycle:
+        | Parameters<TurnServingHost['createSession']>[4]
+        | undefined;
+      const { handle, settled } = beginServed({
+        ...h.host,
+        routes: desktopTurnRouteLifecycle,
+        createSession: (ref, options, onEvent, port, life) => {
+          lifecycle = life;
+          return h.host.createSession(ref, options, onEvent, port, life);
+        },
+      });
+      await (await handle).untilAccepted();
+      await settled();
+      expect(servedRunRouteCount()).toBe(0);
+      await expect(
+        lifecycle?.drainEventsBeforeRemoval(),
+      ).resolves.toBeUndefined();
+      await expect(lifecycle?.acceptTurnRoot('message')).resolves.toBe(true);
+    });
+
+    it('the accepted writer is composed in process only, never carried by params or a wire schema', () => {
+      const repoRoot = join(__dirname, '../../../../..');
+      const sources = (dir: string): string[] =>
+        readdirSync(join(repoRoot, dir), {
+          recursive: true,
+          withFileTypes: true,
+        })
+          .filter(
+            (entry) =>
+              entry.isFile() &&
+              entry.name.endsWith('.ts') &&
+              !entry.name.endsWith('.test.ts') &&
+              !entry.parentPath.includes('__tests__'),
+          )
+          .map((entry) =>
+            join(entry.parentPath, entry.name).slice(repoRoot.length + 1),
+          );
+      const naming = (dir: string, pattern: RegExp): string[] =>
+        sources(dir).filter((file) =>
+          pattern.test(readFileSync(join(repoRoot, file), 'utf8')),
+        );
+      expect(naming('packages/protocol/src', /acceptedWriter/)).toEqual([]);
+      expect(naming('apps/core-daemon/src', /chatTurnRuns\.begin\(/)).toEqual(
+        [],
+      );
+      expect(
+        naming('apps/desktop-app/src/main', /chatTurnRuns\.begin\(/),
+      ).toEqual(['apps/desktop-app/src/main/agent-runs/turn-runs.ts']);
+    });
+
+    it("the serving host acquires a served run's session inside that run's worker execution", async () => {
+      const { desktopTurnServingHost } =
+        await import('../agent-runs/turn-serving-host');
+      const router = await import('../agents/session-event-router');
+      const { currentAgentWorkerContext } =
+        await import('../agent-runs/agent-worker-context');
+      let seen: unknown;
+      const acquire = jest
+        .spyOn(router, 'getOrCreateRoutedSession')
+        .mockImplementation(() => {
+          seen = currentAgentWorkerContext();
+          return Promise.resolve({} as never);
+        });
+      try {
+        await desktopTurnServingHost().createSession(
+          { turnRunId: 'context-run', scope: params.scope, userMessageId: 'm' },
+          {} as never,
+          () => Promise.resolve(),
+          windowAgentInterfacePort(() => null),
+          {
+            turnUserMessageId: 'm',
+            acceptTurnRoot: () => Promise.resolve(true),
+            drainEventsBeforeRemoval: () => Promise.resolve(),
+            onRemoved: () => undefined,
+          },
+        );
+        expect(seen).toEqual({ kind: 'turn', runId: 'context-run' });
+      } finally {
+        acquire.mockRestore();
+      }
+    });
+  });
+
+  describe('the Pipeline Editor dispatch starts observability exactly once', () => {
+    const spies: Array<{ mockRestore(): void }> = [];
+    const startChatTurn = jest.fn();
+    const completeChatTurn = jest.fn<void, unknown[]>();
+    afterEach(() => {
+      for (const spy of spies.splice(0)) spy.mockRestore();
+      startChatTurn.mockClear();
+      completeChatTurn.mockClear();
+      mockedReadPreferencesFile.mockReset();
+      delete chatStateMock().forgetNativeConversationId;
+    });
+    // The host's chat state mock has no native-history member; these rows
+    // add it and take it away again.
+    const chatStateMock = (): Record<string, unknown> =>
+      jest.requireMock<Record<string, unknown>>(
+        '../services/chat-state-service',
+      );
+
+    async function dispatchEditorTurn(
+      overrides: Record<string, unknown>,
+      begin:
+        | 'served'
+        | 'staged'
+        | ((
+            handle: TurnRunsForRefusalModule.ChatTurnRunHandle,
+          ) => Promise<TurnRunsForRefusalModule.ChatTurnRunHandle>),
+    ): Promise<{ begin: jest.Mock; createSession: jest.Mock }> {
+      const { dispatchPipelineEditorChatMessage } = jest.requireActual<
+        typeof PipelineEditorChatServiceModule
+      >('../pipeline-editor/chat-service');
+      const ingest = await import('../observability/ingest');
+      const monitor = await import('../resource-monitor');
+      const modelRuntime = await import('../agents/agent-model-runtime');
+      const gateway = await import('../lib/model-gateway-turn');
+      const paths = await import('../lib/paths');
+      const editorRuntime = await import('../pipeline-editor/runtime');
+      const router = await import('../agents/session-event-router');
+      const turnRuns = jest.requireMock<typeof TurnRunsForRefusalModule>(
+        '../agent-runs/turn-runs',
+      );
+      const inlineBegin = turnRuns.beginChatTurnRun;
+      mockedReadPreferencesFile.mockResolvedValue(makePreferences());
+      chatStateMock().forgetNativeConversationId = jest.fn();
+      const session = {
+        setContextWindow: jest.fn(() => Promise.resolve()),
+        setPlanMode: jest.fn(() => Promise.resolve()),
+        setApprovalMode: jest.fn(() => Promise.resolve()),
+        sendMessage: jest.fn(),
+      };
+      const createSession = jest
+        .spyOn(router, 'getOrCreateRoutedSession')
+        .mockResolvedValue(session as never);
+      const beginSpy = jest
+        .spyOn(turnRuns, 'beginChatTurnRun')
+        .mockImplementation(async (request) => {
+          const handle = await inlineBegin(request);
+          if (typeof begin === 'function') return begin(handle);
+          return begin === 'served' ? { ...handle, served: true } : handle;
+        });
+      spies.push(
+        createSession,
+        beginSpy,
+        jest.spyOn(ingest, 'getExecutionObservabilityIngest').mockReturnValue({
+          startChatTurn,
+          completeChatTurn,
+          observeChatEvent: jest.fn(),
+          recordInjectedPromptForOpenChatTurn: jest.fn(),
+        } as never),
+        jest.spyOn(monitor, 'getResourceMonitorService').mockReturnValue({
+          reserveChatTurnStart: () => Promise.resolve({ release: jest.fn() }),
+        } as never),
+        jest
+          .spyOn(modelRuntime, 'resolveAgentModelRuntime')
+          .mockImplementation((options) =>
+            Promise.resolve({
+              runtimeModel: options.model,
+              providerType: options.providerType,
+              executionHarness: options.executionHarness,
+            } as never),
+          ),
+        jest
+          .spyOn(gateway, 'assertTurnModelGatewayRoute')
+          .mockResolvedValue(undefined),
+        jest
+          .spyOn(paths, 'getPipelineEditorHomeDir')
+          .mockReturnValue(join(process.env.TMPDIR ?? __dirname, 'pe-home')),
+        jest
+          .spyOn(editorRuntime, 'createPipelineEditorToolRuntime')
+          .mockReturnValue({} as never),
+      );
+      await dispatchPipelineEditorChatMessage(
+        {
+          projectId: 'pipeline-editor',
+          worktreeId: 'pipeline-editor',
+          chatId: 'editor-observed',
+          userMessageId: `observed-${typeof begin === 'string' ? begin : 'custom'}`,
+          text: 'Add a step',
+          providerType: 'claude',
+          model: 'claude-sonnet-4-6',
+          ...overrides,
+        } as never,
+        { getMainWindow: () => null, toolSurfaces: {} as never },
+      );
+      return {
+        begin: beginSpy as unknown as jest.Mock,
+        createSession: createSession as unknown as jest.Mock,
+      };
+    }
+    const order = (mock: jest.Mock): number =>
+      mock.mock.invocationCallOrder[0] ?? Number.NaN;
+    const launchPrompt = (begin: jest.Mock): unknown => {
+      const calls = begin.mock.calls as Array<
+        [{ launch?: { prompt?: unknown } } | undefined]
+      >;
+      return calls[0]?.[0]?.launch?.prompt;
+    };
+
+    it('a turn that carries no launch prompt starts it once, after its session', async () => {
+      const { begin, createSession } = await dispatchEditorTurn(
+        { hiddenContext: { text: 'context' } },
+        'staged',
+      );
+      expect(launchPrompt(begin)).toBeNull();
+      expect(startChatTurn).toHaveBeenCalledTimes(1);
+      expect(order(startChatTurn)).toBeGreaterThan(order(createSession));
+    });
+
+    it('a served launch starts it once, before begin, and creates no session', async () => {
+      const { begin, createSession } = await dispatchEditorTurn({}, 'served');
+      expect(launchPrompt(begin)).toBe('Add a step');
+      expect(startChatTurn).toHaveBeenCalledTimes(1);
+      expect(order(startChatTurn)).toBeLessThan(order(begin));
+      expect(createSession).not.toHaveBeenCalled();
+      expect(completeChatTurn).not.toHaveBeenCalled();
+    });
+
+    it("a served launch's accepted writer commits the staged path's accepted event", async () => {
+      const { begin } = await dispatchEditorTurn({}, 'served');
+      const request = (
+        begin.mock.calls as Array<
+          [
+            {
+              launch?: {
+                serving?: { acceptedWriter?: () => Promise<void> };
+              };
+            },
+          ]
+        >
+      )[0]?.[0];
+      mockIngestProviderEvent.mockClear();
+      mockIngestProviderEvent.mockResolvedValueOnce(true);
+      await request?.launch?.serving?.acceptedWriter?.();
+      expect(mockIngestProviderEvent.mock.calls).toEqual([
+        [
+          expect.objectContaining({
+            projectId: 'pipeline-editor',
+            worktreeId: 'pipeline-editor',
+            chatId: 'editor-observed',
+            data: {
+              type: 'canopy_user_prompt_accepted',
+              canopy_turn_user_message_id: 'observed-served',
+            },
+            mutationId: 'editor-observed:observed-served:accepted',
+            turnUserMessageId: 'observed-served',
+          }),
+        ],
+      ]);
+    });
+
+    it('a served launch that begin refuses completes its started turn once, as failed, and rejects with the refusal', async () => {
+      const refusal = new Error('This turn could not begin.');
+      await expect(
+        dispatchEditorTurn({}, () => Promise.reject(refusal)),
+      ).rejects.toBe(refusal);
+      expect(startChatTurn).toHaveBeenCalledTimes(1);
+      expect(completeChatTurn.mock.calls).toEqual([
+        [
+          'pipeline-editor',
+          'pipeline-editor',
+          'editor-observed',
+          'failure',
+          refusal.message,
+          { setupFailure: true },
+        ],
+      ]);
+    });
+
+    it('a served run that fails before its send rejects the dispatch with that same error and completes its turn once', async () => {
+      class SessionStartError extends Error {}
+      const failure = new SessionStartError('The session did not start.');
+      await expect(
+        dispatchEditorTurn({}, (handle) =>
+          Promise.resolve({
+            ...handle,
+            served: true,
+            untilAccepted: () => Promise.reject(failure),
+          }),
+        ),
+      ).rejects.toBe(failure);
+      expect(startChatTurn).toHaveBeenCalledTimes(1);
+      expect(completeChatTurn).toHaveBeenCalledTimes(1);
+      expect(completeChatTurn.mock.calls[0]?.slice(3)).toEqual([
+        'failure',
+        failure.message,
+        { setupFailure: true },
+      ]);
+    });
+
+    it('a served launch that begin stages anyway still starts it once, before begin', async () => {
+      const { begin, createSession } = await dispatchEditorTurn({}, 'staged');
+      expect(launchPrompt(begin)).toBe('Add a step');
+      expect(createSession).toHaveBeenCalledTimes(1);
+      expect(startChatTurn).toHaveBeenCalledTimes(1);
+      expect(order(startChatTurn)).toBeLessThan(order(begin));
+    });
+
+    describe('the real begin serves an editor launch from its app-managed home (R2)', () => {
+      const workflowScope = 'wf-cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+      type RuntimeBegin = {
+        serving?: unknown;
+        params: { launch: { cwdRootId: string } | null };
+      };
+      async function realBegin(
+        request: TurnRunsForRefusalModule.BeginChatTurnRunRequest,
+      ): Promise<RuntimeBegin | undefined> {
+        const desktopRuntime =
+          await import('../canopy-runtime/desktop-runtime');
+        const runtimeBegin = jest.fn(
+          (): Promise<never> => Promise.reject(new Error('Begin stops here.')),
+        );
+        const runtime = jest
+          .spyOn(desktopRuntime, 'getActiveDesktopRuntimeIfAccepting')
+          .mockReturnValue({ chatTurnRuns: { begin: runtimeBegin } } as never);
+        try {
+          await jest
+            .requireActual<typeof TurnRunsForRefusalModule>(
+              '../agent-runs/turn-runs',
+            )
+            .beginChatTurnRun(request)
+            .catch(() => undefined);
+        } finally {
+          runtime.mockRestore();
+        }
+        const calls = runtimeBegin.mock.calls as unknown as Array<
+          [RuntimeBegin]
+        >;
+        return calls[0]?.[0];
+      }
+      const dispatchedRequest = (
+        begin: jest.Mock,
+      ): TurnRunsForRefusalModule.BeginChatTurnRunRequest =>
+        (
+          begin.mock.calls as Array<
+            [TurnRunsForRefusalModule.BeginChatTurnRunRequest]
+          >
+        )[0][0];
+
+      it("the dispatch's own launch, begun for real, is served from the editor home", async () => {
+        const { begin } = await dispatchEditorTurn({}, 'served');
+        const served = await realBegin(dispatchedRequest(begin));
+        expect(served?.serving).toBeDefined();
+        expect(served?.params.launch?.cwdRootId).toBe(
+          PIPELINE_EDITOR_HOME_ROOT_ID,
+        );
+        expect(servedRunRouteCount()).toBe(0);
+      });
+
+      it("a workflow assistant scope's launch, begun for real, is served from that scope's own home", async () => {
+        const paths = await import('../lib/paths');
+        const homes = join(process.env.TMPDIR ?? __dirname, 'wa-homes');
+        spies.push(
+          jest
+            .spyOn(paths, 'getWorkflowAssistantHomesDir')
+            .mockReturnValue(homes),
+          jest
+            .spyOn(paths, 'getWorkflowAssistantHomeDir')
+            .mockImplementation((id) => join(homes, id)),
+        );
+        const { resolvePipelineEditorCwd } = jest.requireActual<
+          typeof PipelineEditorChatServiceModule
+        >('../pipeline-editor/chat-service');
+        const { begin } = await dispatchEditorTurn({}, 'served');
+        const request = dispatchedRequest(begin);
+        const launch = request.launch;
+        if (!launch) throw new Error('The dispatch passed no launch.');
+        const served = await realBegin({
+          ...request,
+          scope: { ...request.scope, worktreeId: workflowScope },
+          launch: {
+            ...launch,
+            options: {
+              ...launch.options,
+              cwd: await resolvePipelineEditorCwd(workflowScope),
+            },
+          },
+        });
+        expect(served?.serving).toBeDefined();
+        expect(served?.params.launch?.cwdRootId).toBe(
+          `${WORKFLOW_ASSISTANT_HOME_ROOT_ID_PREFIX}${workflowScope}`,
+        );
+      });
+    });
+  });
+
+  describe("an app-managed launch root names only its own scope's home (R2)", () => {
+    const scopeX = 'wf-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const scopeY = 'wf-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const scopeZ = 'wf-dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const editor = (
+      worktreeId: string,
+    ): { workspaceId: string; worktreeId: string } => ({
+      workspaceId: 'pipeline-editor',
+      worktreeId,
+    });
+    const spies: Array<{ mockRestore(): void }> = [];
+    let base = '';
+    let editorHome = '';
+    let homes = '';
+    let release: () => void;
+    beforeEach(async () => {
+      base = realpathSync(mkdtempSync(join(tmpdir(), 'app-managed-root-')));
+      editorHome = join(base, 'pe-home');
+      homes = join(base, 'wa-homes');
+      mkdirSync(editorHome);
+      for (const scope of [scopeX, scopeY])
+        mkdirSync(join(homes, scope), { recursive: true });
+      const paths = await import('../lib/paths');
+      spies.push(
+        jest
+          .spyOn(paths, 'getPipelineEditorHomeDir')
+          .mockReturnValue(editorHome),
+        jest
+          .spyOn(paths, 'getWorkflowAssistantHomesDir')
+          .mockReturnValue(homes),
+        jest
+          .spyOn(paths, 'getWorkflowAssistantHomeDir')
+          .mockImplementation((id) => join(homes, id)),
+      );
+      release = registerServedRunRoute(params.turnRunId, route);
+    });
+    afterEach(() => {
+      release();
+      for (const spy of spies.splice(0)) spy.mockRestore();
+      rmSync(base, { recursive: true, force: true });
+    });
+
+    function refusedBeforeAnySession(
+      scope: { workspaceId: string; worktreeId: string },
+      cwdRootId: string,
+    ): Promise<unknown[]> {
+      const h = servingHost();
+      const host: TurnServingHost = {
+        ...h.host,
+        rootPath: (ref, id, surface) => workerRootPath(ref.scope, id, surface),
+      };
+      return serveTurn(
+        {
+          ...params,
+          scope: { ...params.scope, ...scope },
+          launch: { ...launch, cwdRootId },
+        },
+        record,
+        host,
+        new AbortController().signal,
+        h.sink,
+      ).then(
+        () => {
+          throw new Error('The launch was served.');
+        },
+        (error: unknown) => {
+          expect(error).toMatchObject({
+            payload: { code: 'worker.agent.runLaunchUnavailable' },
+          });
+          return h.created;
+        },
+      );
+    }
+
+    it('the worker resolves an editor launch to its own home, by its exact id', async () => {
+      await expect(
+        workerRootPath(
+          editor('pipeline-editor'),
+          PIPELINE_EDITOR_HOME_ROOT_ID,
+          'pipeline_editor',
+        ),
+      ).resolves.toBe(editorHome);
+      await expect(
+        workerRootPath(
+          editor(scopeX),
+          `${WORKFLOW_ASSISTANT_HOME_ROOT_ID_PREFIX}${scopeX}`,
+          'pipeline_editor',
+        ),
+      ).resolves.toBe(join(homes, scopeX));
+      await expect(
+        workerRootPath(editor('pipeline-editor'), 'root', 'pipeline_editor'),
+      ).resolves.toBeNull();
+      await expect(
+        workerRootPath(
+          editor(scopeX),
+          PIPELINE_EDITOR_HOME_ROOT_ID,
+          'pipeline_editor',
+        ),
+      ).resolves.toBeNull();
+      await expect(
+        refusedBeforeAnySession(editor('pipeline-editor'), 'root'),
+      ).resolves.toEqual([]);
+    });
+
+    it("a workflow assistant launch naming another scope's home is refused before any session", async () => {
+      await expect(
+        workerRootPath(
+          editor(scopeX),
+          `${WORKFLOW_ASSISTANT_HOME_ROOT_ID_PREFIX}${scopeY}`,
+          'pipeline_editor',
+        ),
+      ).resolves.toBeNull();
+      await expect(
+        refusedBeforeAnySession(
+          editor(scopeX),
+          `${WORKFLOW_ASSISTANT_HOME_ROOT_ID_PREFIX}${scopeY}`,
+        ),
+      ).resolves.toEqual([]);
+    });
+
+    it('a scope outside the Pipeline Editor carrying an app-managed id is refused without reading the catalog', async () => {
+      const coreNode = await import('@canopy/core-runtime/node');
+      const resolver = await import('../canopy-runtime/daemon-scope-resolver');
+      const { resolveWorktreeTargetIds } = jest.requireMock<{
+        resolveWorktreeTargetIds: jest.Mock;
+      }>('../lib/resolve-worktree');
+      resolveWorktreeTargetIds.mockReturnValue({
+        projectId: 'project-1',
+        worktreeId: 'worktree-1',
+      });
+      const read = jest
+        .spyOn(coreNode, 'readFilesystemScope')
+        .mockResolvedValue({
+          roots: [
+            {
+              kind: 'git-repo',
+              id: PIPELINE_EDITOR_HOME_ROOT_ID,
+              absolutePath: editorHome,
+            },
+          ],
+        } as never);
+      spies.push(
+        read,
+        jest
+          .spyOn(resolver, 'getDaemonScopeResolver')
+          .mockResolvedValue((() => ({})) as never),
+      );
+      try {
+        await expect(
+          workerRootPath(
+            { workspaceId: 'project-1', worktreeId: 'worktree-1' },
+            PIPELINE_EDITOR_HOME_ROOT_ID,
+            'pipeline_editor',
+          ),
+        ).resolves.toBeNull();
+        expect(read).not.toHaveBeenCalled();
+      } finally {
+        resolveWorktreeTargetIds.mockReturnValue(null);
+      }
+    });
+
+    it('an editor scope id that could name a path has no root, and its launch is refused before any session', async () => {
+      for (const worktreeId of [
+        'wf-1/../../outside',
+        '../outside',
+        'a/b',
+        'a\\b',
+      ])
+        expect(appManagedTurnRoot(editor(worktreeId))).toBeNull();
+      await expect(
+        refusedBeforeAnySession(
+          editor('../outside'),
+          PIPELINE_EDITOR_HOME_ROOT_ID,
+        ),
+      ).resolves.toEqual([]);
+    });
+
+    it('a workflow assistant home that resolves outside the homes folder has no root', async () => {
+      const outside = join(base, 'outside');
+      mkdirSync(outside);
+      symlinkSync(outside, join(homes, scopeZ));
+      await expect(
+        resolveAppManagedTurnRoot(editor(scopeZ)),
+      ).resolves.toBeNull();
+      await expect(
+        workerRootPath(
+          editor(scopeZ),
+          `${WORKFLOW_ASSISTANT_HOME_ROOT_ID_PREFIX}${scopeZ}`,
+          'pipeline_editor',
+        ),
+      ).resolves.toBeNull();
+    });
+
+    it('an app-managed root resolves only for a Pipeline Editor launch', async () => {
+      await expect(
+        workerRootPath(
+          editor('pipeline-editor'),
+          PIPELINE_EDITOR_HOME_ROOT_ID,
+          'app_advisor',
+        ),
+      ).resolves.toBeNull();
+    });
+
+    it("the editor's working folder and its launch root come from one derivation", async () => {
+      const { resolvePipelineEditorCwd } = jest.requireActual<
+        typeof PipelineEditorChatServiceModule
+      >('../pipeline-editor/chat-service');
+      for (const worktreeId of ['pipeline-editor', scopeX])
+        await expect(resolvePipelineEditorCwd(worktreeId)).resolves.toBe(
+          appManagedTurnRoot(editor(worktreeId))?.path,
+        );
+      const source = (relative: string): string =>
+        readFileSync(join(__dirname, '..', relative), 'utf8');
+      const cwdResolver =
+        /export async function resolvePipelineEditorCwd[\s\S]*?\n}\n/.exec(
+          source('pipeline-editor/chat-service.ts'),
+        )?.[0] ?? '';
+      expect(cwdResolver).toContain('getAppManagedWorkflowAssistantHomeDir(');
+      expect(cwdResolver).not.toMatch(
+        /getWorkflowAssistantHomeDir|isWorkflowAssistantScopeId/,
+      );
+      for (const file of [
+        'agent-runs/turn-runs.ts',
+        'agent-runs/worker-root-path.ts',
+      ])
+        expect(source(file)).not.toMatch(
+          /getPipelineEditorHomeDir|getWorkflowAssistantHomeDir|'app-managed:/,
+        );
+    });
+  });
 });

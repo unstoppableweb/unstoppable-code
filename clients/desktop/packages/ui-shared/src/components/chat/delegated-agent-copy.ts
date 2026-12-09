@@ -20,21 +20,21 @@ export const DELEGATED_AGENT_CANCELLED_LABEL = 'Cancelled';
 export const DELEGATED_AGENT_STOPPED_BY_PARENT_LABEL = 'Stopped by parent';
 
 /** Accessible name and tooltip of the row's Stop control. */
-export const DELEGATED_AGENT_STOP_ACCESSIBLE_LABEL = 'Stop delegation';
+export const DELEGATED_AGENT_STOP_ACCESSIBLE_LABEL = 'Stop helper agent';
 
 /** Stop tooltip when tasks this delegation started are still live. */
 export const DELEGATED_AGENT_STOP_WITH_DESCENDANTS_LABEL =
-  'Stop delegation and the tasks it started';
+  'Stop helper agent and the tasks it started';
 
 /** The Stop control while its request is in flight. */
 export const DELEGATED_AGENT_STOPPING_LABEL = 'Stopping…';
 
 /** Notice when a single delegation could not be stopped. */
 export const DELEGATED_AGENT_STOP_FAILED_LABEL =
-  "Couldn't stop the delegation.";
+  "Couldn't stop the helper agent.";
 
 /** Agent activity header action that stops every live delegation. */
-export const AGENT_ACTIVITY_STOP_ALL_LABEL = 'Stop all delegates';
+export const AGENT_ACTIVITY_STOP_ALL_LABEL = 'Stop all helper agents';
 
 /** Confirming action of the inline Stop all confirmation. */
 export const AGENT_ACTIVITY_STOP_ALL_CONFIRM_LABEL = 'Stop all';
@@ -44,7 +44,7 @@ export const AGENT_ACTIVITY_STOP_ALL_CANCEL_LABEL = 'Keep running';
 
 /** Notice when Stop all could not stop the chat's delegations. */
 export const AGENT_ACTIVITY_STOP_ALL_FAILED_LABEL =
-  "Couldn't stop the delegations.";
+  "Couldn't stop the helper agents.";
 
 /** Action that reads an isolated delegate's changes from its worktree. */
 export const DELEGATED_AGENT_SHOW_CHANGES_LABEL = 'Show changes';
@@ -57,7 +57,7 @@ export const DELEGATED_AGENT_LOADING_CHANGES_LABEL = 'Loading changes…';
 
 /** An isolated delegate whose worktree matches its starting commit. */
 export const DELEGATED_AGENT_NO_CHANGES_LABEL =
-  "No changes in the delegate's worktree";
+  "No changes in the helper agent's worktree";
 
 /** A changed file shown without a diff: protected, not text, or too large. */
 export const DELEGATED_AGENT_NO_DIFF_LABEL = 'No diff shown for this file';
@@ -67,7 +67,7 @@ export const DELEGATED_AGENT_DIFF_SHORTENED_LABEL = 'Diff shortened to fit';
 
 /** Notice when an isolated delegate's changes could not be read. */
 export const DELEGATED_AGENT_CHANGES_FAILED_LABEL =
-  "Couldn't read the delegate's changes.";
+  "Couldn't read the helper agent's changes.";
 
 /** Retry after the changes could not be read. */
 export const DELEGATED_AGENT_CHANGES_RETRY_LABEL = 'Try again';
@@ -159,11 +159,11 @@ const skipReasonLabels: Readonly<
   Record<DelegationCapabilitySkipReason, string>
 > = {
   missing_selection: 'Not installed or turned off',
-  unsupported_capability: "Can't run in a delegated task",
-  unsupported_hooks: "Uses hooks, which delegated tasks can't run",
-  unsupported_lsp: "Uses a language server, which delegated tasks can't run",
+  unsupported_capability: "Can't run in a helper agent",
+  unsupported_hooks: "Uses hooks, which helper agents can't run",
+  unsupported_lsp: "Uses a language server, which helper agents can't run",
   unsupported_skill_execution: 'Runs commands outside approvals',
-  unavailable_asset: 'Too large to share with a delegated task',
+  unavailable_asset: 'Too large to share with a helper agent',
 };
 
 /** Fallback when a newer host records a reason this build does not know. */

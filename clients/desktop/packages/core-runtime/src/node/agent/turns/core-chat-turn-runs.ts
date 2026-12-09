@@ -64,6 +64,14 @@ export interface CoreChatTurnApproval<Admitted> {
   policyRevision: number;
   admitted: Admitted;
 }
+/**
+ * A turn the worker serves from its launch (CAN-6995 S1b-2c): the core is
+ * its one writer of the accepted marker, and its host-class members cross
+ * as data the serving host parses.
+ */
+export interface CoreChatTurnServing {
+  readonly hostMembers: unknown;
+}
 export interface CoreChatTurnBeginRequest<Admitted = never> {
   params: WorkerAgentTurnRunParams;
   origin: OperationOrigin;
@@ -71,7 +79,21 @@ export interface CoreChatTurnBeginRequest<Admitted = never> {
   transcript: ChatTurnTranscriptPort;
   /** Required when params carry a launch. */
   approval?: CoreChatTurnApproval<Admitted>;
+  /** Requires a launch, its approval and an accepted writer. */
+  serving?: CoreChatTurnServing;
+  /** A served run's accepted-marker writer, supplied by its dispatch. */
+  acceptedWriter?: ChatTurnAcceptedWriter;
 }
+/**
+ * Writes a served turn's accepted marker durably. The core calls it once per
+ * run and counts the turn accepted only after it resolves.
+ */
+export type ChatTurnAcceptedWriter = (
+  run: ChatTurnRunRef,
+  providerId: string,
+) => Promise<void>;
+export const CORE_CHAT_TURN_SERVING_UNAVAILABLE =
+  'core.chat.turnServingUnavailable';
 /** The host's approval authority: its revision, and the admitted approvals. */
 export interface CoreChatTurnApprovalAuthority<Admitted> {
   /** The revision of the approval policy that governs this chat. */
@@ -103,6 +125,14 @@ function withoutLaunch(
   void launch;
   return rest;
 }
+function turnServingUnavailableError(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'failed_precondition',
+    code: CORE_CHAT_TURN_SERVING_UNAVAILABLE,
+    message: 'This chat turn cannot be served from its launch.',
+    retry: { kind: 'never' },
+  });
+}
 function approvalAdmissionMismatchError(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'failed_precondition',
@@ -124,6 +154,20 @@ export interface CoreChatTurnRun {
   readonly ref: ChatTurnRunRef;
   /** Resolves once the parent operation is finished. Never rejects. */
   readonly settled: Promise<CoreChatTurnRunResult>;
+  /**
+   * A served run only: resolves to 'accepted' once the core has written its
+   * accepted marker, or to the run's result if it settles first. Never
+   * rejects.
+   */
+  readonly accepted?: Promise<
+    'accepted' | CoreChatTurnRunResult | CoreChatTurnAcceptFailure
+  >;
+}
+
+/** A served run's accepted marker could not be written; the turn is not accepted. */
+export interface CoreChatTurnAcceptFailure {
+  readonly status: 'accept_failed';
+  readonly error: unknown;
 }
 
 export const CORE_CHAT_HOST_QUITTING = 'core.chat.hostQuitting';
@@ -184,6 +228,16 @@ interface LiveTurnRun {
   terminalOutcome: WorkerAgentTurnOutcome | null;
   readonly openWaits: Set<string>;
   settled: boolean;
+  /** A served run's marker writer; a staged run has none, so its host writes. */
+  readonly writeMarker: ChatTurnAcceptedWriter | null;
+  acceptedWritten: boolean;
+  acceptedWriting: boolean;
+  readonly providerId: string;
+  readonly serving: CoreChatTurnServing | null;
+  /** Settles a served run's `accepted`; the first call wins. */
+  readonly accept: (
+    outcome: 'accepted' | CoreChatTurnRunResult | CoreChatTurnAcceptFailure,
+  ) => void;
 }
 
 /**
@@ -271,6 +325,11 @@ export class CoreChatTurnRuns<Admitted = never> {
         message: 'This chat turn is already running.',
         retry: { kind: 'never' },
       });
+    if (
+      request.serving &&
+      (!params.launch || !request.approval || !request.acceptedWriter)
+    )
+      throw turnServingUnavailableError();
     let approval = this.checkApproval(request);
     this.reserved.add(key);
     let parentOperationId: string;
@@ -293,7 +352,7 @@ export class CoreChatTurnRuns<Admitted = never> {
     // Admission awaited: a rule saved meanwhile makes the approval stale.
     if (
       approval &&
-      this.dispatchesStaleWithout() &&
+      this.dispatchesStaleWithout(request) &&
       this.isStale(approval, scope)
     )
       approval = null;
@@ -312,6 +371,14 @@ export class CoreChatTurnRuns<Admitted = never> {
       turnId: params.turnId,
       eventNamespace: params.eventNamespace,
     };
+    let accept: LiveTurnRun['accept'] = () => undefined;
+    const accepted = request.serving
+      ? new Promise<
+          'accepted' | CoreChatTurnRunResult | CoreChatTurnAcceptFailure
+        >((resolve) => {
+          accept = resolve;
+        })
+      : undefined;
     const live: LiveTurnRun = {
       key,
       turnKey,
@@ -321,6 +388,12 @@ export class CoreChatTurnRuns<Admitted = never> {
       terminalOutcome: null,
       openWaits: new Set(),
       settled: false,
+      writeMarker: request.serving ? (request.acceptedWriter ?? null) : null,
+      acceptedWritten: false,
+      acceptedWriting: false,
+      providerId: params.providerId,
+      serving: request.serving ?? null,
+      accept,
     };
     this.byKey.set(key, live);
     this.byRunId.set(params.turnRunId, live);
@@ -354,13 +427,19 @@ export class CoreChatTurnRuns<Admitted = never> {
         if (approval)
           this.options.approvals?.admitted.release(approval.admissionId);
         this.release(live);
+        live.accept(result);
         return result;
       });
     void settled.then(() => {
       if (this.byRunId.get(params.turnRunId) === live)
         this.byRunId.delete(params.turnRunId);
     });
-    return { ref, settled };
+    return { ref, settled, ...(accepted ? { accepted } : {}) };
+  }
+
+  /** A live served run's serving data; null when the run is unknown, settled or staged. */
+  servingFor(turnRunId: string): CoreChatTurnServing | null {
+    return this.byRunId.get(turnRunId)?.serving ?? null;
   }
 
   /** The worker side's sink for a live run; null when the run is unknown or settled. */
@@ -386,8 +465,14 @@ export class CoreChatTurnRuns<Admitted = never> {
     };
   }
 
-  private dispatchesStaleWithout(): boolean {
-    return this.options.approvals?.onStaleLaunch === 'dispatch-without';
+  /** A served run is never dispatched without its launch. */
+  private dispatchesStaleWithout(
+    request: CoreChatTurnBeginRequest<Admitted>,
+  ): boolean {
+    return (
+      !request.serving &&
+      this.options.approvals?.onStaleLaunch === 'dispatch-without'
+    );
   }
 
   private isStale(
@@ -420,7 +505,7 @@ export class CoreChatTurnRuns<Admitted = never> {
     )
       throw approvalAdmissionMismatchError();
     if (this.isStale(approval, request.params.scope)) {
-      if (this.dispatchesStaleWithout()) return null;
+      if (this.dispatchesStaleWithout(request)) return null;
       throw approvalPolicyStaleError();
     }
     return approval;
@@ -487,8 +572,27 @@ export class CoreChatTurnRuns<Admitted = never> {
           live.terminalOutcome = event.outcome;
         return Promise.resolve();
       case 'accepted':
-        return Promise.resolve();
+        return this.writeAccepted(live);
     }
+  }
+
+  /** The core writes a served run's accepted marker once; the host writes a staged run's. */
+  private async writeAccepted(live: LiveTurnRun): Promise<void> {
+    const writer = live.writeMarker;
+    if (!writer || live.settled || live.acceptedWritten || live.acceptedWriting)
+      return;
+    live.acceptedWriting = true;
+    try {
+      await writer(live.ref, live.providerId);
+    } catch (error) {
+      live.acceptedWriting = false;
+      this.options.onError?.(error, 'turn accepted marker');
+      live.accept({ status: 'accept_failed', error });
+      return;
+    }
+    live.acceptedWriting = false;
+    live.acceptedWritten = true;
+    live.accept('accepted');
   }
 
   private notifyWaits(call: (observer: ChatTurnWaitObserver) => void): void {

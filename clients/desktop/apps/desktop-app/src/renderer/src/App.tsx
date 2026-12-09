@@ -313,6 +313,11 @@ const NoticeStateGalleryPage = lazy(() =>
   })),
 );
 
+const HostedPage = lazy(() =>
+  import('./components/pages/HostedPage').then((m) => ({
+    default: m.HostedPage,
+  })),
+);
 const SharedArtifactsPage = lazy(() =>
   import('./components/pages/SharedArtifactsPage').then((m) => ({
     default: m.SharedArtifactsPage,
@@ -1977,6 +1982,7 @@ function App(): JSX.Element {
                   {visiblePage === 'usage' && <UsagePage />}
                   {visiblePage === 'workers' && <WorkersPage />}
                   {visiblePage === 'feed' && <FeedPage />}
+                  {visiblePage === 'hosted-page' && <HostedPage />}
                   {visiblePage === 'shared-artifacts' && (
                     <SharedArtifactsPage />
                   )}

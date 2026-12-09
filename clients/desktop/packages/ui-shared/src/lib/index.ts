@@ -128,6 +128,7 @@ export * from './ledger-display';
 export * from './ledger-threads';
 export * from './useSidebarHeaderRest';
 export * from './plan-proposal-markdown';
+export * from './planImplementCopy';
 export * from './useDelayedFlag';
 export * from './composer-placeholder';
 export * from './prompt-suggestion';

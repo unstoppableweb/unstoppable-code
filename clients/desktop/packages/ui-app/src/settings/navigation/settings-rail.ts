@@ -11,6 +11,7 @@ import {
   accountNavRows,
   buildSettingsNavGroups,
   organizationNavGroups,
+  organizationReadingRows,
   type SettingsNavGroup,
   type SettingsNavRow,
 } from './settings-nav-model';
@@ -210,7 +211,8 @@ export interface SettingsRailGroups {
   /**
    * Rows no group draws that a rail search still lists: your AI Credits
    * while another organization is below You, so its page's settings stay
-   * findable.
+   * findable, and the organization's pages to read (Timeline, Statistics,
+   * Digests), which open in the main window.
    */
   readonly searchOnly: readonly SettingsNavRow[];
 }
@@ -250,14 +252,20 @@ export function settingsRailGroups(
   const credits = anotherOrganization
     ? personalAiCreditsRow(rail.nav.account)
     : null;
+  const reading =
+    organization === null || rail.loading || rail.failed
+      ? []
+      : organizationReadingRows(organization, rail.nav.account);
   return {
     ...groups,
     // Named for Personal, so search tells it from the organization's own
     // AI Credits row.
-    searchOnly:
-      credits === null
+    searchOnly: [
+      ...(credits === null
         ? []
-        : [{ ...credits, label: `Personal ${AI_CREDITS_LABEL}` }],
+        : [{ ...credits, label: `Personal ${AI_CREDITS_LABEL}` }]),
+      ...reading,
+    ],
   };
 }
 

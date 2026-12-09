@@ -12,8 +12,8 @@ import {
  * and tree shaking have nothing to cut. Loading it cost main 2.4 MB parsed and
  * about 7.8 MB resident at startup, for the five operations below: `viewer`
  * (key validation), `searchIssues` and `issue_attachments` (ticket search),
- * and `referencePreviewIssue` and `referencePreviewTeams` (transcript
- * previews). Builtin Linear actions keep the SDK; they run in the pipeline
+ * `referencePreviewIssue` and `referencePreviewTeams` (transcript
+ * previews), and `assignedIssues` (the Slack interest profile, CAN-9803). Builtin Linear actions keep the SDK; they run in the pipeline
  * utility process, not in main.
  *
  * Safety: documents are fixed constants and data travels only in variables;
@@ -84,6 +84,20 @@ const TEAM_KEYS_QUERY = `query referencePreviewTeams($first: Int!, $after: Strin
   }
 }`;
 
+// The signed-in person's assigned issues in active states (not started or
+// started), for the Slack interest profile (CAN-9803): identifiers and
+// titles only.
+const ASSIGNED_ISSUES_QUERY = `query assignedIssues($first: Int!) {
+  viewer {
+    assignedIssues(first: $first, filter: { state: { type: { in: ["unstarted", "started"] } } }) {
+      nodes { identifier title }
+    }
+  }
+}`;
+
+/** The most assigned issues one read returns. */
+const ASSIGNED_ISSUES_LIMIT = 50;
+
 const API_KEY_PATTERN = /^[\x21-\x7e]{1,512}$/;
 const ISSUE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 // `application/json`, or a `+json` type, with optional parameters such as charset.
@@ -97,7 +111,8 @@ export type LinearApiOperation =
   | 'searchIssues'
   | 'issue_attachments'
   | 'referencePreviewIssue'
-  | 'referencePreviewTeams';
+  | 'referencePreviewTeams'
+  | 'assignedIssues';
 
 export type LinearApiErrorType =
   | 'authentication'
@@ -620,6 +635,48 @@ export async function readLinearViewer(
     name: viewer.name,
     displayName: readNullableString(viewer.displayName),
   };
+}
+
+export interface LinearAssignedIssue {
+  readonly identifier: string;
+  readonly title: string;
+}
+
+/**
+ * The issues assigned to the key's owner in an active state, up to 50:
+ * identifiers and titles only (CAN-9803).
+ */
+export async function readLinearAssignedIssues(
+  apiKey: string,
+  options?: LinearRequestOptions,
+): Promise<LinearAssignedIssue[]> {
+  const operation: LinearApiOperation = 'assignedIssues';
+  if (!isValidApiKey(apiKey)) throw invalidInput(operation);
+  const response = await request({
+    operation,
+    apiKey,
+    query: ASSIGNED_ISSUES_QUERY,
+    variables: { first: ASSIGNED_ISSUES_LIMIT },
+    signal: options?.signal,
+  });
+  const viewer = isRecord(response.data) ? response.data.viewer : null;
+  const assigned = isRecord(viewer) ? viewer.assignedIssues : null;
+  if (!isRecord(assigned) || !Array.isArray(assigned.nodes)) {
+    throw operationResultError(operation, response);
+  }
+  const nodes: unknown[] = assigned.nodes;
+  const issues: LinearAssignedIssue[] = [];
+  for (const node of nodes) {
+    if (
+      !isRecord(node) ||
+      !isValidIssueIdentifier(node.identifier) ||
+      typeof node.title !== 'string'
+    ) {
+      throw operationResultError(operation, response);
+    }
+    issues.push({ identifier: node.identifier, title: node.title });
+  }
+  return issues;
 }
 
 function isLinearIssueSearchResult(

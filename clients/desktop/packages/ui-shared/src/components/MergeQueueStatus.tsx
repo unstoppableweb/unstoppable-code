@@ -1,7 +1,6 @@
 'use client';
 
 import { ListRowLinkFrame } from '../primitives/ListRow';
-import { TextLink } from '../primitives/TextLink';
 import {
   forwardRef,
   useId,
@@ -503,18 +502,20 @@ function OpenQueueLink({
   readonly iconOnly?: boolean;
 }): JSX.Element {
   return (
-    <TextLink
+    <Button
       href={url}
       target="_blank"
       rel="noopener noreferrer"
-      aria-label={iconOnly ? label : undefined}
+      variant="ghost"
+      size="compact"
       data-testid="merge-queue-popover-github"
-      variant="merge-queue-github"
-      iconOnly={iconOnly}
+      {...(iconOnly
+        ? { iconOnly: true, 'aria-label': label }
+        : { iconOnly: false })}
     >
       {iconOnly ? null : 'Open queue on GitHub'}
       <ExternalIcon size={12} className="fg-secondary" />
-    </TextLink>
+    </Button>
   );
 }
 

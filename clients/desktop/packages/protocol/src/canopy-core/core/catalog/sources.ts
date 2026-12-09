@@ -25,6 +25,7 @@ const ProviderSchema = z.enum(CATALOG_PROVIDERS);
 const ProvidersSchema = z
   .array(ProviderSchema)
   .min(1)
+  .max(CATALOG_PROVIDERS.length)
   .refine(unique, 'Duplicate provider')
   .meta({ uniqueItems: true });
 const IdSchema = z.string().min(1).max(512);
@@ -75,6 +76,7 @@ export const CatalogSourceListParamsSchema = z.strictObject({
   }).optional(),
   providers: z
     .array(ProviderSchema)
+    .max(CATALOG_PROVIDERS.length)
     .refine(unique, 'Duplicate provider')
     .meta({ uniqueItems: true })
     .optional(),

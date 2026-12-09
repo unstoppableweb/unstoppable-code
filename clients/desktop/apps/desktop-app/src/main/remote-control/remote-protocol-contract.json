@@ -67,6 +67,7 @@
     "app-advisor:settings-patch",
     "app-advisor:settings-save",
     "app-advisor:settings-view",
+    "app-advisor:slack-relevance",
     "app-advisor:slack-turn-status",
     "app-advisor:state-changed",
     "app-advisor:tool-request",

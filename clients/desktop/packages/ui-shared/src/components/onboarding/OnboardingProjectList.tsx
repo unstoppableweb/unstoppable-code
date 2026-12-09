@@ -9,6 +9,7 @@ import { Button } from '../../primitives/Button';
 import { ChoiceMark } from '../../primitives/Choice';
 import { EmptyState } from '../../primitives/StatusBlocks';
 import { Skeleton } from '../../primitives/Skeleton';
+import { Tooltip } from '../../primitives/Tooltip';
 import { ProjectAvatarBadge } from '../ProjectAvatarBadge';
 import { resolveWorkspaceBadgeBackgroundColor } from '../WorkspaceKindBadge';
 import { SingleRepoWorkspaceIcon } from '../../icons';
@@ -51,6 +52,13 @@ export interface OnboardingProjectListProps {
   /** Projects that turned up a moment ago: they arrive rather than appear. */
   readonly fresh: ReadonlySet<string>;
   readonly onToggle: (id: string) => void;
+  /** Every project `Select all` covers is picked. */
+  readonly allPicked: boolean;
+  /**
+   * Picks every project, or drops them all when `allPicked`. Absent when
+   * Select all would cover none of them, so the mark is left out.
+   */
+  readonly onToggleAll?: () => void;
   readonly onRetry: () => void;
   readonly onChooseFolder: () => void;
   /**
@@ -276,6 +284,44 @@ function ProjectRow({
   );
 }
 
+/**
+ * Picks every project or drops them all, mixed while only some are picked.
+ * It sits in the top row's trailing slot, above the rows' checkboxes; a
+ * sibling of that row's button, as a button can't hold another.
+ */
+function SelectAllMark({
+  pickedCount,
+  allPicked,
+  onToggleAll,
+}: {
+  readonly pickedCount: number;
+  readonly allPicked: boolean;
+  readonly onToggleAll: () => void;
+}): JSX.Element {
+  const mixed = !allPicked && pickedCount > 0;
+  return (
+    <span className="absolute top-1/2 right-4 flex -translate-y-1/2">
+      <Tooltip label={allPicked ? 'Select none' : 'Select all'}>
+        <button
+          type="button"
+          role="checkbox"
+          aria-checked={mixed ? 'mixed' : allPicked}
+          aria-label="Select all projects"
+          data-testid="onboarding-project-select-all"
+          onClick={onToggleAll}
+          className={`group/choice-row focus-ring rounded-md ${TRAILING_CLASS}`}
+        >
+          <ChoiceMark
+            kind="checkbox"
+            checked={allPicked}
+            indeterminate={mixed}
+          />
+        </button>
+      </Tooltip>
+    </span>
+  );
+}
+
 /** Choosing a folder by hand: a row in a project's shape, at the top. */
 function ChooseFolderRow({
   onChoose,
@@ -296,6 +342,8 @@ function ChooseFolderRow({
         <FolderPlusIcon size={16} exactSize aria-hidden="true" />
       </span>
       <RowText name="Choose a folder" line="Add a project that isn’t listed" />
+      {/* Kept for the select-all mark drawn over it, as a project row's. */}
+      <span aria-hidden className={TRAILING_CLASS} />
     </button>
   );
 }
@@ -321,6 +369,7 @@ function FolderLimitRow(): JSX.Element {
         name="That’s the most folders for now"
         line="Add more from the sidebar after setup"
       />
+      <span aria-hidden className={TRAILING_CLASS} />
     </div>
   );
 }
@@ -437,6 +486,8 @@ export function OnboardingProjectList({
   adding,
   fresh,
   onToggle,
+  allPicked,
+  onToggleAll,
   onRetry,
   onChooseFolder,
   folderLimitReached = false,
@@ -453,11 +504,20 @@ export function OnboardingProjectList({
       aria-label="Projects"
       className={`-mx-4 -mt-4 gap-1 ${AUTOCAPTURE_IGNORE_CLASS} ${empty ? 'flex flex-1 flex-col' : 'grid shrink-0 grid-cols-1'}`}
     >
-      {folderLimitReached ? (
-        <FolderLimitRow />
-      ) : (
-        <ChooseFolderRow onChoose={onChooseFolder} />
-      )}
+      <div className="relative">
+        {folderLimitReached ? (
+          <FolderLimitRow />
+        ) : (
+          <ChooseFolderRow onChoose={onChooseFolder} />
+        )}
+        {projects.length > 1 && onToggleAll !== undefined && (
+          <SelectAllMark
+            pickedCount={projects.filter(({ id }) => picked.has(id)).length}
+            allPicked={allPicked}
+            onToggleAll={onToggleAll}
+          />
+        )}
+      </div>
       {adding !== null && <AddingRow name={adding} />}
       {projects.map((project) => (
         <div

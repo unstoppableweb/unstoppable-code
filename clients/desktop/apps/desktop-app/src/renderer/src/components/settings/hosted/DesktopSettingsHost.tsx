@@ -76,7 +76,11 @@ import {
   selectOrganizationWhenListed,
   selectPersonalContext,
 } from '@/lib/selectOrganizationWhenListed';
-import { useNavigationStore } from '@/stores/navigationStore';
+import {
+  shownHostedLocation,
+  useNavigationStore,
+} from '@/stores/navigationStore';
+import { useNavigationHistoryStore } from '@/stores/navigationHistoryStore';
 import { useWorkspaceContext } from '@/stores/workspaceContextStore';
 import { DesktopDataSharingOptIn } from '../DesktopDataSharingOptIn';
 import { DesktopAiGatewayConnectionKey } from './DesktopAiGatewayConnectionKey';
@@ -93,6 +97,7 @@ import {
   openHostedSettingsExternalUrl,
   useDesktopSettingsHostContext,
   type DesktopSettingsHostContextValue,
+  type DesktopSettingsHostSurface,
   type HostedSettingsAccount,
 } from './desktop-settings-host-context';
 import {
@@ -110,6 +115,7 @@ import {
 } from './hosted-settings-model';
 import { useHostedSettingsFailureSession } from './hosted-settings-host-failure';
 import { withInvitationResponseAnnouncements } from './invitation-response-announcements';
+import { withProviderKeyModelReload } from './provider-key-model-reload';
 
 /**
  * The desktop host for shared account and organization settings UI
@@ -194,7 +200,7 @@ function useSettingsLinkPrefetch(
       timer.current = null;
       const state = store.getState();
       if (state.accountId === null) return;
-      const current = useNavigationStore.getState().settingsHostedLocation;
+      const current = shownHostedLocation();
       const target = resolveHostedSettingsHref(
         href,
         webOrigin,
@@ -567,12 +573,40 @@ function createSettingsLogger(scope: string): SettingsLogger {
   };
 }
 
+/** The location a surface shows, read now (outside render). */
+function hostedLocationFor(
+  surface: DesktopSettingsHostSurface,
+): HostedSettingsLocation | null {
+  const state = useNavigationStore.getState();
+  return surface === 'page'
+    ? state.hostedPageLocation
+    : state.settingsHostedLocation;
+}
+
+/** The location this host's surface shows. */
 function useCurrentHostedLocation(): HostedSettingsLocation | null {
-  return useNavigationStore((state) => state.settingsHostedLocation);
+  const { surface } = useDesktopSettingsHostContext();
+  return useNavigationStore((state) =>
+    surface === 'page'
+      ? state.hostedPageLocation
+      : state.settingsHostedLocation,
+  );
+}
+
+/**
+ * Back from a page: Settings' own hosted history in the overlay, the app's
+ * history on the main window's page.
+ */
+function backFrom(surface: DesktopSettingsHostSurface): void {
+  if (surface === 'page') {
+    useNavigationHistoryStore.getState().goBack();
+    return;
+  }
+  useNavigationStore.getState().backAccountOrganizationSettings();
 }
 
 function useDesktopSettingsRouter(): SettingsRouter {
-  const { account, webOrigin } = useDesktopSettingsHostContext();
+  const { account, webOrigin, surface } = useDesktopSettingsHostContext();
   const location = useCurrentHostedLocation();
   const store = useOptionalSettingsStoreApi();
   return useMemo<SettingsRouter>(
@@ -586,17 +620,16 @@ function useDesktopSettingsRouter(): SettingsRouter {
           { replace: true },
         ),
       refresh: (): void => {
-        const location = useNavigationStore.getState().settingsHostedLocation;
+        const location = hostedLocationFor(surface);
         if (store === null || location === null) return;
         // A refresh follows a change (a rename, a role change, a new
         // organization). Reload every scope's bootstrap, not just this one's:
         // each carries the membership list the scope picker shows (CAN-9603).
         void store.getState().refresh(location.route);
       },
-      back: (): void =>
-        useNavigationStore.getState().backAccountOrganizationSettings(),
+      back: (): void => backFrom(surface),
     }),
-    [store, account, webOrigin, location],
+    [store, account, webOrigin, location, surface],
   );
 }
 
@@ -611,7 +644,7 @@ function useDesktopSettingsSearchParams(): SettingsSearchParams {
 }
 
 function useDesktopSettingsNavigation(): SettingsNavigationPort {
-  const { account, webOrigin } = useDesktopSettingsHostContext();
+  const { account, webOrigin, surface } = useDesktopSettingsHostContext();
   const location = useCurrentHostedLocation();
   return useMemo<SettingsNavigationPort>(
     () => ({
@@ -621,8 +654,7 @@ function useDesktopSettingsNavigation(): SettingsNavigationPort {
         useNavigationStore
           .getState()
           .openAccountOrganizationSettings(route, { replace: true }),
-      back: (): void =>
-        useNavigationStore.getState().backAccountOrganizationSettings(),
+      back: (): void => backFrom(surface),
       href: settingsRouteToPath,
       openExternal: (href): void => {
         void openHostedSettingsExternalUrl(href, {
@@ -635,7 +667,7 @@ function useDesktopSettingsNavigation(): SettingsNavigationPort {
       // open the web Security page signed in as this account.
       openOAuth: (): void => openAuthenticatedCloudPage('/account/security'),
     }),
-    [account, webOrigin, location],
+    [account, webOrigin, location, surface],
   );
 }
 
@@ -726,6 +758,9 @@ function createDesktopSettingsHost(
     useAiGatewayDeviceKey: useDesktopAiGatewayDeviceKey,
     useAiGatewayDeviceUse: useDesktopAiGatewayDeviceUse,
     useDownloadFile: useDesktopDownloadFile,
+    // Your own API keys for cloud chats live on the account, and desktop
+    // cloud chats list the models they pay for; the server gates both.
+    providerApiKeys: true,
   };
 }
 
@@ -834,15 +869,18 @@ function useHostedSettingsOpenRequests(
  */
 function useResetHostedDestinationOnAccountChange(
   account: HostedSettingsAccount,
+  enabled: boolean,
 ): void {
   const accountId = account.status === 'signed_in' ? account.accountId : null;
   const previous = useRef<string | null>(accountId);
   useEffect(() => {
-    if (account.status === 'loading') return;
+    if (!enabled || account.status === 'loading') return;
     const before = previous.current;
     previous.current = accountId;
     if (before === null || before === accountId) return;
     const navigation = useNavigationStore.getState();
+    // The main window's hosted page belonged to the previous account too.
+    navigation.resetHostedPage();
     if (navigation.settingsHostedLocation === null) return;
     if (navigation.settingsHostedLocation.route.scope === 'organization') {
       navigation.showLocalSettingsSection();
@@ -850,11 +888,17 @@ function useResetHostedDestinationOnAccountChange(
     }
     // Back must not return to the previous account's pages.
     useNavigationStore.setState({ settingsHostedHistory: [] });
-  }, [account.status, accountId]);
+  }, [account.status, accountId, enabled]);
 }
 
 export interface DesktopHostedSettingsProviderProps {
   readonly client: AccountOrganizationSettingsClient;
+  /**
+   * Where the pages render: the Settings overlay (the default, which also
+   * owns main's open requests and the account-change reset), or the main
+   * window's `hosted-page` page.
+   */
+  readonly surface?: DesktopSettingsHostSurface;
   /**
    * Changes with each Settings session, so every open starts from fresh
    * hosted data and no organization preselected.
@@ -868,6 +912,7 @@ export interface DesktopHostedSettingsProviderProps {
 /** Hosted settings store, host ports and lifecycle for the Settings overlay. */
 export function DesktopHostedSettingsProvider({
   client,
+  surface = 'settings',
   sessionKey,
   scrollElementRef,
   children,
@@ -920,10 +965,15 @@ export function DesktopHostedSettingsProvider({
   }, [pageCache, accountId, storage]);
   // A deep link's organization is browsed from the store's creation.
   const initialRoute = useNavigationStore(
-    (state) => state.settingsHostedLocation?.route ?? null,
+    (state) =>
+      (surface === 'page'
+        ? state.hostedPageLocation
+        : state.settingsHostedLocation
+      )?.route ?? null,
   );
   const settingsClient = useMemo(
-    () => withInvitationResponseAnnouncements(client),
+    () =>
+      withProviderKeyModelReload(withInvitationResponseAnnouncements(client)),
     [client],
   );
   const host = useMemo(
@@ -932,6 +982,7 @@ export function DesktopHostedSettingsProvider({
   );
   const context = useMemo<DesktopSettingsHostContextValue>(
     () => ({
+      surface,
       account,
       webOrigin,
       scrollElementRef,
@@ -941,6 +992,7 @@ export function DesktopHostedSettingsProvider({
     // `account` is a fresh object per render; its identity is status + id.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
+      surface,
       account.status,
       accountId,
       webOrigin,
@@ -951,10 +1003,13 @@ export function DesktopHostedSettingsProvider({
   );
   const organizationSlots = useDesktopOrganizationSettingsSlots();
   const canopyClient = useOptionalCanopyClient();
-  useHostedSettingsOpenRequests(settingsApi);
+  // The overlay owns main's open requests and its session's failures; the
+  // main window's page only shows a page.
+  const overlay = surface === 'settings';
+  useHostedSettingsOpenRequests(overlay ? settingsApi : null);
   // A failed host action belongs to the session it started in.
-  useHostedSettingsFailureSession(sessionKey);
-  useResetHostedDestinationOnAccountChange(account);
+  useHostedSettingsFailureSession(overlay ? sessionKey : null);
+  useResetHostedDestinationOnAccountChange(account, overlay);
   return (
     <DesktopSettingsHostContext.Provider value={context}>
       <SettingsStoreProvider

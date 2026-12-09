@@ -669,7 +669,6 @@ export async function respondToFileCommentInSession(options: {
   threadId: string;
   body: string;
   resolve: boolean;
-  getWindow: () => SendableBrowserWindow | null;
 }): Promise<RespondToCommentInSessionResult> {
   const scope = await resolveFileCommentSessionScope(options);
   if (!scope) {
@@ -849,7 +848,6 @@ export async function respondToReviewCommentInSession(options: {
   threadId: string;
   body: string;
   resolve: boolean;
-  getWindow: () => SendableBrowserWindow | null;
 }): Promise<RespondToCommentInSessionResult> {
   const ref = await getCodeReviewTarget(options.worktreeId);
   if (!ref) {

@@ -54,7 +54,7 @@ import {
   CHANNEL_UNAVAILABLE_CODE,
   RemoteArgumentsRefusedError,
   RemoteChannelUnavailableError,
-  type RemoteIpcTransport,
+  type BrowserRemoteIpcTransport,
 } from '@canopy/protocol/remote-control';
 import { SCRIPT_ACTIONS_CHANNELS } from '@canopy/protocol/script-actions';
 import {
@@ -69,6 +69,11 @@ import {
   type IpcCanopyClientPorts,
 } from '../index';
 import { isRecord } from '../decoders';
+import { createChannelClient } from '../channel-client';
+import {
+  createChannelWorkflowRunClient,
+  WORKFLOW_RUN_READ_TIMEOUT_MS,
+} from '../workflow-runs';
 
 const C = REMOTE_IPC_CHANNELS;
 
@@ -154,8 +159,10 @@ interface Call {
 }
 
 interface FakeTransport {
-  readonly transport: RemoteIpcTransport;
+  readonly transport: BrowserRemoteIpcTransport;
   readonly calls: Call[];
+  /** Calls sent with a deadline, which a queueing transport drops then. */
+  readonly timeouts: Array<{ channel: string; timeoutMs: number }>;
   readonly listened: string[];
   emit(channel: string, ...payload: unknown[]): void;
   listenerCount(channel: string): number;
@@ -436,9 +443,18 @@ const DEFAULT_REPLIES: Replies = {
 
 function fakeTransport(replies: Replies = {}): FakeTransport {
   const calls: Call[] = [];
+  const timeouts: Array<{ channel: string; timeoutMs: number }> = [];
   const listened: string[] = [];
   const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
-  const transport: RemoteIpcTransport = {
+  const transport: BrowserRemoteIpcTransport = {
+    invokeWithDeadline: (channel, args, deadline) => {
+      // The time it was given, to the second.
+      const left = deadline.expiresAt - Date.now();
+      timeouts.push({ channel, timeoutMs: Math.round(left / 1000) * 1000 });
+      return transport
+        .invoke(channel, ...args)
+        .finally(() => deadline.onSettled?.());
+    },
     invoke: (channel, ...args) => {
       calls.push({ channel, args });
       const reply = replies[channel] ?? DEFAULT_REPLIES[channel];
@@ -466,6 +482,7 @@ function fakeTransport(replies: Replies = {}): FakeTransport {
   return {
     transport,
     calls,
+    timeouts,
     listened,
     emit: (channel, ...payload): void => {
       for (const listener of Array.from(listeners.get(channel) ?? [])) {
@@ -7800,6 +7817,14 @@ describe('portable CanopyClient adapter (golden)', () => {
         runId: 'wf_1',
       }),
     ]);
+    // CAN-9494: sent with a deadline, so a host that never answers can't
+    // keep the read in the transport's queue.
+    expect(context.fake.timeouts).toEqual([
+      {
+        channel: C.activityReadChatWorkflowRun,
+        timeoutMs: WORKFLOW_RUN_READ_TIMEOUT_MS,
+      },
+    ]);
     expectWithinManifest(
       REMOTE_MEMBER_CHANNELS.workflowRuns,
       context.fake.calls.map((entry) => entry.channel),
@@ -7836,6 +7861,137 @@ describe('portable CanopyClient adapter (golden)', () => {
     });
     // A host without the announcement port has no member.
     expect(harness().client.workflowRuns).toBeUndefined();
+  });
+
+  // CAN-9494 design rows 1-5: one call per identical read until that call
+  // has settled underneath, not just until its caller stopped waiting.
+  test('workflow reads hold one call per request until it settles', async () => {
+    const context = harness({}, { chatWorkflowRunsSupported: () => true });
+    const runs = context.client.workflowRuns;
+    if (runs === undefined) throw new Error('missing workflowRuns');
+    const scope = {
+      workspaceId: 'project-1',
+      worktreeId: 'task-1',
+      chatId: 'chat-1',
+    };
+    const run = { runId: 'wf_1', status: 'running', phases: [], agents: [] };
+    const sent: Array<{
+      channel: string;
+      runId: unknown;
+      answer: (value: unknown) => void;
+      timeOut: () => void;
+      settle: () => void;
+    }> = [];
+    context.fake.transport.invokeWithDeadline = (
+      channel,
+      args,
+      deadline,
+    ): Promise<unknown> =>
+      new Promise((resolve, reject) => {
+        const settle = (): void => deadline.onSettled?.();
+        sent.push({
+          channel,
+          runId: (args[0] as { runId?: unknown }).runId,
+          answer: (value) => {
+            settle();
+            resolve(value);
+          },
+          // The caller gives up; the call is still out on the computer.
+          timeOut: () =>
+            reject(Object.assign(new Error('late'), { code: 'timeout' })),
+          settle,
+        });
+      });
+    const answered = { kind: 'run', run };
+    // Rows 1 and 2 (R1, R5, R2): two identical reads make one call and share
+    // its answer, and the key is free again.
+    const first = runs.read(scope, 'wf_1');
+    const joined = runs.read(scope, 'wf_1');
+    expect(sent).toHaveLength(1);
+    sent[0]?.answer(run);
+    await expect(first).resolves.toEqual(answered);
+    await expect(joined).resolves.toEqual(answered);
+    const again = runs.read(scope, 'wf_1');
+    expect(sent).toHaveLength(2);
+    sent[1]?.answer(run);
+    await expect(again).resolves.toEqual(answered);
+    // Row 3 (R3, R6): timed out for its caller but still out underneath, so
+    // an identical read fails without sending. Another run still reads.
+    const timed = runs.read(scope, 'wf_1');
+    sent[2]?.timeOut();
+    await expect(timed).resolves.toEqual({ kind: 'failed' });
+    await expect(runs.read(scope, 'wf_1')).resolves.toEqual({
+      kind: 'failed',
+    });
+    void runs.read(scope, 'wf_2');
+    expect(sent.map((entry) => entry.runId)).toEqual([
+      'wf_1',
+      'wf_1',
+      'wf_1',
+      'wf_2',
+    ]);
+    // Row 4 (R4): once that call settles, the next identical read sends.
+    sent[2]?.settle();
+    const next = runs.read(scope, 'wf_1');
+    expect(sent).toHaveLength(5);
+    sent[4]?.answer(run);
+    await expect(next).resolves.toEqual(answered);
+    // Every keyed call went out on the run read's own channel.
+    expect(new Set(sent.map((entry) => entry.channel))).toEqual(
+      new Set(['activity:read-chat-workflow-run']),
+    );
+    // Row 5 (K12): a channel this controller refuses is never sent and
+    // settles at once, so the same read sends once it is allowed.
+    const allowed = new Set<string>();
+    const refusing = harness(
+      { [C.activityReadChatWorkflowRun]: () => run },
+      { chatWorkflowRunsSupported: () => true, authorizedChannels: allowed },
+    );
+    const refused = refusing.client.workflowRuns;
+    if (refused === undefined) throw new Error('missing workflowRuns');
+    await expect(refused.read(scope, 'wf_1')).resolves.toEqual({
+      kind: 'unsupported',
+    });
+    expect(refusing.fake.calls).toEqual([]);
+    allowed.add(C.activityReadChatWorkflowRun);
+    await expect(refused.read(scope, 'wf_1')).resolves.toEqual(answered);
+    expect(refusing.fake.calls).toHaveLength(1);
+  });
+
+  // CAN-9494 design row 26 (K15): a transport without deadlines keeps no
+  // key. Identical reads each go out, as on develop, so a reopened view
+  // always gets a fresh read.
+  test('workflow reads keep no key on a transport without deadlines', async () => {
+    const run = { runId: 'wf_1', status: 'running', phases: [], agents: [] };
+    const held: Array<(value: unknown) => void> = [];
+    const plain: BrowserRemoteIpcTransport = {
+      invoke: () =>
+        new Promise((resolve) => {
+          held.push(resolve);
+        }),
+      send: () => undefined,
+      on: () => () => undefined,
+    };
+    const channels = createChannelClient(plain);
+    expect('invokeWithDeadline' in channels).toBe(false);
+    const runs = createChannelWorkflowRunClient(channels, () => true);
+    const scope = {
+      workspaceId: 'project-1',
+      worktreeId: 'task-1',
+      chatId: 'chat-1',
+    };
+    const first = runs.read(scope, 'wf_1');
+    const second = runs.read(scope, 'wf_1');
+    expect(held).toHaveLength(2);
+    held[1]?.(run);
+    await expect(second).resolves.toEqual({ kind: 'run', run });
+    // The first is still out; a reopened view sends a fresh read anyway.
+    const reopened = runs.read(scope, 'wf_1');
+    expect(held).toHaveLength(3);
+    held[2]?.(run);
+    await expect(reopened).resolves.toEqual({ kind: 'run', run });
+    held[0]?.(run);
+    await expect(first).resolves.toEqual({ kind: 'run', run });
   });
 
   // CAN-9286: a run agent's transcript by the chat's ids, the run id and the
@@ -7881,6 +8037,12 @@ describe('portable CanopyClient adapter (golden)', () => {
         runId: 'wf_1',
         agentId: 'agent-1',
       }),
+    ]);
+    expect(context.fake.timeouts).toEqual([
+      {
+        channel: C.activityReadChatWorkflowAgentTranscript,
+        timeoutMs: WORKFLOW_RUN_READ_TIMEOUT_MS,
+      },
     ]);
     expectWithinManifest(
       REMOTE_MEMBER_CHANNELS.workflowAgentTranscripts,

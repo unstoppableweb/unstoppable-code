@@ -872,21 +872,29 @@ function resolveBotTabStart(
  * model stands in when the configured model is the untouched shipped
  * Orchestrator model that lane cannot run, or any model this account
  * confirmed it can't bill. The first sendable model stands in for a
- * policy-blocked one (CAN-8597). Null
- * while they start on the configured model, or on a Personal gateway's
+ * policy-blocked one (CAN-8597), with the thinking level they start at.
+ * Null while they start on the configured model, or on a Personal gateway's
  * route for it, which is the same model.
  */
 export function botStartStandIn(
   projectId: string,
   modelDefaults: ChatState['modelDefaults'],
-): { readonly configured: ChatModel; readonly startModel: ChatModel } | null {
+): {
+  readonly configured: ChatModel;
+  readonly startModel: ChatModel;
+  readonly startThinkingLevel: ThinkingLevel;
+} | null {
   if (!modelDefaults) return null;
   const { configured, gatewayRoute, selected } = resolveBotTabStart(
     projectId,
     modelDefaults,
   );
   if (gatewayRoute !== undefined || selected.model === configured) return null;
-  return { configured, startModel: selected.model };
+  return {
+    configured,
+    startModel: selected.model,
+    startThinkingLevel: selected.thinkingLevel,
+  };
 }
 
 export function resolveTabDefaults(

@@ -67,6 +67,7 @@ function byFamily<T>(
     script: value('script'),
     terminal: value('terminal'),
     codeGraph: value('codeGraph'),
+    agent: value('agent'),
   };
 }
 

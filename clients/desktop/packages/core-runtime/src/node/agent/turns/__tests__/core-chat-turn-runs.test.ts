@@ -24,10 +24,13 @@ import {
   CORE_CHAT_APPROVAL_ADMISSION_MISMATCH,
   CORE_CHAT_APPROVAL_POLICY_STALE,
   CORE_CHAT_TURN_RUN_KIND,
+  CORE_CHAT_TURN_SERVING_UNAVAILABLE,
   CoreChatTurnRuns,
   CoreSubagentRuns,
   TurnEventOutOfOrderError,
   createWorkerAgentRunHandlers,
+  type ChatTurnAcceptedWriter,
+  type ChatTurnRunRef,
   type ChatTurnTranscriptPort,
   type CoreChatTurnApprovalAuthority,
   type CoreChatTurnBeginRequest,
@@ -768,6 +771,474 @@ describe('CAN-9139 quit order: record every running turn before any stops', () =
       await run.settled;
     } finally {
       h.close();
+    }
+  });
+});
+
+describe('a served turn has the core as its one accepted-marker writer (CAN-9113)', () => {
+  const servedLaunch: WorkerAgentTurnLaunch = {
+    format: 'canopy.agent-turn-launch.v1',
+    cwdRootId: 'root',
+    repoId: null,
+    surface: 'pipeline_editor',
+    executionHarness: 'claude',
+    model: {
+      selectedModelId: null,
+      thinkingLevel: null,
+      speed: null,
+      contextWindow: null,
+    },
+    mode: { planMode: false, codexProposalMode: null },
+    approval: { mode: 'ask', policyRevision: 3, admissionId: 'admission' },
+    session: {
+      providerSessionId: null,
+      reconstructionSeedId: null,
+      fork: null,
+    },
+    instructions: {
+      systemPromptAppend: null,
+      globalInstructionsBlock: null,
+      globalInstructionsSnapshot: null,
+    },
+    capabilities: {
+      applyGlobalPluginDefaults: null,
+      deferredToolsAllowed: true,
+      codeGraphToolsAdvertised: null,
+      rtkEnabled: false,
+    },
+    delegation: null,
+    codex: null,
+    executionContext: null,
+    billing: {
+      routes: [],
+      subscriptionOverride: null,
+      accountProxy: null,
+      requiredAccountProxyConnectionId: null,
+    },
+    prompt: { messageId: 'message', blocks: [{ type: 'text', text: 'Hi' }] },
+  };
+  const admitted = {
+    admissionId: 'admission',
+    policyRevision: 3,
+    admitted: 'rules',
+  };
+  function authority(
+    revision = 3,
+    staleWithout = false,
+  ): CoreChatTurnApprovalAuthority<string> {
+    return {
+      currentRevision: () => revision,
+      admitted: new AdmittedTurnApprovals<string>(),
+      ...(staleWithout ? { onStaleLaunch: 'dispatch-without' as const } : {}),
+    };
+  }
+  function composeServed(
+    worker: TurnExecutionWorker,
+    options: {
+      approvals: CoreChatTurnApprovalAuthority<string>;
+      acceptedWriter?: ChatTurnAcceptedWriter;
+    },
+  ): {
+    turns: CoreChatTurnRuns<string>;
+    operations: OperationService;
+    writer: ChatTurnAcceptedWriter | undefined;
+    close(): void;
+  } {
+    const runsRef: { current: CoreChatTurnRuns<string> | null } = {
+      current: null,
+    };
+    const receipts = createWorkerExecutorReceipts(instructions);
+    const handlers = createWorkerAgentRunHandlers({
+      turns: worker,
+      subagents: {
+        run: (params) =>
+          Promise.resolve({
+            subagentRunId: params.subagentRunId,
+            status: 'completed',
+          }),
+      },
+      sinkFor: (id) => runsRef.current?.sinkFor(id) ?? null,
+    });
+    const dispatcher = createCanopyDispatcher({
+      profile: 'core+worker',
+      definitions,
+      handlers: {
+        queries: {},
+        instructions: receipts.wrap(handlers.instructions),
+        streams: {},
+      },
+    });
+    const operations = new OperationService({
+      openLedger: (): OperationLedger =>
+        OperationLedger.open(join(root, 'ledger.sqlite')),
+    });
+    const localWorker = new LocalWorkerExecution({
+      operations,
+      transport: createDirectLocalWorkerTransport({
+        dispatcher,
+        instructions,
+        caller,
+        receipts,
+      }),
+    });
+    const turns = new CoreChatTurnRuns<string>({
+      operations,
+      localWorker,
+      approvals: options.approvals,
+    });
+    runsRef.current = turns;
+    return {
+      turns,
+      operations,
+      writer: options.acceptedWriter,
+      close: (): void => {
+        operations.close();
+        void dispatcher.shutdown();
+      },
+    };
+  }
+  function servedRequest(
+    acceptedWriter?: ChatTurnAcceptedWriter,
+  ): CoreChatTurnBeginRequest<string> {
+    return {
+      ...(acceptedWriter ? { acceptedWriter } : {}),
+      params: {
+        turnRunId: 'run',
+        scope,
+        turnId: 'message',
+        eventNamespace: 'initial',
+        providerId: 'claude',
+        model: null,
+        materializationId: null,
+        launch: servedLaunch,
+      },
+      origin: { kind: 'client', sourceId: 'test' },
+      owner: { kind: 'system', id: 'test' },
+      transcript: () => Promise.resolve(),
+      approval: admitted,
+      serving: { hostMembers: { assistantMode: 'pipeline-editor' } },
+    };
+  }
+  const neverRuns = (calls: { count: number }): TurnExecutionWorker => ({
+    run: (run) => {
+      calls.count += 1;
+      return Promise.resolve({
+        turnRunId: run.turnRunId,
+        eventCount: 0,
+        status: 'completed',
+      });
+    },
+  });
+
+  it('writes the accepted marker exactly once, and serves the host members only while the run is live', async () => {
+    const written: Array<[ChatTurnRunRef, string]> = [];
+    const seen: unknown[] = [];
+    const ref: { turns?: CoreChatTurnRuns<string> } = {};
+    const h = composeServed(
+      {
+        run: async (run, _signal, sink) => {
+          seen.push(ref.turns?.servingFor(run.turnRunId)?.hostMembers);
+          await sink({
+            kind: 'accepted',
+            turnRunId: run.turnRunId,
+            sequence: 0,
+          });
+          await sink({
+            kind: 'accepted',
+            turnRunId: run.turnRunId,
+            sequence: 1,
+          });
+          return {
+            turnRunId: run.turnRunId,
+            eventCount: 2,
+            status: 'completed',
+          };
+        },
+      },
+      {
+        approvals: authority(),
+        acceptedWriter: (run, providerId) => {
+          written.push([run, providerId]);
+          return Promise.resolve();
+        },
+      },
+    );
+    ref.turns = h.turns;
+    try {
+      const run = await h.turns.begin(servedRequest(h.writer));
+      await expect(run.settled).resolves.toMatchObject({ status: 'completed' });
+      expect(written.map(([r, provider]) => [r.turnRunId, provider])).toEqual([
+        ['run', 'claude'],
+      ]);
+      expect(seen).toEqual([{ assistantMode: 'pipeline-editor' }]);
+      expect(h.turns.servingFor('run')).toBeNull();
+    } finally {
+      h.close();
+    }
+  });
+
+  it('a staged turn leaves the accepted marker to the host', async () => {
+    const written: string[] = [];
+    const h = composeServed(
+      {
+        run: async (run, _signal, sink) => {
+          await sink({
+            kind: 'accepted',
+            turnRunId: run.turnRunId,
+            sequence: 0,
+          });
+          return {
+            turnRunId: run.turnRunId,
+            eventCount: 1,
+            status: 'completed',
+          };
+        },
+      },
+      {
+        approvals: authority(),
+        acceptedWriter: (run) => {
+          written.push(run.turnRunId);
+          return Promise.resolve();
+        },
+      },
+    );
+    try {
+      const { serving: _serving, ...staged } = servedRequest(h.writer);
+      void _serving;
+      const run = await h.turns.begin(staged);
+      await expect(run.settled).resolves.toMatchObject({ status: 'completed' });
+      expect(written).toEqual([]);
+    } finally {
+      h.close();
+    }
+  });
+
+  it('is refused before any operation when its request carries no accepted writer', async () => {
+    const calls = { count: 0 };
+    const h = composeServed(neverRuns(calls), { approvals: authority() });
+    try {
+      await expect(
+        h.turns.begin(servedRequest(h.writer)),
+      ).rejects.toMatchObject({
+        payload: { code: CORE_CHAT_TURN_SERVING_UNAVAILABLE },
+      });
+      const { items } = await h.operations.list({ limit: 10 });
+      expect(
+        items.filter((item) => item.kind === CORE_CHAT_TURN_RUN_KIND),
+      ).toEqual([]);
+      expect(calls.count).toBe(0);
+    } finally {
+      h.close();
+    }
+  });
+
+  it('is never dispatched without its launch: a moved revision is refused even under dispatch-without', async () => {
+    const calls = { count: 0 };
+    const h = composeServed(neverRuns(calls), {
+      approvals: authority(4, true),
+      acceptedWriter: () => Promise.resolve(),
+    });
+    try {
+      await expect(
+        h.turns.begin(servedRequest(h.writer)),
+      ).rejects.toMatchObject({
+        payload: { code: CORE_CHAT_APPROVAL_POLICY_STALE },
+      });
+      expect(calls.count).toBe(0);
+    } finally {
+      h.close();
+    }
+  });
+
+  // A pending `accepted` would leave the served dispatch waiting forever.
+  async function settledWithin<T>(
+    promise: Promise<T> | undefined,
+  ): Promise<T | 'still pending'> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise ?? Promise.resolve('still pending' as const),
+        new Promise<'still pending'>((resolve) => {
+          timer = setTimeout(() => resolve('still pending'), 2000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  it("resolves a served run's accepted once the core has written its marker, before the run ends", async () => {
+    const order: string[] = [];
+    let finishRun: () => void = () => undefined;
+    const runHeld = new Promise<void>((resolve) => {
+      finishRun = resolve;
+    });
+    const h = composeServed(
+      {
+        run: async (run, _signal, sink) => {
+          await sink({
+            kind: 'accepted',
+            turnRunId: run.turnRunId,
+            sequence: 0,
+          });
+          await runHeld;
+          return {
+            turnRunId: run.turnRunId,
+            eventCount: 1,
+            status: 'completed',
+          };
+        },
+      },
+      {
+        approvals: authority(),
+        acceptedWriter: () => {
+          order.push('marker');
+          return Promise.resolve();
+        },
+      },
+    );
+    try {
+      const run = await h.turns.begin(servedRequest(h.writer));
+      await expect(settledWithin(run.accepted)).resolves.toBe('accepted');
+      order.push('accepted');
+      expect(order).toEqual(['marker', 'accepted']);
+      finishRun();
+      await expect(run.settled).resolves.toMatchObject({ status: 'completed' });
+    } finally {
+      h.close();
+    }
+  });
+
+  it('counts a served turn accepted only once its marker is durable, and a failed write never reads as accepted', async () => {
+    let writes = 0;
+    const writeFailure = new Error('The marker was not written.');
+    const h = composeServed(
+      {
+        run: async (run, _signal, sink) => {
+          await sink({
+            kind: 'accepted',
+            turnRunId: run.turnRunId,
+            sequence: 0,
+          });
+          await sink({
+            kind: 'accepted',
+            turnRunId: run.turnRunId,
+            sequence: 1,
+          });
+          return {
+            turnRunId: run.turnRunId,
+            eventCount: 2,
+            status: 'completed',
+          };
+        },
+      },
+      {
+        approvals: authority(),
+        acceptedWriter: () => {
+          writes += 1;
+          return writes === 1
+            ? Promise.reject(writeFailure)
+            : Promise.resolve();
+        },
+      },
+    );
+    try {
+      const run = await h.turns.begin(servedRequest(h.writer));
+      await expect(settledWithin(run.accepted)).resolves.toEqual({
+        status: 'accept_failed',
+        error: writeFailure,
+      });
+      await run.settled;
+      expect(writes).toBe(2);
+    } finally {
+      h.close();
+    }
+  });
+
+  it('writes no marker for a served run that has settled, even when a late accepted envelope arrives', async () => {
+    let writes = 0;
+    let late: (() => Promise<void>) | undefined;
+    const controller = new AbortController();
+    const h = composeServed(
+      {
+        run: async (run, signal, sink) => {
+          await sink({
+            kind: 'accepted',
+            turnRunId: run.turnRunId,
+            sequence: 0,
+          });
+          late = (): Promise<void> =>
+            sink({ kind: 'accepted', turnRunId: run.turnRunId, sequence: 1 });
+          await new Promise<void>((resolve) => {
+            signal.addEventListener('abort', () => resolve(), { once: true });
+          });
+          return {
+            turnRunId: run.turnRunId,
+            eventCount: 1,
+            status: 'cancelled',
+          };
+        },
+      },
+      {
+        approvals: authority(),
+        acceptedWriter: () => {
+          writes += 1;
+          return Promise.reject(new Error('The marker was not written.'));
+        },
+      },
+    );
+    try {
+      const run = await h.turns.begin(servedRequest(h.writer), {
+        signal: controller.signal,
+      });
+      await expect(settledWithin(run.accepted)).resolves.toMatchObject({
+        status: 'accept_failed',
+      });
+      controller.abort();
+      await run.settled;
+      await late?.();
+      expect(writes).toBe(1);
+    } finally {
+      h.close();
+    }
+  });
+
+  it("a served run that fails or is stopped before acceptance resolves accepted to the run's own result, never leaving it pending", async () => {
+    const failing = composeServed(
+      { run: () => Promise.reject(new Error('The session did not start.')) },
+      { approvals: authority(), acceptedWriter: () => Promise.resolve() },
+    );
+    try {
+      const run = await failing.turns.begin(servedRequest(failing.writer));
+      await expect(settledWithin(run.accepted)).resolves.toMatchObject({
+        status: 'failed',
+      });
+    } finally {
+      failing.close();
+    }
+    const controller = new AbortController();
+    const cancelled = composeServed(
+      {
+        run: (_run, signal) =>
+          new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () =>
+              reject(new Error('The turn was stopped.')),
+            );
+          }),
+      },
+      { approvals: authority(), acceptedWriter: () => Promise.resolve() },
+    );
+    try {
+      const run = await cancelled.turns.begin(servedRequest(cancelled.writer), {
+        signal: controller.signal,
+      });
+      controller.abort();
+      const outcome = await settledWithin(run.accepted);
+      expect(outcome).not.toBe('still pending');
+      expect(outcome).not.toBe('accepted');
+      await expect(run.settled).resolves.toEqual(outcome);
+    } finally {
+      cancelled.close();
     }
   });
 });

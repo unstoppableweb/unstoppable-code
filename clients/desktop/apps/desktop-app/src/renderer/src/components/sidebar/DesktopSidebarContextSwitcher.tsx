@@ -1,5 +1,6 @@
 import type { JSX, ReactNode } from 'react';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
+import { settingsRouteToPath } from '@canopy/protocol/settings/route-paths';
 import { SidebarContextHeader } from '@canopy/ui-app/sidebar';
 import {
   SidebarContextRow,
@@ -19,8 +20,9 @@ import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 
 /**
- * Feed, Statistics, Digests, the AI Credits pool and Organization settings open inside
- * Settings when hosted settings are openable here, otherwise on the web.
+ * Timeline, Statistics and Digests open in the main window, and the AI
+ * Credits pool and Organization settings inside Settings, when hosted
+ * settings are openable here; otherwise each opens on the web.
  */
 const openSettingsPath = (path: string): void => {
   openSettingsPathOrWeb(path);
@@ -70,8 +72,16 @@ function AvailableContextSwitcher({
     ? (account?.personalOrganizationId ?? null)
     : null;
   const creditsVisible = authenticated && subscription.aiCreditsVisible;
+  // One flag covers your own digests and an organization's here.
   const digestsVisible = useFeatureFlagsStore((state) =>
     state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDigestsEnabled.key),
+  );
+  // The main window's hosted page, which the switcher stands for while it
+  // shows one of the selected context's pages.
+  const currentPath = useNavigationStore((state) =>
+    state.activePage === 'hosted-page' && state.hostedPageLocation !== null
+      ? settingsRouteToPath(state.hostedPageLocation.route)
+      : null,
   );
   const teamDialogs = useDesktopTeamDialogs({
     accountId,
@@ -112,6 +122,8 @@ function AvailableContextSwitcher({
             personalOrganizationId,
             creditsVisible,
             digestsVisible,
+            personalDigestsVisible: digestsVisible,
+            currentPath,
             onOpenPath: openSettingsPath,
             onSignIn: openSignIn,
             onCreateTeam: teamDialogs.openCreateTeam,

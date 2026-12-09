@@ -6,6 +6,7 @@ import type {
   BotsWriteFailureReason,
   OrchestratorSettingsDraftClient,
 } from '@canopy/app-core';
+import { BotsWriteRefusedError } from '@canopy/app-core';
 import {
   useBotSettingsDialog,
   type BotSettingsDialogControls,
@@ -26,7 +27,11 @@ import {
   BotIdentityFields,
   type BotIdentityProject,
 } from './BotIdentityFields';
-import { BOT_SETTINGS_COPY, BOT_SETTINGS_FAILURE_COPY } from './bots-copy';
+import {
+  BOT_SETTINGS_COPY,
+  BOT_SETTINGS_FAILURE_COPY,
+  BOT_SHARE_COPY,
+} from './bots-copy';
 
 const PREFIX = 'bot-settings';
 const DEFAULT_DAYS = 7;
@@ -39,10 +44,39 @@ export function botSettingsFailureCopy(reason: BotsWriteFailureReason): string {
     case 'revision_conflict':
     case 'experiment_off':
     case 'offline':
+    case 'settings_unreadable':
       return BOT_SETTINGS_FAILURE_COPY[reason];
     default:
       return BOT_SETTINGS_FAILURE_COPY.fallback;
   }
+}
+
+/**
+ * Why a Bot's plugins weren't saved, as one sentence. Plugins save on their
+ * own as soon as they change, so an unreadable settings file names only them.
+ */
+export function botPluginsFailureCopy(reason: BotsWriteFailureReason): string {
+  return reason === 'settings_unreadable'
+    ? BOT_SETTINGS_FAILURE_COPY.pluginsUnreadable
+    : BOT_SETTINGS_FAILURE_COPY.fallback;
+}
+
+/** A failed plugins save, shown under the Bot's plugin picker. */
+export function BotPluginsSaveFailure({
+  reason,
+}: {
+  readonly reason: BotsWriteFailureReason | null;
+}): JSX.Element | null {
+  if (reason === null) return null;
+  return (
+    <Notice
+      intent="attention"
+      announcement="assertive"
+      data-testid={`${PREFIX}-plugins-failure`}
+    >
+      {botPluginsFailureCopy(reason)}
+    </Notice>
+  );
 }
 
 export interface BotSettingsDialogProps {
@@ -62,7 +96,35 @@ export interface BotSettingsDialogProps {
    * can't answer proposals.
    */
   readonly proposalAutoApply?: ReactNode;
+  /**
+   * CAN-9525: the host stops the Bot's share before Delete runs. Absent
+   * where the host can't share Bots.
+   */
+  readonly deleteStopSharing?: BotDeleteStopSharing;
   readonly onClose: () => void;
+}
+
+/**
+ * A shared Bot's Delete (CAN-9525): the confirm says the share stops too,
+ * with no opt-out. The host stops the share first; if that fails, nothing
+ * is deleted and `error` says why.
+ */
+export interface BotDeleteStopSharing {
+  /** The share state is still being read: Delete waits. */
+  readonly reading: boolean;
+  /**
+   * `shared`: the confirm says the share stops too. `unknown`: the read
+   * failed, so it says Delete also stops any sharing.
+   */
+  readonly offer: 'shared' | 'unknown' | null;
+  /** The share is being stopped, before the delete itself starts. */
+  readonly stopping: boolean;
+  readonly error: string | null;
+  /**
+   * The share couldn't be read or confirmed gone, so nothing was stopped:
+   * Delete anyway forgets the share on this computer and deletes.
+   */
+  readonly forgetOffered?: boolean;
 }
 
 function IdentityFields({
@@ -98,17 +160,25 @@ function IdentityFields({
 
 function DeleteSection({
   dialog,
+  stopSharing,
 }: {
   readonly dialog: BotSettingsDialogControls;
+  readonly stopSharing: BotDeleteStopSharing | undefined;
 }): JSX.Element | null {
   const { bot } = dialog;
   if (bot === null || !dialog.deletable) return null;
-  const deleting = dialog.deletePhase === 'deleting';
+  const deleting =
+    dialog.deletePhase === 'deleting' || stopSharing?.stopping === true;
+  // The latest attempt's result only: every Delete stops the share first
+  // and clears its earlier stop error, so a stop error is this attempt's
+  // (Delete never ran, and an earlier Delete failure is out of date). As in
+  // the Archive confirmation.
   const failure =
-    dialog.deleteFailure === null
+    stopSharing?.error ??
+    (dialog.deleteFailure === null
       ? null
       : (dialog.deleteFailure.message ??
-        BOT_SETTINGS_COPY.deleteFailedFallback);
+        BOT_SETTINGS_COPY.deleteFailedFallback));
   return (
     <>
       <SettingsRowsSection
@@ -139,9 +209,14 @@ function DeleteSection({
             </>
           }
           message={BOT_SETTINGS_COPY.deleteConfirmBody}
-          confirmLabel={BOT_SETTINGS_COPY.deleteConfirm}
+          confirmLabel={
+            stopSharing?.forgetOffered === true
+              ? BOT_SHARE_COPY.deleteAnyway
+              : BOT_SETTINGS_COPY.deleteConfirm
+          }
           busyLabel={BOT_SETTINGS_COPY.deleteBusy}
           busy={deleting}
+          confirmDisabled={stopSharing?.reading === true}
           destructive
           focusCancel
           onConfirm={dialog.confirmDelete}
@@ -152,7 +227,23 @@ function DeleteSection({
           // Main logs the failed delete; the sentence is the person's answer.
           errorMessage={failure}
           errorRecordingDisabled
-        />
+        >
+          {stopSharing?.offer != null && (
+            <p
+              className="text-s"
+              data-testid={`${PREFIX}-delete-stops-sharing`}
+            >
+              {stopSharing.offer === 'shared'
+                ? BOT_SHARE_COPY.deleteStopsSharing
+                : BOT_SHARE_COPY.deleteStopsSharingUnknown}
+            </p>
+          )}
+          {stopSharing?.forgetOffered === true && (
+            <p className="text-s" data-testid={`${PREFIX}-delete-forget-share`}>
+              {BOT_SHARE_COPY.deleteAnywayForgets}
+            </p>
+          )}
+        </ConfirmDialog>
       ) : null}
     </>
   );
@@ -185,13 +276,20 @@ function EditableBotSettings({
   projects,
   plugins,
   proposalAutoApply,
+  deleteStopSharing,
   onClose,
   title,
 }: BotSettingsDialogProps & {
   readonly settingsClient: OrchestratorSettingsDraftClient;
   readonly title: string;
 }): JSX.Element {
-  const draft = useOrchestratorSettingsDraft(settingsClient, () => true);
+  // A refusal the host can name (an unreadable settings file) says why;
+  // every other failed save reads as not saved.
+  const draft = useOrchestratorSettingsDraft(
+    settingsClient,
+    (error: unknown): BotsWriteFailureReason =>
+      error instanceof BotsWriteRefusedError ? error.reason : 'storage_failed',
+  );
   const busy = dialog.saving || draft.saving;
   const failed = dialog.failure !== null || draft.saveError !== null;
   const dirty = dialog.dirty || draft.isDirty;
@@ -233,7 +331,7 @@ function EditableBotSettings({
       advancedExtra={
         <>
           {proposalAutoApply}
-          <DeleteSection dialog={dialog} />
+          <DeleteSection dialog={dialog} stopSharing={deleteStopSharing} />
         </>
       }
       showSave={dirty || failed}
@@ -248,9 +346,7 @@ function EditableBotSettings({
       error={
         <>
           <SaveFailure reason={dialog.failure} />
-          {draft.saveError !== null ? (
-            <SaveFailure reason="storage_failed" />
-          ) : null}
+          <SaveFailure reason={draft.saveError} />
         </>
       }
     />

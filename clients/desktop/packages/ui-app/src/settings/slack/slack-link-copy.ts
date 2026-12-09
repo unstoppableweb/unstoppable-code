@@ -53,9 +53,12 @@ export const SLACK_CONSENT_UNPICKED = 'the computer you choose';
 /**
  * The consent line beside Connect Slack. `where` is a computer's name,
  * {@link SLACK_CONSENT_THIS_COMPUTER} or {@link SLACK_CONSENT_UNPICKED}.
+ * Since CAN-9801 teammates' replies in a thread your agent joined reach it
+ * too, read-only, so the line promises only that their posts never start
+ * work.
  */
 export function slackConsentText(where: string): string {
-  return `When you mention ${SLACK_MENTION} in Slack, your agents on ${where} can start work. Only your own posts reach it.`;
+  return `When you mention ${SLACK_MENTION} in Slack, your agents on ${where} can start work. Only your own posts can start work.`;
 }
 
 /**

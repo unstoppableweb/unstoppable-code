@@ -24,6 +24,7 @@ import type * as Updater from '../../updater';
 import type * as InstalledPackage from '../../updater/linux-installed-package';
 import type * as InstalledNotification from '../../updater/installed-update-notification';
 import type * as UpdateHost from '../../updater/core-update-host';
+import type * as BrandProvider from '../../updater/brand-github-provider';
 import { z } from 'zod';
 import { EventEmitter } from 'node:events';
 import type * as Fs from 'node:fs/promises';
@@ -3434,6 +3435,411 @@ describe('installed package updates visible to the host and paired computer (CAN
       }
     },
   );
+});
+
+// CAN-4735: a build before v1.24.0 reads version 2 annotation files as empty
+// and replaces them on its first write, so a targeted update never goes below
+// it. internal-514 is the first internal build with v1.24.0's code.
+const TargetVersionListSchema = z.object({
+  items: z.array(z.object({ tag: z.string() })),
+  nextCursor: z.string().nullable(),
+});
+
+describe('targeted updates below the support floor (CAN-4735)', () => {
+  const FLOOR_REFUSAL =
+    "Couldn't switch to internal-513. Versions before internal-514 can lose your file comments, so choose internal-514 or newer.";
+
+  const UpdateApiSchema = z.object({
+    update: z.object({
+      checkForVersion: z.custom<
+        NonNullable<CanopyApi['update']['checkForVersion']>
+      >((value) => typeof value === 'function'),
+      listVersions: z.custom<NonNullable<CanopyApi['update']['listVersions']>>(
+        (value) => typeof value === 'function',
+      ),
+    }),
+  });
+
+  /**
+   * Loads the real updater as an internal build on `platform` and runs
+   * `run` with the window's real preload API over the real update IPC
+   * handlers, a fake electron-updater and every GitHub request recorded.
+   * The release list serves `releasePages` in order, linking each page to
+   * the next; a `null` page fails with HTTP 503.
+   */
+  async function withInternalUpdater(
+    platform: 'darwin' | 'linux',
+    run: (context: {
+      api: z.infer<typeof UpdateApiSchema>;
+      invoked: string[];
+      autoUpdater: {
+        allowDowngrade: boolean;
+        setFeedURL: jest.Mock;
+      };
+      requested: string[];
+    }) => Promise<void>,
+    releasePages: (string[] | null)[] = [
+      ['internal-513', 'internal-514', 'internal-600'],
+    ],
+  ): Promise<void> {
+    const previousFlavor: unknown = Reflect.get(
+      globalThis,
+      '__CANOPY_RELEASE_FLAVOR__',
+    );
+    Reflect.set(globalThis, '__CANOPY_RELEASE_FLAVOR__', 'internal');
+    const autoUpdater = {
+      allowDowngrade: false,
+      allowPrerelease: false,
+      setFeedURL: jest.fn(),
+      checkForUpdates: jest.fn(() => Promise.resolve(null)),
+    };
+    const requested: string[] = [];
+    const handlers = new Map<
+      string,
+      (event: unknown, ...args: unknown[]) => unknown
+    >();
+    const exposed = new Map<string, unknown>();
+    const invoked: string[] = [];
+    const transport = {
+      invoke: (channel: string, ...args: unknown[]): Promise<unknown> => {
+        if (channel === '__ELECTRON_LOG__') return Promise.resolve();
+        invoked.push(channel);
+        const handler = handlers.get(channel);
+        return handler
+          ? Promise.resolve(handler({ sender: { id: 1 } }, ...args))
+          : Promise.reject(new Error(`No handler for ${channel}`));
+      },
+      send: (): void => undefined,
+      sendSync: (): unknown => undefined,
+      on: (): void => undefined,
+      once: (): void => undefined,
+      removeListener: (): void => undefined,
+      removeAllListeners: (): void => undefined,
+    };
+    const contextIsolated = Object.getOwnPropertyDescriptor(
+      process,
+      'contextIsolated',
+    );
+    let updater: typeof Updater | undefined;
+    try {
+      Object.defineProperty(process, 'contextIsolated', {
+        configurable: true,
+        value: true,
+      });
+      // The window reaches the updater through its preload and ipcMain.
+      jest.doMock('electron', () => {
+        const electron = jest.requireActual<typeof Electron>('electron');
+        return {
+          ...electron,
+          app: {
+            ...electron.app,
+            getVersion: (): string => '9999.0.0-internal.600',
+            isPackaged: true,
+          },
+          ipcMain: {
+            ...electron.ipcMain,
+            removeHandler: (channel: string): void => {
+              handlers.delete(channel);
+            },
+            handle: (
+              channel: string,
+              handler: (event: unknown, ...args: unknown[]) => unknown,
+            ): void => {
+              handlers.set(channel, handler);
+            },
+          },
+          ipcRenderer: transport,
+          contextBridge: {
+            exposeInMainWorld: (name: string, value: unknown): void => {
+              exposed.set(name, value);
+            },
+          },
+        };
+      });
+      jest.doMock('@electron-toolkit/preload', () => ({
+        electronAPI: { ipcRenderer: transport },
+      }));
+      jest.doMock('@canopy/core-platform', () => ({
+        ...jest.requireActual<typeof CorePlatform>('@canopy/core-platform'),
+        hostPlatformOperatingSystem: (): ReturnType<
+          typeof CorePlatform.hostPlatformOperatingSystem
+        > => platform,
+      }));
+      jest.doMock('electron-updater', () => ({
+        __esModule: true,
+        default: { autoUpdater },
+        autoUpdater,
+      }));
+      // A supported Linux install: an x64 Debian package.
+      jest.doMock('../../updater/linux-manual-update', () => ({
+        ...jest.requireActual<typeof LinuxManualUpdate>(
+          '../../updater/linux-manual-update',
+        ),
+        detectLinuxInstallSource: (): ReturnType<
+          typeof LinuxManualUpdate.detectLinuxInstallSource
+        > =>
+          Promise.resolve({
+            kind: 'deb',
+            packageName: 'unstoppable-code-desktop',
+          }),
+        installedLinuxPackageArchitecture: (): ReturnType<
+          typeof LinuxManualUpdate.installedLinuxPackageArchitecture
+        > => Promise.resolve('x64'),
+      }));
+      jest.doMock('../../agents/session-manager', () => ({
+        hasActiveChatWork: (): boolean => false,
+        subscribeChatSessionActivity: (): (() => void) => () => undefined,
+      }));
+      jest.doMock('../../lib/github-auth', () => ({
+        resolveGitHubToken: (): Promise<string> =>
+          Promise.resolve('test-token'),
+      }));
+      jest.isolateModules(() => {
+        updater = jest.requireActual<typeof Updater>('../../updater');
+        jest
+          .requireActual<typeof UpdateIpc>('../../ipc/update')
+          .registerUpdateHandlers(
+            {
+              query: () => Promise.reject(new Error('Unused core query')),
+              instruction: () =>
+                Promise.reject(new Error('Unused core instruction')),
+            },
+            () => ({
+              principalId: 'local-user',
+              clientInstanceId: 'local-window',
+              authorityId: 'local-desktop',
+              interfaceKind: 'desktop',
+              grants: [],
+            }),
+          );
+        jest.requireActual('../../../preload/index');
+      });
+      // Every platform's feed file, so each release offers this host's.
+      const { BRAND } = jest.requireActual<typeof CurrentBrand>(
+        '@canopy/brand/current',
+      );
+      const { getBrandUpdateChannelFilename, getBrandUpdateChannelName } =
+        jest.requireActual<typeof BrandProvider>(
+          '../../updater/brand-github-provider',
+        );
+      const assets = (['darwin', 'win32', 'linux'] as const).map(
+        (feedPlatform) => ({
+          name: getBrandUpdateChannelFilename(
+            getBrandUpdateChannelName(BRAND),
+            feedPlatform,
+          ),
+        }),
+      );
+      const release = (tag: string): Record<string, unknown> => ({
+        tag_name: tag,
+        draft: false,
+        prerelease: true,
+        assets,
+      });
+      jest
+        .spyOn(globalThis, 'fetch')
+        .mockImplementation((input): Promise<Response> => {
+          const url =
+            input instanceof Request
+              ? input.url
+              : input instanceof URL
+                ? input.href
+                : input;
+          requested.push(url);
+          const tag = /\/releases\/tags\/([^/?]+)/.exec(url)?.[1];
+          if (tag)
+            return Promise.resolve(
+              new Response(JSON.stringify(release(decodeURIComponent(tag))), {
+                status: 200,
+              }),
+            );
+          const page = Number(/[?&]page=(\d+)/.exec(url)?.[1] ?? '1');
+          const tags = releasePages[page - 1];
+          if (!tags) return Promise.resolve(new Response('', { status: 503 }));
+          return Promise.resolve(
+            new Response(JSON.stringify(tags.map(release)), {
+              status: 200,
+              headers:
+                page < releasePages.length
+                  ? {
+                      link: `<https://api.github.com/repositories/1/releases?per_page=100&page=${page + 1}>; rel="next"`,
+                    }
+                  : {},
+            }),
+          );
+        });
+      if (!updater) throw new Error('The updater did not load');
+      // A local window: the preload loaded with no paired-window context.
+      expect(exposed.get('localPlatform')).toBeTruthy();
+      expect(exposed.get('platform')).toBe(exposed.get('localPlatform'));
+      await run({
+        api: UpdateApiSchema.parse(exposed.get('api')),
+        invoked,
+        autoUpdater,
+        requested,
+      });
+    } finally {
+      updater?.stopUpdater();
+      jest.restoreAllMocks();
+      if (contextIsolated)
+        Object.defineProperty(process, 'contextIsolated', contextIsolated);
+      else Reflect.deleteProperty(process, 'contextIsolated');
+      for (const name of [
+        'electron',
+        '@electron-toolkit/preload',
+        '@canopy/core-platform',
+        'electron-updater',
+        '../../updater/linux-manual-update',
+        '../../agents/session-manager',
+        '../../lib/github-auth',
+      ])
+        jest.dontMock(name);
+      if (previousFlavor === undefined)
+        Reflect.deleteProperty(globalThis, '__CANOPY_RELEASE_FLAVOR__');
+      else Reflect.set(globalThis, '__CANOPY_RELEASE_FLAVOR__', previousFlavor);
+    }
+  }
+
+  it('refuses a release below the floor before any request or feed change, and the picker leaves it out', () =>
+    withInternalUpdater(
+      'darwin',
+      async ({ api, invoked, autoUpdater, requested }) => {
+        await expect(
+          api.update.checkForVersion({ tag: 'internal-513' }),
+        ).rejects.toThrow(FLOOR_REFUSAL);
+        expect(requested).toEqual([]);
+        expect(autoUpdater.allowDowngrade).toBe(false);
+        expect(autoUpdater.setFeedURL).not.toHaveBeenCalled();
+
+        const listed = TargetVersionListSchema.parse(
+          await api.update.listVersions({}),
+        );
+        expect(listed.items.map((item) => item.tag)).toEqual([
+          'internal-514',
+          'internal-600',
+        ]);
+
+        // The floor itself is still a valid target.
+        await api.update.checkForVersion({ tag: 'internal-514' });
+        expect(autoUpdater.allowDowngrade).toBe(true);
+        expect(autoUpdater.setFeedURL).toHaveBeenCalledTimes(1);
+        expect(
+          invoked.filter((channel) => channel.startsWith('update:')),
+        ).toEqual([
+          IPC_CHANNELS.updateCheckVersion,
+          IPC_CHANNELS.updateListVersions,
+          IPC_CHANNELS.updateCheckVersion,
+        ]);
+      },
+    ));
+
+  const listedPages = (requested: string[]): number[] =>
+    requested.flatMap((url) => {
+      const page = /\/releases\?.*[?&]page=(\d+)/.exec(url)?.[1];
+      return page ? [Number(page)] : [];
+    });
+
+  it('keeps the releases it found when a later page fails, and retries from that page', () =>
+    withInternalUpdater(
+      'darwin',
+      async ({ api, requested }) => {
+        const listed = TargetVersionListSchema.parse(
+          await api.update.listVersions({}),
+        );
+        expect(listed.items.map((item) => item.tag)).toEqual([
+          'internal-600',
+          'internal-599',
+        ]);
+        expect(listed.nextCursor).toBe('2');
+        expect(listedPages(requested)).toEqual([1, 2]);
+      },
+      [['internal-600', 'internal-599', 'internal-513'], null],
+    ));
+
+  it('stops its scan at a page wholly below the floor and keeps the cursor', () =>
+    withInternalUpdater(
+      'darwin',
+      async ({ api, requested }) => {
+        const listed = TargetVersionListSchema.parse(
+          await api.update.listVersions({}),
+        );
+        expect(listed.items.map((item) => item.tag)).toEqual([
+          'internal-600',
+          'internal-514',
+        ]);
+        expect(listed.nextCursor).toBe('3');
+        expect(listedPages(requested)).toEqual([1, 2]);
+      },
+      [
+        ['internal-600', 'internal-514'],
+        ['internal-513', 'internal-512'],
+        ['internal-511'],
+      ],
+    ));
+
+  // An empty search page with a cursor would read as "no matching releases".
+  it('keeps a search scanning past a page wholly below the floor to a later match', () =>
+    withInternalUpdater(
+      'darwin',
+      async ({ api, requested }) => {
+        const listed = TargetVersionListSchema.parse(
+          await api.update.listVersions({ query: '550' }),
+        );
+        expect(listed.items.map((item) => item.tag)).toEqual(['internal-550']);
+        expect(listed.nextCursor).toBeNull();
+        expect(listedPages(requested)).toEqual([1, 2, 3]);
+      },
+      [['internal-600'], ['internal-513', 'internal-512'], ['internal-550']],
+    ));
+
+  // An old-line release published late can fill a page below the floor.
+  it('reaches a supported release after an old-line page with the returned cursor', () =>
+    withInternalUpdater(
+      'darwin',
+      async ({ api, requested }) => {
+        const first = TargetVersionListSchema.parse(
+          await api.update.listVersions({}),
+        );
+        expect(first.items.map((item) => item.tag)).toEqual(['internal-600']);
+        expect(first.nextCursor).toBe('3');
+        const more = TargetVersionListSchema.parse(
+          await api.update.listVersions({ cursor: first.nextCursor ?? '' }),
+        );
+        expect(more.items.map((item) => item.tag)).toEqual(['internal-550']);
+        expect(more.nextCursor).toBeNull();
+        expect(listedPages(requested)).toEqual([1, 2, 3]);
+      },
+      [['internal-600'], ['internal-513', 'internal-512'], ['internal-550']],
+    ));
+
+  // A page of other flavors' releases says nothing about the floor.
+  it('keeps paging past a page with none of its flavor', () =>
+    withInternalUpdater(
+      'darwin',
+      async ({ api, requested }) => {
+        const listed = TargetVersionListSchema.parse(
+          await api.update.listVersions({}),
+        );
+        expect(listed.items.map((item) => item.tag)).toEqual([
+          'internal-600',
+          'internal-550',
+        ]);
+        expect(listedPages(requested)).toEqual([1, 2, 3]);
+      },
+      [['internal-600'], ['v1.30.0-rc.2', 'v1.30.0-rc.1'], ['internal-550']],
+    ));
+
+  // Linux reports its own failures; the floor's reason must survive them.
+  it('keeps the floor refusal on a Linux package install', () =>
+    withInternalUpdater('linux', async ({ api, invoked, requested }) => {
+      await expect(
+        api.update.checkForVersion({ tag: 'internal-513' }),
+      ).rejects.toThrow(FLOOR_REFUSAL);
+      expect(requested).toEqual([]);
+      expect(
+        invoked.filter((channel) => channel.startsWith('update:')),
+      ).toEqual([IPC_CHANNELS.updateCheckVersion]);
+    }));
 });
 
 describe('local updater actions in a handshaken paired window', () => {

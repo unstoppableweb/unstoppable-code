@@ -13,6 +13,7 @@ import { CanopyOperationError, createCanopyDispatcher } from '../dispatcher';
 import type { CanopyHandlerContext } from '../types';
 import type { CanopyDispatcher } from '../types';
 import {
+  boundedRecord,
   CanopyErrorPayloadSchema,
   CanopyStreamCursorSchema,
   CanopyStreamEndSchema,
@@ -23,12 +24,22 @@ import {
   defineCanopyQuery,
   defineCanopyQueryRegistry,
   defineCanopyStream,
+  CODE_GRAPH_SNAPSHOT_MAX_BYTES_MARKER,
+  codeGraphSnapshotJsonWithin,
   defineCanopyStreamRegistry,
+  WORKER_CODE_GRAPH_SNAPSHOT_MAX_BYTES,
+  WORKER_GIT_PATHS_MAX_ITEMS,
+  WORKER_TERMINAL_RECORD_MAX_TERMINALS,
+  WorkerCodeGraphSnapshotImportParamsSchema,
+  WorkerGitCommitParamsSchema,
+  WorkerPipelineLaunchSnapshotSchema,
+  WorkerTerminalRecordApplyParamsSchema,
 } from '@canopy/protocol/canopy-core';
 import {
   ARRAY_BOUNDS_MAX_DEPTH,
   ARRAY_BOUNDS_MAX_NODES,
   UNDECLARED_ARRAY_MAX_ITEMS,
+  UNDECLARED_RECORD_MAX_ENTRIES,
   refuseUnboundedArrays,
 } from '../array-bounds';
 import * as canopyCore from '@canopy/protocol/canopy-core';
@@ -1096,10 +1107,81 @@ describe('array bounds before the params schema runs (CAN-9223)', () => {
     );
   });
 
-  it('bounds every list a dispatchable operation declares, and meets no schema type it does not know', () => {
+  it('bounds records, sets and schema types the walk does not know before they are parsed', () => {
+    const entries = (count: number): Record<string, number> =>
+      Object.fromEntries(
+        Array.from({ length: count }, (_, index) => [
+          `private-key-${String(index)}`,
+          index,
+        ]),
+      );
+    const declared = named.extend({
+      inputs: boundedRecord(WorkerPipelineLaunchSnapshotSchema, 3),
+    });
+    expect(() =>
+      refuseUnboundedArrays(declared, {
+        daemonEpoch: 'maple',
+        inputs: entries(3),
+      }),
+    ).not.toThrow();
+    const overDeclared = thrown(() =>
+      refuseUnboundedArrays(declared, {
+        daemonEpoch: 'maple',
+        inputs: entries(4),
+      }),
+    );
+    expect(overDeclared.payload.kind).toBe('invalid_argument');
+    expect(overDeclared.payload.retry).toEqual({ kind: 'never' });
+    expect(overDeclared.payload.message).toBe(
+      'Invalid operation parameters. params.inputs has more than 3 entries.',
+    );
+
+    const undeclared = named.extend({
+      inputs: WorkerPipelineLaunchSnapshotSchema,
+    });
+    const overDefault = thrown(() =>
+      refuseUnboundedArrays(undeclared, {
+        daemonEpoch: 'maple',
+        inputs: entries(UNDECLARED_RECORD_MAX_ENTRIES + 1),
+      }),
+    );
+    expect(overDefault.payload.message).toBe(
+      `Invalid operation parameters. params.inputs has more than ${String(UNDECLARED_RECORD_MAX_ENTRIES)} entries.`,
+    );
+    expect(overDefault.payload.message).not.toContain('private');
+
+    const setSchema = {
+      _zod: { def: { type: 'set', valueType: text }, bag: { maximum: 2 } },
+    };
+    expect(() =>
+      refuseUnboundedArrays(setSchema, new Set(['maple', 'birch'])),
+    ).not.toThrow();
+    expect(
+      thrown(() =>
+        refuseUnboundedArrays(setSchema, new Set(['maple', 'birch', 'cedar'])),
+      ).payload.message,
+    ).toBe('Invalid operation parameters. params has more than 2 items.');
+
+    const rows = {
+      rows: new Array<number>(UNDECLARED_ARRAY_MAX_ITEMS + 1).fill(0),
+    };
+    expect(
+      thrown(() =>
+        refuseUnboundedArrays({ _zod: { def: { type: 'mystery' } } }, rows),
+      ).payload.message,
+    ).toBe(
+      `Invalid operation parameters. params.* has more than ${String(UNDECLARED_ARRAY_MAX_ITEMS)} items.`,
+    );
+    expect(() =>
+      refuseUnboundedArrays({ _zod: { def: { type: 'custom' } } }, rows),
+    ).not.toThrow();
+  });
+
+  it('bounds every list, set and record a dispatchable operation declares at its declared cap, and meets no schema type it does not know', () => {
     const followed = new Set([
       'array',
       'tuple',
+      'set',
       'object',
       'record',
       'union',
@@ -1147,11 +1229,13 @@ describe('array bounds before the params schema runs (CAN-9223)', () => {
 
     const unknownTypes = new Set<string>();
     let probes = 0;
+    let recordProbes = 0;
     for (const [name, params] of operations) {
       const caps = new Map<
         string,
         { path: Array<string | number>; cap: number }
       >();
+      const records: Array<{ path: Array<string | number>; cap: number }> = [];
       const visiting = new Set<unknown>();
       const visit = (schema: unknown, path: Array<string | number>): void => {
         if (visiting.has(schema) || path.length > ARRAY_BOUNDS_MAX_DEPTH)
@@ -1183,6 +1267,10 @@ describe('array bounds before the params schema runs (CAN-9223)', () => {
           if (type === 'array') next(field(definition, 'element'), 0);
           else if (Array.isArray(items))
             for (const item of items) next(item, 0);
+        } else if (type === 'set') {
+          // No params set exists yet; R2 requires one to declare `.max()`.
+          const maximum = field(field(internals, 'bag'), 'maximum');
+          expect(typeof maximum).toBe('number');
         } else if (type === 'object') {
           const shape = field(definition, 'shape');
           if (typeof shape === 'object' && shape !== null)
@@ -1190,8 +1278,18 @@ describe('array bounds before the params schema runs (CAN-9223)', () => {
           const catchall = field(definition, 'catchall');
           if (field(field(field(catchall, '_zod'), 'def'), 'type') !== 'never')
             next(catchall, '*');
-        } else if (type === 'record') next(field(definition, 'valueType'), '*');
-        else if (type === 'union') {
+        } else if (type === 'record') {
+          // The bound the walk compiles must be the cap the catalog declares.
+          const declared: unknown = Reflect.apply(
+            Reflect.get(schema as object, 'meta') as () => unknown,
+            schema,
+            [],
+          );
+          const cap = field(declared, 'maxProperties');
+          expect(typeof cap).toBe('number');
+          if (typeof cap === 'number') records.push({ path, cap });
+          next(field(definition, 'valueType'), '*');
+        } else if (type === 'union') {
           const options = field(definition, 'options');
           if (Array.isArray(options))
             for (const option of options) next(option);
@@ -1224,8 +1322,184 @@ describe('array bounds before the params schema runs (CAN-9223)', () => {
         );
         probes += 1;
       }
+      for (const { path, cap } of records) {
+        const entries = (count: number): Record<string, null> =>
+          Object.fromEntries(
+            Array.from({ length: count }, (_, index) => [
+              `k${String(index)}`,
+              null,
+            ]),
+          );
+        const at = (inner: unknown): unknown =>
+          [...path]
+            .reverse()
+            .reduce<unknown>(
+              (value, segment) =>
+                typeof segment === 'number'
+                  ? [value]
+                  : { [segment === '*' ? 'maple' : segment]: value },
+              inner,
+            );
+        expect(() =>
+          refuseUnboundedArrays(params, at(entries(cap))),
+        ).not.toThrow();
+        const refused = thrown(() =>
+          refuseUnboundedArrays(params, at(entries(cap + 1))),
+        );
+        expect(refused.payload.message).toContain(
+          `has more than ${String(cap)} ${cap === 1 ? 'entry' : 'entries'}`,
+        );
+        recordProbes += 1;
+      }
     }
     expect([...unknownTypes]).toEqual([]);
     expect(probes).toBeGreaterThan(150);
+    expect(recordProbes).toBeGreaterThanOrEqual(44);
+  });
+
+  it('refuses terminal names past the record cap before reading a name', () => {
+    let reads = 0;
+    const names = (count: number): Record<string, string> => {
+      const value: Record<string, string> = {};
+      for (let index = 0; index < count; index += 1)
+        Object.defineProperty(value, `terminal-${String(index)}`, {
+          enumerable: true,
+          get: () => {
+            reads += 1;
+            return 'Build';
+          },
+        });
+      return value;
+    };
+    const apply = (terminalCustomNames: Record<string, string>): unknown => ({
+      client: {
+        projectId: 'maple',
+        worktreeId: 'birch',
+        legacyLayout: 'workspaces',
+        incarnation: null,
+      },
+      producer: { id: 'producer', runId: 'run' },
+      seq: 1,
+      ops: [
+        {
+          op: 'layout.save',
+          servedIds: [],
+          referencedIds: [],
+          bindings: [],
+          terminalCustomNames,
+        },
+      ],
+    });
+    const atCap = WorkerTerminalRecordApplyParamsSchema.safeParse(
+      apply(names(WORKER_TERMINAL_RECORD_MAX_TERMINALS)),
+    );
+    expect(atCap.success).toBe(true);
+    expect(reads).toBe(WORKER_TERMINAL_RECORD_MAX_TERMINALS);
+    reads = 0;
+    const over = WorkerTerminalRecordApplyParamsSchema.safeParse(
+      apply(names(WORKER_TERMINAL_RECORD_MAX_TERMINALS + 1)),
+    );
+    expect(over.success).toBe(false);
+    // The params are a union, so the cap's issue sits inside its branches.
+    expect(JSON.stringify(over.error?.issues)).toContain(
+      `At most ${String(WORKER_TERMINAL_RECORD_MAX_TERMINALS)} terminal names`,
+    );
+    expect(reads).toBe(0);
+  });
+
+  it('accepts 10,000 commit paths and refuses 10,001 as invalid params, whether or not the walk runs first', () => {
+    const commit = (count: number): unknown => ({
+      scope: { workspaceId: 'maple', worktreeId: 'birch' },
+      expectedHeadSha: 'a'.repeat(40),
+      paths: Array.from({ length: count }, (_, index) => `f${String(index)}`),
+    });
+    expect(() =>
+      refuseUnboundedArrays(
+        WorkerGitCommitParamsSchema,
+        commit(WORKER_GIT_PATHS_MAX_ITEMS),
+      ),
+    ).not.toThrow();
+    expect(
+      WorkerGitCommitParamsSchema.safeParse(commit(WORKER_GIT_PATHS_MAX_ITEMS))
+        .success,
+    ).toBe(true);
+    const refused = thrown(() =>
+      refuseUnboundedArrays(
+        WorkerGitCommitParamsSchema,
+        commit(WORKER_GIT_PATHS_MAX_ITEMS + 1),
+      ),
+    );
+    expect(refused.payload).toMatchObject({
+      kind: 'invalid_argument',
+      message: `Invalid operation parameters. params.paths has more than ${String(WORKER_GIT_PATHS_MAX_ITEMS)} items.`,
+      retry: { kind: 'never' },
+    });
+    const parsed = WorkerGitCommitParamsSchema.safeParse(
+      commit(WORKER_GIT_PATHS_MAX_ITEMS + 1),
+    );
+    expect(parsed.success).toBe(false);
+    expect(parsed.error?.issues.map(({ code, path }) => [code, path])).toEqual([
+      ['too_big', ['paths']],
+    ]);
+  });
+
+  it('imports a code-graph snapshot at its byte cap and refuses one byte more as invalid params, writing nothing', async () => {
+    const maxBytes = 1_048_576;
+    const written: number[] = [];
+    const snapshotDispatcher = createCanopyDispatcher({
+      profile: 'core',
+      definitions: {
+        queries: defineCanopyQueryRegistry('core', {}),
+        streams: defineCanopyStreamRegistry('core', {}),
+        instructions: defineCanopyInstructionRegistry('core', {
+          'core.example.import': defineCanopyInstruction({
+            ...example,
+            idempotency: 'none',
+            params: WorkerCodeGraphSnapshotImportParamsSchema.extend({
+              snapshot: codeGraphSnapshotJsonWithin(maxBytes),
+            }),
+            result: CanopyStreamCursorSchema,
+          }),
+        }),
+      },
+      handlers: {
+        queries: {},
+        streams: {},
+        instructions: {
+          'core.example.import': ({ snapshot }) => {
+            written.push(typeof snapshot === 'string' ? snapshot.length : -1);
+            return { daemonEpoch: 'maple', sequence: written.length };
+          },
+        },
+      },
+    });
+    // A JSON string serializes with its two quotes.
+    const importing = (bytes: number): Promise<unknown> =>
+      snapshotDispatcher.instruction(
+        'core.example.import',
+        {
+          scope: { workspaceId: 'maple', worktreeId: 'birch' },
+          snapshot: 'x'.repeat(bytes - 2),
+        },
+        { caller },
+      );
+    expect(await refusal(importing(maxBytes + 1))).toMatchObject({
+      payload: {
+        kind: 'invalid_argument',
+        message: 'Invalid operation parameters.',
+        retry: { kind: 'never' },
+      },
+    });
+    expect(written).toEqual([]);
+    await expect(importing(maxBytes)).resolves.toMatchObject({ sequence: 1 });
+    expect(written).toEqual([maxBytes - 2]);
+  });
+
+  it('builds the snapshot import params from that factory at the 256 MiB cap', () => {
+    expect(WORKER_CODE_GRAPH_SNAPSHOT_MAX_BYTES).toBe(256 * 1024 * 1024);
+    const { snapshot } = WorkerCodeGraphSnapshotImportParamsSchema.shape;
+    expect(Reflect.get(snapshot, CODE_GRAPH_SNAPSHOT_MAX_BYTES_MARKER)).toBe(
+      WORKER_CODE_GRAPH_SNAPSHOT_MAX_BYTES,
+    );
   });
 });

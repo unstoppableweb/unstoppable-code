@@ -742,7 +742,12 @@ function classifySignals(
     // The work owner is an organization the user has left (CAN-3462). No
     // retry can succeed until the user is back in it or moves the work, so
     // it is never eligible for transient auto-retry.
-    canopyProxyFailureCode === 'work_owner_not_member'
+    canopyProxyFailureCode === 'work_owner_not_member' ||
+    // A proxy or security app on the user's computer cut the loopback
+    // (CAN-9084). The restored event keeps Codex's
+    // `responseStreamDisconnected`, which would otherwise read as transient,
+    // and a retry goes through the same app and is cut again.
+    canopyProxyFailureCode === 'local_connection_interrupted'
   ) {
     // Recognized and deliberately unclassified — NOT "nothing found here".
     // Returning plain `null` would let the buffered pass run and classify from

@@ -93,6 +93,7 @@ const classificationCodes: Record<AppErrorCode, true> = {
   'external.ai_credits_budget_exhausted': true,
   'external.ai_credits_access_required': true,
   'external.ai_credits_owner_unavailable': true,
+  'external.local_connection_interrupted': true,
   'external.offline': true,
   'external.service_unavailable': true,
   'external.background_service_unavailable': true,

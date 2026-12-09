@@ -184,7 +184,8 @@ export interface CodexGatewayProxyDiagnosticRecord {
   kind:
     | 'codex_gateway_proxy_retry'
     | 'codex_gateway_proxy_failed'
-    | 'codex_gateway_no_billing_source';
+    | 'codex_gateway_no_billing_source'
+    | 'codex_gateway_client_disconnected';
   sessionKey: string;
   projectId: string;
   worktreeId: string;
@@ -211,6 +212,59 @@ export interface CodexGatewayProxyDiagnosticRecord {
    * against the chat that emitted the failure is visible directly.
    */
   codexGatewayNoBillingSourceClassified?: boolean;
+  /**
+   * `codex_gateway_client_disconnected` only (CAN-9084): the harness side of
+   * the loopback closed before the relay finished. `streaming` means after
+   * headers; the stream and idle times show whether the upstream was still
+   * sending, and `downstreamProxied` whether the request reached this proxy
+   * through another HTTP proxy.
+   */
+  codexGatewayDisconnectPhase?: CodexGatewayStreamPhase;
+  codexGatewayStreamMs?: number;
+  codexGatewayIdleMs?: number;
+  codexGatewayBytesRelayed?: number;
+  codexGatewayDownstreamProxied?: boolean;
+}
+
+export type CodexGatewayStreamPhase = 'before_headers' | 'streaming';
+
+/**
+ * How one relayed request ended, recorded per session after every request so
+ * the newest always replaces the last. `idleMs` is the time since the
+ * upstream last sent bytes (or since the request started, before any).
+ */
+export type CodexGatewayStreamOutcome =
+  | {
+      kind: 'completed';
+      at: number;
+      elapsedMs: number;
+      idleMs: number;
+      correlationId?: string;
+    }
+  | {
+      kind: 'client_disconnected' | 'upstream_failed';
+      phase: CodexGatewayStreamPhase;
+      at: number;
+      elapsedMs: number;
+      idleMs: number;
+      correlationId?: string;
+    };
+
+/**
+ * Whether a request reached the loopback proxy through another HTTP proxy.
+ * Nothing should sit between a harness and this listener; a forward proxy
+ * usually leaves one of these marks. A heuristic for the diagnostic only:
+ * proxies can omit them, so it must never gate behavior.
+ */
+function isForwardProxiedRequest(request: IncomingMessage): boolean {
+  const { headers } = request;
+  return (
+    headers.via !== undefined ||
+    headers['proxy-connection'] !== undefined ||
+    headers.forwarded !== undefined ||
+    headers['x-forwarded-for'] !== undefined ||
+    /^https?:\/\//i.test(request.url ?? '')
+  );
 }
 
 export type CodexGatewayProxyDiagnosticSink = (
@@ -479,6 +533,11 @@ export interface CodexGatewayProxyServiceOptions {
   recordSessionProxyFailure?: (
     sessionId: string,
     failure: CanopyProxyError,
+  ) => void;
+  /** Called once per relayed request with how it ended (CAN-9084). */
+  recordSessionStreamOutcome?: (
+    sessionId: string,
+    outcome: CodexGatewayStreamOutcome,
   ) => void;
   retryDelaysMs?: readonly number[];
   retryBudgetMs?: number;
@@ -974,6 +1033,71 @@ export class CodexGatewayProxyService {
     const timer = this.expiryTimers.get(routeId);
     if (timer) clearTimeout(timer);
     this.expiryTimers.delete(routeId);
+  }
+
+  /**
+   * Record how one relayed request ended, for the session's next failure to
+   * read, and log a harness-side disconnect: the loopback closing while the
+   * upstream was still healthy points at something on this computer.
+   */
+  private recordStreamOutcome(
+    routeId: string,
+    route: CodexGatewayRoute,
+    request: IncomingMessage,
+    relay: {
+      completed: boolean;
+      clientGone: boolean;
+      requestStartedAt: number;
+      relayStartedAt: number | undefined;
+      lastUpstreamBytesAt: number;
+      bytesRelayed: number;
+      relayStatus: number | undefined;
+      relayCorrelationId: string | undefined;
+    },
+  ): void {
+    // Runs in the relay's `finally`: bookkeeping must never skip its cleanup.
+    try {
+      const at = this.now();
+      const elapsedMs = at - relay.requestStartedAt;
+      const idleMs = at - relay.lastUpstreamBytesAt;
+      const correlation =
+        relay.relayCorrelationId !== undefined
+          ? { correlationId: relay.relayCorrelationId }
+          : {};
+      const phase: CodexGatewayStreamPhase =
+        relay.relayStartedAt === undefined ? 'before_headers' : 'streaming';
+      const outcome: CodexGatewayStreamOutcome = relay.completed
+        ? { kind: 'completed', at, elapsedMs, idleMs, ...correlation }
+        : {
+            kind: relay.clientGone ? 'client_disconnected' : 'upstream_failed',
+            phase,
+            at,
+            elapsedMs,
+            idleMs,
+            ...correlation,
+          };
+      this.options.recordSessionStreamOutcome?.(route.sessionId, outcome);
+      if (relay.completed || !relay.clientGone) return;
+      this.emitDiagnostic(routeId, route, {
+        kind: 'codex_gateway_client_disconnected',
+        elapsedMs,
+        codexGatewayDisconnectPhase: phase,
+        codexGatewayIdleMs: idleMs,
+        codexGatewayBytesRelayed: relay.bytesRelayed,
+        codexGatewayDownstreamProxied: isForwardProxiedRequest(request),
+        ...(relay.relayStartedAt !== undefined
+          ? { codexGatewayStreamMs: at - relay.relayStartedAt }
+          : {}),
+        ...(relay.relayStatus !== undefined
+          ? { codexGatewayUpstreamStatus: relay.relayStatus }
+          : {}),
+        ...(relay.relayCorrelationId !== undefined
+          ? { codexGatewayCorrelationId: relay.relayCorrelationId }
+          : {}),
+      });
+    } catch {
+      // A failed record only loses the diagnostic and the session outcome.
+    }
   }
 
   private emitDiagnostic(
@@ -1778,6 +1902,12 @@ export class CodexGatewayProxyService {
     let clientGone = false;
     let budgetExpired = false;
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    const requestStartedAt = this.now();
+    let relayStartedAt: number | undefined;
+    let lastUpstreamBytesAt = requestStartedAt;
+    let bytesRelayed = 0;
+    let relayStatus: number | undefined;
+    let relayCorrelationId: string | undefined;
     const abortUpstream = (): void => {
       if (!completed) {
         clientGone = true;
@@ -2144,7 +2274,12 @@ export class CodexGatewayProxyService {
         }
       }
       response.writeHead(upstream.status, responseHeaders);
+      relayStartedAt = this.now();
+      lastUpstreamBytesAt = relayStartedAt;
+      relayStatus = upstream.status;
+      relayCorrelationId = correlationId;
       if (bufferedPrefix !== null && bufferedPrefix.length > 0) {
+        bytesRelayed += bufferedPrefix.length;
         if (!response.write(bufferedPrefix)) {
           await waitForResponseDrain(response);
         }
@@ -2152,6 +2287,8 @@ export class CodexGatewayProxyService {
       while (true) {
         const chunk = await reader.read();
         if (chunk.done) break;
+        lastUpstreamBytesAt = this.now();
+        bytesRelayed += chunk.value.length;
         if (!response.write(Buffer.from(chunk.value))) {
           await waitForResponseDrain(response);
         }
@@ -2159,6 +2296,16 @@ export class CodexGatewayProxyService {
       completed = true;
       response.end();
     } finally {
+      this.recordStreamOutcome(routeId, route, request, {
+        completed,
+        clientGone,
+        requestStartedAt,
+        relayStartedAt,
+        lastUpstreamBytesAt,
+        bytesRelayed,
+        relayStatus,
+        relayCorrelationId,
+      });
       attemptLease?.release();
       // The lease's release clears only `authorization`; clear the key the
       // adapter moved into `x-api-key` too.

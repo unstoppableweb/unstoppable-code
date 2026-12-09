@@ -15,6 +15,7 @@ import { stripAgentSecretValues } from '../lib/agent-secret-values-env';
 import { getCanopyDataDir, getCanopyRuntimeMode } from '../canopy-paths';
 import { findExecutableOnPath } from '../node/lib/path-lookup';
 import { applyLocalOnlyChildEnv } from '../node/local-only-build';
+import { applyLoopbackProxyBypass } from '../node/loopback-proxy-bypass';
 import type { ResolveEnvironmentRequest } from '../types/user-environment';
 import type { SecureStorageFailureCode } from '../types/secure-storage';
 
@@ -1317,14 +1318,16 @@ export function getEnhancedEnv(
   // telemetry and update opt-outs on both return paths, after the user's
   // values, so a user variable cannot turn them back on.
   if (process.env[CANOPY_ENV_ENHANCED_MARKER] === '1' && !hasLocalInjectors) {
-    return applyLocalOnlyChildEnv(
-      stripInheritedClaudePluginDirs(
-        stripHostCrashReporterPipe(
-          stripAgentSecretValues(
-            restoreLibraryInjectedEnvironment({
-              ...currentProcessEnvironment(),
-              PATH: pathValue,
-            }),
+    return applyLoopbackProxyBypass(
+      applyLocalOnlyChildEnv(
+        stripInheritedClaudePluginDirs(
+          stripHostCrashReporterPipe(
+            stripAgentSecretValues(
+              restoreLibraryInjectedEnvironment({
+                ...currentProcessEnvironment(),
+                PATH: pathValue,
+              }),
+            ),
           ),
         ),
       ),
@@ -1341,19 +1344,23 @@ export function getEnhancedEnv(
   // A builtin agent action's aggregate of configured values is for that
   // action only; nothing it spawns needs it. Stripped from the object this
   // function already builds, so a spawn still copies the environment once.
-  return applyLocalOnlyChildEnv(
-    stripInheritedClaudePluginDirs(
-      stripHostCrashReporterPipe(
-        stripAgentSecretValues(
-          restoreLibraryInjectedEnvironment(
-            {
-              ...currentProcessEnvironment(),
-              ...userEnvironment,
-              ...secrets,
-              [CANOPY_ENV_ENHANCED_MARKER]: '1',
-              PATH: pathValue,
-            },
-            userEnvironment,
+  // Loopback is added to NO_PROXY last, after the user's values, keeping
+  // theirs (CAN-9084).
+  return applyLoopbackProxyBypass(
+    applyLocalOnlyChildEnv(
+      stripInheritedClaudePluginDirs(
+        stripHostCrashReporterPipe(
+          stripAgentSecretValues(
+            restoreLibraryInjectedEnvironment(
+              {
+                ...currentProcessEnvironment(),
+                ...userEnvironment,
+                ...secrets,
+                [CANOPY_ENV_ENHANCED_MARKER]: '1',
+                PATH: pathValue,
+              },
+              userEnvironment,
+            ),
           ),
         ),
       ),

@@ -279,7 +279,10 @@ export const SHARE_PANEL_COPY = {
   settings: 'Sharing settings',
   stopSharing: 'Stop sharing',
   stopSharingBusy: 'Stopping…',
-  stopSharingTitle: (title: string): string => `Stop sharing “${title}”?`,
+  /** Around the title, which the panel masks from session replay. */
+  stopSharingTitle: { before: 'Stop sharing “', after: '”?' },
+  /** The narrow sheet's name: never the title, which may be personal. */
+  sheetLabel: (noun: string): string => `Share ${noun}`,
   stopSharingBody: (noun: string): string =>
     `The link stops working and people lose access. Your ${noun} stays as it is.`,
   stopSharingToast: 'Sharing stopped',
@@ -295,6 +298,9 @@ export const SHARE_PANEL_COPY = {
     `Only people who manage this ${noun} can change who has access.`,
   changeFailed: "Couldn't change who has access. Try again.",
   loadFailed: "Couldn't load your teams and organizations.",
+  // Already shared: the share and its link stay; only changing it waits.
+  loadFailedShared:
+    "Couldn't load your teams and organizations, so who has access can't change right now.",
   tryAgain: 'Try again',
   close: 'Close',
 } as const;

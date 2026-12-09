@@ -76,7 +76,7 @@ export function StoreBadgeLink({
         href={link.url}
         target="_blank"
         rel="noreferrer noopener"
-        variant="store-badge"
+        variant="quiet"
       >
         {image}
       </TextLink>

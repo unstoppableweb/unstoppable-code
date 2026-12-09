@@ -1,9 +1,7 @@
 import { readW5RootEvidence } from '@canopy/core-runtime/node/w5/service-history';
 import { isDaemonPreferencesWriter } from '@canopy/core-runtime/node/preferences/daemon-writer-row';
-import {
-  STORAGE_OWNERSHIP,
-  evaluateStorageWrite,
-} from '@canopy/core-runtime/storage';
+import { isDaemonAnnotationsWriter } from '@canopy/core-runtime/node/annotations/daemon-writer-row';
+import { STORAGE_OWNERSHIP } from '@canopy/core-runtime/storage';
 import { randomUUID } from 'node:crypto';
 import type { PlatformProcessInspection } from '@canopy/core-runtime';
 import { lstat, realpath, readdir, unlink, writeFile } from 'node:fs/promises';
@@ -161,11 +159,10 @@ export async function acquireW5RootPresence(
           ...(isDaemonPreferencesWriter() && {
             preferencesOwner: W5_PRESENCE_DAEMON_PREFERENCES_OWNER,
           }),
-          ...(evaluateStorageWrite(
-            'file_annotations',
-            'daemon',
+          ...(isDaemonAnnotationsWriter(
             STORAGE_OWNERSHIP,
-          ).allowed && {
+            hostPlatformOperatingSystem(),
+          ) && {
             annotationsOwner: W5_PRESENCE_DAEMON_ANNOTATIONS_OWNER,
           }),
         }),

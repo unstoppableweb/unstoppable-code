@@ -14,6 +14,8 @@ import type {
   BotsWriteResult,
   OrchestratorSettingsDraftClient,
 } from '@canopy/app-core';
+import { BotsWriteRefusedError } from '@canopy/app-core';
+import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
   BotArchiveProgressResultSchema,
@@ -32,6 +34,29 @@ import {
   useLabsExperimentsStore,
 } from '@/stores/labsExperimentsStore';
 import { detectChatStoreSurface } from '@/stores/chat/surface';
+
+/**
+ * Saves a custom Bot's plugin selections through main's window route and
+ * returns what main saved. A refusal (an unreadable settings file) rejects
+ * with `BotsWriteRefusedError`, as a retention save does, so the picker can
+ * say why and the error is reported like any other failed save.
+ */
+export async function saveDesktopBotPluginSelections(
+  botId: string,
+  pluginSelections: ChatTabPluginSelections,
+): Promise<ChatTabPluginSelections> {
+  const bots = window.api?.bots;
+  if (!bots) throw new Error('Bot settings are not available here.');
+  const saved = await bots.saveSettings({
+    botId,
+    kind: 'plugins',
+    pluginSelections,
+  });
+  if (saved.kind === 'refused') throw new BotsWriteRefusedError(saved.reason);
+  if (saved.kind !== 'plugins')
+    throw new Error('Unexpected Bot settings reply.');
+  return saved.pluginSelections;
+}
 
 /**
  * A custom Bot's instructions and chat retention through main's window
@@ -79,6 +104,8 @@ export function createDesktopBotSettingsDraftClient(
           ? {}
           : { autoArchiveDays: patch.autoArchiveDays }),
       });
+      if (saved.kind === 'refused')
+        throw new BotsWriteRefusedError(saved.reason);
       if (saved.kind !== 'retention')
         throw new Error('Unexpected Bot settings reply.');
       return {

@@ -1913,6 +1913,11 @@ export interface SessionDiagnosticRecord {
     | 'codex_gateway_proxy_retry'
     | 'codex_gateway_proxy_failed'
     | 'codex_gateway_no_billing_source'
+    /**
+     * The harness closed its loopback connection to the gateway proxy before
+     * the relay finished (CAN-9084). Carries timings and byte counts only.
+     */
+    | 'codex_gateway_client_disconnected'
     | 'chat_storage_diagnostic'
     | 'chat_command_failed'
     | 'empty_turn_completion'
@@ -2212,6 +2217,11 @@ export interface SessionDiagnosticRecord {
   codexGatewayRouteRef?: string;
   codexGatewayCorrelationId?: string;
   codexGatewayNoBillingSourceClassified?: boolean;
+  codexGatewayDisconnectPhase?: 'before_headers' | 'streaming';
+  codexGatewayStreamMs?: number;
+  codexGatewayIdleMs?: number;
+  codexGatewayBytesRelayed?: number;
+  codexGatewayDownstreamProxied?: boolean;
   /**
    * `chat_command_failed` only: the revisioned chat command that did not
    * commit. `rejected` means main durably refused it; `threw` means the

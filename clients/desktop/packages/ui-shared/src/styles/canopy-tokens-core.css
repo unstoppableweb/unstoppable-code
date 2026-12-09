@@ -749,8 +749,15 @@
 /* ============================================
    Base Styles
    ============================================ */
-* {
-  border-color: var(--line-base);
+/* The default border color sits in Tailwind's base layer, after preflight's
+ * `border: 0 solid` reset, so a border with no color of its own draws in
+ * --line-base while color utilities (`border-line-accent`,
+ * `border-transparent`) still win. Unlayered, this rule beat every layered
+ * utility and drew all of them in --line-base. */
+@layer base {
+  * {
+    border-color: var(--line-base);
+  }
 }
 
 body {

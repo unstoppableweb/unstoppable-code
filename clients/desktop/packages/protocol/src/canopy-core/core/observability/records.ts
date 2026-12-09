@@ -219,6 +219,9 @@ export const ObservabilityUsageMetricIdSchema = z.union([
 
 const isoDate = z.string();
 
+/** The most series one usage time series request may ask for (CAN-9223). */
+export const OBSERVABILITY_USAGE_MAX_SERIES = 256;
+
 export const ObservabilityUsageTimeseriesRequestSchema = z.strictObject({
   startDate: isoDate,
   endDate: isoDate,
@@ -229,7 +232,9 @@ export const ObservabilityUsageTimeseriesRequestSchema = z.strictObject({
       z.strictObject({
         kind: z.literal('tab-counts'),
         tab: ObservabilityUsageTabIdSchema,
-        series: z.array(ObservabilityUsageMetricIdSchema),
+        series: z
+          .array(ObservabilityUsageMetricIdSchema)
+          .max(OBSERVABILITY_USAGE_MAX_SERIES),
       }),
       z.strictObject({
         kind: z.literal('tab-distribution'),

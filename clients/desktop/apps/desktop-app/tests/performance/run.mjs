@@ -13,7 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  diagnosticReplayError,
+  diagnosticReplayErrors,
   diagnosticReplayOutcome,
   failedDiagnosticReplay,
 } from './diagnostic-replay.mjs';
@@ -276,13 +276,13 @@ function printDiagnosticSummary(scenarioName, diagnostics) {
   console.log(
     `[perf] ${scenarioName} diagnostic capture: ${diagnostics.status}; replay scenario: ${diagnostics.replay?.status ?? 'unavailable'}; report=${diagnostics.artifacts?.report ?? 'unavailable'}`,
   );
-  const replayError = diagnosticReplayError(diagnostics);
-  if (replayError) {
+  const failures = diagnosticReplayErrors(diagnostics);
+  for (const { stage, error } of failures) {
     console.error(
-      `[perf] ${scenarioName} diagnostic replay failed: ${replayError}`,
+      `[perf] ${scenarioName} diagnostic${stage ? ` ${stage}` : ''} failed: ${error}`,
     );
-    return;
   }
+  if (failures.length) return;
   for (const summary of diagnostics.summaries ?? []) {
     const top = summary.topApplication?.[0];
     console.log(

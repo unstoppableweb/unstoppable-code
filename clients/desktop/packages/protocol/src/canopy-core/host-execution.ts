@@ -10,6 +10,8 @@ import {
   canopyJsonValueSchemaWithin,
   type CanopyJsonValue,
 } from './errors';
+import { utf8ByteLength } from './utf8-length';
+import { boundedRecord } from './bounded-record';
 
 /**
  * The reserved request member that carries host execution input (CAN-5496).
@@ -65,36 +67,6 @@ export const CANOPY_HOST_EXECUTION_LIMITS = Object.freeze({
   bytes: 256 * 1024,
 });
 
-/**
- * UTF-8 bytes of `text`, counting an unpaired surrogate as U+FFFD (three
- * bytes), as `TextEncoder` and Node's spawn encode it. Counted directly
- * because the renderer's jsdom tests import this module and lack
- * `TextEncoder`.
- */
-function utf8ByteLength(text: string): number {
-  let bytes = 0;
-  for (let index = 0; index < text.length; index += 1) {
-    const unit = text.charCodeAt(index);
-    if (unit < 0x80) {
-      bytes += 1;
-    } else if (unit < 0x800) {
-      bytes += 2;
-    } else if (
-      unit >= 0xd800 &&
-      unit <= 0xdbff &&
-      index + 1 < text.length &&
-      text.charCodeAt(index + 1) >= 0xdc00 &&
-      text.charCodeAt(index + 1) <= 0xdfff
-    ) {
-      bytes += 4;
-      index += 1;
-    } else {
-      bytes += 3;
-    }
-  }
-  return bytes;
-}
-
 function withinLimits(environment: Readonly<Record<string, string>>): boolean {
   const entries = Object.entries(environment);
   if (entries.length > CANOPY_HOST_EXECUTION_LIMITS.entries) return false;
@@ -122,9 +94,13 @@ const EnvironmentValueSchema = z
  * worker's own for every step; the executor layers `pipelineLaunch.env` and
  * `secretEnv` over it as it layers them over its own (CAN-5086).
  */
-export const CanopyChildEnvironmentSchema = z
-  .record(EnvironmentKeySchema, EnvironmentValueSchema)
-  .refine(withinLimits, 'The child environment exceeds its limits.');
+export const CanopyChildEnvironmentSchema = boundedRecord(
+  z
+    .record(EnvironmentKeySchema, EnvironmentValueSchema)
+    .refine(withinLimits, 'The child environment exceeds its limits.'),
+  CANOPY_HOST_EXECUTION_LIMITS.entries,
+  'The child environment exceeds its limits.',
+);
 
 /** The operation whose `_execution` may carry a pipeline launch (CAN-5086). */
 export const CANOPY_PIPELINE_LAUNCH_OPERATION =
@@ -132,6 +108,8 @@ export const CANOPY_PIPELINE_LAUNCH_OPERATION =
 
 /** The longest admitted pipeline snapshot, as UTF-8 JSON. */
 export const WORKER_PIPELINE_LAUNCH_SNAPSHOT_MAX_BYTES = 2 * 1024 * 1024;
+/** The most top-level keys a portable launch's snapshot may hold (CAN-9223). */
+export const WORKER_PIPELINE_LAUNCH_SNAPSHOT_MAX_KEYS = 1_000;
 
 /** Deeper than any workflow document nests; it bounds the check below. */
 const WORKER_PIPELINE_LAUNCH_SNAPSHOT_MAX_DEPTH = 64;
@@ -200,9 +178,16 @@ export const WorkerPipelineModelCatalogSchema = z
     'The model catalog exceeds its limit.',
   );
 
+/** The most model aliases one run may resolve. */
+export const WORKER_PIPELINE_MODEL_ALIAS_RESOLUTIONS_MAX_ENTRIES = 256;
+/** The most plugin collections one run may snapshot. */
+export const WORKER_PIPELINE_PLUGIN_COLLECTION_SNAPSHOTS_MAX_ENTRIES = 64;
+/** The most inputs one launch may carry. */
+export const WORKER_PIPELINE_LAUNCH_INPUTS_MAX_ENTRIES = 256;
+
 /** What each of a pipeline's model aliases names for one run (CAN-5832). */
-export const WorkerPipelineModelAliasResolutionsSchema = z
-  .record(
+export const WorkerPipelineModelAliasResolutionsSchema = boundedRecord(
+  z.record(
     z.string().min(1).max(256),
     z.strictObject({
       base: z.string().min(1).max(512),
@@ -210,18 +195,21 @@ export const WorkerPipelineModelAliasResolutionsSchema = z
       /** The daemon can serve a Codex step those plugins' MCP servers (CAN-6168). */
       codexPlugins: z.literal(true).optional(),
     }),
-  )
-  .refine((aliases) => Object.keys(aliases).length <= 256);
+  ),
+  WORKER_PIPELINE_MODEL_ALIAS_RESOLUTIONS_MAX_ENTRIES,
+);
 
 /** A run's plugin collection snapshots: selection references, never MCP configuration (CAN-5832). */
-export const WorkerPipelinePluginCollectionSnapshotsSchema = z
-  .record(z.string().min(1).max(256), CanopyJsonValueSchema)
-  .refine((collections) => Object.keys(collections).length <= 64);
+export const WorkerPipelinePluginCollectionSnapshotsSchema = boundedRecord(
+  z.record(z.string().min(1).max(256), CanopyJsonValueSchema),
+  WORKER_PIPELINE_PLUGIN_COLLECTION_SNAPSHOTS_MAX_ENTRIES,
+);
 
 /** A launch's inputs, as the executor reads them. */
-export const WorkerPipelineLaunchInputsSchema = z
-  .record(z.string().min(1).max(256), z.string().max(65_536))
-  .refine((inputs) => Object.keys(inputs).length <= 256);
+export const WorkerPipelineLaunchInputsSchema = boundedRecord(
+  z.record(z.string().min(1).max(256), z.string().max(65_536)),
+  WORKER_PIPELINE_LAUNCH_INPUTS_MAX_ENTRIES,
+);
 
 /** The longest plan or task text a launch event carries, as UTF-8: a shared plan's limit. */
 export const WORKER_PIPELINE_LAUNCH_EVENT_TEXT_MAX_BYTES = 1024 * 1024;

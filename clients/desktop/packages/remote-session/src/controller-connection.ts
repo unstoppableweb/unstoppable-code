@@ -1,7 +1,10 @@
 import {
+  CoreCallResultSchema,
   HelloResultSchema,
   InvokeParamsSchema,
   PairRevokeResultSchema,
+  REMOTE_CORE_GATE_CODES,
+  REMOTE_CORE_OPERATIONS,
   REMOTE_EVENTS,
   REMOTE_METHODS,
   REMOTE_PROTOCOL_MISMATCH_CODE,
@@ -9,6 +12,7 @@ import {
   RemoteTransportDisconnectedError,
   SecretRequestSettleParamsSchema,
   SecretRequestSettleResultSchema,
+  SessionClockReadingSchema,
   SessionEndedParamsSchema,
   UNKNOWN_METHOD_CODE,
   UnknownRemoteMethodError,
@@ -17,9 +21,11 @@ import {
   unknownMethodMessage,
   type BrowserRemoteIpcTransport,
   type ControllerKind,
+  type CoreCallResult,
   type HelloParams,
   type HelloResult,
   type HostedDelegation,
+  type InvokeDeadline,
   type RemoteSurface,
   type RemoteVersion,
   type SecretRequestSettleParams,
@@ -32,6 +38,11 @@ import {
 } from './errors';
 import { RpcClosedError, RpcPeer, RpcRemoteError } from './rpc-peer';
 import { defaultScheduler, type SchedulerPort } from './scheduler';
+import {
+  CLOCK_BASE_DRIFT_MS,
+  expiryOnHostClock,
+  type SessionClockBase,
+} from './session-clock';
 import type { RemoteSessionManager, SecureSession } from './session-manager';
 
 /** How this controller identifies itself in `session.hello`. */
@@ -140,6 +151,8 @@ export async function helloHost(
       : {}),
     // This build parses `reason` in a secret-request.settle result.
     secretRequestSettleReason: true,
+    // Its core calls carry an expiry on the host's clock (CAN-4182, 8398 4a).
+    expiries: true,
   };
   let answer: unknown;
   try {
@@ -211,6 +224,9 @@ export interface ControllerConnectionOptions {
   maxRetryDelayMs?: number;
 }
 
+/** This device's monotonic clock, which pauses while it sleeps. */
+const monotonicNow = (): number => globalThis.performance.now();
+
 const ENDED_MESSAGES = {
   disconnected: 'The other computer ended this session.',
   revoked: 'The other computer no longer allows this device to control it.',
@@ -248,6 +264,11 @@ export class RemoteControllerConnection {
   private statusValue: ControllerConnectionStatus = 'idle';
   private errorValue: Error | null = null;
   private helloValue: HelloResult | null = null;
+  /** The open session's clock, from its hello or a later read. */
+  private clockBase: SessionClockBase | null = null;
+  private clockRefresh: Promise<void> | null = null;
+  /** Core calls waiting on the session being opened, ended by `close()`. */
+  private readonly closeWaiters = new Set<() => void>();
   private readonly listeners = new Map<
     RemoteSurface,
     Map<string, Set<(...args: unknown[]) => void>>
@@ -277,6 +298,8 @@ export class RemoteControllerConnection {
         this.invoke(channel, args, surface),
       invokeWithInstallRefreshToken: (channel, args, installRefreshToken) =>
         this.invoke(channel, args, surface, installRefreshToken),
+      invokeWithDeadline: (channel, args, deadline) =>
+        this.invoke(channel, args, surface, undefined, deadline),
       send: (channel, ...args): void => this.send(channel, args, surface),
       on: (channel, listener): (() => void) =>
         this.on(channel, listener, surface),
@@ -304,6 +327,11 @@ export class RemoteControllerConnection {
         throw new RemoteTransportDisconnectedError(REMOTE_METHODS.uploadPut);
       throw error;
     }
+  }
+
+  /** Calls sent on the open session and not yet answered or timed out. */
+  get pendingCalls(): number {
+    return this.rpc?.pendingRequests ?? 0;
   }
 
   get status(): ControllerConnectionStatus {
@@ -431,6 +459,7 @@ export class RemoteControllerConnection {
     this.pendingRpc?.close('closed');
     this.pendingRpc = null;
     this.hadSession = false;
+    for (const closed of this.closeWaiters) closed();
     this.options.onSessionEnded?.();
     this.setStatus('idle', null);
   }
@@ -471,13 +500,52 @@ export class RemoteControllerConnection {
     );
   }
 
+  /**
+   * {@link openRpc}, but rejected with `timeout` at `expiresAt` if the
+   * session is still opening then. The open goes on for other callers.
+   */
+  private openRpcBy(channel: string, expiresAt: number): Promise<RpcPeer> {
+    return new Promise((resolve, reject) => {
+      const timer = this.scheduler.setTimeout(
+        () =>
+          reject(new RpcRemoteError('The call was out of time.', 'timeout')),
+        Math.max(0, expiresAt - this.scheduler.now()),
+      );
+      this.openRpc(channel).then(
+        (rpc) => {
+          this.scheduler.clearTimeout(timer);
+          resolve(rpc);
+        },
+        (error: unknown) => {
+          this.scheduler.clearTimeout(timer);
+          reject(error instanceof Error ? error : new Error(String(error)));
+        },
+      );
+    });
+  }
+
   private async invoke(
     channel: string,
     args: readonly unknown[],
     surface: RemoteSurface,
     installRefreshToken?: string,
+    /** Rpc-peer drops the request at its deadline; none waits for good. */
+    deadline?: InvokeDeadline,
   ): Promise<unknown> {
-    const rpc = await this.openRpc(channel);
+    let rpc: RpcPeer;
+    try {
+      rpc = await (deadline === undefined
+        ? this.openRpc(channel)
+        : this.openRpcBy(channel, deadline.expiresAt));
+    } catch (error) {
+      deadline?.onSettled?.();
+      throw error;
+    }
+    // Out of time once the session is open (maybe after a reconnect): unsent.
+    if (deadline !== undefined && deadline.expiresAt <= this.scheduler.now()) {
+      deadline.onSettled?.();
+      throw new RpcRemoteError('The call was out of time.', 'timeout');
+    }
     try {
       return await rpc.request(
         REMOTE_METHODS.invoke,
@@ -487,12 +555,256 @@ export class RemoteControllerConnection {
           ...(surface === 'main' ? {} : { surface }),
           ...(installRefreshToken === undefined ? {} : { installRefreshToken }),
         },
-        { timeoutMs: null },
+        // The caller's own deadline, so rpc-peer times out and checks at it.
+        deadline === undefined
+          ? { timeoutMs: null }
+          : {
+              expiresAt: deadline.expiresAt,
+              ...(deadline.onSettled ? { onSettled: deadline.onSettled } : {}),
+            },
       );
     } catch (error) {
       if (error instanceof RpcClosedError)
         throw new RemoteTransportDisconnectedError(channel);
       throw error;
+    }
+  }
+
+  /**
+   * Runs one core operation over `core.call` (CAN-8398 4a). Only an
+   * operation the open session's hello listed at `version` is sent; any
+   * other is refused here as `capability_unavailable`, as is every
+   * `REMOTE_CORE_OPERATIONS` update operation, whose host skips the expiry
+   * gate (updates keep their own session route). The call carries an
+   * expiry on the host's session clock, and one `deadlineMs` covers it, its
+   * clock reads and the wait for the host: a `stale_clock` refusal reads the
+   * clock again and resends once, and a call out of time is refused here as
+   * `deadline_exceeded` without being sent. The deadline starts here, so it
+   * also covers waiting for a session being opened. It never falls back to a
+   * channel. A session that closes while it is being opened rejects with
+   * `RemoteSessionError` `not_connected` (the call was never sent); one that
+   * drops during a clock read rejects with `RemoteTransportDisconnectedError`.
+   * Once the call is sent, a drop rejects with
+   * `RemoteTransportDisconnectedError`, and no answer by the deadline rejects
+   * with `RpcRemoteError` `timeout`: either way the outcome is unknown, and the
+   * call is never resent or reported as unsent. The deadline bounds when the
+   * host may run the call (the host enforces it through the stamped expiry),
+   * how long this device waits, and whether an answer is used: one that lands
+   * once this device's wall clock passed the deadline is a timeout too, as the
+   * session's RPC peer treats every late answer (CAN-9494). After the send,
+   * the wait ends on the peer's timer, set on the budget left at send, or on
+   * an answer; the peer's late-answer check uses the wall expiry it derives at
+   * send. So a wall step or sleep after the send can delay a sent call's
+   * timeout; it is never resent, and its outcome is unknown. A wait before the
+   * send (the opening, a clock read) ends when its timer, set from the smaller
+   * remainder as it starts, fires or the work settles; both clocks are checked
+   * again before anything is sent, so a wall step during a wait can delay
+   * `deadline_exceeded` but never lets a late call out. Closing the
+   * connection ends a wait for the opening at once, as `not_connected`.
+   */
+  async coreCall(
+    operation: string,
+    version: number,
+    params: unknown,
+    options: { deadlineMs: number },
+  ): Promise<CoreCallResult> {
+    const deadline = monotonicNow() + options.deadlineMs;
+    const wallDeadline = this.scheduler.now() + options.deadlineMs;
+    // A sleep pauses the monotonic clock but not the wall one: whichever runs
+    // out first ends the budget, so a wall step can only shorten it. A wall
+    // step forward can end a call early; that is deliberate, it fails closed.
+    const left = (now = this.localClocks()): number =>
+      Math.min(deadline - now.monotonic, wallDeadline - now.wall);
+    // The budget and the expiry come from one clock sample, so the expiry
+    // never outlasts the budget and nothing is sent with none left.
+    const stamp = ():
+      | { expiry: { generation: number; at: number }; budget: number }
+      | undefined => {
+      const now = this.localClocks();
+      const budget = left(now);
+      const expiry = budget > 0 ? this.expiryNow(budget, now) : undefined;
+      return expiry && { expiry, budget };
+    };
+    const outOfTime: CoreCallResult = {
+      ok: false,
+      error: {
+        kind: 'deadline_exceeded',
+        message: 'The call ran out of time before it was sent.',
+        retry: { kind: 'same_request' },
+      },
+    };
+    const closedWhileOpening = (): RemoteSessionError =>
+      new RemoteSessionError(
+        'not_connected',
+        `"${REMOTE_METHODS.coreCall}" was not sent: the session closed while opening.`,
+      );
+    let rpc: RpcPeer | 'closed' | undefined;
+    let closedOn: () => void = () => undefined;
+    try {
+      rpc = await this.settledWithin(
+        Promise.race([
+          this.openRpc(REMOTE_METHODS.coreCall),
+          new Promise<'closed'>((resolve) => {
+            closedOn = (): void => resolve('closed');
+            this.closeWaiters.add(closedOn);
+          }),
+        ]),
+        left(),
+      );
+    } catch (error) {
+      if (error instanceof RpcClosedError) throw closedWhileOpening();
+      throw error;
+    } finally {
+      this.closeWaiters.delete(closedOn);
+    }
+    if (rpc === 'closed') throw closedWhileOpening();
+    if (!rpc || left() <= 0) return outOfTime;
+    // A status listener can close the session before the wait returns it.
+    if (rpc.isClosed) throw closedWhileOpening();
+    // Own keys only, as the host's gate checks them.
+    if (Object.prototype.hasOwnProperty.call(REMOTE_CORE_OPERATIONS, operation))
+      return {
+        ok: false,
+        error: {
+          kind: 'capability_unavailable',
+          message: `${operation} isn't served over core calls: its host skips the expiry gate.`,
+          retry: { kind: 'never' },
+        },
+      };
+    if (this.helloValue?.coreOperations?.[operation] !== version)
+      return {
+        ok: false,
+        error: {
+          kind: 'capability_unavailable',
+          message: `This computer does not serve ${operation} version ${version}.`,
+          retry: { kind: 'never' },
+        },
+      };
+    for (let attempt = 0; ; attempt += 1) {
+      let stamped = stamp();
+      // A read is started only to be awaited, within the deadline; a read can
+      // fail or be dropped (it spanned a sleep), so allow a second.
+      for (let reads = 0; !stamped && reads < 2 && left() > 0; reads += 1) {
+        this.refreshClock(rpc);
+        await this.clockSettledWithin(rpc, left());
+        stamped = stamp();
+      }
+      if (!stamped) return outOfTime;
+      const { expiry, budget } = stamped;
+      const stampedOn = this.clockBase;
+      let answer: CoreCallResult;
+      try {
+        answer = CoreCallResultSchema.parse(
+          await rpc.request(
+            REMOTE_METHODS.coreCall,
+            { operation, version, params, expiry },
+            { timeoutMs: Math.ceil(budget) },
+          ),
+        );
+      } catch (error) {
+        if (error instanceof RpcClosedError)
+          throw new RemoteTransportDisconnectedError(REMOTE_METHODS.coreCall);
+        throw error;
+      }
+      if (
+        !answer.ok &&
+        answer.error.code === REMOTE_CORE_GATE_CODES.staleClock
+      ) {
+        // The rejected generation is never stamped again: the next send reads the clock.
+        if (this.clockBase?.generation === expiry.generation)
+          this.clockBase = null;
+        if (attempt === 0) continue;
+      }
+      if (
+        !answer.ok &&
+        answer.error.code === REMOTE_CORE_GATE_CODES.deliveryExpired &&
+        this.clockBase === stampedOn
+      )
+        // The base lagged the host (a delayed reading): the next call reads first.
+        // Identity, not generation: a newer same-generation base didn't lag.
+        this.clockBase = null;
+      return answer;
+    }
+  }
+
+  /** An expiry `budgetMs` after `now`, or none without a usable clock base. */
+  private expiryNow(
+    budgetMs: number,
+    now: { monotonic: number; wall: number },
+  ): { generation: number; at: number } | undefined {
+    const base = this.clockBase;
+    return base ? expiryOnHostClock(base, budgetMs, now) : undefined;
+  }
+
+  private localClocks(): { monotonic: number; wall: number } {
+    return { monotonic: monotonicNow(), wall: this.scheduler.now() };
+  }
+
+  /** Whether this device slept since `sent`: its wall clock ran ahead of its monotonic one. */
+  private sleptSince(sent: { monotonic: number; wall: number }): boolean {
+    const now = this.localClocks();
+    return (
+      Math.abs(now.wall - sent.wall - (now.monotonic - sent.monotonic)) >
+      CLOCK_BASE_DRIFT_MS
+    );
+  }
+
+  private baseFrom(reading: {
+    reading: number;
+    generation: number;
+  }): SessionClockBase {
+    return { ...reading, at: monotonicNow(), wall: this.scheduler.now() };
+  }
+
+  private refreshClock(rpc: RpcPeer): void {
+    if (this.clockRefresh) return;
+    const sent = this.localClocks();
+    this.clockRefresh = rpc
+      .request(REMOTE_METHODS.sessionClock, {})
+      .then(
+        (reading) => {
+          const parsed = SessionClockReadingSchema.safeParse(reading);
+          // A read this device slept through pairs an old reading with now.
+          if (parsed.success && !this.sleptSince(sent) && this.rpc === rpc)
+            this.clockBase = this.baseFrom(parsed.data);
+        },
+        () => undefined,
+      )
+      .finally(() => {
+        this.clockRefresh = null;
+      });
+  }
+
+  /**
+   * Settles once a clock read under way has, but no later than `ms`. A peer
+   * that closed meanwhile rejects as a disconnect, not a lapsed deadline.
+   */
+  private async clockSettledWithin(rpc: RpcPeer, ms: number): Promise<void> {
+    await this.settledWithin(this.clockRefresh ?? Promise.resolve(), ms);
+    if (rpc.isClosed)
+      throw new RemoteTransportDisconnectedError(REMOTE_METHODS.coreCall);
+  }
+
+  /** `work`'s value, or undefined once `ms` passes first. */
+  private async settledWithin<T>(
+    work: Promise<T>,
+    ms: number,
+  ): Promise<T | undefined> {
+    // Late rejections after the timer won are nobody's to handle.
+    work.catch(() => undefined);
+    let timer: unknown = null;
+    try {
+      return await Promise.race([
+        work,
+        new Promise<undefined>((resolve) => {
+          timer = this.scheduler.setTimeout(
+            () => resolve(undefined),
+            Math.max(0, ms),
+          );
+        }),
+      ]);
+    } finally {
+      this.scheduler.clearTimeout(timer);
     }
   }
 
@@ -597,6 +909,7 @@ export class RemoteControllerConnection {
     rpc.onClose(() => this.handleDropped(rpc));
     this.pendingRpc = rpc;
     let hello: HelloResult;
+    const helloSent = this.localClocks();
     try {
       hello = await helloHost(rpc, this.options.controller, {
         hostedDelegation: this.options.delegation !== undefined,
@@ -620,6 +933,11 @@ export class RemoteControllerConnection {
       if (this.pendingRpc === rpc) this.pendingRpc = null;
     }
     this.helloValue = hello;
+    // A hello this device slept through: its first core call reads the clock.
+    this.clockBase =
+      hello.clock && !this.sleptSince(helloSent)
+        ? this.baseFrom(hello.clock)
+        : null;
     this.rpc = rpc;
     this.attempt = 0;
     const reconnected = this.hadSession;

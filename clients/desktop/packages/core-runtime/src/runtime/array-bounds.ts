@@ -14,6 +14,16 @@ export const ARRAY_BOUNDS_MAX_NODES = 1_000_000;
  * operation's schema runs (CAN-9223).
  */
 export const UNDECLARED_ARRAY_MAX_ITEMS = 10_000;
+/**
+ * The entries a record declared without a cap may hold before the
+ * operation's schema runs (CAN-9223).
+ */
+export const UNDECLARED_RECORD_MAX_ENTRIES = 10_000;
+/**
+ * Where a record schema built by the protocol's bounded record helper keeps
+ * its entry cap, so the walk can read it before the record's own check runs.
+ */
+const MAX_ENTRIES_MARKER = Symbol.for('canopy.maxEntries');
 
 interface ArrayBounds {
   maxItems: number;
@@ -22,6 +32,7 @@ interface ArrayBounds {
 interface ObjectBounds {
   keys: Map<string, Bounds>;
   rest: Bounds | undefined;
+  maxEntries: number | undefined;
 }
 interface Bounds {
   array: ArrayBounds | undefined;
@@ -37,7 +48,11 @@ const UNCHECKED: Bounds = { array: undefined, object: undefined };
  */
 const RECURSIVE: Bounds = { array: undefined, object: undefined };
 RECURSIVE.array = { maxItems: UNDECLARED_ARRAY_MAX_ITEMS, element: RECURSIVE };
-RECURSIVE.object = { keys: new Map(), rest: RECURSIVE };
+RECURSIVE.object = {
+  keys: new Map(),
+  rest: RECURSIVE,
+  maxEntries: UNDECLARED_RECORD_MAX_ENTRIES,
+};
 
 function checks(bounds: Bounds | undefined): bounds is Bounds {
   return (
@@ -77,8 +92,40 @@ function mergeObjectBounds(
     left.rest && right.rest
       ? mergeBounds(left.rest, right.rest)
       : (left.rest ?? right.rest);
-  return { keys, rest };
+  const maxEntries =
+    left.maxEntries === undefined || right.maxEntries === undefined
+      ? undefined
+      : Math.max(left.maxEntries, right.maxEntries);
+  return { keys, rest, maxEntries };
 }
+
+/**
+ * Schema types whose own parse never visits list items or record entries one
+ * by one, so the walk leaves their values to them. Any type outside this set
+ * and the followed ones gets the generic bound.
+ */
+const OPAQUE_LEAVES = new Set([
+  'any',
+  'bigint',
+  'boolean',
+  'custom',
+  'date',
+  'enum',
+  'file',
+  'int',
+  'literal',
+  'nan',
+  'never',
+  'null',
+  'number',
+  'string',
+  'symbol',
+  'template_literal',
+  'transform',
+  'undefined',
+  'unknown',
+  'void',
+]);
 
 const WRAPPERS = new Set([
   'optional',
@@ -125,12 +172,19 @@ function member(definition: object, key: string): unknown {
   return Reflect.get(definition, key);
 }
 
+function declaredMaxEntries(schema: unknown): number | undefined {
+  if (typeof schema !== 'object' || schema === null) return undefined;
+  const marked: unknown = Reflect.get(schema, MAX_ENTRIES_MARKER);
+  return typeof marked === 'number' ? marked : undefined;
+}
+
 /**
- * The arrays a schema declares, with the most items each may hold. Union
- * branches merge, keeping each array's largest cap, so no branch's parse can
- * meet a longer list. Opaque values (`unknown`, `any`, custom checks such as
- * JSON values) are not followed: their schemas never visit list items one by
- * one. Where a schema recurses, {@link RECURSIVE} bounds what lies below.
+ * The arrays, sets and records a schema declares, with the most items or
+ * entries each may hold. Union branches merge, keeping each largest cap, so no
+ * branch's parse can meet a longer list. Opaque values (`unknown`, `any`,
+ * custom checks such as JSON values) are not followed: their schemas never
+ * visit list items one by one. Where a schema recurses, or has a type the walk
+ * does not know, {@link RECURSIVE} bounds what lies below.
  */
 function compileBounds(
   schema: unknown,
@@ -156,6 +210,14 @@ function compileBounds(
           array: {
             maxItems: maximum ?? UNDECLARED_ARRAY_MAX_ITEMS,
             element: next(member(definition, 'element')),
+          },
+          object: undefined,
+        };
+      case 'set':
+        return {
+          array: {
+            maxItems: maximum ?? UNDECLARED_ARRAY_MAX_ITEMS,
+            element: next(member(definition, 'valueType')),
           },
           object: undefined,
         };
@@ -186,14 +248,24 @@ function compileBounds(
         const rest = catchall ? next(catchall) : undefined;
         return {
           array: undefined,
-          object: { keys, rest: checks(rest) ? rest : undefined },
+          object: {
+            keys,
+            rest: checks(rest) ? rest : undefined,
+            maxEntries: undefined,
+          },
         };
       }
       case 'record': {
         const rest = next(member(definition, 'valueType'));
-        return checks(rest)
-          ? { array: undefined, object: { keys: new Map(), rest } }
-          : UNCHECKED;
+        return {
+          array: undefined,
+          object: {
+            keys: new Map(),
+            rest: checks(rest) ? rest : undefined,
+            maxEntries:
+              declaredMaxEntries(schema) ?? UNDECLARED_RECORD_MAX_ENTRIES,
+          },
+        };
       }
       case 'union':
         return all(member(definition, 'options'));
@@ -211,9 +283,8 @@ function compileBounds(
       case 'lazy':
         return next(member(internals, 'innerType'));
       default:
-        return WRAPPERS.has(type)
-          ? next(member(definition, 'innerType'))
-          : UNCHECKED;
+        if (WRAPPERS.has(type)) return next(member(definition, 'innerType'));
+        return OPAQUE_LEAVES.has(type) ? UNCHECKED : RECURSIVE;
     }
   } finally {
     inProgress.delete(schema);
@@ -281,7 +352,7 @@ function refusal(
  * {@link ARRAY_BOUNDS_MAX_NODES} slots and entries, refusing beyond either.
  */
 export function refuseUnboundedArrays(
-  schema: CanopySchema,
+  schema: CanopySchema | object,
   params: unknown,
 ): void {
   walkBounds(
@@ -322,6 +393,30 @@ function walkBounds(
         location,
         `is nested more than ${String(ARRAY_BOUNDS_MAX_DEPTH)} levels deep`,
       );
+    if (current instanceof Set) {
+      const setBounds = bounds.array;
+      if (!setBounds) continue;
+      if (current.size > setBounds.maxItems)
+        throw refusal(
+          subject,
+          rootName,
+          location,
+          `has more than ${String(setBounds.maxItems)} ${setBounds.maxItems === 1 ? 'item' : 'items'}`,
+        );
+      const followMembers = checks(setBounds.element);
+      for (const item of current) {
+        const itemLocation = { parent: location, segment: '*' };
+        visit(itemLocation);
+        if (followMembers)
+          pending.push({
+            value: item,
+            bounds: setBounds.element,
+            depth: depth + 1,
+            location: itemLocation,
+          });
+      }
+      continue;
+    }
     if (Array.isArray(current)) {
       const arrayBounds = bounds.array;
       if (!arrayBounds) continue;
@@ -351,6 +446,21 @@ function walkBounds(
     const objectBounds = bounds.object;
     if (!objectBounds || typeof current !== 'object' || current === null)
       continue;
+    const { maxEntries } = objectBounds;
+    if (maxEntries !== undefined) {
+      let entries = 0;
+      for (const key in current) {
+        if (!Object.prototype.hasOwnProperty.call(current, key)) continue;
+        entries += 1;
+        if (entries > maxEntries)
+          throw refusal(
+            subject,
+            rootName,
+            location,
+            `has more than ${String(maxEntries)} ${maxEntries === 1 ? 'entry' : 'entries'}`,
+          );
+      }
+    }
     for (const key in current) {
       if (!Object.prototype.hasOwnProperty.call(current, key)) continue;
       const declared = objectBounds.keys.get(key);

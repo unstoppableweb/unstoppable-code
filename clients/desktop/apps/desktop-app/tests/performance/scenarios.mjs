@@ -195,6 +195,7 @@ import {
   W5_EVIDENCE_SOURCE,
   startPerformanceMonitor,
   markRendererTask,
+  createReactRenderReader,
 } from './monitor.mjs';
 import { WORK_RATCHET_PROFILE } from './profiles.mjs';
 import { toolActiveTurnTaskKind } from './scaling-ratios.mjs';
@@ -660,7 +661,7 @@ export async function recordStreamedReply(tasks, label, operation) {
     completed = true;
     return value;
   } finally {
-    const end = await tasks.rendererMark?.(`reply:end:${label}`);
+    const end = await tasks.rendererMark?.(`reply:end:${label}`, completed);
     tasks.streamedReplies?.push({ label, start, end, completed });
   }
 }
@@ -684,7 +685,7 @@ export async function recordFrameWindow(tasks, area, label, operation) {
     completed = true;
     return value;
   } finally {
-    const end = await tasks.rendererMark?.(`frames:end:${id}`);
+    const end = await tasks.rendererMark?.(`frames:end:${id}`, completed);
     await tasks.traceMark?.(`frames:end:${id}`)?.catch(() => undefined);
     const work = workStart
       ? bracketWork(workStart, await tasks.workSample())
@@ -11041,7 +11042,7 @@ async function runManagedDelegationConcurrency({
               .first();
             await expect(card).toBeVisible({ timeout: 2_000 });
             const expand = card.getByRole('button', {
-              name: 'Expand delegated task',
+              name: 'Expand helper agent',
             });
             if (await expand.count())
               await expand.first().click({ timeout: 2_000 });
@@ -23923,6 +23924,7 @@ async function runPerformanceScenarioAttempt(
   let rendererCrashes;
   let monitoring;
   let diagnosticCapture;
+  let renderReader;
   let gitAttributionCapture;
   let gitAttributionMainPid;
   let diagnostics;
@@ -24144,8 +24146,12 @@ async function runPerformanceScenarioAttempt(
           page,
           foreground.admission,
         );
+      if (Boolean(diagnosticLaunch) && options.recordReactRenders !== false)
+        renderReader = createReactRenderReader();
       Object.defineProperty(tasks, 'rendererMark', {
-        value: (label) => markRendererTask(page, label),
+        value: renderReader
+          ? (label, completed) => renderReader.mark(page, label, completed)
+          : (label) => markRendererTask(page, label),
       });
       if (diagnosticLaunch) {
         diagnosticCapture = await startDiagnosticCapture({
@@ -24419,6 +24425,7 @@ async function runPerformanceScenarioAttempt(
             }
           : {}),
         ...(diagnostics ? { diagnostics } : {}),
+        ...(renderReader && { reactRenderActions: renderReader.result() }),
         ...rendererCrashRecordFields(
           rendererCrashes,
           retainLaunchCrashDumps(
@@ -24503,6 +24510,7 @@ async function runPerformanceScenarioAttempt(
               }
             : {}),
           ...(diagnostics ? { diagnostics } : {}),
+          ...(renderReader && { reactRenderActions: renderReader.result() }),
           ...rendererCrashFields,
           ...(options.keepData ? { userDataDir } : {}),
         };
@@ -24550,6 +24558,7 @@ async function runPerformanceScenarioAttempt(
       if (error && typeof error === 'object') {
         error.performanceDetails = {
           ...error.performanceDetails,
+          ...(renderReader && { reactRenderActions: renderReader.result() }),
           ...(error.diagnosticCapture
             ? { diagnostics: error.diagnosticCapture }
             : {}),

@@ -83,6 +83,7 @@ import {
   DAEMON_OPERATION_LEDGER_PLATFORMS,
   isDaemonOperationLedgerOwner,
 } from '@canopy/core-runtime/node/operations/daemon';
+import type { OperationServicePort } from '@canopy/core-runtime/node/operations';
 import {
   CORE_PIPELINE_DEFINITION_CALLER_GRANTS,
   CORE_PIPELINE_DEFINITION_OPERATIONS,
@@ -299,7 +300,11 @@ import {
   type DaemonW5HostUnavailableReason,
   unavailableDaemonW5HostService,
 } from './w5-host-health';
-import { unavailableDaemonAgentHostService } from './agent-host-health';
+import {
+  DAEMON_AGENT_HOST_SERVICE,
+  type DaemonAgentHostUnavailableReason,
+  unavailableDaemonAgentHostService,
+} from './agent-host-health';
 import type { CreateDaemonAgentHost, DaemonAgentHost } from './agent-host';
 import { createDaemonAgentWorker } from './agent-host-worker';
 import { createDaemonOperationLedgerFailures } from './operation-ledger-health';
@@ -854,12 +859,14 @@ export interface StartCanopyDaemonOptions extends CanopyDaemonArguments {
    * composes no annotation write. `peers` replaces the presence records the
    * owner-flip activation defers on (7b-2), and `readinessMs` how long the
    * start waits for that activation; production uses
-   * PREFERENCE_ACTIVATION_READINESS_MS.
+   * PREFERENCE_ACTIVATION_READINESS_MS. `os` replaces the host platform for
+   * the annotation writer row; main never supplies it.
    */
   readonly annotations?: {
     readonly ownership: readonly StorageOwnershipRow[];
     readonly peers?: () => Promise<readonly string[]>;
     readonly readinessMs?: number;
+    readonly os?: PlatformOperatingSystem;
   };
   /**
    * Trusted test composition only (CAN-8106): ownership rows that replace the
@@ -1107,7 +1114,10 @@ type AgentHostSelection =
       readonly create: CreateDaemonAgentHost;
       readonly ownership: readonly StorageOwnershipRow[];
     }
-  | { readonly kind: 'not_composed' };
+  | {
+      readonly kind: 'not_composed';
+      readonly reason: DaemonAgentHostUnavailableReason;
+    };
 
 /**
  * The agent host when the ownership rows hand it to this daemon: compiled
@@ -1121,9 +1131,11 @@ function selectAgentHost(
   if (options.splitWorker) return undefined;
   const ownership = options.agentHost?.ownership ?? STORAGE_OWNERSHIP;
   if (!isAgentDaemonHostingRequired(ownership)) return undefined;
+  if (!selectOperationLedger(options))
+    return { kind: 'not_composed', reason: 'no_operation_ledger' };
   return options.createAgentHost
     ? { kind: 'composed', create: options.createAgentHost, ownership }
-    : { kind: 'not_composed' };
+    : { kind: 'not_composed', reason: 'not_composed' };
 }
 
 /**
@@ -1692,7 +1704,10 @@ async function startOwnedDaemon(
     // has published, opens them.
     const annotationOwnership =
       options.annotations?.ownership ?? STORAGE_OWNERSHIP;
-    const annotationWriter = isDaemonAnnotationsWriter(annotationOwnership);
+    const annotationWriter = isDaemonAnnotationsWriter(
+      annotationOwnership,
+      options.annotations?.os ?? os,
+    );
     let annotationWritesOpen = false;
     const annotationHost = createDaemonAnnotationReadHost({
       dataRoot: canonicalDataRoot,
@@ -1718,6 +1733,8 @@ async function startOwnedDaemon(
     let execution: RuntimeModule | undefined;
     // CAN-5092: only where compiled ownership makes the daemon its writer.
     let operations: RuntimeModule | undefined;
+    // CAN-6995 S6c: the same service, handed to the agent host.
+    let operationService: OperationServicePort | undefined;
     // CAN-5092 S1b: only where the trusted seam makes the daemon the writer.
     let pipelineDefinitions: RuntimeModule | undefined;
     // CAN-8106: only where the rows make the daemon the preferences writer.
@@ -1731,9 +1748,9 @@ async function startOwnedDaemon(
     const services = [
       ...(options.services ?? []),
       ...(w5Unavailable ? [unavailableDaemonW5HostService(w5Unavailable)] : []),
-      // No build composes the agent host yet, so a selection without a factory is degraded.
+      // A selection the daemon can't compose (no factory, or no operation ledger) is degraded.
       ...(agentHostSelection?.kind === 'not_composed'
-        ? [unavailableDaemonAgentHostService('not_composed')]
+        ? [unavailableDaemonAgentHostService(agentHostSelection.reason)]
         : []),
     ];
     if (options.splitWorker) {
@@ -1929,22 +1946,23 @@ async function startOwnedDaemon(
       const operationLedger = selectOperationLedger(options);
       if (operationLedger) {
         const failures = createDaemonOperationLedgerFailures();
-        operations = createCoreOperationModule(
-          createDaemonOperationService({
-            dataRoot: canonicalDataRoot,
-            syncDirectory: (folder) => flushDirectory(folder, { os }),
-            ...operationLedger,
-            onError: failures.record,
-            // CAN-8606: a set-aside failure reference, by operation id and a
-            // fixed code, never the stored value.
-            onDiagnostic: (diagnostic): void => {
-              process.stderr.write(
-                `${JSON.stringify({ level: 'warn', message: 'operation ledger diagnostic', details: diagnostic })}\n`,
-              );
-            },
-          }),
-          { health: failures.health },
-        );
+        const service = createDaemonOperationService({
+          dataRoot: canonicalDataRoot,
+          syncDirectory: (folder) => flushDirectory(folder, { os }),
+          ...operationLedger,
+          onError: failures.record,
+          // CAN-8606: a set-aside failure reference, by operation id and a
+          // fixed code, never the stored value.
+          onDiagnostic: (diagnostic): void => {
+            process.stderr.write(
+              `${JSON.stringify({ level: 'warn', message: 'operation ledger diagnostic', details: diagnostic })}\n`,
+            );
+          },
+        });
+        operationService = service;
+        operations = createCoreOperationModule(service, {
+          health: failures.health,
+        });
       }
       const definitions = selectPipelineDefinitions(options);
       // The daemon keeps one owner subscription: where pipelines and the
@@ -2064,11 +2082,17 @@ async function startOwnedDaemon(
           ...(owner && { owner }),
         });
       }
-      if (agentHostSelection?.kind === 'composed')
+      if (agentHostSelection?.kind === 'composed') {
+        if (!operationService)
+          throw new Error(
+            `Service ${DAEMON_AGENT_HOST_SERVICE} failed to start: the daemon holds no operation ledger.`,
+          );
         agentHost = agentHostSelection.create({
           canonicalDataRoot,
           ownership: agentHostSelection.ownership,
+          operations: operationService,
         });
+      }
       if (agentHostSelection && options.agentWorker) {
         const processes = executionServices();
         agentWorker = createDaemonAgentWorker({

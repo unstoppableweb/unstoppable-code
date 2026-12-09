@@ -7449,6 +7449,295 @@ describe('packaged installs shared as their workflow (CAN-6455)', () => {
   });
 });
 
+describe('the inventory sync reads each checkout pipeline once (CAN-9395)', () => {
+  // The very module objects discovery and the service call through, so the
+  // spies below count their real calls.
+  const fsPromises = jest.requireActual<typeof NodeFs>('node:fs').promises;
+  const parseModule = jest.requireActual<{
+    parsePipelineText: (text: string) => unknown;
+  }>('@canopy/execution-engine/pipelines/parse-pipeline');
+  const budgetModule = jest.requireActual<{
+    measureSerializedBytes: (
+      value: unknown,
+      maxBytes: number,
+    ) => { bytes: number; exceeded: boolean };
+  }>('../../lib/serialized-size-budget');
+  const realParse = parseModule.parsePipelineText;
+  const spies: jest.SpyInstance[] = [];
+  const written: string[] = [];
+
+  afterEach(() => {
+    for (const spy of spies.splice(0)) spy.mockRestore();
+    for (const file of written.splice(0)) rmSync(file, { force: true });
+  });
+
+  const pipelineYaml = (name: string, trigger: string, extra = ''): string =>
+    [
+      'pipeline:',
+      `  name: ${name}`,
+      '  on:',
+      `    ${trigger}:`,
+      '      inputs:',
+      '        topic:',
+      '          type: string',
+      '          required: true',
+      '  jobs:',
+      '    build:',
+      '      name: Build',
+      '      steps:',
+      '        - id: greet',
+      '          name: Greet',
+      '          run: echo "${{ inputs.topic }}"',
+      extra,
+      '',
+    ].join('\n');
+
+  /**
+   * The golden worktree's checkout, holding `files` (prefixed so they sort
+   * before its own pipelines) until the case ends. Only a registered
+   * worktree's checkout passes the inventory's project check.
+   */
+  const checkout = (files: Record<string, string>): string => {
+    const dir = join(world.worktreePath, '.canopy', 'pipelines');
+    mkdirSync(dir, { recursive: true });
+    for (const [file, text] of Object.entries(files)) {
+      const target = join(dir, `can-9395-${file}`);
+      writeFileSync(target, text);
+      written.push(target);
+    }
+    return world.worktreePath;
+  };
+
+  const listStrict = async (
+    cwd: string,
+  ): Promise<{
+    rows: { name: string }[];
+    truncated: boolean;
+  }> => {
+    const { createStrictPipelineListPass, listPipelinesStrict } =
+      await import('../../services/pipelines-service');
+    // One inventory pass, as the sync runs it.
+    const { pipelines, truncated } = await listPipelinesStrict(
+      {
+        workspaceLocalId: GOLDEN_WORKSPACE_ID,
+        worktreeLocalId: GOLDEN_WORKTREE_ID,
+        cwd,
+      },
+      createStrictPipelineListPass(),
+    );
+    return {
+      rows: pipelines.filter((row) =>
+        String(row.source).startsWith('can-9395-'),
+      ),
+      truncated,
+    };
+  };
+
+  /** `run` values that serialize to about 1.5 MB from about 100 KB of YAML. */
+  const sharedRunSteps = (count: number): string =>
+    [
+      '    amplified:',
+      '      name: Amplified',
+      '      steps:',
+      `        - id: s0`,
+      `          run: &long "${'x'.repeat(100_000)}"`,
+      ...Array.from({ length: count - 1 }, (_, index) => [
+        `        - id: s${index + 1}`,
+        '          run: *long',
+      ]).flat(),
+    ].join('\n');
+
+  const fixtures = {
+    'alpha.yaml': pipelineYaml('Alpha', 'dispatch'),
+    'beta.yaml': pipelineYaml('Beta', 'plan_ready'),
+  };
+
+  it('reads, parses and measures each listed document once, with the same rows', async () => {
+    const cwd = checkout(fixtures);
+    const texts = new Set(Object.values(fixtures));
+    const parsed = new Set<unknown>();
+    const read = jest.spyOn(fsPromises, 'readFile');
+    spies.push(read);
+    let parses = 0;
+    spies.push(
+      jest
+        .spyOn(parseModule, 'parsePipelineText')
+        .mockImplementation((text) => {
+          const pipeline = realParse(text);
+          if (texts.has(text)) {
+            parses += 1;
+            parsed.add(pipeline);
+          }
+          return pipeline;
+        }),
+    );
+    const measure = jest.spyOn(budgetModule, 'measureSerializedBytes');
+    spies.push(measure);
+
+    const { rows, truncated } = await listStrict(cwd);
+
+    const reads = read.mock.calls
+      .map(([file]) => (typeof file === 'string' ? file : ''))
+      .filter((file) => file.includes('can-9395-'));
+    expect(truncated).toBe(false);
+    expect(reads.sort()).toEqual([
+      join(cwd, '.canopy', 'pipelines', 'can-9395-alpha.yaml'),
+      join(cwd, '.canopy', 'pipelines', 'can-9395-beta.yaml'),
+    ]);
+    expect(parses).toBe(2);
+    expect(
+      measure.mock.calls.filter(([value]) => parsed.has(value)),
+    ).toHaveLength(2);
+    // Every listed row carries its definition: none is missing its document.
+    expect(rows).toHaveLength(2);
+    expect(rows).toMatchObject([
+      {
+        pipelineId: 'project--can-9395-alpha.yaml',
+        name: 'Alpha',
+        hasRequiredInputs: true,
+        origin: 'project',
+        triggerTypes: ['dispatch'],
+      },
+      {
+        pipelineId: 'project--can-9395-beta.yaml',
+        name: 'Beta',
+        hasRequiredInputs: false,
+        origin: 'project',
+        triggerTypes: ['plan_ready'],
+        planReadyInputs: { topic: { type: 'string', required: true } },
+      },
+    ]);
+  });
+
+  it('summarizes and normalizes the deep-frozen document discovery measured', async () => {
+    const cwd = checkout(fixtures);
+    const texts = new Set(Object.values(fixtures));
+    const deepFreeze = (value: unknown): void => {
+      if (value === null || typeof value !== 'object' || Object.isFrozen(value))
+        return;
+      Object.freeze(value);
+      for (const child of Object.values(value)) deepFreeze(child);
+    };
+    spies.push(
+      jest
+        .spyOn(parseModule, 'parsePipelineText')
+        .mockImplementation((text) => {
+          const pipeline = realParse(text);
+          if (texts.has(text)) deepFreeze(pipeline);
+          return pipeline;
+        }),
+    );
+    const frozen = await listStrict(cwd);
+    spies.splice(0).forEach((spy) => spy.mockRestore());
+    const plain = await listStrict(checkout(fixtures));
+
+    expect(frozen.truncated).toBe(false);
+    expect(frozen.rows).toHaveLength(2);
+    expect(JSON.stringify(frozen.rows)).toBe(JSON.stringify(plain.rows));
+  });
+
+  it('refuses an alias-amplified document before it is listed', async () => {
+    const env = Array.from(
+      { length: 10 },
+      (_, index) => `            K${index}: "${'y'.repeat(10_000)}"`,
+    );
+    const steps = Array.from({ length: 45 }, (_, index) => [
+      `        - id: s${index}`,
+      '          run: echo',
+      index === 0 ? '          env: &env' : '          env: *env',
+      ...(index === 0 ? env : []),
+    ]).flat();
+    const cwd = checkout({
+      'alpha.yaml': pipelineYaml('Alpha', 'dispatch'),
+      'bomb.yaml': [
+        pipelineYaml('Bomb', 'dispatch'),
+        '    amplified:',
+        '      name: Amplified',
+        '      steps:',
+        ...steps,
+        '',
+      ].join('\n'),
+    });
+
+    const { rows, truncated } = await listStrict(cwd);
+
+    expect(truncated).toBe(true);
+    expect(rows.map((row) => row.name)).toEqual(['Alpha']);
+  });
+
+  it('stops listing once the scan-wide serialized budget is spent', async () => {
+    // Workflow-only documents never reach the summary, so only discovery's
+    // budget can stop the small pipeline that sorts after them.
+    const amplified = (name: string): string =>
+      [
+        'pipeline:',
+        `  name: ${name}`,
+        '  on:',
+        '    workflow: {}',
+        '  jobs:',
+        sharedRunSteps(15),
+        '',
+      ].join('\n');
+    const cwd = checkout({
+      'a1.yaml': amplified('A1'),
+      'a2.yaml': amplified('A2'),
+      'a3.yaml': amplified('A3'),
+      'z.yaml': pipelineYaml('Zed', 'dispatch'),
+    });
+
+    const { rows, truncated } = await listStrict(cwd);
+
+    expect(truncated).toBe(true);
+    expect(rows.map((row) => row.name)).toEqual([]);
+  });
+
+  it('charges each summarized definition the size discovery recorded', async () => {
+    const amplified = (name: string): string =>
+      [pipelineYaml(name, 'dispatch'), sharedRunSteps(15), ''].join('\n');
+    const cwd = checkout({
+      'a1.yaml': amplified('A1'),
+      'a2.yaml': amplified('A2'),
+      'a3.yaml': amplified('A3'),
+    });
+
+    const { rows, truncated } = await listStrict(cwd);
+
+    expect(truncated).toBe(true);
+    expect(rows.map((row) => row.name)).toEqual(['A1', 'A2']);
+  });
+
+  it('drops a summary over the synced size limit', async () => {
+    const inputs = Array.from({ length: 300 }, (_, index) => [
+      `        input_${String(index).padStart(3, '0')}:`,
+      '          type: string',
+      `          description: "${'d'.repeat(60)}"`,
+    ]).flat();
+    const cwd = checkout({
+      'alpha.yaml': pipelineYaml('Alpha', 'dispatch'),
+      'wide.yaml': [
+        'pipeline:',
+        '  name: Wide',
+        '  on:',
+        '    plan_ready:',
+        '      inputs:',
+        ...inputs,
+        '  jobs:',
+        '    build:',
+        '      name: Build',
+        '      steps:',
+        '        - id: done',
+        '          run: echo done',
+        '',
+      ].join('\n'),
+    });
+
+    const { rows, truncated } = await listStrict(cwd);
+
+    expect(truncated).toBe(true);
+    expect(rows.map((row) => row.name)).toEqual(['Alpha']);
+  });
+});
+
 describe("Electron main's owners (CAN-6003 part B)", () => {
   beforeAll(async () => {
     const { registerAutomationsHandlers } =

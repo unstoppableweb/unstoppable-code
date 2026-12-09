@@ -23,11 +23,10 @@ import {
   sessionApprovalWithinTurn,
   type TurnApproval,
 } from './lib/send-approval-narrowing';
-import type { ChatInputDeliveryLedger } from '@canopy/protocol/remote-control/shell';
 import { isInternalChatRequest } from './lib/internal-chat-row';
 import { isGeneratedInputRequest } from './lib/input-request-kind';
-
-export type InputLedger = ChatInputDeliveryLedger<ChatSendMessageRequest>;
+import type { InputLedger } from '@canopy/agent-transcript/chat-state/chat-input-delivery';
+export type { InputLedger } from '@canopy/agent-transcript/chat-state/chat-input-delivery';
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);

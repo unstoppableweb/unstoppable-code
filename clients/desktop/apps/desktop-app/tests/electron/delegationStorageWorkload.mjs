@@ -1908,7 +1908,7 @@ export async function readDelegatedCardDiagnostics(
         const bounds = element.getBoundingClientRect();
         const text = element.textContent ?? '';
         const expandControl = element.querySelector(
-          'button[aria-label="Expand delegated task"], button[aria-label="Collapse delegated task"]',
+          'button[aria-label="Expand helper agent"], button[aria-label="Collapse helper agent"]',
         );
         // AgentBlockCard renders subBlocks directly in this scroll container,
         // not as outer ChatMessageItem rows with data-chat-message-id hooks.
@@ -2006,7 +2006,7 @@ export async function revealDelegatedCard(
 export async function expandDelegatedCard(card) {
   const expand = card
     .getByRole('button', {
-      name: 'Expand delegated task',
+      name: 'Expand helper agent',
     })
     .first();
   if (await expand.isVisible().catch(() => false)) {
@@ -2015,7 +2015,7 @@ export async function expandDelegatedCard(card) {
   }
   const collapse = card
     .getByRole('button', {
-      name: 'Collapse delegated task',
+      name: 'Collapse helper agent',
     })
     .first();
   if (!(await collapse.isVisible().catch(() => false))) {

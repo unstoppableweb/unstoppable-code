@@ -200,7 +200,11 @@ async function discover(
   cwd: string,
   limits: DiscoverProjectPipelinesLimits | undefined,
   validation: DiscoveryValidation = 'full',
-  captureBoundedDocument?: (info: PipelineInfo, pipeline: Pipeline) => void,
+  captureBoundedDocument?: (
+    info: PipelineInfo,
+    pipeline: Pipeline,
+    serializedBytes: number,
+  ) => void,
 ): Promise<ProjectPipelineDiscovery> {
   const pipelines: PipelineInfo[] = [];
   const existingFilePaths: string[] = [];
@@ -286,6 +290,7 @@ async function discover(
         // larger once anything copies it. Bound its serialized size before
         // normalization or metadata projection touch it; the check stops
         // at the budget instead of expanding the aliases.
+        let serializedBytes = 0;
         if (remainingSerializedBytes !== undefined) {
           // The walk's cost is charged to one scan-wide budget whether or
           // not the document fit, so many amplified files cannot multiply
@@ -299,6 +304,7 @@ async function discover(
             0,
             remainingSerializedBytes - measured.bytes,
           );
+          serializedBytes = measured.bytes;
           if (measured.exceeded) {
             truncated = true;
             continue;
@@ -346,7 +352,7 @@ async function discover(
             filePath: absolutePath,
           };
           pipelines.push(info);
-          captureBoundedDocument?.(info, pipeline);
+          captureBoundedDocument?.(info, pipeline, serializedBytes);
           continue;
         }
         pipelines.push({
@@ -412,6 +418,50 @@ export async function discoverProjectPipelinesBounded(
       discovered.existingFilePaths,
     ),
     truncated: discovered.truncated,
+  };
+}
+
+export interface BoundedProjectPipelineDocument {
+  /** The parsed document as discovery read and bounded it, before normalization. */
+  pipeline: Pipeline;
+  /** Its serialized size as discovery measured it. */
+  serializedBytes: number;
+}
+
+/**
+ * {@link discoverProjectPipelinesBounded}, also returning each listed
+ * pipeline's document keyed by its `filePath`, so a caller summarizing the
+ * list uses the one read discovery bounded and contained instead of reading
+ * the file again (CAN-9395). The map belongs to this call only.
+ */
+export async function discoverProjectPipelinesBoundedWithDocuments(
+  cwd: string,
+  limits: DiscoverProjectPipelinesLimits,
+): Promise<
+  BoundedProjectPipelineDiscovery & {
+    documents: ReadonlyMap<string, BoundedProjectPipelineDocument>;
+  }
+> {
+  const documents = new Map<string, BoundedProjectPipelineDocument>();
+  const discovered = await discover(
+    cwd,
+    limits,
+    'full',
+    (info, pipeline, serializedBytes) => {
+      if (info.filePath) {
+        documents.set(info.filePath, { pipeline, serializedBytes });
+      }
+    },
+  );
+  return {
+    pipelines: attachProjectPipelineRemoteMetadata(
+      discovered.pipelines,
+      cwd,
+      false,
+      discovered.existingFilePaths,
+    ),
+    truncated: discovered.truncated,
+    documents,
   };
 }
 

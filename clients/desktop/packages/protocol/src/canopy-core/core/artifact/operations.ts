@@ -113,8 +113,10 @@ export type CoreArtifact = z.output<typeof CoreArtifactSchema>;
 
 export const CoreArtifactListParamsSchema = z.strictObject({
   owner: CoreArtifactOwnerSchema.nullable(),
-  kinds: z.array(z.enum(CORE_ARTIFACT_KINDS)),
-  states: z.array(z.enum(CORE_ARTIFACT_STATES)),
+  kinds: z.array(z.enum(CORE_ARTIFACT_KINDS)).max(CORE_ARTIFACT_KINDS.length),
+  states: z
+    .array(z.enum(CORE_ARTIFACT_STATES))
+    .max(CORE_ARTIFACT_STATES.length),
   cursor: id.nullable(),
   limit: z.number().int().min(1).max(500),
   revision: z

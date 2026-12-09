@@ -365,6 +365,10 @@ export function CanopyTab({
   const [dataDirSplashVisible, setDataDirSplashVisible] = useState(false);
   const [versionPickerOpen, setVersionPickerOpen] = useState(false);
   const [versionSearch, setVersionSearch] = useState('');
+  // Each list request takes the next number; only the latest updates the picker.
+  const versionRequest = useRef(0);
+  // The query the shown rows came from; Load more continues it, not the draft.
+  const submittedVersionSearch = useRef('');
   const [versionItems, setVersionItems] = useState<TargetUpdateVersionItem[]>(
     [],
   );
@@ -402,6 +406,8 @@ export function CanopyTab({
   useEffect(() => {
     if (versionPickerOpen) {
       void loadTargetVersions();
+    } else {
+      invalidateVersionRequests();
     }
     // Load when the modal opens only; searches are submitted explicitly.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -468,6 +474,11 @@ export function CanopyTab({
     });
   }
 
+  function invalidateVersionRequests(): void {
+    versionRequest.current += 1;
+    setVersionLoading(false);
+  }
+
   async function loadTargetVersions(options?: {
     cursor?: string | null;
     append?: boolean;
@@ -476,22 +487,31 @@ export function CanopyTab({
       return;
     }
 
+    versionRequest.current += 1;
+    const request = versionRequest.current;
+    const query = options?.append
+      ? submittedVersionSearch.current
+      : versionSearch;
     setVersionLoading(true);
     setVersionError(null);
     try {
       const result = await window.api.update.listVersions({
-        query: versionSearch,
+        query,
         cursor: options?.cursor ?? undefined,
         limit: 20,
       });
+      if (request !== versionRequest.current) return;
+      // Only a search that succeeds replaces the rows Load more continues.
+      submittedVersionSearch.current = query;
       setVersionItems((current) =>
         options?.append ? [...current, ...result.items] : result.items,
       );
       setVersionCursor(result.nextCursor);
     } catch {
-      setVersionError(VERSION_LIST_ERROR);
+      if (request === versionRequest.current)
+        setVersionError(VERSION_LIST_ERROR);
     } finally {
-      setVersionLoading(false);
+      if (request === versionRequest.current) setVersionLoading(false);
     }
   }
 

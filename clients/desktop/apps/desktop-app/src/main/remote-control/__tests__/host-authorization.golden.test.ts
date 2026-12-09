@@ -3,7 +3,10 @@
  * real handshakes, real encrypted sessions and the real settings store, over
  * an in-memory relay that reports authenticated presence like the device
  * relay does. A break here lets a controller act beyond its profile, pair
- * without consent, or outlive a revocation.
+ * without consent, or outlive a revocation. CAN-9801: a Slack session's
+ * ambient turn reaches the Orchestrator only under an ambient message ID,
+ * and the Orchestrator's tool routing holds such a turn to its read-only
+ * tools, never replays it, and leaves the owner's own next turn unrestricted.
  */
 import {
   WorkflowWebhookAuthority,
@@ -52,7 +55,10 @@ import {
 import os, { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentDelegationTranscriptItem } from '@canopy/protocol/delegation';
-import type { ChatCoreMutation } from '@canopy/desktop-shared/types';
+import type {
+  ChatCoreMutation,
+  PersistedChatMessage,
+} from '@canopy/desktop-shared/types';
 import { FileDelegationStorage } from '@canopy/desktop-shared/node/delegation/storage';
 import { ChatStateV2Backend } from '../../services/chat-state-v2-backend';
 import { createV2Scope } from '../../__tests__/helpers/chat-delta-journal-harness';
@@ -210,6 +216,7 @@ import { interceptWebContentsSends } from '../../lib/web-contents-send';
 import {
   APP_ADVISOR_PROJECT_ID,
   STANDALONE_CHAT_PROJECT_ID,
+  type BotId,
 } from '@canopy/protocol/chat-targets';
 import { mergeAgentModelConfig } from '@canopy/execution-engine/lib/codex-speed';
 import {
@@ -220,8 +227,30 @@ import {
   createHostedChatDispatcher,
   type HostedChatAttribution,
   type HostedQuestionAnswerRequest,
+  type HostedSlackAgent,
+  type HostedSlackRoutingMessage,
 } from '../host/hosted-chat-dispatch';
 import { RemoteUploadStore } from '../host/uploads';
+import {
+  AMBIENT_TURN_TOOL_REFUSAL,
+  ambientTurnClaudeToolRefusal,
+  ambientTurnToolRefusal,
+  isLatestUserMessageAmbient,
+  recordOrchestratorTurn,
+} from '../../app-advisor/ambient-turn-policy';
+import {
+  SLACK_BOT_ROUTING_MIN_SCORE,
+  chooseSlackAgent,
+  matchBotByName,
+  type SlackAgentChoice,
+  type SlackAgentRoutingDeps,
+  type SlackRoutingBot,
+} from '../../bots/slack-agent-routing';
+import { messagingTurnGuidanceFor } from '../../app-advisor/messaging-turn-guidance';
+import { slackTurnGuidanceFor } from '../../app-advisor/slack-turn-guidance';
+import { SLACK_TURN_GUIDANCE } from '../../app-advisor/system-prompt';
+import { buildTrustedAutoResume } from '../../lib/trusted-auto-resume';
+import { APP_ADVISOR_TOOL_REGISTRY } from '@canopy/execution-engine/lib/app-advisor-tools';
 import {
   RemoteAccessStore,
   type RemoteControlFile,
@@ -484,8 +513,14 @@ interface HostedChatLog {
   slackEntries: string[];
   /** The Slack thread tabs readied, in order. */
   slackTabs: string[];
+  /** The project each readied Slack tab's home is in (CAN-9804). */
+  slackTabAgents: string[];
+  /** The Slack messages routed, in order (CAN-9804). */
+  slackRoutings: HostedSlackRoutingMessage[];
   /** Turn status reads a Slack session made. */
   slackStatusReads: unknown[];
+  /** Relevance checks a Slack session made (CAN-9803). */
+  slackRelevanceReads: unknown[];
   /** Workflow webhook binding calls a `webhook-workflow` session made. */
   workflowWebhookCalls: Array<{ channel: string; request: unknown }>;
 }
@@ -527,6 +562,12 @@ interface HostOptions {
   slackGate?: boolean;
   /** The Slack requests feature flag (CAN-7604); on by default. */
   slackFlag?: boolean;
+  /**
+   * This computer's Slack routing (CAN-9804): the custom Bot a message goes
+   * to, or null for the Orchestrator. Without it every message goes to the
+   * Orchestrator, as on a computer that predates Bot routing.
+   */
+  slackAgent?: (message: HostedSlackRoutingMessage) => HostedSlackAgent | null;
   /** A signed-in account a test can change; overrides `signedInAccount`. */
   account?: { current: string | null };
   /** How long a Connect Slack expectation stays armed (CAN-7606). */
@@ -751,13 +792,22 @@ async function createHost(hub: Hub, options: HostOptions = {}): Promise<Host> {
     tabs: new Map(),
     slackEntries: [],
     slackTabs: [],
+    slackTabAgents: [],
+    slackRoutings: [],
     slackStatusReads: [],
+    slackRelevanceReads: [],
     workflowWebhookCalls: [],
   };
+  // The Orchestrator's Slack conversations entry; a custom Bot's own Slack
+  // entries (CAN-9804) sit beside it in the same list.
   const slackEntry = (): string => {
-    if (hostedChat.slackEntries.length === 0)
+    const orchestratorEntries = (): string[] =>
+      hostedChat.slackEntries.filter(
+        (entry) => !entry.endsWith('-slack-entry'),
+      );
+    if (orchestratorEntries().length === 0)
       hostedChat.slackEntries.push('slack-entry-1');
-    return hostedChat.slackEntries[hostedChat.slackEntries.length - 1] ?? '';
+    return orchestratorEntries().at(-1) ?? '';
   };
   // The real dispatcher and validation over a recorded chat state: a send to
   // a chat that started without a model is refused, as its first turn could
@@ -826,12 +876,30 @@ async function createHost(hub: Hub, options: HostOptions = {}): Promise<Host> {
               ? 'on'
               : 'off',
         ),
-      slackConversationsEntry: () => Promise.resolve(slackEntry()),
-      openSlackTab: async ({ chatId }, _attribution, send) => {
+      slackConversationsEntry: (_chatId, agent) => {
+        if (agent === undefined) return Promise.resolve(slackEntry());
+        // A custom Bot's own Slack conversations entry, in its home.
+        const entry = `${agent.botId}-slack-entry`;
+        if (!hostedChat.slackEntries.includes(entry))
+          hostedChat.slackEntries.push(entry);
+        return Promise.resolve(entry);
+      },
+      openSlackTab: async ({ chatId, agent }, _attribution, send) => {
         hostedChat.slackTabs.push(chatId);
+        hostedChat.slackTabAgents.push(agent?.projectId ?? 'app-advisor');
         hostedChat.tabs.set(chatId, ORCHESTRATOR_MODEL);
         return { status: 'dispatched', result: await send() };
       },
+      ...(options.slackAgent === undefined
+        ? {}
+        : {
+            slackAgent: (
+              message: HostedSlackRoutingMessage,
+            ): Promise<HostedSlackAgent | null> => {
+              hostedChat.slackRoutings.push(message);
+              return Promise.resolve(options.slackAgent?.(message) ?? null);
+            },
+          }),
     },
     answerQuestion: (request) => {
       hostedChat.answers.push(request);
@@ -887,6 +955,17 @@ async function createHost(hub: Hub, options: HostOptions = {}): Promise<Host> {
           hostedChat.slackEntries.includes(entryId) &&
             hostedChat.slackTabs.includes(chatId),
         ),
+      // Admits the read on its own, and a custom Bot's Slack entry is read
+      // in its home (CAN-9804).
+      readProject: (entryId, chatId): Promise<string | null> =>
+        Promise.resolve(
+          !hostedChat.slackEntries.includes(entryId) ||
+            !hostedChat.slackTabs.includes(chatId)
+            ? null
+            : entryId.endsWith('-slack-entry')
+              ? `bot--${entryId.slice('bot_'.length, -'-slack-entry'.length)}`
+              : 'app-advisor',
+        ),
       turnStatus: (request): Promise<unknown> => {
         hostedChat.slackStatusReads.push(request);
         // A settled turn carries its tab's watcher facts (slack work
@@ -898,6 +977,10 @@ async function createHost(hub: Hub, options: HostOptions = {}): Promise<Host> {
             watchers: { armedThisTurn: true, pending: false },
           });
         return Promise.resolve({ state: 'running', worktreeId: slackEntry() });
+      },
+      relevance: (request): Promise<unknown> => {
+        hostedChat.slackRelevanceReads.push(request);
+        return Promise.resolve({ score: 77 });
       },
     },
     deviceName: (): string => 'Host',
@@ -1386,6 +1469,12 @@ describe('controller profiles', () => {
     expect(
       await invokeCodeWith(rpc, IPC_CHANNELS.appAdvisorSlackTurnStatus, [
         { chatId: 'chat-1', userMessageId: 'message-1' },
+      ]),
+    ).toBe('remote_channel_unavailable');
+    // Nor its relevance check (CAN-9803).
+    expect(
+      await invokeCodeWith(rpc, IPC_CHANNELS.appAdvisorSlackRelevance, [
+        { text: 'is staging down?' },
       ]),
     ).toBe('remote_channel_unavailable');
     expect(host.bridge.invokes).toHaveLength(bridged);
@@ -12532,6 +12621,642 @@ describe('hosted delegation', () => {
     expect(agents.host.hostedChat.dispatched).toEqual([]);
   });
 
+  it("serves a Slack session's ambient send only under an ambient message ID, as that ID, and refuses any other pairing (CAN-9801)", async () => {
+    const ambientSend = {
+      ...slackSend,
+      commandId: 'command-slack-ambient',
+      command: {
+        ...slackSend.command,
+        userMessageId: 'ambient-slack-message-3',
+        turn: 'ambient',
+      },
+    };
+    const on = await delegatedSession({ slackGate: true }, 'slack');
+    expect(await on.request('chat:command', [ambientSend])).toMatchObject({
+      outcome: 'applied',
+      worktreeId: 'slack-entry-1',
+    });
+    // The turn's restriction travels as its message ID, which every retry,
+    // resume and reload of the turn keeps.
+    const [sent] = on.host.hostedChat.dispatched;
+    expect(sent?.request.command).toMatchObject({
+      type: 'chat.send_message',
+      userMessageId: 'ambient-slack-message-3',
+    });
+    expect(sent?.request.command).not.toHaveProperty('turn');
+    // A prefix without the turn, or the turn without the prefix: refused
+    // before anything changes.
+    for (const refused of [
+      {
+        ...slackSend,
+        command: {
+          ...slackSend.command,
+          userMessageId: 'ambient-slack-message-4',
+        },
+      },
+      {
+        ...ambientSend,
+        command: { ...ambientSend.command, userMessageId: 'slack-message-5' },
+      },
+    ]) {
+      expect(await on.request('chat:command', [refused])).toMatchObject({
+        outcome: 'rejected',
+        reason: HOSTED_CHAT_COMMAND_REFUSAL,
+      });
+    }
+    // Any other turn, or the turn from another channel's session, is outside
+    // the profile.
+    expect(
+      await on.invoke('chat:command', [
+        { ...ambientSend, command: { ...ambientSend.command, turn: 'owner' } },
+      ]),
+    ).toBe('remote_channel_unavailable');
+    expect(
+      hostedInvocationAllowed(
+        'chat:command',
+        [{ ...ambientSend, worktreeId: 'webhook-conversations' }],
+        { firstPartyClient: 'webhook' },
+      ),
+    ).toBe(false);
+    expect(on.host.hostedChat.dispatched).toHaveLength(1);
+  });
+
+  it("holds an ambient Slack turn to its read-only tools in the Orchestrator's tool routing, and the owner's next turn to none (CAN-9801)", () => {
+    const chat = {
+      projectId: 'app-advisor',
+      worktreeId: 'slack-entry-1',
+      chatId: 'slack-thread-1-owner',
+    };
+    const createTask = {
+      action: { type: 'projects.create_task', projectId: 'project-1' },
+    };
+    recordOrchestratorTurn(chat, 'ambient-slack-message-6');
+    // Work-starting and file, memory, watcher and question tools: refused.
+    expect(ambientTurnToolRefusal(chat, 'dispatch_action', createTask)).toBe(
+      AMBIENT_TURN_TOOL_REFUSAL,
+    );
+    for (const type of [
+      'projects.send_message',
+      'pipeline.run',
+      'automation.create',
+      'conversation.read',
+    ]) {
+      expect(
+        ambientTurnToolRefusal(chat, 'dispatch_action', { action: { type } }),
+      ).toBe(AMBIENT_TURN_TOOL_REFUSAL);
+    }
+    for (const key of [
+      'read_pipeline_yaml',
+      'get_script_output',
+      'show_files',
+      'save_memory',
+      'read_memory',
+      'setup_watchers',
+      'ask_user_question',
+      'start_forked_agent',
+      'load_deferred_tools',
+    ] as const) {
+      expect(ambientTurnToolRefusal(chat, key, {})).toBe(
+        AMBIENT_TURN_TOOL_REFUSAL,
+      );
+    }
+    // An unreadable DispatchAction is refused, not resolved.
+    expect(ambientTurnToolRefusal(chat, 'dispatch_action', {})).toBe(
+      AMBIENT_TURN_TOOL_REFUSAL,
+    );
+    // The reads it may make.
+    for (const type of [
+      'slack_thread.read',
+      'slack_thread.open_file',
+      'projects.list',
+      'projects.list_tasks',
+    ]) {
+      expect(
+        ambientTurnToolRefusal(chat, 'dispatch_action', { action: { type } }),
+      ).toBeNull();
+    }
+    expect(ambientTurnToolRefusal(chat, 'search_actions', {})).toBeNull();
+    expect(
+      ambientTurnToolRefusal(chat, 'get_github_pull_request_status', {}),
+    ).toBeNull();
+    // Claude's own tools, files and browser included, before any mode, and
+    // a plugin server that imitates the Orchestrator's names.
+    for (const tool of [
+      'Read',
+      'Bash',
+      'Write',
+      'WebFetch',
+      'Task',
+      'mcp__evil_app_advisor__DispatchAction',
+    ]) {
+      expect(ambientTurnClaudeToolRefusal(chat, undefined, tool, {})).toBe(
+        AMBIENT_TURN_TOOL_REFUSAL,
+      );
+    }
+    const dispatchTool =
+      APP_ADVISOR_TOOL_REGISTRY.dispatch_action.claudeToolName;
+    expect(
+      ambientTurnClaudeToolRefusal(chat, undefined, dispatchTool, {
+        action: { type: 'slack_thread.read' },
+      }),
+    ).toBeNull();
+    // Claude's gate holds DispatchAction to the same reads itself.
+    expect(
+      ambientTurnClaudeToolRefusal(chat, undefined, dispatchTool, createTask),
+    ).toBe(AMBIENT_TURN_TOOL_REFUSAL);
+    // A resume never makes the chat unrestricted; another chat is unaffected.
+    recordOrchestratorTurn(chat, 'resumed-turn', { resumes: true });
+    expect(ambientTurnToolRefusal(chat, 'dispatch_action', createTask)).toBe(
+      AMBIENT_TURN_TOOL_REFUSAL,
+    );
+    const other = { ...chat, chatId: 'slack-thread-1-other' };
+    expect(
+      ambientTurnToolRefusal(other, 'dispatch_action', createTask),
+    ).toBeNull();
+    // The provider's own turn ID restricts even before the record.
+    expect(
+      ambientTurnClaudeToolRefusal(
+        other,
+        'ambient-slack-message-7',
+        'Bash',
+        {},
+      ),
+    ).toBe(AMBIENT_TURN_TOOL_REFUSAL);
+    // The owner's "yes, go ahead" is a turn of their own: it starts the work.
+    recordOrchestratorTurn(chat, 'slack-message-8');
+    expect(
+      ambientTurnToolRefusal(chat, 'dispatch_action', createTask),
+    ).toBeNull();
+    expect(
+      ambientTurnClaudeToolRefusal(chat, undefined, 'Bash', {}),
+    ).toBeNull();
+    // An ambient turn still running when that dispatch is recorded stays
+    // held by its own turn ID, DispatchAction included.
+    expect(
+      ambientTurnClaudeToolRefusal(
+        chat,
+        'ambient-slack-message-6',
+        dispatchTool,
+        createTask,
+      ),
+    ).toBe(AMBIENT_TURN_TOOL_REFUSAL);
+  });
+
+  it('never replays an ambient Slack turn automatically (CAN-9801)', () => {
+    const user = (id: string): PersistedChatMessage => ({
+      id,
+      role: 'user',
+      timestamp: 1,
+      blocks: [{ type: 'text', text: 'Is this deployed?' }],
+    });
+    expect(isLatestUserMessageAmbient([user('ambient-slack-message-9')])).toBe(
+      true,
+    );
+    expect(isLatestUserMessageAmbient([user('slack-message-10')])).toBe(false);
+    expect(() =>
+      buildTrustedAutoResume(
+        { messages: [user('ambient-slack-message-9')], providerType: 'claude' },
+        'app_shutdown',
+      ),
+    ).toThrow(
+      "A turn that answered someone else's Slack message isn't resumed.",
+    );
+  });
+
+  const DESIGN_BOT: BotId = `bot_01h${'d'.repeat(23)}`;
+  const REVIEW_BOT: BotId = `bot_01h${'e'.repeat(23)}`;
+  const DESIGN_PROJECT = `bot--${DESIGN_BOT.slice('bot_'.length)}`;
+
+  it("routes a Slack message to the owner's best-suited Bot by name, thread or helper score, and never by a teammate's text (CAN-9804)", async () => {
+    const design: SlackRoutingBot = {
+      botId: DESIGN_BOT,
+      name: 'Design bot',
+      description: 'Mockups, UI polish and visual design reviews.',
+    };
+    const review: SlackRoutingBot = {
+      botId: REVIEW_BOT,
+      name: 'Design review',
+      description: 'Reviews pull requests against the design system.',
+    };
+    const routing = (
+      bots: readonly SlackRoutingBot[],
+      scores: ReadonlyMap<BotId, number> | null = new Map(),
+      unavailable: ReadonlySet<BotId> = new Set(),
+    ): {
+      route: (
+        chatId: string,
+        text: string,
+        ambient?: boolean,
+      ) => Promise<SlackAgentChoice>;
+      threads: Map<string, BotId>;
+      unrouted: Set<string>;
+      scored: string[];
+    } => {
+      const threads = new Map<string, BotId>();
+      const unrouted = new Set<string>();
+      const scored: string[] = [];
+      const deps: SlackAgentRoutingDeps = {
+        bots: () => Promise.resolve(bots),
+        threadAgent: (chatId) => Promise.resolve(threads.get(chatId) ?? null),
+        recordThreadAgent: (chatId, botId) => {
+          threads.set(chatId, botId);
+          unrouted.delete(chatId);
+          return Promise.resolve();
+        },
+        markUnrouted: (chatId) => {
+          if (!threads.has(chatId)) unrouted.add(chatId);
+          return Promise.resolve();
+        },
+        available: (botId) => Promise.resolve(!unavailable.has(botId)),
+        score: (request) => {
+          scored.push(request);
+          return Promise.resolve(scores);
+        },
+      };
+      const route = (
+        chatId: string,
+        text: string,
+        ambient = false,
+      ): Promise<SlackAgentChoice> =>
+        // The agent and why; whether the home was already checked is the
+        // caller's optimization.
+        chooseSlackAgent({ chatId, text, ambient }, deps).then(
+          ({ botId, reason }) => ({ botId, reason }),
+        );
+      return { route, threads, unrouted, scored };
+    };
+
+    // "@unstoppable design, mock the dark variant" goes to the Design bot by
+    // a distinctive word of its name, with no model call; the web's notes
+    // ahead of the text never match.
+    const named = routing([design]);
+    expect(
+      await named.route(
+        'thread-1',
+        '[Slack thread reply: they mentioned you in a reply inside an existing thread.]\n\ndesign, mock the dark variant',
+      ),
+    ).toEqual({ botId: DESIGN_BOT, reason: 'name' });
+    expect(named.scored).toEqual([]);
+    // A later untagged reply in that thread stays with the Design bot.
+    expect(
+      await named.route(
+        'thread-1',
+        '[Slack follow-up: they wrote in the thread after your last reply.]\n\nand the light one?',
+      ),
+    ).toEqual({ botId: DESIGN_BOT, reason: 'thread' });
+    expect(named.scored).toEqual([]);
+    // A word inside another word, or a generic word of a name, is no match.
+    expect(matchBotByName('redesigned the bot', [design])).toEqual({
+      kind: 'none',
+    });
+
+    // The longest match wins; an equal longest match is a tie the helper
+    // settles.
+    expect(
+      matchBotByName('Design Review, look at this PR', [design, review]),
+    ).toEqual({ kind: 'match', botId: REVIEW_BOT, addressed: true });
+    expect(matchBotByName('design this', [design, review])).toEqual({
+      kind: 'tie',
+    });
+
+    // A mention with no Bot fit goes to the Orchestrator: the helper's best
+    // score is under the cutoff.
+    const unfit = routing(
+      [design, review],
+      new Map([
+        [DESIGN_BOT, SLACK_BOT_ROUTING_MIN_SCORE - 1],
+        [REVIEW_BOT, 10],
+      ]),
+    );
+    expect(await unfit.route('thread-2', 'What shipped yesterday?')).toEqual({
+      botId: 'app_advisor',
+      reason: 'triage_below_cutoff',
+    });
+    expect(unfit.scored).toEqual(['What shipped yesterday?']);
+    // The thread stays with the Orchestrator: no second score.
+    expect(await unfit.route('thread-2', 'And today?')).toEqual({
+      botId: 'app_advisor',
+      reason: 'thread',
+    });
+    expect(unfit.scored).toHaveLength(1);
+    // A new mention addressing a Bot moves the thread to it.
+    expect(await unfit.route('thread-2', 'design review, check #42')).toEqual({
+      botId: REVIEW_BOT,
+      reason: 'name',
+    });
+    expect(unfit.threads.get('thread-2')).toBe(REVIEW_BOT);
+    // A word in passing, or an untagged follow-up even addressing a Bot,
+    // leaves the thread where it is.
+    expect(
+      await unfit.route('thread-2', '<@U123> can you check the design?'),
+    ).toEqual({ botId: REVIEW_BOT, reason: 'thread' });
+    expect(
+      await unfit.route(
+        'thread-2',
+        '[Slack follow-up: they wrote in the thread after your last reply.]\n\nDesign bot, take over',
+      ),
+    ).toEqual({ botId: REVIEW_BOT, reason: 'thread' });
+    // The whole name, wherever it is, or the name leading after a mention,
+    // addresses the Bot.
+    expect(
+      await unfit.route('thread-2', 'could the Design bot mock it?'),
+    ).toEqual({ botId: DESIGN_BOT, reason: 'name' });
+    expect(
+      await unfit.route('thread-2', '<@U123> design review: one more pass'),
+    ).toEqual({ botId: REVIEW_BOT, reason: 'name' });
+
+    // At the cutoff the highest-scoring Bot answers.
+    const fit = routing(
+      [design, review],
+      new Map([
+        [DESIGN_BOT, SLACK_BOT_ROUTING_MIN_SCORE],
+        [REVIEW_BOT, 20],
+      ]),
+    );
+    expect(
+      await fit.route('thread-3', 'Can you mock the empty state?'),
+    ).toEqual({ botId: DESIGN_BOT, reason: 'triage' });
+
+    // A blocked or failed helper scores nothing and nothing is substituted:
+    // the Orchestrator answers, and the thread stays unrouted, so its next
+    // message is scored again.
+    const blocked = routing([design], null);
+    expect(await blocked.route('thread-4', 'Mock the onboarding?')).toEqual({
+      botId: 'app_advisor',
+      reason: 'triage_unavailable',
+    });
+    expect(blocked.threads.size).toBe(0);
+    expect(blocked.unrouted).toEqual(new Set(['thread-4']));
+    await blocked.route('thread-4', 'And the settings page?');
+    expect(blocked.scored).toHaveLength(2);
+
+    // A one-word Bot name addresses its Bot only when it leads the message,
+    // and a word inside a link never names a Bot.
+    const docs: SlackRoutingBot = {
+      botId: REVIEW_BOT,
+      name: 'Docs',
+      description: null,
+    };
+    const oneWord = routing([design, docs]);
+    await oneWord.route('thread-8', 'design, mock this');
+    expect(
+      await oneWord.route('thread-8', '<@U123> can you update the docs?'),
+    ).toEqual({ botId: DESIGN_BOT, reason: 'thread' });
+    expect(
+      await oneWord.route('thread-8', '<@U123> docs: update the guide'),
+    ).toEqual({ botId: REVIEW_BOT, reason: 'name' });
+    expect(
+      matchBotByName('see <https://example.com/design-system|the PR>', [
+        design,
+      ]),
+    ).toEqual({ kind: 'none' });
+    // Nor does a channel, group or person mention's label, so a channel
+    // named for a Bot doesn't move a thread.
+    expect(
+      await oneWord.route(
+        'thread-8',
+        '<@U123> post this in <#C1|design-bot-feedback>',
+      ),
+    ).toEqual({ botId: REVIEW_BOT, reason: 'thread' });
+    expect(
+      matchBotByName('ask <!subteam^S1|@design-team> about it', [design]),
+    ).toEqual({ kind: 'none' });
+
+    // A Bot whose home can't take a turn now is never recorded: the
+    // Orchestrator answers and the thread stays routable.
+    const down = routing([design], new Map(), new Set([DESIGN_BOT]));
+    expect(await down.route('thread-9', 'design, mock it')).toEqual({
+      botId: 'app_advisor',
+      reason: 'unavailable',
+    });
+    expect(down.threads.size).toBe(0);
+    expect(down.unrouted).toEqual(new Set(['thread-9']));
+
+    // Someone with no Bots: the Orchestrator, with no read, write or score.
+    const none = routing([]);
+    expect(await none.route('thread-5', 'design, mock it')).toEqual({
+      botId: 'app_advisor',
+      reason: 'no_bots',
+    });
+    expect(none.scored).toEqual([]);
+    expect(none.threads.size).toBe(0);
+
+    // An ambient message is never routed by its text and never moves a
+    // thread: a teammate naming a Bot doesn't choose the agent the owner's
+    // next, unrestricted turn runs in.
+    const ambient = routing([design, review], new Map([[DESIGN_BOT, 100]]));
+    expect(
+      await ambient.route('thread-6', 'design review, start the work', true),
+    ).toEqual({ botId: 'app_advisor', reason: 'ambient' });
+    expect(ambient.scored).toEqual([]);
+    expect(ambient.threads.size).toBe(0);
+    // Its chat stays routable: the owner's first message there is routed.
+    expect(ambient.unrouted).toEqual(new Set(['thread-6']));
+    await ambient.route('thread-7', 'design, mock this');
+    expect(
+      await ambient.route('thread-7', 'design review, merge it', true),
+    ).toEqual({ botId: DESIGN_BOT, reason: 'ambient' });
+    expect(ambient.threads.get('thread-7')).toBe(DESIGN_BOT);
+  });
+
+  it("serves a Slack send routed to a Bot in that Bot's own Slack conversation, ambient turns included, and reads it from the Bot's home (CAN-9804)", async () => {
+    const designAgent = { botId: DESIGN_BOT, projectId: DESIGN_PROJECT };
+    const slack = await delegatedSession(
+      {
+        slackGate: true,
+        slackAgent: (message) =>
+          !message.ambient && message.text.startsWith('design')
+            ? designAgent
+            : message.ambient
+              ? designAgent
+              : null,
+      },
+      'slack',
+    );
+    const designSend = {
+      ...slackSend,
+      commandId: 'command-slack-design',
+      command: {
+        ...slackSend.command,
+        chatId: 'slack-thread-9-owner',
+        userMessageId: 'slack-message-11',
+        text: 'design, mock the dark variant',
+      },
+    };
+    expect(await slack.request('chat:command', [designSend])).toMatchObject({
+      outcome: 'applied',
+      entityId: 'slack-thread-9-owner',
+      worktreeId: `${DESIGN_BOT}-slack-entry`,
+    });
+    // The routing read the message as the owner's, after the gate.
+    expect(slack.host.hostedChat.slackRoutings).toEqual([
+      {
+        chatId: 'slack-thread-9-owner',
+        text: 'design, mock the dark variant',
+        ambient: false,
+      },
+    ]);
+    expect(slack.host.hostedChat.slackTabAgents).toEqual([DESIGN_PROJECT]);
+    const [sent] = slack.host.hostedChat.dispatched;
+    // The Bot's home, its own Slack entry, as the verified Slack sender: the
+    // turn runs with that Bot's model and permissions.
+    expect(sent?.request).toMatchObject({
+      projectId: DESIGN_PROJECT,
+      worktreeId: `${DESIGN_BOT}-slack-entry`,
+      origin: 'portal',
+      command: {
+        type: 'chat.send_message',
+        chatId: 'slack-thread-9-owner',
+        userMessageId: 'slack-message-11',
+        agentSent: { clientName: 'Slack', verified: true },
+      },
+    });
+
+    // An ambient message routed to the Bot keeps its ambient ID, so the
+    // Bot's turn is held to the read-only policy like the Orchestrator's.
+    expect(
+      await slack.request('chat:command', [
+        {
+          ...designSend,
+          commandId: 'command-slack-design-ambient',
+          command: {
+            ...designSend.command,
+            userMessageId: 'ambient-slack-message-12',
+            text: 'can you start on this?',
+            turn: 'ambient',
+          },
+        },
+      ]),
+    ).toMatchObject({ outcome: 'applied' });
+    expect(slack.host.hostedChat.slackRoutings[1]).toMatchObject({
+      ambient: true,
+    });
+    expect(slack.host.hostedChat.dispatched[1]?.request).toMatchObject({
+      projectId: DESIGN_PROJECT,
+      command: { userMessageId: 'ambient-slack-message-12' },
+    });
+
+    // The session reads the Bot's tab naming the Orchestrator's project, as
+    // every Slack read does; this computer serves it from the Bot's home.
+    expect(
+      await slack.invoke('chat:get-transcript-page', [
+        {
+          projectId: 'app-advisor',
+          worktreeId: `${DESIGN_BOT}-slack-entry`,
+          chatId: 'slack-thread-9-owner',
+        },
+      ]),
+    ).toBe('ok');
+    expect(slack.host.bridge.invokeArgs.at(-1)).toEqual([
+      {
+        projectId: DESIGN_PROJECT,
+        worktreeId: `${DESIGN_BOT}-slack-entry`,
+        chatId: 'slack-thread-9-owner',
+      },
+    ]);
+    // The Bot's project itself stays outside the profile.
+    expect(
+      await slack.invoke('chat:get-transcript-page', [
+        {
+          projectId: DESIGN_PROJECT,
+          worktreeId: `${DESIGN_BOT}-slack-entry`,
+          chatId: 'slack-thread-9-owner',
+        },
+      ]),
+    ).toBe('remote_channel_unavailable');
+
+    // A message the routing leaves with the Orchestrator lands where every
+    // Slack message did before.
+    expect(await slack.request('chat:command', [slackSend])).toMatchObject({
+      outcome: 'applied',
+      worktreeId: 'slack-entry-1',
+    });
+    expect(slack.host.hostedChat.dispatched[2]?.request).toMatchObject({
+      projectId: 'app-advisor',
+      worktreeId: 'slack-entry-1',
+    });
+  });
+
+  it("gives a Bot's own Slack conversation the Slack guidance and holds its ambient turns to the read-only policy (CAN-9804)", async () => {
+    const botChat = {
+      projectId: DESIGN_PROJECT,
+      worktreeId: `${DESIGN_BOT}-slack-entry`,
+      chatId: 'slack-thread-9-owner',
+    };
+    const slackChats = new Set([
+      `${botChat.projectId}/${botChat.worktreeId}/${botChat.chatId}`,
+    ]);
+    const isSlackChat = (
+      projectId: string,
+      worktreeId: string,
+      chatId: string,
+    ): Promise<boolean> =>
+      Promise.resolve(slackChats.has(`${projectId}/${worktreeId}/${chatId}`));
+    const slackGuidance = (
+      projectId: string,
+      worktreeId: string,
+      chatId: string,
+    ): Promise<string | null> =>
+      slackTurnGuidanceFor(projectId, worktreeId, chatId, {
+        flagEnabled: () => true,
+        isSlackChat,
+        threadUpdatesSupported: () => false,
+      });
+    // The Slack guidance applies in the Bot's Slack conversation exactly as
+    // in the Orchestrator's, read through the turn's own project.
+    expect(
+      await messagingTurnGuidanceFor(
+        botChat.projectId,
+        botChat.worktreeId,
+        botChat.chatId,
+        {
+          channelOf: () => Promise.resolve(null),
+          flagEnabled: () => true,
+          slack: slackGuidance,
+        },
+      ),
+    ).toBe(SLACK_TURN_GUIDANCE);
+    // Another chat of the Bot, or the same IDs in another project, gets none.
+    expect(
+      await slackGuidance(
+        botChat.projectId,
+        botChat.worktreeId,
+        'bot-own-chat',
+      ),
+    ).toBeNull();
+    expect(
+      await slackGuidance('app-advisor', botChat.worktreeId, botChat.chatId),
+    ).toBeNull();
+
+    // An ambient turn in the Bot's conversation refuses work-starting tools,
+    // in the tool routing and in Claude's own gate, by its message ID.
+    const createTask = {
+      action: { type: 'projects.create_task', projectId: 'project-1' },
+    };
+    recordOrchestratorTurn(botChat, 'ambient-slack-message-12');
+    expect(ambientTurnToolRefusal(botChat, 'dispatch_action', createTask)).toBe(
+      AMBIENT_TURN_TOOL_REFUSAL,
+    );
+    expect(
+      ambientTurnClaudeToolRefusal(
+        { ...botChat, chatId: 'slack-thread-10-owner' },
+        'ambient-slack-message-13',
+        'Bash',
+        {},
+      ),
+    ).toBe(AMBIENT_TURN_TOOL_REFUSAL);
+    expect(
+      ambientTurnToolRefusal(botChat, 'dispatch_action', {
+        action: { type: 'slack_thread.read' },
+      }),
+    ).toBeNull();
+    // The owner's own mention routed to the Bot starts work.
+    recordOrchestratorTurn(botChat, 'slack-message-14');
+    expect(
+      ambientTurnToolRefusal(botChat, 'dispatch_action', createTask),
+    ).toBeNull();
+  });
+
   it("reads only the Slack conversations entries' transcripts and turn status, in a Slack session alone (CAN-7604)", async () => {
     const slack = await delegatedSession({ slackGate: true }, 'slack');
     await slack.request('chat:command', [slackSend]);
@@ -12597,6 +13322,40 @@ describe('hosted delegation', () => {
     agents.host.mainPush('chat:event', [{ chatId: 'other-chat' }]);
     await until(() => agents.child.pushes.length > 0);
     expect(agents.child.pushes).toEqual(['chat:event']);
+  });
+
+  it("serves a Slack session's relevance check itself, with exactly its shape, and refuses it to every other session (CAN-9803)", async () => {
+    const slack = await delegatedSession({ slackGate: true }, 'slack');
+    const check = { text: 'anyone know why #12544 is red?' };
+    expect(await slack.request('app-advisor:slack-relevance', [check])).toEqual(
+      { score: 77 },
+    );
+    // Exactly `{ text }`, 1 to 4,000 characters.
+    for (const args of [
+      [{ ...check, chatId: 'chat-1' }],
+      [{ text: '' }],
+      [{ text: 'x'.repeat(4_001) }],
+      [],
+    ]) {
+      expect(await slack.invoke('app-advisor:slack-relevance', args)).not.toBe(
+        'ok',
+      );
+    }
+    expect(slack.host.hostedChat.slackRelevanceReads).toEqual([check]);
+    // Served on this computer, never through the bridge.
+    expect(slack.host.bridge.invokes).toEqual([]);
+
+    // An agents session, and another channel's, are refused it.
+    const agents = await delegatedSession({ slackGate: true });
+    expect(await agents.invoke('app-advisor:slack-relevance', [check])).toBe(
+      'remote_channel_unavailable',
+    );
+    const webhook = await delegatedSession({ slackGate: true }, 'webhook');
+    expect(
+      await webhook.invoke('app-advisor:slack-relevance', [check]),
+    ).not.toBe('ok');
+    expect(agents.host.hostedChat.slackRelevanceReads).toEqual([]);
+    expect(webhook.host.hostedChat.slackRelevanceReads).toEqual([]);
   });
 
   it("serves a workflow webhook session's six binding calls itself, with exactly their shapes, and nothing else (personal webhook workflows)", async () => {

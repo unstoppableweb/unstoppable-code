@@ -37,11 +37,26 @@ import type * as FsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import type * as CoreStorage from '@canopy/core-runtime/storage';
+import type * as CorePlatform from '@canopy/core-platform';
 import type * as DaemonAccess from '../canopy-runtime/electron-daemon-access';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 // The rows a case overrides; `var`, since modules read the table while loading.
 // eslint-disable-next-line no-var
 var mockOwnership: readonly CoreStorage.StorageOwnershipRow[] | undefined;
+// The host platform a case overrides; unset, the real one.
+// eslint-disable-next-line no-var
+var mockPlatform: 'darwin' | 'win32' | undefined;
+jest.mock('@canopy/core-platform', () => {
+  const actual = jest.requireActual<typeof CorePlatform>(
+    '@canopy/core-platform',
+  );
+  return {
+    ...actual,
+    hostPlatformOperatingSystem: (): ReturnType<
+      typeof actual.hostPlatformOperatingSystem
+    > => mockPlatform ?? actual.hostPlatformOperatingSystem(),
+  };
+});
 jest.mock('@canopy/core-runtime/storage', () => {
   const actual = jest.requireActual<typeof CoreStorage>(
     '@canopy/core-runtime/storage',
@@ -279,6 +294,7 @@ beforeEach(async () => {
   mockOrder.length = 0;
   mockAllowed = true;
   mockOwnership = undefined;
+  mockPlatform = undefined;
   mockDaemon = undefined;
   mockFs.touched.length = 0;
   mockFs.order.length = 0;
@@ -688,6 +704,10 @@ describe('workspace CLAUDE.md write admission (CAN-4735)', () => {
 });
 
 describe('file annotation write admission (CAN-4735)', () => {
+  // A platform where the daemon writes annotations, whatever the CI host.
+  beforeEach(() => {
+    mockPlatform = 'darwin';
+  });
   const file = { kind: 'root', rootId: 'root', path: 'src/a.ts' } as const;
   const annotation = {
     id: 'note-1',
@@ -793,6 +813,62 @@ describe('file annotation write admission (CAN-4735)', () => {
     expect(readFileSync(statePath, 'utf8')).toBe(before);
   });
 
+  // Gate item 3: Windows keeps annotations with Electron main even where the
+  // row names the daemon, so main's own write is still admitted there.
+  it("admits a Windows host's own write where the row names the daemon", async () => {
+    const scope = { projectId: 'project-windows', worktreeId: 'windows' };
+    setDaemonOwned('file_annotations');
+    mockPlatform = 'win32';
+    await expect(
+      getDesktopAnnotationOperations().appendAnnotations({
+        scope,
+        file,
+        annotations: [annotation],
+        commentThreads: [],
+      }),
+    ).resolves.toMatchObject({ document: { revision: 1 } });
+  });
+
+  // Windows skips the check only for the daemon_owned refusal.
+  it("refuses a Windows host's write where the row takes file_annotations offline, changing nothing", async () => {
+    const scope = { projectId: 'project-offline', worktreeId: 'offline' };
+    const operations = getDesktopAnnotationOperations();
+    await operations.appendAnnotations({
+      scope,
+      file,
+      annotations: [annotation],
+      commentThreads: [],
+    });
+    const statePath = getFileAnnotationsStateFilePath(
+      scope.projectId,
+      scope.worktreeId,
+    );
+    const before = readFileSync(statePath, 'utf8');
+    mockOwnership = jest
+      .requireActual<typeof CoreStorage>('@canopy/core-runtime/storage')
+      .STORAGE_OWNERSHIP.map(
+        (row): CoreStorage.StorageOwnershipRow =>
+          row.id === 'file_annotations'
+            ? { ...row, transitionOwner: 'offline' }
+            : row,
+      );
+    mockPlatform = 'win32';
+    await expect(
+      operations.appendAnnotations({
+        scope,
+        file,
+        annotations: [{ ...annotation, id: 'note-2' }],
+        commentThreads: [],
+      }),
+    ).rejects.toMatchObject({
+      name: 'StorageWriteRefusedError',
+      namespaceId: 'file_annotations',
+      writer: 'electron_main',
+      reason: 'offline',
+    });
+    expect(readFileSync(statePath, 'utf8')).toBe(before);
+  });
+
   it("refuses every write to a state file the daemon's owner flip rewrote at version 2, changing nothing, and still reads it (7b-2)", async () => {
     const scope = { projectId: 'project-fenced', worktreeId: 'fenced' };
     const operations = getDesktopAnnotationOperations();
@@ -845,6 +921,10 @@ describe('file annotation write admission (CAN-4735)', () => {
 });
 
 describe('annotation writes follow the file_annotations row (CAN-4735 7b-1)', () => {
+  // A platform where the daemon writes annotations, whatever the CI host.
+  beforeEach(() => {
+    mockPlatform = 'darwin';
+  });
   const SCOPE = { projectId: 'golden-project', worktreeId: 'golden-worktree' };
   const FILE = {
     kind: 'root',
@@ -912,6 +992,23 @@ describe('annotation writes follow the file_annotations row (CAN-4735 7b-1)', ()
     );
 
   it('writes in process, never opening a daemon session, while the row names Electron main', async () => {
+    const instruction = daemonSession();
+    const inProcess = jest.fn(() => Promise.resolve(SAVED));
+    await expect(
+      withSave(inProcess).instructions['core.annotation.document.save'](
+        SAVE,
+        context(WINDOW_CALLER),
+      ),
+    ).resolves.toEqual(SAVED);
+    expect(inProcess).toHaveBeenCalledWith(SAVE, context(WINDOW_CALLER));
+    expect(mockDaemon?.get).not.toHaveBeenCalled();
+    expect(instruction).not.toHaveBeenCalled();
+  });
+
+  // Gate item 3: on Windows the window's write stays in process.
+  it('writes in process on Windows, never opening a daemon session, even where the row names the daemon', async () => {
+    setDaemonOwned('file_annotations');
+    mockPlatform = 'win32';
     const instruction = daemonSession();
     const inProcess = jest.fn(() => Promise.resolve(SAVED));
     await expect(

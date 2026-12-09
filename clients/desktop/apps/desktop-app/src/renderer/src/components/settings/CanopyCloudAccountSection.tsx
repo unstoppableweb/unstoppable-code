@@ -183,7 +183,8 @@ export function CanopyCloudAccountSection({
   } else if (!accountUnreadable && mode === 'oauth') {
     let oauthStatus: ReactNode;
     if (oauthPending) {
-      oauthStatus = <>Waiting for browser login&hellip;</>;
+      // The button already says it is waiting: this line says what to do.
+      oauthStatus = 'Finish logging in from your browser.';
     } else if (disconnecting) {
       oauthStatus = <>Disconnecting&hellip;</>;
     } else if (oauthConnected && accountInfo && !errorMessage) {
@@ -246,7 +247,10 @@ export function CanopyCloudAccountSection({
   if (switchAccountIdle && guestAccount) {
     // A guest credential never counts as connected (neither OAuth nor an API
     // key), so the guest line does not wait for `connected`.
-    switchAccountHint = `You're using ${cloudName} as a guest. Log in to keep your work.`;
+    // Says where the work is now and what logging in adds; a guest's work
+    // comes with them when they log in, so nothing is at risk.
+    switchAccountHint =
+      'Your work stays on this computer. Log in to sync it and share it with your team.';
   } else if (switchAccountIdle && connected) {
     switchAccountHint = signedIn
       ? 'Log in on this computer with a different account.'
@@ -258,10 +262,9 @@ export function CanopyCloudAccountSection({
     ) : sessionEnded ? (
       // The row's button already says Sign in: the title says what happened.
       'Your login ended'
-    ) : guestAccount ? (
-      'Guest account'
     ) : (
-      'Not signed in'
+      // A guest and no account at all look the same to the person.
+      'Not logged in'
     )
   ) : (
     <span className="inline-flex items-center gap-2">
@@ -309,7 +312,7 @@ export function CanopyCloudAccountSection({
           title={`Log in to ${cloudName}`}
           subtitle={
             oauthPending
-              ? 'Finish logging in in your browser.'
+              ? 'Finish logging in from your browser.'
               : 'Sync your work, share it with your team, and manage your account and organizations.'
           }
           action={

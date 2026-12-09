@@ -397,6 +397,8 @@ export function useOnboardingSteps({
           adding={projects.adding}
           fresh={projects.fresh}
           onToggle={projects.toggle}
+          allPicked={projects.allPicked}
+          onToggleAll={projects.toggleAll}
           onRetry={projects.retry}
           onChooseFolder={projects.chooseFolder}
           folderLimitReached={projects.folderLimitReached}

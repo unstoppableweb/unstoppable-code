@@ -45,7 +45,7 @@ export function SplitResultSummary({ map }: { map: SplitPrMap }): JSX.Element {
               href={map.integrationPrUrl}
               target="_blank"
               rel="noopener noreferrer"
-              variant="muted"
+              variant="quiet"
             >
               Integration PR #{map.integrationPrNumber}
             </TextLink>{' '}
@@ -57,7 +57,7 @@ export function SplitResultSummary({ map }: { map: SplitPrMap }): JSX.Element {
           href={map.originalPrUrl}
           target="_blank"
           rel="noopener noreferrer"
-          variant="muted"
+          variant="quiet"
         >
           Original PR #{map.originalPrNumber}
         </TextLink>

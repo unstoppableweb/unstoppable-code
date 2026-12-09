@@ -660,6 +660,9 @@ export const BROWSER_CONTROLLER_CHANNELS: readonly string[] = [
  *   `work-entries:delete` only as a locked, restorable archive that keeps the
  *   branch, and `chat:command`'s `chat.archive_tab` for one chat.
  *
+ * - A Slack session's relevance check (CAN-9803), `app-advisor:slack-relevance`:
+ *   one post's text in, a score out; served by the computer, Slack only.
+ *
  * No terminals, approval answers or other destructive actions: no delete,
  * discard, branch deletion or unlocked archive.
  */
@@ -667,6 +670,7 @@ export const HOSTED_CONTROLLER_CHANNELS: readonly string[] = [
   'activity:changed-files',
   'activity:file-diff',
   'app-advisor:messaging-turn-status',
+  'app-advisor:slack-relevance',
   'app-advisor:slack-turn-status',
   'chat:cancel',
   'chat:command',

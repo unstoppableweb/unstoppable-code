@@ -18,6 +18,12 @@
  *   restart, never becomes the Primary, and closes (archives) while the
  *   Primary stays protected.
  * - Main starts the repair at startup with Bots on and each time Bots turn on.
+ *
+ * The Slack interest profile (CAN-9803), over the real Bot registry and the
+ * real block list file: derived terms only, identifiers first, each custom
+ * Bot's name and description sourced to that Bot; a removed term never
+ * appears in a profile or a sync again; Slack listening off shares an empty
+ * profile; an unreadable block list shares nothing.
  */
 import { createHash } from 'node:crypto';
 import {
@@ -77,22 +83,40 @@ import type { ExecutionEvent } from '@canopy/execution-engine/node/pipelines/exe
 import { startOrchestratorPrimaryProvisioning } from '../orchestrator-primary';
 import {
   createLegacyTaskMigration,
-  dispatchUnderAdmission,
+  readMigratedBotRead,
+  readMigratedBotState,
+  readLegacyTaskMigrationJournal,
   type LegacyTaskMigrationDependencies,
+  type LegacyTaskMigrationJournalState,
   type LegacyTaskMigrationRequest,
   type LegacyTaskMigrationResult,
+  type MigratedBotRead,
+  type MigratedBotState,
 } from '../legacy-task-migration';
 import type { IpcMainInvokeEvent } from 'electron';
-import { createLegacyTaskMigrationHandler } from '../../ipc/bot-legacy-task-migration';
-import type { BotCreateResponse } from '@canopy/desktop-shared/lib/bot-proposals';
 import {
   APP_ADVISOR_WORKTREE_ID,
-  type ChatSendMessageRequest,
+  type ChatCommandRequest,
+  type ChatCommandResult,
+  type ChatStateSnapshot,
+  type PersistedChatMessage,
 } from '@canopy/desktop-shared/types';
+import type { HostedChatAttribution } from '../../remote-control/host/hosted-chat-dispatch';
+import type { HostedOrchestratorChatReads } from '../../remote-control/host/hosted-orchestrator-desktop';
+import type * as OrchestratorDesktopModule from '../../remote-control/host/hosted-orchestrator-desktop';
+import type * as RoutingDesktopModule from '../../remote-control/host/slack-agent-routing-desktop';
+import type * as SlackGuidanceModule from '../../app-advisor/slack-turn-guidance';
+import type * as SystemPromptModule from '../../app-advisor/system-prompt';
+import {
+  createLegacyTaskMigrationHandler,
+  createLegacyTaskMigrationStateHandler,
+} from '../../ipc/bot-legacy-task-migration';
+import type { BotCreateResponse } from '@canopy/desktop-shared/lib/bot-proposals';
 
 import type * as ProvisioningModule from '../primary-provisioning';
 import type * as RegistryModule from '../registry-store';
 import type * as ChatStateModule from '../../services/chat-state-service';
+import type * as ChatRepositoryModule from '../../services/chat-state-v2-repository';
 import type * as AdmissionModule from '../bot-effect-admission';
 import type * as WorkEntriesModule from '../../lib/cowork-work-entries';
 import type * as WorkspaceContextModule from '../../lib/workspace-context-service';
@@ -109,6 +133,10 @@ import type * as ResolveWorktreeModule from '../../lib/resolve-worktree';
 import type * as ChatTabsReaderModule from '../../lib/chat-tabs-reader';
 import type * as ClaudeTuiChatsModule from '../../lib/claude-tui-chats';
 import type * as WatcherChatDeliveryModule from '../../services/watcher-chat-delivery';
+import type * as InterestTermsModule from '../../slack-interest/interest-terms';
+import type * as BlockListModule from '../../slack-interest/block-list';
+import type * as ProfileSyncModule from '../../slack-interest/profile-sync';
+import type * as DesktopSourcesModule from '../../slack-interest/desktop-sources';
 import type { WatcherChatDelivery } from '../../services/watcher-chat-delivery';
 
 type Provisioning = typeof ProvisioningModule;
@@ -596,13 +624,11 @@ describe("Main starts the Orchestrator's Primary repair (CAN-7420)", () => {
 });
 
 /**
- * CAN-9553: a legacy Orchestrator task moves into a new Bot through main's
- * own records, over fakes of the registry, the chat state, the dispatch
- * queue and the archive that keep production's order: the local `:accepted`
- * receipt lands before the provider, a replay of a receipted id answers
- * `already_accepted`, a held dispatch admission refuses a second send to the
- * chat, the prompt is persisted before `dispatched`, and the archive admits
- * under its lock before its teardown and again before its telemetry drain.
+ * CAN-9553 and CAN-9556: a legacy Orchestrator task moves into a new Bot
+ * through main's own records, over fakes of the registry, the chat state and
+ * the archive that keep production's order: the archive admits under its
+ * lock before its teardown and again inside its write fence before its
+ * capture. Nothing is sent; `done` names the Primary chat for the draft.
  */
 describe('legacy task migration into a Bot', () => {
   // A spy keeps the module it spied on, and so its restarted graph, until it
@@ -612,7 +638,7 @@ describe('legacy task migration into a Bot', () => {
   });
 
   const BOT = 'bot_01jabcdefghjkmnpqrstvwxyz0' as const;
-  type Fault = 'create' | 'primary' | 'send' | 'archive';
+  type Fault = 'create' | 'primary' | 'archive';
   const at = '2026-12-07T00:00:00.000Z';
   const bot: BotRecord = {
     botId: BOT,
@@ -635,39 +661,32 @@ describe('legacy task migration into a Bot', () => {
     listed: Set<string>;
     busy: boolean;
     botsOn: boolean;
-    primary: string;
+    /** The Bot's Primary chat; null while the registry has none yet. */
+    primary: string | null;
     bots: Set<string>;
     /** Bots core actually made, and the create keys it still has receipts for. */
     created: number;
     createReceipts: Set<string>;
+    /** Every `createBot` call, a receipted replay included. */
+    createCalls: number;
     /** Instruction saves that reject, as when the app exits mid-save. */
     instructionsFail: number;
     /** Bots whose instructions were saved after create. */
     saved: string[];
     faults: number;
-    /** Main's early `:accepted` receipts. */
-    receipts: Set<string>;
-    sends: ChatSendMessageRequest[];
-    /** Ids the provider took. */
-    delivered: string[];
-    /** `chatId:userMessageId` durably in a Primary's history. */
-    persisted: Set<string>;
     /** The person deleted or archived the new Bot. */
     retired: boolean;
-    persistLag: boolean;
-    /** Chats whose dispatch admission is held by a running turn. */
-    owners: Set<string>;
     archives: number;
     /** The task's archived container, once this archive committed it. */
     container: { archivedAt: string; lockedAt?: string } | null;
     rowFails: boolean;
     /** The registry file itself is gone (not a failed read). */
     registryMissing: boolean;
-    refuseAfterReceipt: boolean;
-    afterAccept: () => void;
+    /** Runs once, after the Primary step's own checks. */
+    afterPrimary: () => void;
     whileLocked: () => void;
+    /** The archive's session teardown, between its two `admit` calls. */
     duringDrains: () => void;
-    releaseSend: () => void;
   }
 
   function world(fault?: Fault): {
@@ -682,42 +701,18 @@ describe('legacy task migration into a Bot', () => {
       bots: new Set<string>(),
       created: 0,
       createReceipts: new Set<string>(),
+      createCalls: 0,
       instructionsFail: 0,
       saved: [],
       faults: fault === undefined ? 0 : 2,
-      receipts: new Set<string>(),
-      sends: [],
-      delivered: [],
-      persisted: new Set<string>(),
       retired: false,
-      persistLag: false,
-      owners: new Set<string>(),
       archives: 0,
       container: null,
       rowFails: false,
       registryMissing: false,
-      refuseAfterReceipt: false,
-      afterAccept: (): void => undefined,
+      afterPrimary: (): void => undefined,
       whileLocked: (): void => undefined,
       duringDrains: (): void => undefined,
-      releaseSend: (): void => undefined,
-    };
-    // Production's queue admission: one turn owns a chat until it ends, and
-    // a send that reports no started turn releases it.
-    const runAdmitted = async (
-      target: { chatId: string },
-      _userMessageId: string,
-      run: (authorization: undefined) => Promise<boolean>,
-    ): Promise<void> => {
-      if (w.owners.has(target.chatId))
-        throw new Error('Another turn owns this chat.');
-      w.owners.add(target.chatId);
-      let started = false;
-      try {
-        started = await run(undefined);
-      } finally {
-        if (!started) w.owners.delete(target.chatId);
-      }
     };
     const deps: LegacyTaskMigrationDependencies = {
       journalDir: () => join(root, 'migrations'),
@@ -739,6 +734,7 @@ describe('legacy task migration into a Bot', () => {
       createBot: (request) => {
         // Rule W: create makes only the Bot.
         expect('instructions' in request).toBe(false);
+        w.createCalls += 1;
         w.bots.add(request.idempotencyKey);
         if (!w.createReceipts.has(request.idempotencyKey)) w.created += 1;
         w.createReceipts.add(request.idempotencyKey);
@@ -757,43 +753,20 @@ describe('legacy task migration into a Bot', () => {
           ? Promise.reject(new Error('lost'))
           : Promise.resolve(),
       loadRegistry: () => Promise.resolve(),
-      readPrimaryChatId: () => w.primary,
+      readPrimaryChatId: () => {
+        const once = w.afterPrimary;
+        w.afterPrimary = (): void => undefined;
+        once();
+        return w.primary;
+      },
+      readBot: () =>
+        Promise.resolve({
+          state: w.retired ? 'retired' : 'active',
+          primaryChatId: w.primary,
+        }),
       isBotActive: () => !w.retired,
       readBotState: () => Promise.resolve(w.retired ? 'retired' : 'active'),
-      dispatch: dispatchUnderAdmission<never>(runAdmitted, (request) => {
-        expect(request).toMatchObject({
-          projectId: projectIdForBotId(BOT),
-          worktreeId: BOT_PRIMARY_SCOPE_ID,
-        });
-        w.sends.push(request);
-        const receipt = `${request.chatId}:${request.userMessageId}:accepted`;
-        if (w.receipts.has(receipt)) return Promise.resolve('already_accepted');
-        w.receipts.add(receipt);
-        if (w.refuseAfterReceipt) {
-          w.refuseAfterReceipt = false;
-          return Promise.reject(new Error('Stopped before the provider'));
-        }
-        const take = (): 'dispatched' => {
-          if (!w.persistLag)
-            w.persisted.add(`${request.chatId}:${request.userMessageId}`);
-          w.delivered.push(request.userMessageId);
-          w.afterAccept();
-          return 'dispatched';
-        };
-        if (fault === 'send' && w.faults-- > 0)
-          return new Promise((resolve) => {
-            w.releaseSend = (): void => resolve(take());
-          });
-        return Promise.resolve(take());
-      }),
-      hasPersistedMessage: (scope, chatId, userMessageId) => {
-        expect(scope).toEqual({
-          projectId: projectIdForBotId(BOT),
-          worktreeId: BOT_PRIMARY_SCOPE_ID,
-        });
-        return Promise.resolve(w.persisted.has(`${chatId}:${userMessageId}`));
-      },
-      archiveWorkEntry: (options) => {
+      archiveWorkEntry: async (options) => {
         const { admit, ...rest } = options;
         expect(rest).toEqual({
           workspaceId: APP_ADVISOR_PROJECT_ID,
@@ -801,14 +774,14 @@ describe('legacy task migration into a Bot', () => {
           lockAfterArchive: true,
         });
         // Waiting on the drains and the lock, then admitting under them,
-        // and again after the session teardown, before the telemetry drain.
+        // and again inside the write fence after the session teardown.
         w.whileLocked();
         try {
-          admit();
+          await admit();
           w.duringDrains();
-          admit();
+          await admit();
         } catch {
-          return Promise.reject(new Error('refused under the lock'));
+          throw new Error('refused under the lock');
         }
         w.archives += 1;
         const archivedAt = new Date().toISOString();
@@ -816,22 +789,43 @@ describe('legacy task migration into a Bot', () => {
         w.listed.delete('task-1');
         if (fault === 'archive' && w.faults-- > 0) {
           w.rowFails = true;
-          return Promise.reject(new Error('lost'));
+          throw new Error('lost');
         }
-        return Promise.resolve();
       },
-      acceptanceWaitMs: 20,
     };
     return { w, deps };
   }
 
+  type StartRequest = Extract<LegacyTaskMigrationRequest, { mode: 'start' }>;
   const request = (
     handoffText = 'Handoff: finish the release notes.',
-  ): LegacyTaskMigrationRequest => ({
+  ): StartRequest => ({
     taskId: 'task-1',
+    mode: 'start',
     handoffText,
     bot: { name: 'Release', description: null, pins: [] },
   });
+  /**
+   * What the dialog sends (Rule M): a resume naming the journal's key while
+   * main holds one, otherwise a start with the form.
+   */
+  const next = async (
+    handoffText?: string,
+  ): Promise<LegacyTaskMigrationRequest> => {
+    const read = await readLegacyTaskMigrationJournal(
+      'task-1',
+      join(root, 'migrations'),
+    );
+    return read.state === 'journal'
+      ? { taskId: 'task-1', mode: 'resume', key: read.key }
+      : request(handoffText);
+  };
+  const DONE = {
+    status: 'done',
+    botId: BOT,
+    chatId: 'chat-p1',
+    handoffText: 'Handoff: finish the release notes.',
+  } as const;
   const journalPath = (): string =>
     join(root, 'migrations', `${encodeURIComponent('task-1')}.json`);
   const readField = async (field: string): Promise<unknown> => {
@@ -842,43 +836,25 @@ describe('legacy task migration into a Bot', () => {
   };
   const readPhase = (): Promise<unknown> => readField('phase');
 
-  it('Rule A: an unknown outcome at each step resumes to one Bot, one send and one archive', async () => {
-    for (const fault of ['create', 'primary', 'send', 'archive'] as const) {
+  it('Rule A: an unknown outcome at each step resumes to one Bot and one archive', async () => {
+    for (const fault of ['create', 'primary', 'archive'] as const) {
       const { w, deps } = world(fault);
       const migrate = createLegacyTaskMigration(deps);
-      await expect(migrate(request())).resolves.toEqual({
+      await expect(migrate(await next())).resolves.toEqual({
         status: 'pending',
         step: fault,
       });
       if (fault !== 'archive')
         // A re-call (a second window's) waits on the same record.
-        await expect(migrate(request('Other text'))).resolves.toMatchObject({
+        await expect(migrate(await next('Other text'))).resolves.toMatchObject({
           status: 'pending',
         });
-      if (fault === 'send') {
-        // The late `dispatched` lands in the journal, so a restart trusts it.
-        w.releaseSend();
-        for (
-          let i = 0;
-          i < 100 && (await readField('dispatched')) === undefined;
-          i += 1
-        )
-          await new Promise((resolve) => setTimeout(resolve, 5));
-      }
       // Rule D: the unreadable registry kept the journal; now it reads.
       w.rowFails = false;
       // A restart reloads the journal; the first call's text and key stay.
       const restarted = createLegacyTaskMigration(deps);
-      await expect(restarted(request('Other text'))).resolves.toEqual({
-        status: 'done',
-        botId: BOT,
-      });
+      await expect(restarted(await next('Other text'))).resolves.toEqual(DONE);
       expect(w.bots.size).toBe(1);
-      expect(w.delivered).toHaveLength(1);
-      expect(new Set(w.sends.map((send) => send.userMessageId)).size).toBe(1);
-      expect(w.sends.every((send) => send.text === request().handoffText)).toBe(
-        true,
-      );
       expect(w.archives).toBe(1);
       await expect(readdir(join(root, 'migrations'))).resolves.toEqual([]);
     }
@@ -889,13 +865,14 @@ describe('legacy task migration into a Bot', () => {
     deps.createBot = (): Promise<BotCreateResponse> =>
       Promise.resolve({ ok: false, reason: 'name_conflict' });
     const migrate = createLegacyTaskMigration(deps);
-    await expect(migrate(request())).resolves.toEqual({
+    await expect(migrate(await next())).resolves.toEqual({
       status: 'failed',
       step: 'create',
       reason: 'name_conflict',
     });
     await expect(readdir(join(root, 'migrations'))).resolves.toEqual([]);
-    expect(w.sends).toHaveLength(0);
+    expect(w.archives).toBe(0);
+    expect(w.listed.has('task-1')).toBe(true);
   });
 
   it('Rule U: a create whose outcome is unknown keeps its journal and key', async () => {
@@ -916,7 +893,7 @@ describe('legacy task migration into a Bot', () => {
       return created;
     };
     const migrate = createLegacyTaskMigration(deps);
-    await expect(migrate(request())).resolves.toEqual({
+    await expect(migrate(await next())).resolves.toEqual({
       status: 'pending',
       step: 'create',
     });
@@ -924,22 +901,19 @@ describe('legacy task migration into a Bot', () => {
     await expect(readField('botId')).resolves.toBeUndefined();
     // The retry's registry is unreadable: the Bot may exist, so keep the key.
     reply = 'storage_failed';
-    await expect(migrate(request())).resolves.toEqual({
+    await expect(migrate(await next())).resolves.toEqual({
       status: 'pending',
       step: 'create',
     });
     await expect(readPhase()).resolves.toBe('creating');
     reply = 'experiment_off';
-    await expect(migrate(request())).resolves.toEqual({
+    await expect(migrate(await next())).resolves.toEqual({
       status: 'pending',
       step: 'create',
     });
     await expect(readPhase()).resolves.toBe('creating');
     reply = 'ok';
-    await expect(migrate(request())).resolves.toEqual({
-      status: 'done',
-      botId: BOT,
-    });
+    await expect(migrate(await next())).resolves.toEqual(DONE);
     expect(w.created).toBe(1);
     expect(w.bots.size).toBe(1);
   });
@@ -953,7 +927,7 @@ describe('legacy task migration into a Bot', () => {
       return Promise.reject(new Error('lost'));
     };
     const migrate = createLegacyTaskMigration(deps);
-    await expect(migrate(request())).resolves.toEqual({
+    await expect(migrate(await next())).resolves.toEqual({
       status: 'pending',
       step: 'archive',
     });
@@ -961,13 +935,13 @@ describe('legacy task migration into a Bot', () => {
     const read = deps.readArchivedTask;
     deps.readArchivedTask = (): Promise<null> =>
       Promise.reject(new Error('unreadable'));
-    await expect(migrate(request())).resolves.toEqual({
+    await expect(migrate(await next())).resolves.toEqual({
       status: 'pending',
       step: 'commit',
     });
     await expect(readPhase()).resolves.toBe('archiving');
     deps.readArchivedTask = read;
-    await expect(migrate(request())).resolves.toEqual({
+    await expect(migrate(await next())).resolves.toEqual({
       status: 'failed',
       step: 'commit',
       reason: 'source_removed',
@@ -976,61 +950,22 @@ describe('legacy task migration into a Bot', () => {
     expect(w.archives).toBe(0);
   });
 
-  it('Rule A′: only a provider-accepted dispatch, kept in the journal, lets the archive commit', async () => {
-    const { w, deps } = world();
-    w.refuseAfterReceipt = true;
-    const migrate = createLegacyTaskMigration(deps);
-    // The early receipt exists, but the send was refused: nothing archives.
-    await expect(migrate(request())).resolves.toEqual({
-      status: 'failed',
-      step: 'send',
-      reason: 'send_refused',
-    });
-    expect(w.receipts.size).toBe(1);
-    expect(w.archives).toBe(0);
-    expect(w.listed.has('task-1')).toBe(true);
-    await expect(readPhase()).resolves.toBe('sending');
-    // The retry's same id answers `already_accepted`, which proves nothing;
-    // the handoff goes afresh and the task archives exactly once.
-    w.busy = true;
-    await expect(migrate(request())).resolves.toEqual({
-      status: 'failed',
-      step: 'commit',
-      reason: 'task_busy',
-    });
-    const [first, replay, fresh] = w.sends;
-    expect(replay?.userMessageId).toBe(first?.userMessageId);
-    expect(w.delivered).toEqual([fresh?.userMessageId]);
-    expect(w.archives).toBe(0);
-    // The receipts leave main's bounded window; the journal still holds the
-    // evidence, so the commit needs no send and no window.
-    w.receipts.clear();
-    w.busy = false;
-    await expect(migrate(request())).resolves.toEqual({
-      status: 'done',
-      botId: BOT,
-    });
-    expect(w.sends).toHaveLength(3);
-    expect(w.archives).toBe(1);
-    expect(w.bots.size).toBe(1);
-  });
-
   it('Rule D: an unreadable registry is never an absence, and a missing one fails with the journal kept', async () => {
     const { w, deps } = world();
     w.rowFails = true;
     const migrate = createLegacyTaskMigration(deps);
     // Before anything exists: nothing is written.
-    await expect(migrate(request())).resolves.toEqual({
+    await expect(migrate(await next())).resolves.toEqual({
       status: 'pending',
       step: 'admission',
     });
     await expect(readdir(join(root, 'migrations'))).rejects.toThrow();
-    // Past the send: the journal survives, and no second Bot is made.
+    // Past the Primary: the journal survives, and no second Bot is made.
     w.rowFails = false;
-    w.afterAccept = (): void => {
+    w.afterPrimary = (): void => {
       w.busy = true;
     };
-    await expect(migrate(request())).resolves.toEqual({
+    await expect(migrate(await next())).resolves.toEqual({
       status: 'failed',
       step: 'commit',
       reason: 'task_busy',
@@ -1038,44 +973,40 @@ describe('legacy task migration into a Bot', () => {
     w.busy = false;
     w.rowFails = true;
     for (let call = 0; call < 2; call += 1)
-      await expect(migrate(request())).resolves.toEqual({
+      await expect(migrate(await next())).resolves.toEqual({
         status: 'pending',
         step: 'commit',
       });
-    await expect(readPhase()).resolves.toBe('accepted');
+    await expect(readPhase()).resolves.toBe('ready');
     w.rowFails = false;
     // A missing registry file at the commit is no archive: the PR's exit
     // table fails it as not listed, keeping the journal for a later call.
     w.registryMissing = true;
-    await expect(migrate(request())).resolves.toEqual({
+    await expect(migrate(await next())).resolves.toEqual({
       status: 'failed',
       step: 'commit',
       reason: 'task_not_listed',
     });
-    await expect(readPhase()).resolves.toBe('accepted');
+    await expect(readPhase()).resolves.toBe('ready');
     expect(w.archives).toBe(0);
     expect(w.bots.size).toBe(1);
     w.registryMissing = false;
-    await expect(migrate(request())).resolves.toEqual({
-      status: 'done',
-      botId: BOT,
-    });
+    await expect(migrate(await next())).resolves.toEqual(DONE);
     expect(w.bots.size).toBe(1);
-    expect(w.sends).toHaveLength(1);
     expect(w.archives).toBe(1);
   });
 
   it('Rule B: the archive is admitted and bound at the commit', async () => {
     for (const change of ['primary', 'busy'] as const) {
       const { w, deps } = world();
-      w.afterAccept = (): void => {
+      w.afterPrimary = (): void => {
         if (change === 'primary') w.primary = 'chat-p2';
         else w.busy = true;
       };
       const migrate = createLegacyTaskMigration(deps);
-      // Rule J: once delivered, a handed-off Primary does not stop it.
+      // A handed-off Primary does not stop it; `done` names the new one.
       if (change === 'busy') {
-        await expect(migrate(request())).resolves.toEqual({
+        await expect(migrate(await next())).resolves.toEqual({
           status: 'failed',
           step: 'commit',
           reason: 'task_busy',
@@ -1084,9 +1015,9 @@ describe('legacy task migration into a Bot', () => {
         expect(w.listed.has('task-1')).toBe(true);
         w.busy = false;
       }
-      await expect(migrate(request())).resolves.toEqual({
-        status: 'done',
-        botId: BOT,
+      await expect(migrate(await next())).resolves.toEqual({
+        ...DONE,
+        chatId: change === 'primary' ? 'chat-p2' : 'chat-p1',
       });
       expect(w.archives).toBe(1);
     }
@@ -1101,25 +1032,25 @@ describe('legacy task migration into a Bot', () => {
           else w.botsOn = false;
         };
         const migrate = createLegacyTaskMigration(deps);
-        // Rule J: once delivered, a handed-off Primary does not stop it.
+        // A handed-off Primary does not stop it; `done` names the new one.
         if (change === 'labs') {
-          await expect(migrate(request())).resolves.toEqual({
+          await expect(migrate(await next())).resolves.toEqual({
             status: 'failed',
             step: 'commit',
             reason: 'experiment_off',
           });
           expect(w.archives).toBe(0);
           expect(w.listed.has('task-1')).toBe(true);
-          await expect(readPhase()).resolves.toBe('accepted');
+          await expect(readPhase()).resolves.toBe('ready');
           w[hook] = (): void => undefined;
           w.botsOn = true;
         }
-        await expect(migrate(request())).resolves.toEqual({
-          status: 'done',
-          botId: BOT,
+        await expect(migrate(await next())).resolves.toEqual({
+          ...DONE,
+          chatId: change === 'primary' ? 'chat-p2' : 'chat-p1',
         });
         expect(w.archives).toBe(1);
-        expect(w.delivered).toHaveLength(1);
+        expect(w.created).toBe(1);
       }
 
     // The real archive re-checks admission before its first destructive step:
@@ -1168,7 +1099,7 @@ describe('legacy task migration into a Bot', () => {
     const rows: {
       change: (w: World) => void;
       first: LegacyTaskMigrationResult;
-      phase: 'accepted' | 'archiving' | undefined;
+      phase: 'ready' | 'archiving' | undefined;
     }[] = [
       {
         // The task becomes busy between early admission and the archive lock.
@@ -1176,7 +1107,7 @@ describe('legacy task migration into a Bot', () => {
           w.busy = true;
         },
         first: { status: 'failed', step: 'commit', reason: 'task_busy' },
-        phase: 'accepted',
+        phase: 'ready',
       },
       {
         // The person archives the new Bot at the same point (Rule J).
@@ -1200,7 +1131,7 @@ describe('legacy task migration into a Bot', () => {
         throw new Error('The archive guard refused.');
       };
       const migrate = createLegacyTaskMigration(deps);
-      await expect(migrate(request())).resolves.toEqual(first);
+      await expect(migrate(await next())).resolves.toEqual(first);
       expect(w.archives).toBe(0);
       expect(w.listed.has('task-1')).toBe(true);
       if (phase === undefined) {
@@ -1211,18 +1142,264 @@ describe('legacy task migration into a Bot', () => {
       await expect(readPhase()).resolves.toBe(phase);
       w.whileLocked = (): void => undefined;
       w.busy = false;
-      await expect(migrate(request())).resolves.toEqual({
-        status: 'done',
-        botId: BOT,
-      });
+      await expect(migrate(await next())).resolves.toEqual(DONE);
       expect(w.created).toBe(1);
       expect(w.archives).toBe(1);
-      expect(w.delivered).toHaveLength(1);
     }
   });
 
-  it('Rule X: a failed archive keeps the listed task, and a stale capture keeps the original chats', async () => {
+  const clearJournals = (): Promise<void> =>
+    rm(join(root, 'migrations'), { recursive: true, force: true });
+
+  it('Rule A: a refused archive leaves a stale turn and its pending question as they were', async () => {
+    const scope = { projectId: APP_ADVISOR_PROJECT_ID, worktreeId: 'task-1' };
+    {
+      // A turn that was running when the app quit, paused on a question.
+      const seed = restart();
+      await seedOrchestratorWork(seed);
+      await seed.workEntries.createWorkEntry(APP_ADVISOR_PROJECT_ID, {
+        id: 'task-1',
+        createdAt: '2026-11-01T00:00:00.000Z',
+      });
+      const repository = new (jest.requireActual<typeof ChatRepositoryModule>(
+        '../../services/chat-state-v2-repository',
+      ).ChatStateV2Repository)({
+        enableFormat4: true,
+      });
+      const seeding = new seed.chatState.ChatStateService({ repository });
+      await seeding.replaceCompatibilityTabs(
+        scope,
+        {
+          version: 1,
+          tabs: [
+            {
+              ...createPersistedChatTab({ id: 'chat-1', createdAt: at }),
+              messages: [
+                {
+                  id: 'm1',
+                  role: 'user',
+                  timestamp: 1_000,
+                  blocks: [{ type: 'text', text: 'Finish the notes.' }],
+                },
+              ],
+            },
+          ],
+          activeTabId: 'chat-1',
+        },
+        { changedTabIds: ['chat-1'] },
+      );
+      await repository.transact(
+        scope,
+        [
+          {
+            type: 'runtime.patched',
+            chatId: 'chat-1',
+            runtime: {
+              status: 'awaiting_input',
+              activeTurn: { userMessageId: 'm1', startedAt: 1_000 },
+              queuedMessageIds: [],
+            },
+          },
+          {
+            type: 'pending_question.upserted',
+            question: {
+              requestId: 'question-1',
+              chatId: 'chat-1',
+              questions: [
+                { id: 'scope', question: 'Which scope?', options: ['Full'] },
+              ],
+            },
+          },
+        ],
+        { source: 'provider' },
+      );
+      await repository.drainAll();
+      await seeding.drain();
+    }
+    // The next launch: nothing runs a turn in this process.
+    const host = restart();
+    const before = await snapshotFiles();
+    // The real Work Entry archive runs against the seeded data directory.
+    // The task turns busy once it starts, so everything it does before its
+    // first `admit` (listing, its own busy guard, retention) runs, and that
+    // `admit` refuses it as the normal Archive would.
     const { w, deps } = world();
+    const listed = async (): Promise<boolean> =>
+      (
+        await host.workEntries.readWorkEntriesFileStrict(APP_ADVISOR_PROJECT_ID)
+      ).entries.some((entry) => entry.id === 'task-1');
+    deps.readTaskRowState = async (): Promise<'present' | 'absent'> =>
+      (await listed()) ? 'present' : 'absent';
+    const archive = jest.requireActual<typeof WorkEntryArchiveModule>(
+      '../../lib/work-entry-archive',
+    ).archiveWorkEntry;
+    deps.archiveWorkEntry = (options): ReturnType<typeof archive> => {
+      w.busy = true;
+      return archive(options);
+    };
+    await expect(createLegacyTaskMigration(deps)(request())).resolves.toEqual({
+      status: 'failed',
+      step: 'commit',
+      reason: 'task_busy',
+    });
+    expect(w.busy).toBe(true);
+    expect(await listed()).toBe(true);
+    // The journal lives outside the data directory; nothing in it changed,
+    // so the stale turn and its question stay stored as they were.
+    expect(changedPaths(before, await snapshotFiles())).toEqual([]);
+  });
+
+  it('Rule 1: each archive admit refuses on the Labs gate and the Bot read, before the teardown and in the fence', async () => {
+    // Bots turn off, or the person archives the Bot, just before an archive
+    // `admit`: before the teardown or in the fence.
+    for (const when of ['whileLocked', 'duringDrains'] as const) {
+      for (const change of ['botsOff', 'retired'] as const) {
+        await clearJournals();
+        const { w, deps } = world();
+        w[when] = (): void => {
+          if (change === 'botsOff') w.botsOn = false;
+          else w.retired = true;
+        };
+        await expect(
+          createLegacyTaskMigration(deps)(request()),
+        ).resolves.toEqual({
+          status: 'failed',
+          step: 'commit',
+          reason: change === 'botsOff' ? 'experiment_off' : 'bot_inactive',
+        });
+        expect(w.archives).toBe(0);
+        expect(w.listed.has('task-1')).toBe(true);
+      }
+    }
+  });
+
+  it('Rule 2: every exit after create resumes into the same Bot', async () => {
+    const exits: {
+      force: (w: World, deps: LegacyTaskMigrationDependencies) => void;
+      first: LegacyTaskMigrationResult;
+      clear: (w: World) => void;
+    }[] = [
+      {
+        force: (_w, deps) => {
+          const save = deps.saveInstructions;
+          let refused = false;
+          deps.saveInstructions = (botId, text): Promise<boolean> => {
+            if (refused) return save(botId, text);
+            refused = true;
+            return Promise.resolve(false);
+          };
+        },
+        first: {
+          status: 'failed',
+          step: 'create',
+          reason: 'instructions_not_saved',
+        },
+        clear: () => undefined,
+      },
+      {
+        // The registry has no Primary for the Bot yet.
+        force: (w) => {
+          w.primary = null;
+        },
+        first: { status: 'pending', step: 'primary' },
+        clear: (w) => {
+          w.primary = 'chat-p1';
+        },
+      },
+      {
+        force: (w) => {
+          w.afterPrimary = (): void => {
+            w.busy = true;
+          };
+        },
+        first: { status: 'failed', step: 'commit', reason: 'task_busy' },
+        clear: (w) => {
+          w.busy = false;
+        },
+      },
+      {
+        force: (w) => {
+          w.whileLocked = (): void => {
+            throw new Error('The capture failed.');
+          };
+        },
+        first: { status: 'failed', step: 'archive', reason: 'archive_failed' },
+        clear: (w) => {
+          w.whileLocked = (): void => undefined;
+        },
+      },
+    ];
+    for (const { force, first, clear } of exits) {
+      await clearJournals();
+      const { w, deps } = world();
+      force(w, deps);
+      const migrate = createLegacyTaskMigration(deps);
+      await expect(migrate(request())).resolves.toEqual(first);
+      clear(w);
+      // A fresh start cannot make a second Bot.
+      await expect(migrate(request())).resolves.toEqual({
+        status: 'failed',
+        step: 'admission',
+        reason: 'journal_exists',
+      });
+      const read = await readLegacyTaskMigrationJournal(
+        'task-1',
+        join(root, 'migrations'),
+      );
+      if (read.state !== 'journal') throw new Error('The journal is gone.');
+      expect(read.botId).toBe(BOT);
+      // Try again: a resume by key, into the same Bot, with the journal's
+      // summary.
+      await expect(
+        migrate({ taskId: 'task-1', mode: 'resume', key: read.key }),
+      ).resolves.toEqual(DONE);
+      expect(w.createCalls).toBe(1);
+      expect(w.archives).toBe(1);
+      await expect(readdir(join(root, 'migrations'))).resolves.toEqual([]);
+    }
+
+    // The person retires the Bot: the journal goes, and a start makes a new one.
+    await clearJournals();
+    const { w, deps } = world();
+    w.afterPrimary = (): void => {
+      w.busy = true;
+    };
+    const migrate = createLegacyTaskMigration(deps);
+    await expect(migrate(request())).resolves.toEqual({
+      status: 'failed',
+      step: 'commit',
+      reason: 'task_busy',
+    });
+    w.busy = false;
+    w.retired = true;
+    await expect(migrate(await next())).resolves.toEqual({
+      status: 'failed',
+      step: 'commit',
+      reason: 'bot_inactive',
+    });
+    await expect(
+      readLegacyTaskMigrationJournal('task-1', join(root, 'migrations')),
+    ).resolves.toEqual({ state: 'none' });
+    w.retired = false;
+    await expect(migrate(request())).resolves.toEqual(DONE);
+    expect(w.created).toBe(2);
+    expect(w.archives).toBe(1);
+  });
+
+  /**
+   * The real Work Entry archive over this data directory for `task-1`, with
+   * one chat, telemetry spied on, and the migration's registry and archive
+   * reads wired to it.
+   */
+  async function realArchive(deps: LegacyTaskMigrationDependencies): Promise<{
+    host: Host;
+    tabs: (chatIds: string[]) => Promise<void>;
+    listed: () => Promise<boolean>;
+    archivedChatIds: () => Promise<string[]>;
+    flush: jest.SpyInstance;
+    drain: jest.SpyInstance;
+    captureSpy: jest.SpyInstance;
+  }> {
     const host = restart();
     await seedOrchestratorWork(host);
     await host.workEntries.createWorkEntry(APP_ADVISOR_PROJECT_ID, {
@@ -1279,12 +1456,26 @@ describe('legacy task migration into a Bot', () => {
       '../../lib/archived-container-capture',
     );
     const captureSpy = jest.spyOn(capture, 'captureWorkEntryArchivedContainer');
+    const archivedChatIds = async (): Promise<string[]> =>
+      (
+        await archives.readArchivedContainerChats(
+          APP_ADVISOR_PROJECT_ID,
+          'task-1',
+        )
+      ).tabs.map((tab) => tab.id);
+    return { host, tabs, listed, archivedChatIds, flush, drain, captureSpy };
+  }
+
+  it('Rule X: a failed archive keeps the listed task, and a stale capture keeps the original chats', async () => {
+    const { w, deps } = world();
+    const { host, tabs, listed, archivedChatIds, flush, drain, captureSpy } =
+      await realArchive(deps);
     const migrate = createLegacyTaskMigration(deps);
 
     // (a) A failed capture touches no telemetry (no flush, no drain): the
     // task stays listed with its pending uploads and sync-map slot.
     captureSpy.mockRejectedValueOnce(new Error('capture failed'));
-    await expect(migrate(request())).resolves.toEqual({
+    await expect(migrate(await next())).resolves.toEqual({
       status: 'failed',
       step: 'archive',
       reason: 'archive_failed',
@@ -1301,27 +1492,20 @@ describe('legacy task migration into a Bot', () => {
     const removeRow = jest
       .spyOn(host.workEntries, 'removeWorkEntryRow')
       .mockRejectedValueOnce(new Error('row removal failed'));
-    await expect(migrate(request())).resolves.toEqual({
+    await expect(migrate(await next())).resolves.toEqual({
       status: 'failed',
       step: 'archive',
       reason: 'archive_failed',
     });
     expect(removeRow).toHaveBeenCalledTimes(1);
     expect(await listed()).toBe(true);
-    const archivedChatIds = async (): Promise<string[]> =>
-      (
-        await archives.readArchivedContainerChats(
-          APP_ADVISOR_PROJECT_ID,
-          'task-1',
-        )
-      ).tabs.map((tab) => tab.id);
     await expect(deps.readArchivedTask('task-1')).resolves.toMatchObject({
       chatCount: 1,
     });
     expect(await archivedChatIds()).toEqual(['chat-task']);
     await tabs(['chat-new']);
     for (let retry = 0; retry < 2; retry += 1) {
-      const result = await migrate(request());
+      const result = await migrate(await next());
       expect(await archivedChatIds()).toEqual(['chat-task']);
       await expect(deps.readArchivedTask('task-1')).resolves.toMatchObject({
         chatCount: 1,
@@ -1334,72 +1518,200 @@ describe('legacy task migration into a Bot', () => {
     }
     expect(await listed()).toBe(true);
     expect(w.created).toBe(1);
-    expect(w.delivered).toHaveLength(1);
   });
 
-  it('Rule E: a send that starts no turn releases the Primary’s admission', async () => {
+  it('Rule X: a retry after the archive failed past its live cleanup reuses the capture and ends done with the journal’s handoff', async () => {
     const { w, deps } = world();
-    w.refuseAfterReceipt = true;
+    const { host, listed, archivedChatIds } = await realArchive(deps);
     const migrate = createLegacyTaskMigration(deps);
-    await expect(migrate(request())).resolves.toEqual({
+    // The capture is published and cleanup wipes the live chats, but the row
+    // removal fails, so the task stays listed.
+    jest
+      .spyOn(host.workEntries, 'removeWorkEntryRow')
+      .mockRejectedValueOnce(new Error('row removal failed'));
+    await expect(migrate(await next())).resolves.toEqual({
       status: 'failed',
-      step: 'send',
-      reason: 'send_refused',
+      step: 'archive',
+      reason: 'archive_failed',
     });
-    expect(w.owners.size).toBe(0);
-    // The retry's replay answers `already_accepted` and starts no turn, so it
-    // must release the chat for the Rule A′ resend under a fresh id.
-    await expect(migrate(request())).resolves.toEqual({
-      status: 'done',
-      botId: BOT,
-    });
-    const [first, replay, fresh] = w.sends;
-    expect(replay?.userMessageId).toBe(first?.userMessageId);
-    expect(w.delivered).toEqual([fresh?.userMessageId]);
-    // Only the handoff's own turn holds the chat; once it ends, the person's
-    // next message to the Primary is admitted.
-    expect([...w.owners]).toEqual(['chat-p1']);
-    w.owners.delete('chat-p1');
+    expect(await listed()).toBe(true);
+    await expect(readPhase()).resolves.toBe('archiving');
+    // Try again: the normal Archive's retry, through its own capture path.
+    await expect(migrate(await next())).resolves.toEqual(DONE);
+    expect(await listed()).toBe(false);
+    expect(await archivedChatIds()).toEqual(['chat-task']);
+    expect(w.created).toBe(1);
+    await expect(readdir(join(root, 'migrations'))).resolves.toEqual([]);
+  });
+
+  it('Rule U: done after the task is gone names the Bot’s current Primary, read from a loaded registry', async () => {
+    const { w, deps } = world('archive');
+    // `done` reads the Primary through its own registry read; the row below
+    // drives the production reader.
+    // The archive commits, but its reply is lost: the task is gone and the
+    // journal still says `archiving` with the Primary of that time.
     await expect(
-      deps.dispatch({
-        projectId: projectIdForBotId(BOT),
-        worktreeId: BOT_PRIMARY_SCOPE_ID,
-        chatId: 'chat-p1',
-        userMessageId: '00000000-0000-4000-8000-000000000001',
-        text: 'Thanks, carry on.',
-      }),
-    ).resolves.toBe('dispatched');
-  });
-
-  it('Rule F: the archive commits only once the dispatched handoff reads back from the Primary', async () => {
-    const { w, deps } = world();
-    w.persistLag = true;
-    const migrate = createLegacyTaskMigration(deps);
-    await expect(migrate(request())).resolves.toEqual({
-      status: 'pending',
-      step: 'send',
-    });
-    expect(w.delivered).toHaveLength(1);
-    expect(w.archives).toBe(0);
-    expect(w.listed.has('task-1')).toBe(true);
-    await expect(readPhase()).resolves.toBe('sending');
-    // The message lands; a restart reads the history first and never resends.
-    const [sent] = w.delivered;
-    if (sent !== undefined) w.persisted.add(`chat-p1:${sent}`);
-    await expect(createLegacyTaskMigration(deps)(request())).resolves.toEqual({
-      status: 'done',
-      botId: BOT,
-    });
-    expect(w.sends).toHaveLength(1);
+      createLegacyTaskMigration(deps)(await next()),
+    ).resolves.toEqual({ status: 'pending', step: 'archive' });
+    await expect(readField('chatId')).resolves.toBe('chat-p1');
+    w.rowFails = false;
+    // The Bot's Primary changes, then the app restarts.
+    w.primary = 'chat-p2';
+    await expect(
+      createLegacyTaskMigration(deps)(await next()),
+    ).resolves.toEqual({ ...DONE, chatId: 'chat-p2' });
     expect(w.archives).toBe(1);
+    await expect(readdir(join(root, 'migrations'))).resolves.toEqual([]);
   });
 
-  it('Rule W: every effect’s result is journaled before the next effect or before its in-memory copy is dropped', async () => {
-    // create: the app exits while the instructions save, after the Bot exists.
+  it('Rule U: done keeps the journal while the registry read fails, then names the current Primary', async () => {
+    const { w, deps } = world('archive');
+    // The production reader over main's real registry; the default Bot's
+    // record stands in for the migrated Bot's.
+    let host = restart();
+    deps.readBot = (): Promise<MigratedBotRead> =>
+      readMigratedBotRead(host.registry, APP_ADVISOR_BOT_ID);
+    await expect(
+      createLegacyTaskMigration(deps)(await next()),
+    ).resolves.toEqual({ status: 'pending', step: 'archive' });
+    await expect(readField('chatId')).resolves.toBe('chat-p1');
+    w.rowFails = false;
+    // The Primary changes, then the app restarts over a registry it cannot
+    // read: main's loader would go on with only the default Bot.
+    gate.enabled = true;
+    await host.registry
+      .getBotRegistryStore()
+      .setPrimary(APP_ADVISOR_BOT_ID, 0, 'chat-p2');
+    const registryFile = join(dataDir, 'bots.json');
+    const saved = await readFile(registryFile, 'utf8');
+    await writeFile(registryFile, '{');
+    host = restart();
+    const failed = await createLegacyTaskMigration(deps)(await next());
+    expect(failed.status).toBe('pending');
+    await expect(readPhase()).resolves.toBe('archiving');
+    await expect(readField('chatId')).resolves.toBe('chat-p1');
+    // A later resume reads the registry.
+    await writeFile(registryFile, saved);
+    host = restart();
+    await expect(
+      createLegacyTaskMigration(deps)(await next()),
+    ).resolves.toEqual({ ...DONE, chatId: 'chat-p2' });
+    expect(w.archives).toBe(1);
+    await expect(readdir(join(root, 'migrations'))).resolves.toEqual([]);
+  });
+
+  it('Rule U: done keeps the journal while a failed reload hides the Bot in the same process, then names the current Primary', async () => {
+    const { w, deps } = world('archive');
+    // The production reader over main's real registry, for a custom Bot
+    // that stands in for the migrated one.
+    const host = restart();
+    gate.enabled = true;
+    const store = host.registry.getBotRegistryStore();
+    await store.load();
+    const bot = await store.create({
+      name: 'Migrated',
+      description: null,
+      glyph: { kind: 'default' },
+      pins: [],
+      showInSidebar: true,
+      pinnedToTop: false,
+    });
+    deps.readBot = (): Promise<MigratedBotRead> =>
+      readMigratedBotRead(host.registry, bot.botId);
+    await expect(
+      createLegacyTaskMigration(deps)(await next()),
+    ).resolves.toEqual({ status: 'pending', step: 'archive' });
+    await expect(readField('chatId')).resolves.toBe('chat-p1');
+    w.rowFails = false;
+    // The Primary changes. Then a registry write fails and the reload that
+    // follows fails too: the store stays `loaded` with only the default Bot.
+    const moved = await store.setPrimary(
+      bot.botId,
+      bot.primaryRevision,
+      'chat-p2',
+    );
+    const registryFile = join(dataDir, 'bots.json');
+    const saved = await readFile(registryFile, 'utf8');
+    await rm(registryFile);
+    await mkdir(join(registryFile, 'blocked'), { recursive: true });
+    await expect(
+      store.update(bot.botId, moved.revision, { name: 'Renamed' }),
+    ).rejects.toThrow();
+    await expect(
+      host.registry.readBotRegistryLoadState(store, bot.botId, {
+        readOnly: true,
+      }),
+    ).resolves.toEqual({ status: 'loaded', record: null });
+    const failed = await createLegacyTaskMigration(deps)(await next());
+    expect(failed.status).toBe('pending');
+    await expect(readPhase()).resolves.toBe('archiving');
+    await expect(readField('chatId')).resolves.toBe('chat-p1');
+    // A later resume in the same process reads the registry.
+    await rm(registryFile, { recursive: true });
+    await writeFile(registryFile, saved);
+    await expect(
+      createLegacyTaskMigration(deps)(await next()),
+    ).resolves.toEqual({ ...DONE, chatId: 'chat-p2' });
+    expect(w.archives).toBe(1);
+    await expect(readdir(join(root, 'migrations'))).resolves.toEqual([]);
+  });
+
+  it('Rule J: done decides and names its draft from one read, so a Bot archived after the archive step keeps the journal', async () => {
+    const { w, deps } = world();
+    // Main's real registry and the production reads, for a custom Bot that
+    // stands in for the migrated one.
+    const host = restart();
+    gate.enabled = true;
+    const store = host.registry.getBotRegistryStore();
+    await store.load();
+    const bot = await store.create({
+      name: 'Migrated',
+      description: null,
+      glyph: { kind: 'default' },
+      pins: [],
+      showInSidebar: true,
+      pinnedToTop: false,
+    });
+    deps.readBotState = (): Promise<MigratedBotState> =>
+      readMigratedBotState(host.registry, bot.botId);
+    // The person archives the Bot once the migration's archive committed,
+    // just before `done` reads the Primary for its draft: with a separate
+    // lifecycle read, `done` would have passed its gate already.
+    let archiveFirst = true;
+    deps.readBot = async (): Promise<MigratedBotRead> => {
+      if (archiveFirst) {
+        archiveFirst = false;
+        await store.setArchiveState(bot.botId, 'active', 'archiving');
+      }
+      return readMigratedBotRead(host.registry, bot.botId);
+    };
+    await expect(
+      createLegacyTaskMigration(deps)(await next()),
+    ).resolves.toEqual({
+      status: 'failed',
+      step: 'archive',
+      reason: 'bot_inactive',
+    });
+    await expect(readPhase()).resolves.toBe('archiving');
+    await expect(readField('botId')).resolves.toBe(BOT);
+    expect(w.archives).toBe(1);
+    // The Bot's archive is undone: the same migration finishes from its
+    // journal, with no second archive.
+    await store.setArchiveState(bot.botId, 'archiving', 'active');
+    await expect(
+      createLegacyTaskMigration(deps)(await next()),
+    ).resolves.toEqual({ ...DONE, chatId: bot.primaryChatId ?? DONE.chatId });
+    expect(w.created).toBe(1);
+    expect(w.archives).toBe(1);
+    await expect(readdir(join(root, 'migrations'))).resolves.toEqual([]);
+  });
+
+  it('Rule W: the created Bot is journaled before its instructions are saved', async () => {
+    // The app exits while the instructions save, after the Bot exists.
     {
       const { w, deps } = world();
       w.instructionsFail = 1;
-      const withText: LegacyTaskMigrationRequest = {
+      const withText: StartRequest = {
         ...request(),
         bot: { ...request().bot, instructions: 'Ship the release notes.' },
       };
@@ -1412,40 +1724,12 @@ describe('legacy task migration into a Bot', () => {
       // A restart after the create receipt is evicted: a replay of its key
       // would make a second Bot, so the journaled Bot gets its text instead.
       w.createReceipts.clear();
-      await expect(createLegacyTaskMigration(deps)(withText)).resolves.toEqual({
-        status: 'done',
-        botId: BOT,
-      });
+      await expect(
+        createLegacyTaskMigration(deps)(await next()),
+      ).resolves.toEqual(DONE);
       expect(w.created).toBe(1);
       expect(w.saved).toEqual([BOT]);
       expect(w.archives).toBe(1);
-    }
-    // late-write: the send is confirmed while the journal cannot be written.
-    {
-      const { w, deps } = world('send');
-      const migrate = createLegacyTaskMigration(deps);
-      await expect(migrate(request())).resolves.toEqual({
-        status: 'pending',
-        step: 'send',
-      });
-      const journalDir = deps.journalDir;
-      const blocked = join(root, 'not-a-directory');
-      await writeFile(blocked, '');
-      deps.journalDir = (): string => blocked;
-      w.releaseSend();
-      for (let i = 0; i < 10; i += 1)
-        await new Promise((resolve) => setTimeout(resolve, 5));
-      expect(w.delivered).toHaveLength(1);
-      deps.journalDir = journalDir;
-      await expect(readField('dispatched')).resolves.toBeUndefined();
-      // The same instance writes the kept outcome; nothing is sent again.
-      await expect(migrate(request())).resolves.toEqual({
-        status: 'done',
-        botId: BOT,
-      });
-      expect(w.sends).toHaveLength(1);
-      expect(new Set(w.sends.map((send) => send.userMessageId)).size).toBe(1);
-      expect(w.delivered).toHaveLength(1);
     }
   });
 
@@ -1466,7 +1750,6 @@ describe('legacy task migration into a Bot', () => {
         readdir(join(root, 'migrations')).catch(() => []),
       ).resolves.toEqual([]);
       expect(w.created).toBe(0);
-      expect(w.sends).toHaveLength(0);
     }
   });
 
@@ -1474,14 +1757,14 @@ describe('legacy task migration into a Bot', () => {
     const cases: {
       force: (w: World) => void;
       first: LegacyTaskMigrationResult;
-      journal: 'kept' | 'rewound' | 'deleted';
+      journal: 'kept' | 'deleted';
       clear: (w: World) => void;
     }[] = [
       {
         // Transient: the commit is refused, then the person hands off the
-        // new Bot's Primary; the delivered handoff stays in that Bot.
+        // new Bot's Primary; `done` names the new Primary.
         force: (w) => {
-          w.afterAccept = (): void => {
+          w.afterPrimary = (): void => {
             w.busy = true;
           };
         },
@@ -1493,20 +1776,9 @@ describe('legacy task migration into a Bot', () => {
         },
       },
       {
-        // Rewind: handed off before delivery, it sends to the new Primary.
-        force: (w) => {
-          w.persistLag = true;
-        },
-        first: { status: 'pending', step: 'send' },
-        journal: 'rewound',
-        clear: (w) => {
-          w.persistLag = false;
-        },
-      },
-      {
         // Terminal: the person archived the new Bot; no call can progress.
         force: (w) => {
-          w.afterAccept = (): void => {
+          w.afterPrimary = (): void => {
             w.retired = true;
           };
         },
@@ -1519,13 +1791,7 @@ describe('legacy task migration into a Bot', () => {
       const { w, deps } = world();
       force(w);
       const migrate = createLegacyTaskMigration(deps);
-      await expect(migrate(request())).resolves.toEqual(first);
-      if (journal === 'rewound') {
-        w.primary = 'chat-p2';
-        await expect(migrate(request())).resolves.toEqual(first);
-        await expect(readPhase()).resolves.toBe('created');
-        await expect(readField('dispatched')).resolves.toBeUndefined();
-      }
+      await expect(migrate(await next())).resolves.toEqual(first);
       clear(w);
       if (journal === 'deleted') {
         await expect(readdir(join(root, 'migrations'))).resolves.toEqual([]);
@@ -1533,18 +1799,147 @@ describe('legacy task migration into a Bot', () => {
         expect(w.listed.has('task-1')).toBe(true);
         continue;
       }
-      await expect(readPhase()).resolves.not.toBeUndefined();
-      await expect(migrate(request())).resolves.toEqual({
-        status: 'done',
-        botId: BOT,
+      await expect(readPhase()).resolves.toBe('ready');
+      await expect(migrate(await next())).resolves.toEqual({
+        ...DONE,
+        chatId: 'chat-p2',
       });
       expect(w.created).toBe(1);
       expect(w.archives).toBe(1);
-      expect(w.sends.at(-1)?.chatId).toBe(
-        journal === 'rewound' ? 'chat-p2' : 'chat-p1',
-      );
       await expect(readdir(join(root, 'migrations'))).resolves.toEqual([]);
     }
+  });
+
+  it('Rule J: a failed reload that hides the Bot keeps the journal and answers pending, never bot_inactive', async () => {
+    const { w, deps } = world();
+    // Main's real registry and the production reads, for a custom Bot that
+    // stands in for the migrated one.
+    const host = restart();
+    gate.enabled = true;
+    const store = host.registry.getBotRegistryStore();
+    await store.load();
+    const bot = await store.create({
+      name: 'Migrated',
+      description: null,
+      glyph: { kind: 'default' },
+      pins: [],
+      showInSidebar: true,
+      pinnedToTop: false,
+    });
+    deps.isBotActive = (): boolean =>
+      store
+        .snapshot()
+        .some(
+          (entry) =>
+            entry.botId === bot.botId &&
+            entry.deletedAt === null &&
+            entry.archive === undefined,
+        );
+    deps.readBotState = (): Promise<MigratedBotState> =>
+      readMigratedBotState(host.registry, bot.botId);
+    // A registry write fails and the reload after it fails too: the store
+    // stays `loaded` with only the default Bot, while the Bot is active.
+    const registryFile = join(dataDir, 'bots.json');
+    const saved = await readFile(registryFile, 'utf8');
+    await rm(registryFile);
+    await mkdir(join(registryFile, 'blocked'), { recursive: true });
+    await expect(
+      store.update(bot.botId, bot.revision, { name: 'Renamed' }),
+    ).rejects.toThrow();
+    await expect(
+      host.registry.readBotRegistryLoadState(store, bot.botId, {
+        readOnly: true,
+      }),
+    ).resolves.toEqual({ status: 'loaded', record: null });
+    await expect(
+      createLegacyTaskMigration(deps)(await next()),
+    ).resolves.toEqual({ status: 'pending', step: 'primary' });
+    await expect(readPhase()).resolves.toBe('created');
+    await expect(readField('botId')).resolves.toBe(BOT);
+    expect(w.listed.has('task-1')).toBe(true);
+    // A resume after a read that sees the Bot goes on into the same Bot.
+    await rm(registryFile, { recursive: true });
+    await writeFile(registryFile, saved);
+    await expect(
+      createLegacyTaskMigration(deps)(await next()),
+    ).resolves.toEqual(DONE);
+    expect(w.created).toBe(1);
+    expect(w.archives).toBe(1);
+    await expect(readdir(join(root, 'migrations'))).resolves.toEqual([]);
+  });
+
+  it('Rule J: provisioning runs only after a read that found the Bot active, so an unknown read never quarantines the registry', async () => {
+    const { w, deps } = world();
+    // Main's real registry and the production reads, for a custom Bot that
+    // stands in for the migrated one.
+    const host = restart();
+    gate.enabled = true;
+    const store = host.registry.getBotRegistryStore();
+    await store.load();
+    const bot = await store.create({
+      name: 'Migrated',
+      description: null,
+      glyph: { kind: 'default' },
+      pins: [],
+      showInSidebar: true,
+      pinnedToTop: false,
+    });
+    deps.loadRegistry = (): Promise<void> => store.loadForRead();
+    deps.isBotActive = (): boolean =>
+      store
+        .snapshot()
+        .some(
+          (entry) =>
+            entry.botId === bot.botId &&
+            entry.deletedAt === null &&
+            entry.archive === undefined,
+        );
+    deps.readBotState = (): Promise<MigratedBotState> =>
+      readMigratedBotState(host.registry, bot.botId);
+    // Provisioning starts with the registry's writer load
+    // (`primary-provisioning.ts` `readCurrentBot`), which quarantines a
+    // malformed file. The first call stops after create, at `created`.
+    let provisioned = 0;
+    let lost = true;
+    deps.ensurePrimary = async (): Promise<void> => {
+      provisioned += 1;
+      await store.load();
+      if (lost) throw new Error('lost');
+    };
+    await expect(
+      createLegacyTaskMigration(deps)(await next()),
+    ).resolves.toEqual({ status: 'pending', step: 'primary' });
+    await expect(readPhase()).resolves.toBe('created');
+    const journal = await readFile(journalPath(), 'utf8');
+    lost = false;
+    provisioned = 0;
+    // A registry write fails, then the reload reads a malformed file.
+    const registryFile = join(dataDir, 'bots.json');
+    const saved = await readFile(registryFile, 'utf8');
+    await rm(registryFile);
+    await mkdir(join(registryFile, 'blocked'), { recursive: true });
+    await expect(
+      store.update(bot.botId, bot.revision, { name: 'Renamed' }),
+    ).rejects.toThrow();
+    await rm(registryFile, { recursive: true });
+    await writeFile(registryFile, '{');
+    await expect(
+      createLegacyTaskMigration(deps)(await next()),
+    ).resolves.toEqual({ status: 'pending', step: 'primary' });
+    expect(provisioned).toBe(0);
+    await expect(readFile(journalPath(), 'utf8')).resolves.toBe(journal);
+    // Not quarantined: the malformed file is still at its path.
+    await expect(readFile(registryFile, 'utf8')).resolves.toBe('{');
+    expect(w.listed.has('task-1')).toBe(true);
+    // After a good read the same migration finishes into the same Bot.
+    await writeFile(registryFile, saved);
+    await expect(
+      createLegacyTaskMigration(deps)(await next()),
+    ).resolves.toEqual(DONE);
+    expect(provisioned).toBe(1);
+    expect(w.created).toBe(1);
+    expect(w.archives).toBe(1);
+    await expect(readdir(join(root, 'migrations'))).resolves.toEqual([]);
   });
 
   it('Rule J: an archived Bot at the Primary step ends as bot_inactive even when provisioning refuses it', async () => {
@@ -1552,7 +1947,7 @@ describe('legacy task migration into a Bot', () => {
     for (const race of [false, true]) {
       const { w, deps } = world('primary');
       const migrate = createLegacyTaskMigration(deps);
-      await expect(migrate(request())).resolves.toEqual({
+      await expect(migrate(await next())).resolves.toEqual({
         status: 'pending',
         step: 'primary',
       });
@@ -1566,7 +1961,7 @@ describe('legacy task migration into a Bot', () => {
           : Promise.resolve();
       };
       if (!race) w.retired = true;
-      await expect(migrate(request())).resolves.toEqual({
+      await expect(migrate(await next())).resolves.toEqual({
         status: 'failed',
         step: 'primary',
         reason: 'bot_inactive',
@@ -1574,7 +1969,6 @@ describe('legacy task migration into a Bot', () => {
       // Read before provisioning; re-read when an archive races it.
       expect(provisioned).toBe(race ? 1 : 0);
       await expect(readdir(join(root, 'migrations'))).resolves.toEqual([]);
-      expect(w.sends).toEqual([]);
       expect(w.created).toBe(1);
       expect(w.listed.has('task-1')).toBe(true);
     }
@@ -1597,29 +1991,13 @@ describe('legacy task migration into a Bot', () => {
       ).resolves.toEqual([]);
       expect(w.bots.size).toBe(0);
       expect(w.created).toBe(0);
-      expect(w.sends).toHaveLength(0);
     }
   });
 
-  it('Rule C: the handoff is a system send into the canonical Primary', async () => {
-    const { w, deps } = world();
-    await createLegacyTaskMigration(deps)(request());
-    expect(w.sends).toHaveLength(1);
-    const [sent] = w.sends;
-    expect(sent?.userMessageId).toMatch(/^[0-9a-f-]{36}$/);
-    expect({ ...sent, userMessageId: 'fixed' }).toEqual({
-      projectId: projectIdForBotId(BOT),
-      worktreeId: BOT_PRIMARY_SCOPE_ID,
-      chatId: 'chat-p1',
-      userMessageId: 'fixed',
-      text: 'Handoff: finish the release notes.',
-      initiationSource: 'automation',
-    });
-  });
-  it("bots:migrate-legacy-task admits this computer's window with Bots on and returns the service result", async () => {
+  it("bots:migrate-legacy-task and bots:legacy-task-migration-state admit this computer's window with Bots on and return the service result", async () => {
     const calls: LegacyTaskMigrationRequest[] = [];
     const results: LegacyTaskMigrationResult[] = [
-      { status: 'done', botId: BOT },
+      DONE,
       { status: 'failed', step: 'commit', reason: 'task_busy' },
       { status: 'pending', step: 'commit' },
       { status: 'failed', step: 'commit', reason: 'task_not_listed' },
@@ -1630,75 +2008,94 @@ describe('legacy task migration into a Bot', () => {
       { status: 'failed', step: 'admission', reason: 'invalid_request' },
     ];
     const ipc = { trusted: false, enabled: true };
-    const handle = createLegacyTaskMigrationHandler({
-      isTrustedSender: () => ipc.trusted,
-      isEnabled: () => ipc.enabled,
-      migrate: (call) => {
+    const handlerDeps = {
+      isTrustedSender: (): boolean => ipc.trusted,
+      isEnabled: (): boolean => ipc.enabled,
+      migrate: (
+        call: LegacyTaskMigrationRequest,
+      ): Promise<LegacyTaskMigrationResult> => {
         calls.push(call);
         const next = results.shift();
         return next === undefined
           ? Promise.reject(new Error('no result'))
           : Promise.resolve(next);
       },
-    });
+      readJournal: (taskId: string): Promise<LegacyTaskMigrationJournalState> =>
+        readLegacyTaskMigrationJournal(taskId, join(root, 'migrations')),
+    };
+    const handle = createLegacyTaskMigrationHandler(handlerDeps);
+    const state = createLegacyTaskMigrationStateHandler(handlerDeps);
     const event = {} as unknown as IpcMainInvokeEvent;
+    const resume = {
+      taskId: 'task-1',
+      mode: 'resume',
+      key: 'legacy-task-1',
+    } as const;
     await expect(handle(event, request())).rejects.toThrow();
+    await expect(state(event, { taskId: 'task-1' })).rejects.toThrow();
     ipc.trusted = true;
     for (const bad of [
       { ...request(), taskId: '../task-1' },
       { ...request(), handoffText: '' },
       { ...request(), bot: { ...request().bot, idempotencyKey: 'key-12345' } },
       { ...request(), extra: true },
+      { ...request(), mode: undefined },
+      { ...resume, bot: request().bot },
+      // A resume carries its key only.
+      { ...resume, handoffText: 'Handoff: refreshed.' },
+      { ...resume, sourceRevision: 'rev-2' },
     ])
       await expect(handle(event, bad)).rejects.toThrow(
         'Invalid migrate request.',
       );
+    await expect(state(event, { taskId: '../task-1' })).rejects.toThrow(
+      'Invalid migrate request.',
+    );
     ipc.enabled = false;
     await expect(handle(event, request())).resolves.toEqual({
       status: 'failed',
       step: 'admission',
       reason: 'experiment_off',
     });
+    await expect(state(event, { taskId: 'task-1' })).resolves.toEqual({
+      state: 'none',
+    });
     expect(calls).toHaveLength(0);
     ipc.enabled = true;
-    await expect(handle(event, request())).resolves.toEqual({
-      status: 'done',
-      botId: BOT,
-    });
-    expect(calls).toEqual([request()]);
-    // The service's commit step is the dialog's `accept`.
-    await expect(handle(event, request())).resolves.toEqual({
+    await expect(handle(event, request())).resolves.toEqual(DONE);
+    await expect(handle(event, resume)).resolves.toEqual({
       status: 'failed',
       step: 'accept',
       reason: 'task_busy',
     });
-    await expect(handle(event, request())).resolves.toEqual({
+    await expect(handle(event, resume)).resolves.toEqual({
       status: 'pending',
       step: 'accept',
     });
+    expect(calls).toEqual([request(), resume, resume]);
     // Slice 1b's commit and archive exits reach the dialog with their reason.
-    await expect(handle(event, request())).resolves.toEqual({
+    await expect(handle(event, resume)).resolves.toEqual({
       status: 'failed',
       step: 'accept',
       reason: 'task_not_listed',
     });
-    await expect(handle(event, request())).resolves.toEqual({
+    await expect(handle(event, resume)).resolves.toEqual({
       status: 'failed',
       step: 'accept',
       reason: 'bot_inactive',
     });
     // Rule J: a Bot archived at the Primary step (CAN-9618).
-    await expect(handle(event, request())).resolves.toEqual({
+    await expect(handle(event, resume)).resolves.toEqual({
       status: 'failed',
       step: 'primary',
       reason: 'bot_inactive',
     });
-    await expect(handle(event, request())).resolves.toEqual({
+    await expect(handle(event, resume)).resolves.toEqual({
       status: 'failed',
       step: 'archive',
       reason: 'archive_failed',
     });
-    await expect(handle(event, request())).resolves.toEqual({
+    await expect(handle(event, resume)).resolves.toEqual({
       status: 'pending',
       step: 'archive',
     });
@@ -1707,6 +2104,10 @@ describe('legacy task migration into a Bot', () => {
       status: 'failed',
       step: 'admission',
       reason: 'invalid_request',
+    });
+    // The state channel reads main's journal: none until one is written.
+    await expect(state(event, { taskId: 'task-1' })).resolves.toEqual({
+      state: 'none',
     });
   });
 });
@@ -3233,5 +3634,661 @@ describe("A custom Bot's chat wakes on its watchers (CAN-9532)", () => {
     );
     await settled(() => delivered.length > 0);
     expect(delivered).toEqual([expect.objectContaining(orchestrator)]);
+  });
+});
+
+describe('Slack messages a custom Bot answers (CAN-9804)', () => {
+  type OrchestratorDesktop = typeof OrchestratorDesktopModule;
+  type RoutingDesktop = typeof RoutingDesktopModule;
+  type SlackGuidance = typeof SlackGuidanceModule;
+  type SystemPrompt = typeof SystemPromptModule;
+
+  const ATTRIBUTION: HostedChatAttribution = {
+    sender: {
+      kind: 'external_agent',
+      connectionId: '00000000-0000-8000-8000-000000000001',
+      clientName: 'Slack',
+      verified: true,
+      userId: '7',
+    },
+    rootDeviceId: 'hosted-root',
+    sessionDeviceId: 'slack-session',
+    firstPartyClient: 'slack',
+  };
+
+  /**
+   * Chat state as the channel reads and drives it, in memory: tabs per
+   * scope, and each chat's messages, a sent prompt answered at once.
+   */
+  function memoryChats(): {
+    port: HostedOrchestratorChatReads;
+    dispatch: (request: ChatCommandRequest) => Promise<ChatCommandResult>;
+    commands: ChatCommandRequest[];
+  } {
+    const tabs = new Map<string, string[]>();
+    const messages = new Map<string, PersistedChatMessage[]>();
+    const commands: ChatCommandRequest[] = [];
+    const scopeKey = (projectId: string, worktreeId: string): string =>
+      `${projectId}/${worktreeId}`;
+    return {
+      commands,
+      port: {
+        getState: ({ projectId, worktreeId }): Promise<ChatStateSnapshot> =>
+          Promise.resolve({
+            schemaVersion: 1,
+            projectId,
+            worktreeId,
+            revision: 1,
+            tabsFile: {
+              version: 1,
+              tabs: (tabs.get(scopeKey(projectId, worktreeId)) ?? []).map(
+                (id) =>
+                  createPersistedChatTab({
+                    id,
+                    createdAt: '2026-12-08T00:00:00.000Z',
+                  }),
+              ),
+              activeTabId: '',
+            },
+            archives: [],
+            runtimeByChatId: {},
+            queue: [],
+          }),
+        transcriptPage: ({ projectId, worktreeId, chatId }) => {
+          const page =
+            messages.get(`${scopeKey(projectId, worktreeId)}/${chatId}`) ?? [];
+          return Promise.resolve({
+            messages: page,
+            totalMessages: page.length,
+            transcriptRevision: page.length,
+          });
+        },
+      },
+      dispatch: (request) => {
+        commands.push(request);
+        const scope = scopeKey(request.projectId, request.worktreeId);
+        const command = request.command;
+        if (command.type === 'chat.create_tab')
+          tabs.set(scope, [...(tabs.get(scope) ?? []), command.tabId]);
+        if (command.type === 'chat.send_message') {
+          const key = `${scope}/${command.chatId}`;
+          const at = Date.now();
+          messages.set(key, [
+            ...(messages.get(key) ?? []),
+            {
+              id: command.userMessageId,
+              role: 'user',
+              timestamp: at,
+              blocks: [{ type: 'text', text: command.text }],
+            },
+            {
+              id: `${command.userMessageId}-reply`,
+              role: 'assistant',
+              timestamp: at + 1,
+              blocks: [{ type: 'text', text: 'Done.' }],
+            },
+          ]);
+        }
+        return Promise.resolve({
+          commandId: request.commandId,
+          revision: 1,
+          outcome: 'applied',
+          ...(command.type === 'chat.send_message'
+            ? { entityId: command.chatId, messageId: command.userMessageId }
+            : {}),
+        });
+      },
+    };
+  }
+
+  it("routes a mention naming a Bot to that Bot's own Slack conversation in its home, keeps the thread there, reads it from there, and leaves everything else with the Orchestrator", async () => {
+    const host = restart();
+    gate.enabled = true;
+    const store = host.registry.getBotRegistryStore();
+    await store.load();
+    const { botId } = await store.create({
+      name: 'Design bot',
+      description: 'Mockups, UI polish and visual design reviews.',
+      glyph: { kind: 'default' },
+      pins: [],
+      showInSidebar: true,
+      pinnedToTop: false,
+    });
+    const projectId = projectIdForBotId(botId);
+    const desktop = jest.requireActual<OrchestratorDesktop>(
+      '../../remote-control/host/hosted-orchestrator-desktop',
+    );
+    const { routeSlackMessageOnDesktop } = jest.requireActual<RoutingDesktop>(
+      '../../remote-control/host/slack-agent-routing-desktop',
+    );
+    const paths = jest.requireActual<typeof PathsModule>('../../lib/paths');
+    const chats = memoryChats();
+    const orchestrator = desktop.createHostedOrchestratorDesktop({
+      chatPort: () => chats.port,
+      dispatch: chats.dispatch,
+      slackAgent: routeSlackMessageOnDesktop,
+    });
+    /** One Slack message, through the routing, the entry and the tab. */
+    const send = async (
+      chatId: string,
+      userMessageId: string,
+      text: string,
+      ambient = false,
+    ): Promise<{ projectId: string; entryId: string }> => {
+      const agent =
+        (await orchestrator.slackAgent?.({ chatId, text, ambient })) ?? null;
+      const target = agent?.projectId ?? APP_ADVISOR_PROJECT_ID;
+      const entryId = await orchestrator.slackConversationsEntry(
+        chatId,
+        agent ?? undefined,
+      );
+      const outcome = await orchestrator.openSlackTab(
+        {
+          entryId,
+          chatId,
+          userMessageId,
+          commandId: `command-${userMessageId}`,
+          ...(agent === null ? {} : { agent }),
+        },
+        ATTRIBUTION,
+        () =>
+          chats.dispatch({
+            schemaVersion: 1,
+            commandId: `command-${userMessageId}`,
+            projectId: target,
+            worktreeId: entryId,
+            origin: 'portal',
+            command: {
+              type: 'chat.send_message',
+              chatId,
+              userMessageId,
+              text,
+              agentSent: ATTRIBUTION.sender,
+            },
+          }),
+      );
+      expect(outcome).toMatchObject({ status: 'dispatched' });
+      return { projectId: target, entryId };
+    };
+
+    // "@unstoppable design, mock the dark variant": the Design bot, by name,
+    // in its own Slack conversations entry in its home.
+    const mention = await send(
+      'thread-1-owner',
+      'slack-message-1',
+      'design, mock the dark variant',
+    );
+    expect(mention.projectId).toBe(projectId);
+    const botEntries = await host.workEntries.listWorkEntries(projectId);
+    expect(
+      botEntries.map((entry) => ({ id: entry.id, title: entry.title })),
+    ).toEqual([{ id: mention.entryId, title: 'Slack conversations' }]);
+    // Its tab starts on the Bot's own model, in the Bot's project.
+    expect(
+      chats.commands.map((command) => [
+        command.command.type,
+        command.projectId,
+        command.worktreeId,
+      ]),
+    ).toEqual([
+      ['chat.create_tab', projectId, mention.entryId],
+      ['chat.send_message', projectId, mention.entryId],
+    ]);
+    // Its turn status names the Bot for the reply's attribution line.
+    expect(
+      await desktop.readSlackTurnStatus(chats.port, {
+        chatId: 'thread-1-owner',
+        userMessageId: 'slack-message-1',
+      }),
+    ).toMatchObject({
+      state: 'completed',
+      worktreeId: mention.entryId,
+      agent: { kind: 'bot', name: 'Design bot' },
+    });
+    // A Slack session reads it naming the Orchestrator's project; this
+    // computer serves it from the Bot's home, and no other chat.
+    expect(
+      await desktop.slackChatReadProject(mention.entryId, 'thread-1-owner'),
+    ).toBe(projectId);
+    expect(
+      await desktop.slackChatReadProject(mention.entryId, 'thread-2-owner'),
+    ).toBeNull();
+    // The Slack guidance applies in the Bot's Slack conversation as in the
+    // Orchestrator's, and in no other chat of the Bot.
+    const guidance = jest.requireActual<SlackGuidance>(
+      '../../app-advisor/slack-turn-guidance',
+    );
+    const guidanceIn = (
+      scope: string,
+      entryId: string,
+      chatId: string,
+    ): Promise<string | null> =>
+      guidance.slackTurnGuidanceFor(scope, entryId, chatId, {
+        flagEnabled: () => true,
+        isSlackChat: desktop.isSlackConversationsChat,
+        threadUpdatesSupported: () => false,
+      });
+    expect(await guidanceIn(projectId, mention.entryId, 'thread-1-owner')).toBe(
+      jest.requireActual<SystemPrompt>('../../app-advisor/system-prompt')
+        .SLACK_TURN_GUIDANCE,
+    );
+    expect(
+      await guidanceIn(projectId, mention.entryId, 'bot-own-chat'),
+    ).toBeNull();
+    expect(
+      await guidanceIn(
+        APP_ADVISOR_PROJECT_ID,
+        mention.entryId,
+        'thread-1-owner',
+      ),
+    ).toBeNull();
+
+    // A later untagged reply stays with the Design bot, and so does a
+    // teammate's ambient message naming nobody else, in the same tab.
+    const followUp = await send(
+      'thread-1-owner',
+      'slack-message-2',
+      '[Slack follow-up: they wrote in the thread after your last reply.]\n\nand the light one?',
+    );
+    expect(followUp).toEqual(mention);
+    const ambient = await send(
+      'thread-1-owner',
+      'ambient-slack-message-3',
+      'merge it',
+      true,
+    );
+    expect(ambient).toEqual(mention);
+
+    // A message no Bot name fits, in a new thread, is scored by the helper
+    // model; with none available here, nothing is substituted, the
+    // Orchestrator answers in its own Slack conversations entry, and the
+    // thread is scored again on its next message.
+    const unfit = await send(
+      'thread-2-owner',
+      'slack-message-4',
+      'What shipped yesterday?',
+    );
+    expect(unfit.projectId).toBe(APP_ADVISOR_PROJECT_ID);
+    // Its next message is routed again, though the Orchestrator's record now
+    // holds the chat, and so is a chat whose first message was ambient.
+    expect(await desktop.readSlackThreadAgent('thread-2-owner')).toBeNull();
+    await send('thread-2-owner', 'slack-message-5', 'And today?');
+    expect(await desktop.readSlackThreadAgent('thread-2-owner')).toBeNull();
+    await send(
+      'thread-3-owner',
+      'ambient-slack-message-6',
+      'is this shipped?',
+      true,
+    );
+    expect(await desktop.readSlackThreadAgent('thread-3-owner')).toBeNull();
+    expect(
+      (await send('thread-3-owner', 'slack-message-7', 'design, take a look'))
+        .projectId,
+    ).toBe(projectId);
+    expect(
+      await desktop.readSlackTurnStatus(chats.port, {
+        chatId: 'thread-2-owner',
+        userMessageId: 'slack-message-4',
+      }),
+    ).not.toHaveProperty('agent');
+
+    // The Bots' part lives beside the later channels' in their record; the
+    // Orchestrator's own Slack record holds only its own thread.
+    const later: unknown = JSON.parse(
+      await readFile(
+        paths.getAppAdvisorMessagingConversationsFilePath(),
+        'utf8',
+      ),
+    );
+    expect(later).toMatchObject({
+      version: 1,
+      slackAgents: {
+        bots: [
+          {
+            botId,
+            entryId: mention.entryId,
+            chats: [
+              { chatId: 'thread-1-owner', entryId: mention.entryId },
+              { chatId: 'thread-3-owner', entryId: mention.entryId },
+            ],
+          },
+        ],
+        // The unfit thread stays unrouted: no helper could score it.
+        threads: [
+          { chatId: 'thread-1-owner', botId },
+          { chatId: 'thread-3-owner', botId },
+        ],
+        unrouted: ['thread-2-owner'],
+      },
+    });
+    const slackRecord: unknown = JSON.parse(
+      await readFile(paths.getAppAdvisorSlackConversationsFilePath(), 'utf8'),
+    );
+    expect(slackRecord).toMatchObject({
+      chats: [
+        { chatId: 'thread-2-owner', entryId: unfit.entryId },
+        { chatId: 'thread-3-owner', entryId: unfit.entryId },
+      ],
+    });
+
+    // With Bots off, every message goes to the Orchestrator with nothing read
+    // or written for routing.
+    gate.enabled = false;
+    const before = await snapshotFiles();
+    expect(
+      await orchestrator.slackAgent?.({
+        chatId: 'thread-1-owner',
+        text: 'design, again',
+        ambient: false,
+      }),
+    ).toBeNull();
+    expect(changedPaths(before, await snapshotFiles())).toEqual([]);
+  });
+});
+
+describe('The Slack interest profile (CAN-9803)', () => {
+  type InterestTerms = typeof InterestTermsModule;
+  type BlockList = typeof BlockListModule;
+  type ProfileSync = typeof ProfileSyncModule;
+  type DesktopSources = typeof DesktopSourcesModule;
+
+  /** Everything but the Bots, which come from the real registry. */
+  const sources = (
+    bots: DesktopSources['DESKTOP_SLACK_INTEREST_SOURCES']['bots'],
+  ): InterestTermsModule.SlackInterestSources => ({
+    projects: (): ReturnType<
+      InterestTermsModule.SlackInterestSources['projects']
+    > =>
+      Promise.resolve([
+        { name: 'canopy', repos: [] },
+        { name: 'Platform', repos: ['infrastructure', 'terraform-modules'] },
+      ]),
+    openPullRequests: (): ReturnType<
+      InterestTermsModule.SlackInterestSources['openPullRequests']
+    > =>
+      Promise.resolve([
+        { number: 12544, title: 'Route Slack messages to the best-suited Bot' },
+      ]),
+    assignedIssues: (): ReturnType<
+      InterestTermsModule.SlackInterestSources['assignedIssues']
+    > =>
+      Promise.resolve([
+        { identifier: 'CAN-9803', title: 'Answer untagged Slack posts' },
+      ]),
+    bots,
+  });
+
+  async function setup(): Promise<{
+    terms: InterestTerms;
+    blockList: BlockList;
+    sync: ProfileSync;
+    build: () => Promise<InterestTermsModule.SlackInterestTermsBuild>;
+    botId: string;
+  }> {
+    const host = restart();
+    gate.enabled = true;
+    const store = host.registry.getBotRegistryStore();
+    await store.load();
+    // After a restart, the Bot made before it.
+    const existing = store
+      .snapshot()
+      .find((record) => record.name === 'Design bot');
+    const { botId } =
+      existing ??
+      (await store.create({
+        name: 'Design bot',
+        description: 'Mockups and visual design reviews.',
+        glyph: { kind: 'default' },
+        pins: [],
+        showInSidebar: true,
+        pinnedToTop: false,
+      }));
+    const terms = jest.requireActual<InterestTerms>(
+      '../../slack-interest/interest-terms',
+    );
+    const blockList = jest.requireActual<BlockList>(
+      '../../slack-interest/block-list',
+    );
+    const sync = jest.requireActual<ProfileSync>(
+      '../../slack-interest/profile-sync',
+    );
+    const { DESKTOP_SLACK_INTEREST_SOURCES } =
+      jest.requireActual<DesktopSources>(
+        '../../slack-interest/desktop-sources',
+      );
+    const build =
+      async (): Promise<InterestTermsModule.SlackInterestTermsBuild> => {
+        const blocked = await blockList.readSlackInterestBlockList();
+        if (blocked === null) throw new Error('block list unreadable');
+        return terms.buildSlackInterestTerms(
+          sources(() => DESKTOP_SLACK_INTEREST_SOURCES.bots()),
+          blocked,
+        );
+      };
+    return { terms, blockList, sync, build, botId };
+  }
+
+  it("builds derived terms only, identifiers first, with each Bot's terms sourced to that Bot", async () => {
+    const { build, botId } = await setup();
+    expect((await build()).terms).toEqual([
+      { text: '#12544', kind: 'id', source: { kind: 'orchestrator' } },
+      { text: 'CAN-9803', kind: 'id', source: { kind: 'orchestrator' } },
+      { text: 'canopy', kind: 'name', source: { kind: 'orchestrator' } },
+      { text: 'Platform', kind: 'name', source: { kind: 'orchestrator' } },
+      {
+        text: 'infrastructure',
+        kind: 'name',
+        source: { kind: 'orchestrator' },
+      },
+      {
+        text: 'terraform-modules',
+        kind: 'name',
+        source: { kind: 'orchestrator' },
+      },
+      {
+        text: 'Route Slack messages to the best-suited Bot',
+        kind: 'phrase',
+        source: { kind: 'orchestrator' },
+      },
+      {
+        text: 'Answer untagged Slack posts',
+        kind: 'phrase',
+        source: { kind: 'orchestrator' },
+      },
+      { text: 'Design bot', kind: 'phrase', source: { kind: 'bot', botId } },
+      {
+        text: 'Mockups and visual design reviews.',
+        kind: 'phrase',
+        source: { kind: 'bot', botId },
+      },
+    ]);
+    // With Bots off, no Bot contributes.
+    gate.enabled = false;
+    expect(
+      (await build()).terms.filter((term) => term.source.kind === 'bot'),
+    ).toEqual([]);
+  });
+
+  it('a removed term never appears in the synced profile again, across a restart', async () => {
+    const { blockList, sync, build, botId } = await setup();
+    const pushed: (readonly { text: string; kind: string }[])[] = [];
+    const timers: (() => void)[] = [];
+    const started = sync.createSlackInterestSync({
+      account: (): Promise<string> => Promise.resolve('account-1'),
+      listening: (): Promise<'on'> => Promise.resolve('on'),
+      build,
+      push: (terms): Promise<'stored'> => {
+        pushed.push(terms);
+        return Promise.resolve('stored');
+      },
+      now: () => Date.now(),
+      setTimeout: (callback) => {
+        timers.push(callback);
+        return { cancel: (): void => undefined };
+      },
+      log: () => undefined,
+    });
+    await started.syncNow();
+    expect(pushed[0]?.map((term) => term.text)).toContain('Design bot');
+    // The shared profile carries no agent: which Bot a term is stays here.
+    expect(pushed[0]?.every((term) => !('source' in term))).toBe(true);
+
+    await blockList.blockSlackInterestTerm(
+      { kind: 'bot', botId },
+      'DESIGN  bot',
+    );
+    await blockList.blockSlackInterestTerm({ kind: 'orchestrator' }, '#12544');
+    await started.syncNow();
+    expect(pushed).toHaveLength(2);
+    expect(pushed[1]?.map((term) => term.text)).not.toContain('Design bot');
+    expect(pushed[1]?.map((term) => term.text)).not.toContain('#12544');
+    started.dispose();
+
+    // The block list is the person's, on this computer, and survives a
+    // restart.
+    const after = await setup();
+    expect(after.botId).toBe(botId);
+    const rebuilt = (await after.build()).terms.map((term) => term.text);
+    expect(rebuilt).not.toContain('#12544');
+    expect(rebuilt).not.toContain('Design bot');
+    // The web stores terms without their agent, so a text removed from one
+    // agent is left out for every agent: a project named like the Bot too.
+    const blocked = await after.blockList.readSlackInterestBlockList();
+    if (blocked === null) throw new Error('block list unreadable');
+    const named = await after.terms.buildSlackInterestTerms(
+      {
+        ...sources(() => Promise.resolve([])),
+        projects: () => Promise.resolve([{ name: 'Design Bot', repos: [] }]),
+      },
+      blocked,
+    );
+    expect(named.terms.map((term) => term.text)).not.toContain('Design Bot');
+    const saved: unknown = JSON.parse(
+      await readFile(join(dataDir, 'slack-interest-block-list.json'), 'utf8'),
+    );
+    expect(saved).toEqual({
+      version: 1,
+      blocked: [
+        after.terms.slackInterestTermKey({ kind: 'bot', botId }, 'Design bot'),
+        after.terms.slackInterestTermKey({ kind: 'orchestrator' }, '#12544'),
+      ],
+    });
+  });
+
+  it('shares an empty profile once when Slack listening turns off, nothing while the block list is unreadable, and keeps each account apart', async () => {
+    const { sync, build, blockList } = await setup();
+    let listening: 'on' | 'off' | 'never' = 'never';
+    let account: string | null = 'account-1';
+    let answer: 'stored' | 'not_linked' = 'not_linked';
+    const pushed: (readonly { text: string; kind: string }[])[] = [];
+    const started = sync.createSlackInterestSync({
+      account: (): Promise<string | null> => Promise.resolve(account),
+      listening: (): Promise<'on' | 'off' | 'never'> =>
+        Promise.resolve(listening),
+      build: async () =>
+        (await blockList.readSlackInterestBlockList()) === null
+          ? null
+          : build(),
+      push: (terms): Promise<'stored' | 'not_linked'> => {
+        pushed.push(terms);
+        return Promise.resolve(answer);
+      },
+      now: () => Date.now(),
+      setTimeout: () => ({ cancel: (): void => undefined }),
+      log: () => undefined,
+    });
+    // An install that never listened shares nothing, not even an empty
+    // profile, and has no terms to score with yet.
+    expect(started.currentTerms()).toBeNull();
+    await started.syncNow();
+    expect(pushed).toEqual([]);
+
+    // Not linked yet: nothing stored, so the next sync tries again.
+    listening = 'on';
+    await started.syncNow();
+    expect(started.currentTerms()?.length).toBeGreaterThan(0);
+    answer = 'stored';
+    await started.syncNow();
+    // Unchanged: not sent again before the daily refresh.
+    await started.syncNow();
+    expect(pushed).toHaveLength(2);
+
+    // Another account on this computer gets its own profile at once.
+    account = 'account-2';
+    await started.syncNow();
+    expect(pushed).toHaveLength(3);
+    // Signed out: nothing.
+    account = null;
+    await started.syncNow();
+    expect(pushed).toHaveLength(3);
+
+    account = 'account-2';
+    listening = 'off';
+    await started.syncNow();
+    await started.syncNow();
+    expect(pushed).toHaveLength(4);
+    expect(pushed[3]).toEqual([]);
+
+    listening = 'on';
+    await writeFile(
+      join(dataDir, 'slack-interest-block-list.json'),
+      '{ not json',
+    );
+    await started.syncNow();
+    expect(pushed).toHaveLength(4);
+    // A removal can't replace the unreadable file, which would let earlier
+    // removals sync again.
+    await expect(
+      blockList.blockSlackInterestTerm({ kind: 'orchestrator' }, 'canopy'),
+    ).rejects.toThrow();
+    expect(
+      await readFile(join(dataDir, 'slack-interest-block-list.json'), 'utf8'),
+    ).toBe('{ not json');
+    started.dispose();
+
+    // A later run that starts with listening off deletes what an earlier
+    // run left, once.
+    const later: (readonly { text: string; kind: string }[])[] = [];
+    const next = sync.createSlackInterestSync({
+      account: (): Promise<string> => Promise.resolve('account-2'),
+      listening: (): Promise<'off'> => Promise.resolve('off'),
+      build,
+      push: (terms): Promise<'stored'> => {
+        later.push(terms);
+        return Promise.resolve('stored');
+      },
+      now: () => Date.now(),
+      setTimeout: () => ({ cancel: (): void => undefined }),
+      log: () => undefined,
+    });
+    await next.syncNow();
+    await next.syncNow();
+    expect(later).toEqual([[]]);
+    next.dispose();
+  });
+
+  it('retries a push the web core could not take, soon, as it does a failed one', async () => {
+    const { sync, build } = await setup();
+    const timers: { run: () => void; ms: number }[] = [];
+    const answer = 'unavailable';
+    const started = sync.createSlackInterestSync({
+      account: (): Promise<string> => Promise.resolve('account-1'),
+      listening: (): Promise<'on'> => Promise.resolve('on'),
+      build,
+      push: (): Promise<'unavailable'> => Promise.resolve(answer),
+      now: () => 0,
+      setTimeout: (run, ms) => {
+        timers.push({ run, ms });
+        return { cancel: (): void => undefined };
+      },
+      log: () => undefined,
+    });
+    // The first sync, from its start timer, can't reach the web core.
+    timers.shift()?.run();
+    await started.syncNow();
+    expect(timers.map((timer) => timer.ms)).toContain(
+      sync.SLACK_INTEREST_SYNC_RETRY_MS,
+    );
+    started.dispose();
   });
 });

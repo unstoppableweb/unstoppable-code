@@ -26,7 +26,10 @@ import {
   subscribeWebCoreDescription,
   webCoreAdvertises,
 } from './web-core-description';
-import { CORE_CHAT_EVENTS_SANDBOX_REVISION } from '@canopy/protocol/canopy-core';
+import {
+  CORE_CATALOG_SNAPSHOT_GET_PROVIDER_KEY_REVISION,
+  CORE_CHAT_EVENTS_SANDBOX_REVISION,
+} from '@canopy/protocol/canopy-core';
 import { useWebCoreStartingTurnStore } from './starting-turns';
 import { tryChatStoreApi } from '../store-ref';
 import { runtimeRunsTurn } from '../runtime-runs-turn';
@@ -41,6 +44,7 @@ import { readCanopyCloudAccountChangeReason } from '@/lib/canopyCloudAccountChan
 import {
   clearWebCoreModelCatalog,
   loadWebCoreModelCatalog,
+  reloadAllWebCoreModelCatalogs,
   reloadLockedWebCoreModelCatalogs,
   reloadWebCoreModelCatalog,
   retryWebCoreModelCatalog,
@@ -467,15 +471,50 @@ function followAccountChanges(): void {
   });
 }
 
+const providerKeyModelsServed = (): boolean =>
+  webCoreAdvertises(
+    'core.catalog.snapshot.get',
+    CORE_CATALOG_SNAPSHOT_GET_PROVIDER_KEY_REVISION,
+  );
+
+let followingProviderKeyModels = false;
+
+/**
+ * Reads the listed workspaces' models again when the connection starts or
+ * stops answering the revision with own-key models. A composer that mounts
+ * before the connection is described (a cloud chat restored at launch) reads
+ * the older revision, and its catalog would otherwise keep that answer.
+ */
+function followProviderKeyModels(): void {
+  if (followingProviderKeyModels) return;
+  followingProviderKeyModels = true;
+  let served = providerKeyModelsServed();
+  subscribeWebCoreDescription(() => {
+    const now = providerKeyModelsServed();
+    if (now === served) return;
+    served = now;
+    void reloadAllWebCoreModelCatalogs(relayInvoker);
+  });
+}
+
 /** Reads a web core workspace's models for its chats' composers. */
 export function loadWebCoreModels(projectId: string): Promise<void> {
   followAccountChanges();
+  followProviderKeyModels();
   return loadWebCoreModelCatalog(projectId, relayInvoker);
 }
 
 /** Reads a web core workspace's models again: its library may have changed. */
 export function reloadWebCoreModels(projectId: string): Promise<void> {
   return reloadWebCoreModelCatalog(projectId, relayInvoker);
+}
+
+/**
+ * Reads every listed web core workspace's models again: the person's own API
+ * keys changed, so the own-key models they list did too.
+ */
+export function reloadAllWebCoreModels(): Promise<void> {
+  return reloadAllWebCoreModelCatalogs(relayInvoker);
 }
 
 /** Try again on a web core workspace whose models could not be read. */

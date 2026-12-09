@@ -42,6 +42,7 @@ export const ACCOUNT_PAGE_DATA_KINDS = [
   'account.delegation',
   'account.security',
   'account.model-providers',
+  'account.cloud-chats',
   'account.ai-gateway',
   'account.billing',
   'account.invoice',
@@ -338,6 +339,25 @@ export type AccountModelProvidersPageData = z.infer<
   typeof accountModelProvidersPageDataSchema
 >;
 
+/**
+ * `/account/cloud-chats`: the settings that apply only to cloud chats. Each
+ * section follows its own gate, resolved server-side: `providerKeys` is the
+ * Model providers key status while cloud provider keys are on (else `null`),
+ * and `delegation` says the cloud delegation limits are on (the page reads
+ * them client-side through `account.settings.delegation.read`). With both
+ * off the request answers `not_found`.
+ */
+export const accountCloudChatsPageDataSchema = z.looseObject({
+  kind: z.literal('account.cloud-chats'),
+  data: z.looseObject({
+    providerKeys: CoreIntegrationProviderKeyListResultSchema.nullable(),
+    delegation: z.boolean(),
+  }),
+});
+export type AccountCloudChatsPageData = z.infer<
+  typeof accountCloudChatsPageDataSchema
+>;
+
 export const accountAiGatewayPageDataSchema = z.looseObject({
   kind: z.literal('account.ai-gateway'),
   data: z.looseObject({
@@ -363,6 +383,7 @@ export const accountPageDataSchema = z.discriminatedUnion('kind', [
   accountDelegationPageDataSchema,
   accountSecurityPageDataSchema,
   accountModelProvidersPageDataSchema,
+  accountCloudChatsPageDataSchema,
   accountAiGatewayPageDataSchema,
   accountBillingPageDataSchema,
   accountInvoicePageDataSchema,
@@ -440,6 +461,8 @@ export function accountPageDataKindForRoute(
       return 'account.security';
     case 'model-providers':
       return 'account.model-providers';
+    case 'cloud-chats':
+      return 'account.cloud-chats';
     case 'ai-gateway':
       return 'account.ai-gateway';
     case 'billing':

@@ -47,7 +47,23 @@ export type BotsSnapshot =
 export type BotsWriteFailureReason =
   | BotOperationErrorReason
   | 'offline'
-  | 'unavailable';
+  | 'unavailable'
+  /**
+   * CAN-9525: the Bot's settings file couldn't be read, so a settings save
+   * wrote nothing rather than replace a file that may hold a share record.
+   */
+  | 'settings_unreadable';
+
+/**
+ * A Bot settings save the host refused for a known reason. A settings draft
+ * client throws it, so Bot settings can say why the save failed.
+ */
+export class BotsWriteRefusedError extends Error {
+  constructor(readonly reason: BotsWriteFailureReason) {
+    super(`The Bot settings save was refused (${reason}).`);
+    this.name = 'BotsWriteRefusedError';
+  }
+}
 
 export type BotsWriteResult =
   | { readonly ok: true; readonly bot: BotRecord }

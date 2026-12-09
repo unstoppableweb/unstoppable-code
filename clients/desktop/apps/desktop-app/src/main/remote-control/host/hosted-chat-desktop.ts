@@ -40,11 +40,12 @@ import {
 import {
   createHostedOrchestratorDesktop,
   isConversationsChat,
-  isSlackConversationsChat,
   readConversationTurnStatus,
   readSlackTurnStatus,
+  slackChatReadProject,
   type HostedOrchestratorChatReads,
 } from './hosted-orchestrator-desktop';
+import { routeSlackMessageOnDesktop } from './slack-agent-routing-desktop';
 
 /**
  * The desktop wiring of the hosted chat dispatcher (CAN-5985): main's trusted
@@ -276,6 +277,7 @@ export const dispatchHostedChatCommandOnDesktop = createHostedChatDispatcher({
     chatPort: () => orchestratorChatReads,
     dispatch,
     archiveIdleTab: archiveIdleChat,
+    slackAgent: (message) => routeSlackMessageOnDesktop(message),
   }),
   sendDelivery: async (target, userMessageId) => {
     const { delivery } = await sendReceiptFields(target, userMessageId);
@@ -297,10 +299,14 @@ function turnStatusRequest(request: unknown): {
 
 /**
  * A Slack session's Orchestrator reads (CAN-7604). The hosted policy already
- * admitted the exact `{ chatId, userMessageId }` status request.
+ * admitted the exact `{ chatId, userMessageId }` status request. A chat
+ * routed to a custom Bot (CAN-9804) is read from that Bot's home, though the
+ * session names the Orchestrator's project for every Slack chat.
  */
 export const hostedSlackOrchestratorReads = {
-  readsChat: isSlackConversationsChat,
+  readsChat: async (entryId: string, chatId: string): Promise<boolean> =>
+    (await slackChatReadProject(entryId, chatId)) !== null,
+  readProject: slackChatReadProject,
   turnStatus: async (request: unknown): Promise<unknown> =>
     readSlackTurnStatus(orchestratorChatReads, turnStatusRequest(request)),
 };

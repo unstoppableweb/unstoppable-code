@@ -35,6 +35,9 @@ export function createCanopyProxyAppError(
     case 'work_owner_not_member':
       code = 'external.ai_credits_owner_unavailable';
       break;
+    case 'local_connection_interrupted':
+      code = 'external.local_connection_interrupted';
+      break;
     case 'invalid_request':
       // The proxy also uses this for generated requests and missing routes;
       // its code alone is not evidence of user-correctable input.

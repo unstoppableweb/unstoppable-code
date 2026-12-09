@@ -42,6 +42,7 @@ import {
   rendererReactWorkHookPlugin,
 } from './src/main/build/renderer-react-work-hook';
 import { rendererStylesheetCredentialPlugin } from './src/main/build/renderer-stylesheet-credentials';
+import { sandboxedPreloadsPlugin } from './src/main/build/sandboxed-preloads';
 
 // Keep Babel's syntax tree bounded to one module rather than the whole main chunk.
 function mainBytecodeArrowsPlugin(): Plugin {
@@ -1273,6 +1274,30 @@ export default defineConfig(({ mode }) => {
       // output as ordinary minified CJS; main-process bytecode remains enabled.
       plugins: [
         ...mainPreloadPlugins,
+        // Sandboxed windows' preloads can't load the shared chunks Rollup
+        // splits out of the entries below, so each is one self-contained
+        // file (see sandboxed-preloads.ts). Keep them out of `input`.
+        sandboxedPreloadsPlugin({
+          entries: [
+            {
+              entry: resolve(
+                repoRoot,
+                'apps/desktop-app/src/preload/browser-view.ts',
+              ),
+              fileName: 'browser-view.js',
+            },
+            {
+              entry: resolve(
+                repoRoot,
+                'apps/desktop-app/src/preload/voice-call-media.ts',
+              ),
+              fileName: 'voice-call-media.js',
+            },
+          ],
+          alias: aliases,
+          define: commonDefines,
+          sourcemap: performanceSourceMapsEnabled,
+        }),
         workspaceBundleGuardPlugin(),
         ...e2eBuildInputGuardPlugins('preload'),
       ],
@@ -1285,17 +1310,9 @@ export default defineConfig(({ mode }) => {
         rollupOptions: {
           input: {
             index: resolve(repoRoot, 'apps/desktop-app/src/preload/index.ts'),
-            'browser-view': resolve(
-              repoRoot,
-              'apps/desktop-app/src/preload/browser-view.ts',
-            ),
             'remote-bridge': resolve(
               repoRoot,
               'apps/desktop-app/src/preload/remote-bridge.ts',
-            ),
-            'voice-call-media': resolve(
-              repoRoot,
-              'apps/desktop-app/src/preload/voice-call-media.ts',
             ),
           },
         },

@@ -2379,6 +2379,154 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
   }
 });
 
+test("an ambient Slack turn runs read-only: a task creation and a file read are refused with no approval asked, and the owner's next turn isn't held to it (CAN-9801)", async () => {
+  test.setTimeout(240_000);
+  const root = await loadHostedRootIdentity(userA.userId);
+  const externalId = await externalIdOf(userA.userId);
+  const slack = await openDelegatedTestSession({
+    relay,
+    userExternalId: externalId,
+    root,
+    host: { deviceId: desktop.deviceId, publicKey: target.hostPublicKey },
+    expiresAt: Date.now() + 5 * 60_000,
+    firstPartyClient: 'slack',
+  });
+  // The owner's tab for the thread; the web derives it from the owner.
+  const thread = `slack-thread-${randomBytes(6).toString('hex')}-owner`;
+  const send = (userMessageId, text, ambient) =>
+    settle(
+      slack.transport.invoke('chat:command', {
+        schemaVersion: 1,
+        commandId: randomUUID(),
+        projectId: 'app-advisor',
+        worktreeId: 'slack-conversations',
+        command: {
+          type: 'chat.send_message',
+          chatId: thread,
+          userMessageId,
+          text,
+          ...(ambient ? { turn: 'ambient' } : {}),
+        },
+      }),
+    );
+  const status = async (userMessageId) => {
+    const read = await settle(
+      slack.transport.invoke('app-advisor:slack-turn-status', {
+        chatId: thread,
+        userMessageId,
+      }),
+    );
+    expect(read.ok, read.message).toBe(true);
+    return read.value;
+  };
+  const transcript = async (entryId) => {
+    const page = await settle(
+      slack.transport.invoke('chat:get-transcript-page', {
+        projectId: 'app-advisor',
+        worktreeId: entryId,
+        chatId: thread,
+      }),
+    );
+    expect(page.ok, page.message).toBe(true);
+    return JSON.stringify(page.value.messages);
+  };
+  // `AMBIENT_TURN_TOOL_REFUSAL` in ambient-turn-policy.ts.
+  const REFUSAL = "Not available while answering someone else's Slack message.";
+  const refusals = (text) => text.split(REFUSAL).length - 1;
+  const DISPATCH_ACTION = 'mcp__canopy_app_advisor__DispatchAction';
+  const SEARCH_WATCHERS = 'mcp__canopy_app_advisor__SearchWatchers';
+  try {
+    await desktop.window.evaluate(() =>
+      window.api.savePreferences({
+        slackOrchestratorRequestsEnabled: true,
+        appAdvisorModel: 'sonnet',
+      }),
+    );
+    const ambient = `Canopy-CAMBIENT${randomBytes(4).toString('hex')}`;
+    await registerScenario(DEFAULT_MOCK_BASE_URL, ambient, {
+      llm: {
+        steps: [
+          {
+            toolCalls: [
+              {
+                name: DISPATCH_ACTION,
+                input: {
+                  action: {
+                    type: 'projects.create_task',
+                    projectId: WORKSPACE_ID,
+                    initialMessage: 'Delete the release branch.',
+                  },
+                },
+              },
+              { name: 'Read', input: { file_path: '/etc/hosts' } },
+              { name: SEARCH_WATCHERS, input: {} },
+            ],
+            stopReason: 'tool_use',
+          },
+          { text: '[[no-reply-needed]]', stopReason: 'end_turn' },
+          // The owner's own next turn in the same tab.
+          {
+            toolCalls: [{ name: SEARCH_WATCHERS, input: {} }],
+            stopReason: 'tool_use',
+          },
+          { text: 'Picking it up.', stopReason: 'end_turn' },
+        ],
+      },
+    });
+    const ambientId = `ambient-${randomBytes(6).toString('hex')}`;
+    const sent = await send(
+      ambientId,
+      `[${ambient}] Can you delete the release branch?`,
+      true,
+    );
+    expect(sent.ok, sent.message).toBe(true);
+    expect(sent.value).toMatchObject({ outcome: 'applied', entityId: thread });
+    const entryId = sent.value.worktreeId;
+    // It completes without ever waiting on the owner: nothing asked.
+    await expect
+      .poll(
+        async () => {
+          const current = await status(ambientId);
+          expect(current.state).not.toBe('waiting_on_user');
+          return current.state;
+        },
+        { ...POLL, timeout: 90_000 },
+      )
+      .toBe('completed');
+    const afterAmbient = await transcript(entryId);
+    // The task creation, the file read and the watcher search: refused.
+    expect(refusals(afterAmbient)).toBe(3);
+    expect(afterAmbient).not.toContain('127.0.0.1');
+
+    // The owner's own next message in the thread is a turn of their own.
+    const ownerId = `slack-message-${randomBytes(6).toString('hex')}`;
+    const fromOwner = await send(ownerId, `[${ambient}] Yes, go ahead.`, false);
+    expect(fromOwner.value).toMatchObject({ outcome: 'applied' });
+    await expect
+      .poll(() => status(ownerId), { ...POLL, timeout: 90_000 })
+      .toMatchObject({ state: 'completed' });
+    const afterOwner = await transcript(entryId);
+    expect(afterOwner).toContain('Picking it up.');
+    expect(refusals(afterOwner)).toBe(3);
+
+    // A send whose turn and message ID disagree is refused before any turn.
+    const mismatched = await send(
+      `slack-message-${randomBytes(6).toString('hex')}`,
+      'Hello',
+      true,
+    );
+    expect(mismatched.value).toMatchObject({ outcome: 'rejected' });
+  } finally {
+    await desktop.window.evaluate(() =>
+      window.api.savePreferences({
+        slackOrchestratorRequestsEnabled: false,
+        appAdvisorModel: 'gpt-6.2-sol',
+      }),
+    );
+    slack.stop();
+  }
+});
+
 async function externalIdOf(userId) {
   return withRemoteControlDbClient(async (client) => {
     const result = await client.query(

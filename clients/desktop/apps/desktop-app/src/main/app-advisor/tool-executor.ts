@@ -80,6 +80,11 @@ import { conversationReadOfferedIn } from '../agent-actions/desktop-conversation
 import { readWatcherOutputPreview } from './local-watcher-output';
 import { isBotsExperimentEnabled } from '../bots/gate';
 import { runBotChatMemoryTool } from '../bots/memory-tools';
+import {
+  ambientTurnToolRefusal,
+  isAmbientTurnActionAllowed,
+  isAmbientTurnActive,
+} from './ambient-turn-policy';
 
 export const APP_ADVISOR_START_FORKED_AGENT_DESCRIPTION =
   'Start an independent Orchestrator chat in this same Work Entry from the current mid-turn context and settings. The source continues running; the child receives followUpInstruction privately and a visible Continue message. This does not create a branch or provide child inspection or automatic result delivery.';
@@ -552,6 +557,15 @@ async function runAppAdvisorTool(
   runtime: AppAdvisorToolRuntime,
   context?: AppAdvisorToolContext,
 ): Promise<CanopyInjectedToolTextResult> {
+  // An ambient Slack turn (CAN-9801) calls only its read-only tools and
+  // actions; this is every harness's one route to the Orchestrator's tools.
+  const ambientRefusal = ambientTurnToolRefusal(
+    runtime.watcherDestination,
+    canonicalKey,
+    rawArgs,
+  );
+  if (ambientRefusal !== null) return { text: ambientRefusal, isError: true };
+  const ambient = isAmbientTurnActive(runtime.watcherDestination);
   if (context?.interfaceTools)
     runtime.rememberInterfaceTools(context.interfaceTools);
   if (canonicalKey === 'start_forked_agent') {
@@ -792,6 +806,7 @@ async function runAppAdvisorTool(
       const slackTab =
         matched.some((action) => isSlackThreadActionType(action.type)) &&
         (await isSlackConversationsChat(
+          runtime.watcherDestination.projectId,
           runtime.watcherDestination.worktreeId,
           runtime.watcherDestination.chatId,
         ).catch(() => false));
@@ -804,6 +819,8 @@ async function runAppAdvisorTool(
           runtime.watcherDestination.chatId,
         ));
       const actions = matched
+        // CAN-9801: an ambient turn finds only the reads it may dispatch.
+        .filter((action) => !ambient || isAmbientTurnActionAllowed(action.type))
         .filter((action) => slackTab || !isSlackThreadActionType(action.type))
         .filter(
           (action) => conversationTab || action.type !== 'conversation.read',

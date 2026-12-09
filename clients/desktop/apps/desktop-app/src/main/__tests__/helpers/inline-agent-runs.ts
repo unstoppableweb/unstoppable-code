@@ -71,6 +71,7 @@ export function inlineTurnRunsModule(): {
       };
       const handle: ChatTurnRunHandle = {
         turnRunId: worker.runId,
+        served: false,
         signal: controller.signal,
         // Like the staged run, a settled run's worker has closed it.
         execute: (fn) => {
@@ -104,6 +105,7 @@ export function inlineTurnRunsModule(): {
           run.abandoned = true;
           settle(error === undefined ? 'cancelled' : 'failed');
         },
+        untilAccepted: () => Promise.resolve(),
       };
       return Promise.resolve(handle);
     },

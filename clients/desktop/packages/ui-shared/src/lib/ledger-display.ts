@@ -239,7 +239,7 @@ const OPEN_ARCHIVED_PARENT_CHAT_ACTION: LedgerSourceAction = {
   label: 'Open archived chat',
   glyph: 'archived',
   tooltip:
-    'The chat that started this delegate is archived. It opens read-only.',
+    'The chat that started this helper agent is archived. It opens read-only.',
 };
 
 /**
@@ -434,7 +434,7 @@ export function ledgerSourceDescription(
     case 'chat':
       return 'Recorded in a chat.';
     case 'managed_delegation':
-      return 'Recorded by a delegate.';
+      return 'Recorded by a helper agent.';
     case 'pipeline_agent':
       return 'Recorded by a workflow agent.';
     case 'summary':

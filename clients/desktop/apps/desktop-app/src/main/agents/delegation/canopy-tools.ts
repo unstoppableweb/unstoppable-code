@@ -1,4 +1,3 @@
-import type { BrowserWindow } from 'electron';
 import { BRAND } from '@canopy/brand/current';
 import {
   getManagedDelegationSurfacePolicy,
@@ -87,7 +86,7 @@ import {
   readChatExcerpt,
 } from '../../canopy-tools/session-runtime';
 import { buildDelegateDeferredToolsGuidance } from '../../canopy-tools/prompting';
-import { windowAgentInterfacePort } from '../agent-interface-port';
+import type { AgentInterfacePort } from '../agent-interface-port';
 import { rootChatAddressPrompt } from '@canopy/desktop-shared/lib/chat-address-prompt';
 import type { ProjectChatAddress } from '@canopy/desktop-shared/lib/project-discovery';
 import type { BotChatAddress } from '@canopy/desktop-shared/lib/bot-discovery';
@@ -660,7 +659,7 @@ export interface DelegateCanopyToolScope {
   readonly executionCwd: string;
   readonly codeGraphAvailable: boolean;
   readonly deferredTools?: DelegateDeferredToolsSource;
-  readonly getWindow: () => BrowserWindow | null;
+  readonly interfaces: () => AgentInterfacePort;
   /**
    * Approves a shell command in `executionCwd` under the parent's live
    * policy, as the child's own commands are. A WatchCommand registers only a
@@ -782,15 +781,13 @@ function delegateRuntime(
       }),
     ...(isCodeSurface && !scope.isolated
       ? {
-          worktreeActionRuntime: {
+          worktreeActionRuntime: scope.interfaces().worktreeActionRuntime({
             projectId,
             worktreeId,
             chatId: scope.chatId,
             cwd: scope.parentCwd,
-            getWindow: scope.getWindow,
-            interfacePort: windowAgentInterfacePort(scope.getWindow),
             allowedActionTypes: [...DELEGATE_SCRIPT_ACTION_TYPES],
-          },
+          }),
         }
       : {}),
     // The root chat scopes the watcher (worktree, cleanup, the user's watcher

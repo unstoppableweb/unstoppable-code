@@ -1,12 +1,14 @@
 import { z } from 'zod';
 
 import { CanopyJsonValueSchema } from '../errors';
+import { boundedRecord } from '../bounded-record';
 import {
   CanopyChildEnvironmentSchema,
   type WorkerPipelineHostLaunch,
   WorkerPipelineLaunchEventSchema,
   WorkerPipelineLaunchInputsSchema,
   WorkerPipelineLaunchSnapshotSchema,
+  WORKER_PIPELINE_LAUNCH_SNAPSHOT_MAX_KEYS,
   WorkerPipelineModelAliasResolutionsSchema,
   WorkerPipelineModelCatalogSchema,
   WorkerPipelinePluginCollectionSnapshotsSchema,
@@ -49,7 +51,10 @@ export const WorkerPipelinePortableLaunchSchema = z.strictObject({
   definition: z.strictObject({
     pin: WorkerPipelineDefinitionPinSchema,
     /** The admitted document, as `pipelineLaunch.pipeline` carries it. */
-    snapshot: WorkerPipelineLaunchSnapshotSchema,
+    snapshot: boundedRecord(
+      WorkerPipelineLaunchSnapshotSchema,
+      WORKER_PIPELINE_LAUNCH_SNAPSHOT_MAX_KEYS,
+    ),
   }),
   inputs: WorkerPipelineLaunchInputsSchema.optional(),
   /**

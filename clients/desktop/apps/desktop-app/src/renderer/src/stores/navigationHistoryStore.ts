@@ -25,6 +25,11 @@ import {
   workflowEditKey,
   type WorkflowEditTarget,
 } from '@/lib/workflows/edit-target';
+import { hostedSettingsOpenable } from '@/components/settings/hosted/hosted-settings-availability';
+import {
+  hostedSettingsRouteKey,
+  type HostedSettingsLocation,
+} from '@/components/settings/hosted/hosted-settings-location';
 import {
   askNavigationGuard,
   getPluginsPresentationContextGeneration,
@@ -74,6 +79,14 @@ export interface NavigationHistoryLocation {
    * it was not found.
    */
   workflowEdit?: { key: string; target: WorkflowEditTarget };
+  /**
+   * The `hosted-page` page's route and page state (an organization's
+   * Timeline, Statistics or Digests, or your own Digests), so each one is
+   * its own step.
+   */
+  hostedPage?: HostedSettingsLocation;
+  /** The account generation `hostedPage` was recorded under. */
+  hostedPageGeneration?: number;
 }
 
 /**
@@ -107,6 +120,12 @@ function locationsEqual(
 ): boolean {
   return (
     a.page === b.page &&
+    (a.hostedPage === undefined
+      ? b.hostedPage === undefined
+      : b.hostedPage !== undefined &&
+        hostedSettingsRouteKey(a.hostedPage.route) ===
+          hostedSettingsRouteKey(b.hostedPage.route) &&
+        a.hostedPage.search === b.hostedPage.search) &&
     a.pluginsAgentTab === b.pluginsAgentTab &&
     a.pluginsContextGeneration === b.pluginsContextGeneration &&
     JSON.stringify(
@@ -242,6 +261,15 @@ function captureCurrentLocation(): NavigationHistoryLocation {
       },
     };
   }
+  if (page === 'hosted-page' && navigation.hostedPageLocation !== null) {
+    return {
+      page,
+      worktree: null,
+      archivedContainer: null,
+      hostedPage: navigation.hostedPageLocation,
+      hostedPageGeneration: navigation.hostedPageAccountGeneration,
+    };
+  }
   if (page !== 'main') {
     return { page, worktree: null, archivedContainer: null };
   }
@@ -268,6 +296,15 @@ function isLocationNavigable(location: NavigationHistoryLocation): boolean {
     location.pluginsPresentation &&
     location.pluginsContextGeneration !==
       getPluginsPresentationContextGeneration()
+  )
+    return false;
+  // Another account's organization page is skipped and pruned, and so is
+  // every hosted page in a window that can't open hosted settings.
+  if (
+    location.hostedPage !== undefined &&
+    (location.hostedPageGeneration !==
+      useNavigationStore.getState().hostedPageAccountGeneration ||
+      !hostedSettingsOpenable())
   )
     return false;
   // A page switched off since it was recorded is skipped and pruned like a
@@ -381,6 +418,11 @@ function restoreLocation(location: NavigationHistoryLocation): void {
       kind: 'marketplace-browse',
       query: '',
       tab: 'agent',
+    });
+  } else if (location.hostedPage !== undefined) {
+    navigation.openHostedPage(location.hostedPage.route, {
+      search: location.hostedPage.search,
+      hash: location.hostedPage.hash,
     });
   } else {
     navigation.navigate(location.page);
@@ -718,17 +760,24 @@ export function initNavigationHistoryTracking(): () => void {
   let lastPluginsBrowseSectionId = initialNavigation.pluginsBrowseSectionId;
   let lastPluginsPresentation = initialNavigation.pluginsPresentation;
   let lastWorkflowEdit = initialNavigation.workflowEdit;
+  let lastHostedPage = initialNavigation.hostedPageLocation;
   let lastReplaceCount = initialNavigation.workflowEditReplaceCount;
+  let lastHostedPageReplaceCount = initialNavigation.hostedPageReplaceCount;
   const unsubscribeNavigation = useNavigationStore.subscribe((state) => {
-    const replaced = state.workflowEditReplaceCount !== lastReplaceCount;
+    const replaced =
+      state.workflowEditReplaceCount !== lastReplaceCount ||
+      state.hostedPageReplaceCount !== lastHostedPageReplaceCount;
     lastReplaceCount = state.workflowEditReplaceCount;
+    lastHostedPageReplaceCount = state.hostedPageReplaceCount;
     if (
       state.activePage !== lastPage ||
       state.pluginsBrowseSectionId !== lastPluginsBrowseSectionId ||
       state.pluginsPresentation !== lastPluginsPresentation ||
-      state.workflowEdit !== lastWorkflowEdit
+      state.workflowEdit !== lastWorkflowEdit ||
+      state.hostedPageLocation !== lastHostedPage
     ) {
       lastPage = state.activePage;
+      lastHostedPage = state.hostedPageLocation;
       lastPluginsBrowseSectionId = state.pluginsBrowseSectionId;
       lastPluginsPresentation = state.pluginsPresentation;
       lastWorkflowEdit = state.workflowEdit;

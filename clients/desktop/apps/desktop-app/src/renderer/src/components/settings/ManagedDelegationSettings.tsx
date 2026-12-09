@@ -34,7 +34,7 @@ import {
 import { SettingsGroup, SettingsRow, SettingsSection } from './SettingsLayout';
 import { holdsStoredPreferences } from './stored-preference-reads';
 
-const SAVE_ERROR_MESSAGE = "Couldn't save managed delegation settings.";
+const SAVE_ERROR_MESSAGE = "Couldn't save helper agent settings.";
 
 const MODE_OPTIONS: readonly SettingsSelectOption<ManagedDelegationMode>[] = [
   { value: 'off', label: 'Off' },
@@ -51,7 +51,7 @@ const DEPTH_OPTIONS: readonly SettingsSelectOption[] = Array.from(
   { length: MAX_MANAGED_DELEGATION_DEPTH },
   (_, i) => ({
     value: String(i + 1),
-    label: i === 0 ? '1 (no nesting)' : String(i + 1),
+    label: i === 0 ? '1 (no, only the main agent)' : String(i + 1),
   }),
 );
 
@@ -284,7 +284,7 @@ export function ManagedDelegationSettings({
   const delegating = mode !== 'off';
   return (
     <SettingsSection
-      title="Managed delegation"
+      title="Helper agents"
       dataTestId="managed-delegation-settings"
     >
       <DesktopErrorBanner
@@ -300,7 +300,7 @@ export function ManagedDelegationSettings({
         className=""
         error={
           error === null && revocationIncomplete
-            ? "Managed delegation is off, but some child sessions couldn't be stopped."
+            ? "Helper agents are off, but some couldn't be stopped."
             : null
         }
         onRetry={(): void => {
@@ -311,12 +311,13 @@ export function ManagedDelegationSettings({
       />
       <SettingsGroup>
         <SettingsRow
-          label="Delegate tasks"
+          label="Use helper agents"
           htmlFor="managed-delegation-mode"
           description={
             supported ? (
               <>
-                Applies to new turns in Code worktree chats.
+                Lets the agent hand parts of a task to helper agents that work
+                alongside it. Applies to new turns in Code worktree chats.
                 {windows && (
                   <>
                     {' '}
@@ -328,7 +329,7 @@ export function ManagedDelegationSettings({
                 )}
               </>
             ) : (
-              'Managed delegation is currently available on macOS, Windows, and Linux.'
+              'Helper agents are available on macOS, Windows, and Linux.'
             )
           }
           control={
@@ -362,12 +363,12 @@ export function ManagedDelegationSettings({
         )}
         {delegating && (
           <SettingsRow
-            label="Maximum concurrent subagents"
+            label="Helpers at once"
             htmlFor="managed-delegation-concurrency"
             description={
               <span data-testid="settings-managed-delegation-concurrency-help">
-                Active managed subagents across the whole chat, including nested
-                agents.
+                How many helpers can work at the same time in one chat. Any
+                extra wait their turn.
               </span>
             }
             control={
@@ -388,9 +389,9 @@ export function ManagedDelegationSettings({
         )}
         {delegating && (
           <SettingsRow
-            label="Maximum delegation depth"
+            label="Helpers can hire helpers"
             htmlFor="managed-delegation-depth"
-            description="Direct children are depth 1."
+            description="Whether helpers can hand work to helpers of their own, and how many layers deep."
             control={
               <SettingsSelect
                 id="managed-delegation-depth"
@@ -415,7 +416,7 @@ export function ManagedDelegationSettings({
             htmlFor="managed-delegation-lifetime-limit"
             description={
               <span data-testid="settings-managed-delegation-lifetime-limit-help">
-                Managed delegates a worktree can start over its lifetime.
+                Helper agents a worktree can start over its lifetime.
               </span>
             }
             control={

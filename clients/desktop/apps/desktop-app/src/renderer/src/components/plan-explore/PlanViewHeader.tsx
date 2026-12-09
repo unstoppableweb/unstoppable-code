@@ -21,6 +21,7 @@ import {
 } from '@canopy/ui-shared/components';
 import type { TrackedPlanData } from '@canopy/desktop-shared/types';
 import { PipelineIcon } from '@canopy/ui-shared/icons';
+import { implementPlanActionLabel } from '@canopy/ui-shared/lib';
 import { ChevronDownMediumIcon as AppCatalogChevronDownMediumIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { PlanReadyPipelineModal } from '@/components/chat/PlanReadyPipelineModal';
 import type {
@@ -260,6 +261,9 @@ export function PlanViewHeader({
     [onOpenExecution, setExecutionsOpen],
   );
   const reviewedRevisionNumber = viewedRevision ?? plan.latestRevisionNumber;
+  // Any numbered selection is pinned, even one equal to the latest: only
+  // Latest shares or executes, so an arriving revision never enables it.
+  const isPinnedRevision = viewedRevision !== null;
   const implementation = usePlanImplementationState(plan);
   const openNoteTarget = (target: PlanStatusNoteTarget): void => {
     if (target.kind === 'run') {
@@ -354,7 +358,11 @@ export function PlanViewHeader({
                 showExplore={false}
                 dataTestIdPrefix={testIdPrefix}
                 planContent={plan.content}
-                {...planExecuteAvailability(plan, implementation)}
+                {...planExecuteAvailability(
+                  plan,
+                  implementation,
+                  isPinnedRevision,
+                )}
                 executeEmphasis={implementation.status.executeEmphasis}
                 primaryAction={
                   canOpen ? implementation.status.primaryAction : 'execute'
@@ -366,6 +374,9 @@ export function PlanViewHeader({
                     : undefined
                 }
                 onExplore={(): void => {}}
+                implementLabel={implementPlanActionLabel(
+                  plan.latestRevisionNumber,
+                )}
                 onImplement={actions.implement}
                 onPipeline={actions.openPipelineModal}
                 onShare={
@@ -379,9 +390,9 @@ export function PlanViewHeader({
                 shareButtonRef={shareButtonRef}
                 shareExpanded={actions.shareModalOpen}
                 shareBusy={actions.sharing}
-                shareDisabled={viewedRevision !== null}
+                shareDisabled={isPinnedRevision}
                 shareTitle={
-                  viewedRevision !== null
+                  isPinnedRevision
                     ? 'Switch to Latest to share this plan.'
                     : undefined
                 }

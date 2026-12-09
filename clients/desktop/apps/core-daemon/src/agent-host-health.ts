@@ -38,6 +38,8 @@ export function isAgentHostChatSearchReady(
 export const DAEMON_AGENT_HOST_UNAVAILABLE_REASONS = [
   /** This build composes no agent host yet. */
   'not_composed',
+  /** The daemon holds no operation ledger here, and a host's turns run as its operations. */
+  'no_operation_ledger',
 ] as const;
 
 export type DaemonAgentHostUnavailableReason =
@@ -46,6 +48,8 @@ export type DaemonAgentHostUnavailableReason =
 const MESSAGES: Record<DaemonAgentHostUnavailableReason, string> = {
   not_composed:
     'The ownership rows hand chats to this daemon, but this build composes no agent host, so it serves none.',
+  no_operation_ledger:
+    'The ownership rows hand chats to this daemon, but it holds no operation ledger here, so it serves no agent host.',
 };
 
 /**

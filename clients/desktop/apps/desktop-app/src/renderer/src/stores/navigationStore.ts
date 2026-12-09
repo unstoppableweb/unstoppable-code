@@ -4,7 +4,12 @@ import {
   marketplaceManagementDestination,
 } from '@canopy/ui-shared/lib';
 import type { SettingsSection } from '@/components/settings/SettingsNav';
-import type { SettingsRoute } from '@canopy/protocol/settings';
+import {
+  cloudChatsSectionForRoute,
+  isReadingSettingsRoute,
+  type SettingsRoute,
+} from '@canopy/protocol/settings';
+import { CLOUD_CHATS_SECTION_TEST_IDS } from '@canopy/ui-app/settings/cloud-chats/cloud-chats-sections';
 import {
   hostedSettingsLocation,
   ORGANIZATIONS_LIST_LOCATION,
@@ -530,6 +535,25 @@ interface NavigationState {
   settingsHostedLocation: HostedSettingsLocation | null;
   /** Earlier hosted destinations this Settings session, oldest first. */
   settingsHostedHistory: readonly HostedSettingsLocation[];
+  /**
+   * The hosted page the `hosted-page` page shows: a page to read rather than
+   * a setting (`isReadingSettingsRoute`), opened in the main window. Kept
+   * after leaving the page, so going back to it shows the same page.
+   */
+  hostedPageLocation: HostedSettingsLocation | null;
+  /**
+   * Counts `openHostedPage` calls that replaced the page in place (a filter
+   * change, a redirect). History rewrites its current entry for these
+   * instead of adding one, as Settings' own history does.
+   */
+  hostedPageReplaceCount: number;
+  /**
+   * Bumped when the signed-in account changes. History entries for the
+   * `hosted-page` page carry the value they were recorded under, and an
+   * older one is skipped, so Back never reopens the previous account's
+   * organization pages.
+   */
+  hostedPageAccountGeneration: number;
   commandPaletteOpen: boolean;
   commandPaletteInitialQuery: string;
   /**
@@ -784,6 +808,20 @@ interface NavigationState {
    * this session, or the Organizations list.
    */
   backAccountOrganizationSettings: () => void;
+  /**
+   * Opens a page to read (`isReadingSettingsRoute`) in the main window, on
+   * the `hosted-page` page, closing Settings. `openAccountOrganizationSettings`
+   * sends those routes here, so every caller lands in the right place.
+   */
+  openHostedPage: (
+    route: SettingsRoute,
+    options?: OpenAccountOrganizationSettingsOptions,
+  ) => void;
+  /**
+   * The signed-in account changed: forgets the hosted page, retires its
+   * history entries, and leaves the page if it shows.
+   */
+  resetHostedPage: () => void;
   /** Leaves hosted settings for the overlay's local section. */
   showLocalSettingsSection: () => void;
   closeSettings: () => void;
@@ -1194,6 +1232,9 @@ export const useNavigationStore = create<NavigationState>(
     settingsActiveSection: null,
     settingsHostedLocation: null,
     settingsHostedHistory: [],
+    hostedPageLocation: null,
+    hostedPageReplaceCount: 0,
+    hostedPageAccountGeneration: 0,
     commandPaletteOpen: false,
     commandPaletteInitialQuery: '',
     commandPaletteHistoryProjectId: null,
@@ -1244,6 +1285,15 @@ export const useNavigationStore = create<NavigationState>(
       // chat page's id still arrives from older controllers.
       if (requestedPage === 'cloud-chat') {
         get().navigate('chat');
+        return;
+      }
+      // The hosted page opens only with its route (`openHostedPage`); a bare
+      // request before one was ever opened has nothing to show.
+      if (
+        requestedPage === 'hosted-page' &&
+        get().hostedPageLocation === null
+      ) {
+        get().navigate(NAVIGATION_FALLBACK_PAGE);
         return;
       }
       const apply = (): void => {
@@ -1421,6 +1471,26 @@ export const useNavigationStore = create<NavigationState>(
         get().openSettings('display', { scrollTo: options?.scrollTo });
         return;
       }
+      // Model providers and Delegation are sections of Cloud chats: their
+      // links open it scrolled to the section.
+      const cloudChatsSection = cloudChatsSectionForRoute(route);
+      if (cloudChatsSection !== null) {
+        get().openAccountOrganizationSettings(
+          { scope: 'account', page: 'cloud-chats' },
+          {
+            ...options,
+            scrollTo:
+              options?.scrollTo ??
+              CLOUD_CHATS_SECTION_TEST_IDS[cloudChatsSection],
+          },
+        );
+        return;
+      }
+      // Timeline, Statistics and Digests are read in the main window.
+      if (isReadingSettingsRoute(route)) {
+        get().openHostedPage(route, options);
+        return;
+      }
       const state = get();
       const next = hostedSettingsLocation(route, options);
       if (state.settingsOpen) {
@@ -1465,6 +1535,52 @@ export const useNavigationStore = create<NavigationState>(
         settingsHostedHistory:
           previous === undefined ? [] : history.slice(0, -1),
       });
+    },
+    openHostedPage: (route, options): void => {
+      const next = hostedSettingsLocation(route, options);
+      // A replace from the page already showing (a filter change, its own
+      // redirect) stays on it: no guard to ask, and history rewrites its
+      // entry. A replace from Settings (its hidden-tab fallback) or from
+      // another page opens the page like any navigation, closing Settings.
+      const state = get();
+      if (
+        options?.replace === true &&
+        state.activePage === 'hosted-page' &&
+        !state.settingsOpen
+      ) {
+        set((state) => ({
+          hostedPageLocation: next,
+          hostedPageReplaceCount: state.hostedPageReplaceCount + 1,
+        }));
+        return;
+      }
+      runGuardedNavigation('hosted-page', (): void => {
+        set({
+          activePage: 'hosted-page',
+          hostedPageLocation: next,
+          // Settings closes, as a page opened from it does.
+          settingsOpen: false,
+          settingsInitialSection: undefined,
+          settingsScrollTarget: undefined,
+          settingsActiveSection: null,
+          settingsHostedLocation: null,
+          settingsHostedHistory: [],
+          commandPaletteOpen: false,
+          commandPaletteInitialQuery: '',
+        });
+      });
+    },
+    resetHostedPage: (): void => {
+      const showing = get().activePage === 'hosted-page';
+      set((state) => ({
+        hostedPageLocation: null,
+        hostedPageAccountGeneration: state.hostedPageAccountGeneration + 1,
+      }));
+      if (showing) {
+        runWithoutNavigationGuard((): void => {
+          get().navigate(NAVIGATION_FALLBACK_PAGE);
+        });
+      }
     },
     showLocalSettingsSection: (): void => {
       if (get().settingsHostedLocation === null) return;
@@ -2261,3 +2377,19 @@ registerPairedTeardown('navigation', (drops) => {
   )
     useNavigationStore.getState().closePrPicker();
 });
+
+/**
+ * The hosted page on screen: Settings' hosted destination while one shows,
+ * otherwise the `hosted-page` page's while it is the active page, else
+ * `null`. Host actions and their failures belong to it.
+ */
+export function shownHostedLocation(
+  state: Pick<
+    NavigationState,
+    'settingsHostedLocation' | 'activePage' | 'hostedPageLocation'
+  > = useNavigationStore.getState(),
+): HostedSettingsLocation | null {
+  if (state.settingsHostedLocation !== null)
+    return state.settingsHostedLocation;
+  return state.activePage === 'hosted-page' ? state.hostedPageLocation : null;
+}

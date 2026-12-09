@@ -151,7 +151,6 @@ import {
   type StopAllOutcome,
   type StopAllRootStop,
 } from './user-stop-all';
-import type { BrowserWindow } from 'electron';
 import { BRAND } from '@canopy/brand/current';
 import { buildInjectedToolNamesForBrand } from '@canopy/protocol/brand';
 import { isJsonValue } from '@canopy/execution-engine/node/codex-runtime';
@@ -1146,8 +1145,7 @@ async function actorFor(
     const brokerRef: { current?: AgentDelegationBroker } = {};
     const runtime = new DelegationRouteRuntime({
       directory,
-      getWindow: (): BrowserWindow | null =>
-        interfacesRef.current.legacyWindow(),
+      interfaces: (): AgentInterfacePort => interfacesRef.current,
       admissionCurrent: (signal, harness): boolean =>
         brokerRef.current?.admissionCurrent(signal, harness) ?? false,
       authGeneration: (provider): number =>
@@ -1483,8 +1481,7 @@ async function actorFor(
                 }
               : undefined;
           },
-          getWindow: (): BrowserWindow | null =>
-            interfacesRef.current.legacyWindow(),
+          broker: interfacesRef.current.broker,
         }),
       rollbackWorkspaceApply: async (
         record,

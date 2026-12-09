@@ -465,7 +465,7 @@ export function WatcherManagementModal({
                             </Fact>
                             {owner && (
                               <Fact
-                                label="Delegate"
+                                label="Helper agent"
                                 dataTestId={`watcher-management-owner-${watcher.id}`}
                               >
                                 {owner.name}

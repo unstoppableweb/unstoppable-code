@@ -1,6 +1,7 @@
 import {
   ORGANIZATION_SETTINGS_NAV_TABS,
   ORGANIZATION_SETTINGS_SUBTABS,
+  isReadingSettingsRoute,
   settingsBootstrapHasOrganization,
   settingsRouteToPath,
   type OrganizationSettingsNavModel,
@@ -346,9 +347,11 @@ export function selectHostedSettingsRow(
  * - an organization absent from the viewer's membership opens the
  *   Organizations list with the access-lost notice, except the viewer's
  *   Personal organization, whose bootstrap the server returns only to them;
- * - a tab the destination's nav model hides (role, flag, Personal) opens the
- *   organization's Feed (or its first visible tab), so switching
- *   organizations keeps the current tab only where the destination offers it.
+ * - a tab the destination's nav model hides (role, flag, Personal) opens
+ *   another the viewer gets, so switching organizations keeps the current
+ *   tab only where the destination offers it. A page to read falls back to
+ *   the Timeline; a settings page to the first visible page that stays in
+ *   Settings, so the fallback never takes Settings away (else the Timeline).
  *
  * Disabled (lapsed) tabs stay: their pages render the lapsed state.
  */
@@ -375,7 +378,20 @@ export function hostedSettingsRedirect(
   // Transcripts arrives as `transcriptsEnabled`, not in `visibleTabs`.
   const visibleTabs = organizationVisibleTabsFromBootstrap(organization);
   if (visibleTabs.includes(route.page)) return null;
-  const fallback = visibleTabs.includes('feed') ? 'feed' : visibleTabs[0];
+  const inSettings = visibleTabs.find(
+    (tab) =>
+      !isReadingSettingsRoute({
+        scope: 'organization',
+        organizationId: route.organizationId,
+        page: tab,
+      }),
+  );
+  const fallback =
+    !isReadingSettingsRoute(route) && inSettings !== undefined
+      ? inSettings
+      : visibleTabs.includes('feed')
+        ? 'feed'
+        : visibleTabs[0];
   if (fallback === undefined) return null;
   return hostedSettingsLocation({
     scope: 'organization',

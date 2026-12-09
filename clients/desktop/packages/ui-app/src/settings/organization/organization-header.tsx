@@ -19,6 +19,7 @@ import { SettingsPageColumn } from '../layout/SettingsPageColumn';
 import { SettingsPageNotice } from '../layout/settings-page-notice';
 import { settingsPageSkeleton } from '../pages/loading-skeletons';
 import {
+  organizationReadingPageDescription,
   organizationSettingsSubtabItem,
   resolveOrganizationSettingsSubtab,
   teamNavItem,
@@ -246,8 +247,14 @@ export function OrganizationSettingsPlaceholder({
 }: OrganizationSettingsPlaceholderProps): JSX.Element {
   const tab = organizationTabForRoute(route) ?? route.page;
   const item = usePlaceholderPageItem(route, tab);
-  const personal =
-    useOrganizationHeaderModel(route.organizationId)?.isPersonal === true;
+  const header = useOrganizationHeaderModel(route.organizationId);
+  const personal = header?.isPersonal === true;
+  // A page to read names its organization, as the loaded page will; until
+  // the name is known, the generic line holds its place.
+  const readingDescription =
+    header === null || personal
+      ? null
+      : organizationReadingPageDescription(tab, header.name);
   return (
     // `contents` keeps the column a direct child of the host's frame.
     <div className="contents" data-testid="organization-settings-loading">
@@ -263,7 +270,7 @@ export function OrganizationSettingsPlaceholder({
           headingLevel={personal ? 'h2' : 'h1'}
           reserveActions
           title={item.label}
-          description={item.description}
+          description={readingDescription ?? item.description}
         />
         <SettingsPageNotice />
         {body ??

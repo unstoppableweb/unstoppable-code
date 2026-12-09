@@ -42,6 +42,7 @@ import {
   ArchiveBoxIcon,
   SearchIcon,
   SettingsIcon,
+  ShareIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { CoworkTopBar } from '@/components/panels/CoworkTopBar';
 import { CollapsedTitlebarToggle } from '@/components/sidebar/CollapsedTitlebarToggle';
@@ -57,6 +58,7 @@ import { botHistorySearchProjectId } from '@/lib/bots/bot-history';
 import { useShownCustomBot } from '@/components/bots/useBotWorkspace';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useBotOpeningStore } from '@/stores/botOpeningStore';
+import { useBotShareDialogStore } from '@/stores/botShareDialogStore';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useCurrentUiStateStore } from '@/stores/currentUiStateStore';
@@ -179,12 +181,31 @@ function AppAdvisorDockTopBar(): JSX.Element {
                   onClick={(): void => openDocked({ archivedOverview: {} })}
                 />
               )}
-              {/* Names the Bot this header shows, a custom Bot (BOTS-26) or
-                  the Orchestrator: the Bot page opens that Bot's settings
-                  and keeps showing it (CAN-7405). */}
+              {/* CAN-9525: the same Share dialog as the sidebar row menu;
+                  the Orchestrator is never shared. */}
+              {customBot !== null && (
+                <TitlebarIconButton
+                  icon={ShareIcon}
+                  // A static name: the Bot's own name is masked from
+                  // session replay, and labels and tooltips aren't.
+                  aria-label="Share Bot"
+                  data-testid="app-advisor-dock-share"
+                  onClick={(): void => {
+                    useBotShareDialogStore.getState().open(customBot.botId);
+                  }}
+                />
+              )}
+              {/* The settings of the Bot this header shows, a custom Bot
+                  (BOTS-26) or the Orchestrator: the Bot page opens that
+                  Bot's settings and keeps showing it (CAN-7405). A custom
+                  Bot's name stays out of the label (session replay). */}
               <TitlebarIconButton
                 icon={SettingsIcon}
-                aria-label={`${customBot?.name ?? ORCHESTRATOR_LABEL} settings`}
+                aria-label={
+                  customBot === null
+                    ? `${ORCHESTRATOR_LABEL} settings`
+                    : 'Bot settings'
+                }
                 data-testid="app-advisor-dock-settings"
                 onClick={(): void =>
                   openDocked({

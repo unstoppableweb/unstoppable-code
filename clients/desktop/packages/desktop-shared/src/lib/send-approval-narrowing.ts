@@ -4,6 +4,8 @@ import {
   type ApprovalRule,
 } from '@canopy/execution-engine/types/approvals';
 import { stableStringify } from './stable-hash';
+import type { TurnApproval } from '@canopy/agent-transcript/chat-state/send-approval-narrowing';
+export type { TurnApproval } from '@canopy/agent-transcript/chat-state/send-approval-narrowing';
 
 /*
  * A chat's approval authority comes from its saved tab. The approval fields a
@@ -100,12 +102,6 @@ export function sessionApprovalRulesWithin(
     limitAllowRules(held, rules).length === held.length &&
     sendDenyRulesBeyond(held, rules).length === 0
   );
-}
-
-/** The approval a turn starts with. */
-export interface TurnApproval {
-  approvalMode: ApprovalMode;
-  sessionApprovalRules: readonly ApprovalRule[];
 }
 
 /**

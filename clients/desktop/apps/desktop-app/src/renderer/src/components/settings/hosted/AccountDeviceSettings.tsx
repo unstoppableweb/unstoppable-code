@@ -68,19 +68,22 @@ function DeviceSettingsRegion({
 /**
  * This computer's sign-in. The shared Account page shows it as the last row
  * of its Profile section (`DesktopAccountDeviceSlots`); until that page shows
- * (signed out, loading, failed), it shows here on its own, so signing in
- * never needs the account.
+ * (signed out, failed), it shows here on its own, so signing in never
+ * needs the account. While the page loads it waits for its place there, as
+ * Public profile's row does: shown here, the skeleton would push it down and
+ * the page would then move it up.
  */
 function AccountPageDeviceSettings({
   page,
-  signInNeeded,
+  hostState,
 }: {
   readonly page: AccountSettingsPage;
-  /** The page above is signed out, so this row asks to sign in. */
-  readonly signInNeeded: boolean;
+  readonly hostState: HostedAccountPageState;
 }): JSX.Element | null {
   const inHostedPage = useDeviceRowInHostedPage('account');
-  if (inHostedPage) return null;
+  if (inHostedPage || hostState === 'loading') return null;
+  // The page above is signed out, so this row asks to sign in.
+  const signInNeeded = hostState === 'signed_out';
   return (
     <DeviceSettingsRegion page={page}>
       <SettingsSection
@@ -237,12 +240,7 @@ export function AccountDeviceSettings({
     case 'account':
     case 'security':
       // Security is the Account page opened at Sign-in.
-      return (
-        <AccountPageDeviceSettings
-          page={page}
-          signInNeeded={hostState === 'signed_out'}
-        />
-      );
+      return <AccountPageDeviceSettings page={page} hostState={hostState} />;
     case 'profile':
       return <ProfilePageDeviceSettings hostState={hostState} />;
     case 'notifications':
@@ -251,6 +249,7 @@ export function AccountDeviceSettings({
       return <IntegrationsPageDeviceSettings />;
     case 'digests':
     case 'model-providers':
+    case 'cloud-chats':
     case 'ai-gateway':
     case 'billing':
     case 'plugins':

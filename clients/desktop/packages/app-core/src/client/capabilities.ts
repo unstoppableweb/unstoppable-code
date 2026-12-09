@@ -142,9 +142,10 @@ export interface CanopyCapabilities {
    * Host can save the person's own Claude (Anthropic) and ChatGPT (OpenAI)
    * API keys for cloud chats (`core.integration.providerKey.*`, through
    * `CanopyClient.providerKeys`) and run their `byok/` models. Web sets it
-   * from the server-only provider-keys flag; the settings nav carries the
-   * same answer for the Model providers page. Desktop leaves it unset.
-   * Default-deny.
+   * from the server-only provider-keys flag. Desktop leaves it unset on its
+   * client: it saves keys in Settings › Cloud chats (the settings host's
+   * `providerApiKeys`) and lists their `byok/` models in its cloud chat
+   * catalog, so no desktop surface reads this capability. Default-deny.
    */
   readonly providerApiKeys?: boolean;
   /** Local Cursor rule review and workspace opt-in. Unset is default-deny. */

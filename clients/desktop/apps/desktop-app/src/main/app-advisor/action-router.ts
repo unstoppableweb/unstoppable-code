@@ -510,6 +510,7 @@ export async function routeAppAdvisorAction(
       const { toolImageDataUrl, ...response } =
         await dispatchDesktopSlackThread(action, {
           requestId,
+          projectId: destination.projectId,
           worktreeId: destination.worktreeId,
           chatId: destination.chatId,
           ...(imageBudgetBytes !== undefined ? { imageBudgetBytes } : {}),

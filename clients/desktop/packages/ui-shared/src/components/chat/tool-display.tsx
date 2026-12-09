@@ -2820,26 +2820,26 @@ const renderAppActionTool: ToolDisplayRenderer = (
       return renderSetWorkEntryAutoDelete(parsed, input, toolName);
     }
     if (capability === 'spawn_delegate')
-      return { icon: <AgentIcon />, label: 'Delegate task' };
+      return { icon: <AgentIcon />, label: 'Start helper agent' };
     if (capability === 'watch_delegates')
-      return { icon: <AgentIcon />, label: 'Watch delegates' };
+      return { icon: <AgentIcon />, label: 'Watch helper agents' };
     if (capability === 'get_delegate_output')
-      return { icon: <AgentIcon />, label: 'Get delegate output' };
+      return { icon: <AgentIcon />, label: 'Get helper agent output' };
     if (capability === 'wait_delegates')
-      return { icon: <AgentIcon />, label: 'Wait for delegations' };
+      return { icon: <AgentIcon />, label: 'Wait for helper agents' };
     if (capability === 'inspect_delegate')
-      return { icon: <AgentIcon />, label: 'Inspect delegation' };
+      return { icon: <AgentIcon />, label: 'Inspect helper agent' };
     if (capability === 'list_delegates')
-      return { icon: <AgentIcon />, label: 'List delegations' };
+      return { icon: <AgentIcon />, label: 'List helper agents' };
     if (capability === 'stop_delegate')
-      return { icon: <AgentIcon />, label: 'Stop delegation' };
+      return { icon: <AgentIcon />, label: 'Stop helper agent' };
     if (capability === 'manage_delegate') {
-      return { icon: <AgentIcon />, label: 'Manage delegate' };
+      return { icon: <AgentIcon />, label: 'Manage helper agent' };
     }
     if (capability === 'manage_delegate_worktree')
-      return { icon: <AgentIcon />, label: 'Manage delegate worktree' };
+      return { icon: <AgentIcon />, label: 'Manage helper agent worktree' };
     if (capability === 'message_delegate')
-      return { icon: <AgentIcon />, label: 'Message delegate' };
+      return { icon: <AgentIcon />, label: 'Message helper agent' };
     if (capability === 'request_steering')
       return { icon: <AgentIcon />, label: 'Request steering' };
     if (
@@ -3602,16 +3602,16 @@ export function getToolDisplayInfo(
 ): ToolDisplayInfo {
   const { toolName, input } = normalizeCloudToolDisplay(rawToolName, rawInput);
   const delegationLabel: Record<string, string> = {
-    DelegateTask: 'Delegate task',
-    WaitDelegates: 'Wait for delegations',
-    WatchDelegates: 'Watch delegates',
-    GetDelegateOutput: 'Get delegate output',
-    ManageDelegateWorktree: 'Manage delegate worktree',
-    MessageDelegate: 'Message delegate',
+    DelegateTask: 'Start helper agent',
+    WaitDelegates: 'Wait for helper agents',
+    WatchDelegates: 'Watch helper agents',
+    GetDelegateOutput: 'Get helper agent output',
+    ManageDelegateWorktree: 'Manage helper agent worktree',
+    MessageDelegate: 'Message helper agent',
     RequestSteering: 'Request steering',
-    InspectDelegate: 'Inspect delegation',
-    ListDelegates: 'List delegations',
-    StopDelegate: 'Stop delegation',
+    InspectDelegate: 'Inspect helper agent',
+    ListDelegates: 'List helper agents',
+    StopDelegate: 'Stop helper agent',
   };
   if (delegationLabel[toolName]) {
     return { icon: <AgentIcon />, label: delegationLabel[toolName] };

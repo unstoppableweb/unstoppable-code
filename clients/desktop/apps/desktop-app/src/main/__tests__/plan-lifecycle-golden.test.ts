@@ -583,6 +583,7 @@ describe('tracked plan lifecycle (CAN-4165 golden)', () => {
       ...scope,
       planId: created.id,
       content: '# Card fields\n\nSecond draft.',
+      proposalRequestId: 'can-9481-current-proposal',
     });
     const list = async (senderId: number): Promise<TrackedPlanData> => {
       const handler = must(handlers.get(IPC_CHANNELS.trackedPlansList));
@@ -608,6 +609,7 @@ describe('tracked plan lifecycle (CAN-4165 golden)', () => {
         createdAt: whole.createdAt,
         updatedAt: whole.updatedAt,
         latestRevisionNumber: whole.latestRevisionNumber,
+        latestProposalRequestId: 'can-9481-current-proposal',
         revisions: [],
         linkedExecutionIds: [],
       });

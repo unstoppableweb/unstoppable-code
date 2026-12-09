@@ -1,4 +1,5 @@
 import { isAutomationRunInput } from '../agent-messaging/automation-run-source';
+import { isSlackAmbientMessageId } from '@canopy/protocol/remote-control/channels';
 import { DELEGATION_NOTICE_KIND } from '@canopy/agent-actions';
 import {
   isSteerTurnId,
@@ -1362,6 +1363,10 @@ function canSteerQueuedMessage(
     isGeneratedInputRequest(message.request) ||
     message.requiredAccountProxyConnectionId !== undefined ||
     steerBlockedByCapabilityChange(entry, message, turnPhase) ||
+    // An ambient Slack message (CAN-9801) runs only as its own restricted
+    // turn, never joined to another, and nothing joins a running one.
+    isSlackAmbientMessageId(message.request.userMessageId) ||
+    isSlackAmbientMessageId(entry.activeTurnUserMessageId) ||
     entry.frozenForDeletion
   );
 }

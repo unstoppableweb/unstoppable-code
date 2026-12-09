@@ -1366,11 +1366,10 @@ export function CustomizePartsSpecimen(): JSX.Element {
               },
               { key: 'skill', label: 'Review changes' },
             ]}
-            renderLink={({ href, shrink, children }) => (
+            renderLink={({ href, children }) => (
               <TextLink
                 href={href}
-                variant="breadcrumb"
-                shrink={shrink}
+                variant="quiet"
                 onClick={(event) => event.preventDefault()}
               >
                 {children}

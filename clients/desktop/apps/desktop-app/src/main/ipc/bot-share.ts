@@ -53,7 +53,12 @@
  *   Forget), made immediately before it in the per-Bot queue. It checks
  *   (a) this computer's share record is still the share the request was
  *   reviewed for (its `sharedBotId`, none for a create, or the malformed
- *   record a Forget saw; `changed_elsewhere` otherwise), (b) the Bot's
+ *   record a Forget saw; `changed_elsewhere` otherwise), and the signed-in
+ *   account is still the one it was reviewed under (the dialog's
+ *   `expectedAccountId` for Share and the link retry, the operation's own
+ *   for Stop and a pending create's fence (Stop or Forget; rule Q″
+ *   never resends a create); signed out, unreadable or
+ *   another account is `changed_elsewhere`), (b) the Bot's
  *   lifecycle: an active Bot for a write that publishes, active or archived
  *   for Stop and Forget, and (c) Bots are still on in Labs. It never
  *   throws for these: every guard refusal (`BotHomeUnavailableError`) is a
@@ -85,6 +90,12 @@
  *   it, and the operation is a typed failure, never success. The share read
  *   then reports the Bot not shared (`earlier_share_cancelled`), and Share
  *   makes a new create with a new key.
+ * - Rule U′: an update never creates. Publish update (`update: true`)
+ *   names the confirmed share it changes and the cloud copy reviewed; with
+ *   no record now (stopped elsewhere), no reviewed copy (the dialog's check
+ *   failed) or only a create that didn't finish, it is `changed_elsewhere`
+ *   before any network call, with no fence, create or link. Only Share,
+ *   after the dialog's Anyone with the link confirmation (rule L), creates.
  */
 import { createHash, randomUUID } from 'node:crypto';
 import type { IpcMainInvokeEvent } from 'electron';
@@ -107,6 +118,7 @@ import type {
   BotShareFailureReason,
   BotShareInclude,
   BotSharePublishResponse,
+  BotShareRecordState,
   BotShareState,
   BotShareStopResponse,
   BotShareView,
@@ -144,10 +156,17 @@ const includeSchema = z.strictObject({
 const targetId = z.string().min(1).max(256);
 // Rule V: the reviewed public link, or null when the review saw none.
 const publicShareId = z.string().min(1).max(256).nullable();
+// Rule N (c): the signed-in account the dialog reviewed under.
+const reviewedAccountId = z.string().min(1).max(512);
 
 const stateRequestSchema = z.strictObject({
   botId: customBotId,
   include: includeSchema.optional(),
+});
+// Rule N (a′): only the share record, for the Archive and Delete stop gate.
+const recordRequestSchema = z.strictObject({
+  botId: customBotId,
+  recordOnly: z.literal(true),
 });
 const publishRequestSchema = z
   .strictObject({
@@ -163,7 +182,10 @@ const publishRequestSchema = z
     // copy), it is Share again over an earlier share that didn't finish
     // (rule Q″): that record's pending create.
     expectedSharedBotId: targetId.optional(),
+    expectedAccountId: reviewedAccountId,
     previewContentHash: z.string().min(1).max(256),
+    // Rule U′: Publish update of the share named above; it never creates.
+    update: z.literal(true).optional(),
   })
   // Rule V: the reviewed cloud copy is all four parts, or none was
   // reviewed (the share's id may then still name a pending create).
@@ -181,6 +203,7 @@ const retryLinkRequestSchema = z.strictObject({
   botId: customBotId,
   retryPublicLink: z.literal(true),
   expectedSharedBotId: targetId,
+  expectedAccountId: reviewedAccountId,
   expectedContentHash: z.string().min(1).max(256),
   expectedUpdatedAt: z.string().min(1).max(64),
   expectedPublicShareId: publicShareId,
@@ -202,6 +225,15 @@ export interface BotShareHandlerDependencies {
     include: BotShareInclude,
   ) => Promise<BuiltSharedBotDocument>;
   readSettings: (botId: BotId) => Promise<BotSettingsFile>;
+  /**
+   * Rule Z: loads the Bot registry, then returns a synchronous check of a
+   * Bot's lifecycle as the registry holds it when the check runs (the
+   * refusal reason, or null while active). Rule N runs it after its last
+   * await, so an archive that started during any read is seen.
+   */
+  lifecycleProbe: () => Promise<
+    (botId: BotId) => 'unknown_bot' | 'archived' | null
+  >;
   /**
    * The share record of an active or archived Bot, read only: Stop sharing
    * still runs when a delete stopped partway after archiving the Bot. An
@@ -296,6 +328,19 @@ const OLDER_CLOUD_LINK_MESSAGE =
  * Bot archived or gone, a link in its folder) as a typed result; null for
  * any other error. Nothing was written: the guard runs before any write.
  */
+/** Rule Z: a read's value or its error, so every check runs after it. */
+type Settled<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly error: unknown };
+
+async function settled<T>(read: () => Promise<T>): Promise<Settled<T>> {
+  try {
+    return { ok: true, value: await read() };
+  } catch (error: unknown) {
+    return { ok: false, error };
+  }
+}
+
 function guardRefusal(
   error: unknown,
 ): { ok: false; reason: BotShareFailureReason; message: string } | null {
@@ -467,6 +512,10 @@ export interface BotShareHandlers {
     event: IpcMainInvokeEvent,
     request: unknown,
   ) => Promise<BotShareState>;
+  getRecord: (
+    event: IpcMainInvokeEvent,
+    request: unknown,
+  ) => Promise<BotShareRecordState>;
   publish: (
     event: IpcMainInvokeEvent,
     request: unknown,
@@ -540,11 +589,17 @@ export function createBotShareHandlers(
    * immediately before it: (a) this computer's share record, read again
    * now, is still the share the request was reviewed for (`expected`: its
    * `sharedBotId`, null for "no share", or {@link MALFORMED_SHARE_RECORD}
-   * for the malformed record a Forget saw); (b) the Bot is active for a
+   * for the malformed record a Forget saw), and rule N (c): the account
+   * signed in now is `expectedAccountId` (null only for a Forget that sends
+   * nothing to the cloud; signed out, unreadable or another account is
+   * `changed_elsewhere`); (b) the Bot is active for a
    * write that publishes (`lifecycle: 'active'`; the lenient settings read
    * refuses an archived or deleted Bot), or active or archived for Stop
    * and Forget (the record read's own guard); (c) Bots are still on in
-   * Labs, read last so nothing is awaited between it and the write. Rule
+   * Labs. Rule Z: every input is awaited first (the account last), then
+   * {@link admitWrite} makes every check at once, synchronously, with the
+   * lifecycle and Labs read at that moment; each caller sends its write
+   * straight after this returns null, so no check precedes an await. Rule
    * Q: the record carries no pending create but `pendingCreateKey`'s (none
    * for every write but a create's own). Null when the write may go ahead;
    * otherwise the typed refusal, and nothing is written. It never throws
@@ -554,6 +609,7 @@ export function createBotShareHandlers(
     botId: BotId,
     expected: string | null | typeof MALFORMED_SHARE_RECORD,
     lifecycle: 'active' | 'active_or_archived',
+    expectedAccountId: string | null,
     unreadableMessage: string = SHARE_RECORD_UNREADABLE_MESSAGE,
     pendingCreateKey: string | null = null,
   ): Promise<{
@@ -561,31 +617,97 @@ export function createBotShareHandlers(
     reason: BotShareFailureReason;
     message: string;
   } | null> => {
-    try {
-      const now = await dependencies.readShareForCleanup(botId);
-      if (expected === MALFORMED_SHARE_RECORD) {
-        if (now.status === 'unreadable')
-          return failure('share_state_unreadable', unreadableMessage);
-        if (now.status !== 'malformed_share')
-          return failure('changed_elsewhere', CHANGED_ELSEWHERE_MESSAGE);
-      } else {
-        if (now.status !== 'read')
-          return failure('share_state_unreadable', unreadableMessage);
-        if ((now.share?.sharedBotId ?? null) !== expected)
-          return failure('changed_elsewhere', CHANGED_ELSEWHERE_MESSAGE);
-        // Rule Q: no write but the pending create's own while one is
-        // unresolved.
-        if ((now.share?.pendingCreate?.key ?? null) !== pendingCreateKey)
-          return failure('changed_elsewhere', CHANGED_ELSEWHERE_MESSAGE);
-      }
-      if (lifecycle === 'active') await dependencies.readSettings(botId);
-    } catch (error) {
-      const refusal = guardRefusal(error);
-      if (refusal !== null) return refusal;
-      if (isErrnoException(error))
+    // Rule Z: every awaited input first, the account last (the share
+    // record has one writer, this per-Bot queue, so its read can't go stale
+    // here; the account and the lifecycle can change at any time).
+    const record = await settled(() => dependencies.readShareForCleanup(botId));
+    const settings =
+      lifecycle === 'active'
+        ? await settled(() => dependencies.readSettings(botId))
+        : null;
+    const lifecycleNow =
+      lifecycle === 'active'
+        ? await settled(() => dependencies.lifecycleProbe())
+        : null;
+    const account =
+      expectedAccountId === null ? null : await signedIn().catch(() => null);
+    // Then every check at once, with no await until the caller's write.
+    return admitWrite({
+      botId,
+      expected,
+      expectedAccountId,
+      unreadableMessage,
+      pendingCreateKey,
+      record,
+      settings,
+      lifecycleNow,
+      account,
+    });
+  };
+  /**
+   * Rule Z: rule N's checks over inputs already read, synchronous, so no
+   * await sits between the last check and the write. In order: (a) the
+   * share record is the reviewed share; (b) the settings read passed and
+   * the registry, read now, holds the Bot active; (c) the signed-in account
+   * is the reviewed one; then Labs, read now. The typed refusal, or null.
+   */
+  const admitWrite = (inputs: {
+    botId: BotId;
+    expected: string | null | typeof MALFORMED_SHARE_RECORD;
+    expectedAccountId: string | null;
+    unreadableMessage: string;
+    pendingCreateKey: string | null;
+    record: Settled<BotShareCleanupRead>;
+    settings: Settled<BotSettingsFile> | null;
+    lifecycleNow: Settled<
+      (botId: BotId) => 'unknown_bot' | 'archived' | null
+    > | null;
+    account: SignedIn | null;
+  }): {
+    ok: false;
+    reason: BotShareFailureReason;
+    message: string;
+  } | null => {
+    const { expected, unreadableMessage } = inputs;
+    const readRefusal = (
+      error: unknown,
+    ): { ok: false; reason: BotShareFailureReason; message: string } =>
+      guardRefusal(error) ??
+      (isErrnoException(error)
+        ? failure('share_state_unreadable', unreadableMessage)
+        : failure('failed', errorMessage(error)));
+    if (!inputs.record.ok) return readRefusal(inputs.record.error);
+    const now = inputs.record.value;
+    if (expected === MALFORMED_SHARE_RECORD) {
+      if (now.status === 'unreadable')
         return failure('share_state_unreadable', unreadableMessage);
-      return failure('failed', errorMessage(error));
+      if (now.status !== 'malformed_share')
+        return failure('changed_elsewhere', CHANGED_ELSEWHERE_MESSAGE);
+    } else {
+      if (now.status !== 'read')
+        return failure('share_state_unreadable', unreadableMessage);
+      if ((now.share?.sharedBotId ?? null) !== expected)
+        return failure('changed_elsewhere', CHANGED_ELSEWHERE_MESSAGE);
+      // Rule Q: no write but the pending create's own while one is
+      // unresolved.
+      if ((now.share?.pendingCreate?.key ?? null) !== inputs.pendingCreateKey)
+        return failure('changed_elsewhere', CHANGED_ELSEWHERE_MESSAGE);
     }
+    if (inputs.settings !== null && !inputs.settings.ok)
+      return readRefusal(inputs.settings.error);
+    if (inputs.lifecycleNow !== null) {
+      if (!inputs.lifecycleNow.ok)
+        return readRefusal(inputs.lifecycleNow.error);
+      const reason = inputs.lifecycleNow.value(inputs.botId);
+      if (reason !== null)
+        return readRefusal(new BotHomeUnavailableError(reason));
+    }
+    // Rule N (c): fail closed when the account can't be read.
+    if (
+      inputs.expectedAccountId !== null &&
+      inputs.account?.accountId !== inputs.expectedAccountId
+    )
+      return failure('changed_elsewhere', CHANGED_ELSEWHERE_MESSAGE);
     if (!dependencies.isEnabled())
       return failure('experiment_off', EXPERIMENT_OFF_MESSAGE);
     return null;
@@ -649,6 +771,7 @@ export function createBotShareHandlers(
       botId,
       stored.sharedBotId,
       'active_or_archived',
+      account.accountId,
       SHARE_STATE_UNREADABLE_MESSAGE,
       createKey,
     );
@@ -733,6 +856,7 @@ export function createBotShareHandlers(
     sharedBotId: string,
     reviewed: ReviewedVersion,
     credential: CanopyCloudCredentialContext,
+    expectedAccountId: string,
   ): Promise<PublicLinkResult> => {
     let row: SharedBotDetail | null;
     try {
@@ -748,9 +872,14 @@ export function createBotShareHandlers(
     // audience, never the record's (a lost audience reply leaves the record
     // behind the cloud).
     if (audienceOf(row) !== 'public') return { kind: 'not_public' };
-    // Rule N: the record is still this share, the Bot still active, and
-    // Bots still on, after the reread.
-    const blocked = await beforeWrite(botId, sharedBotId, 'active');
+    // Rule N: the record is still this share, under the reviewed account,
+    // the Bot still active, and Bots still on, after the reread.
+    const blocked = await beforeWrite(
+      botId,
+      sharedBotId,
+      'active',
+      expectedAccountId,
+    );
     if (blocked !== null)
       return {
         kind: 'blocked',
@@ -805,11 +934,14 @@ export function createBotShareHandlers(
     // A confirmed link (`externalId`, the public-share row's ID) is shown
     // at the Bot's own path, as the cloud builds it (`sharePath`), so the
     // cached link survives a revoke and republish elsewhere.
+    // A create not yet confirmed (rule Q″) has no link to show.
     if (remote.status !== 'ok')
       return {
         view: viewOf(
           record,
-          record.externalId === null ? null : botSharePath(record.sharedBotId),
+          record.externalId === null || record.pendingCreate !== null
+            ? null
+            : botSharePath(record.sharedBotId),
         ),
         contentHash: record.publishedContentHash,
       };
@@ -887,14 +1019,21 @@ export function createBotShareHandlers(
     const built = await dependencies.build(botId, include);
     const hash = contentHash(built);
     let remote: BotShareState['remote'] = { status: 'none' };
-    if (
+    const otherAccount =
+      share === null || account === null
+        ? null
+        : otherAccountRefusal(share, account.accountId);
+    if (otherAccount !== null) {
+      // Another account's share: a known state, not a load failure. Its
+      // read can't tell a live share from a gone one, so the cloud isn't
+      // asked; only that account can change or stop it.
+      remote = { status: 'other_account', message: otherAccount };
+    } else if (
       share !== null &&
       (account === null ||
-        otherAccountRefusal(share, account.accountId) !== null ||
         // Rule Q″: the create couldn't be fenced, so nothing is known yet.
         share.pendingCreate !== null)
     ) {
-      // Another account's read can't tell a live share from a gone one.
       remote = { status: 'unavailable' };
     } else if (share !== null && account !== null) {
       try {
@@ -930,12 +1069,34 @@ export function createBotShareHandlers(
     };
   };
 
+  /**
+   * Rule N (a′): the share this computer's record holds, read only: no
+   * preview is built and the cloud isn't asked, so a Bot that can't be
+   * shared as it is now (its instructions too long, say) still names its
+   * share for Stop. An archived Bot passes (a delete that stopped partway
+   * has archived it). Rejects when the record can't be read.
+   */
+  const getRecord: BotShareHandlers['getRecord'] = async (event, request) => {
+    admit(event);
+    const parsed = recordRequestSchema.safeParse(request);
+    if (!parsed.success) throw new Error('Invalid Bot share request.');
+    if (!dependencies.isEnabled())
+      throw new Error('Bots are turned off in Labs.');
+    const share = await storedShare(parsed.data.botId);
+    if (share === undefined) throw new Error(SHARE_RECORD_UNREADABLE_MESSAGE);
+    return { sharedBotId: share?.sharedBotId ?? null };
+  };
+
   const publishNow = async (
     request: z.output<typeof publishRequestSchema>,
   ): Promise<BotSharePublishResponse> => {
     const botId: BotId = request.botId;
     const account = await signedIn();
     if (account === null) return failure('failed', SIGNED_OUT_MESSAGE);
+    // Rule N (c): only under the account the dialog reviewed; a share made
+    // after switching accounts would carry the other account's name.
+    if (account.accountId !== request.expectedAccountId)
+      return failure('changed_elsewhere', CHANGED_ELSEWHERE_MESSAGE);
     let stored = await shareBeforeWrite(botId);
     if (stored === undefined)
       return failure('share_state_unreadable', SHARE_RECORD_UNREADABLE_MESSAGE);
@@ -944,6 +1105,19 @@ export function createBotShareHandlers(
     // share made since in another window is never changed, and a stale
     // Update never touches another share's pending create.
     if ((stored?.sharedBotId ?? null) !== (request.expectedSharedBotId ?? null))
+      return failure('changed_elsewhere', CHANGED_ELSEWHERE_MESSAGE);
+    // Rule U′: an update never creates. Publish update changes only the
+    // confirmed share it names, from a review of its cloud copy; a share
+    // stopped elsewhere, a review that failed, or a create that didn't
+    // finish is refused before any network call. Only Share (after its
+    // Anyone with the link confirmation, rule L) creates. Rule Z's
+    // `admitWrite` then re-checks that record right before the update.
+    if (
+      request.update === true &&
+      (stored === null ||
+        stored.pendingCreate !== null ||
+        reviewedOf(request) === null)
+    )
       return failure('changed_elsewhere', CHANGED_ELSEWHERE_MESSAGE);
     // Rule Q″: a share id with no reviewed cloud copy names only an earlier
     // share that didn't finish; a confirmed share is changed only from a
@@ -1031,7 +1205,12 @@ export function createBotShareHandlers(
         if (reviewed !== null)
           return failure('changed_elsewhere', CHANGED_ELSEWHERE_MESSAGE);
         // Rule N, immediately before the create (the build took time).
-        const blocked = await beforeWrite(botId, null, 'active');
+        const blocked = await beforeWrite(
+          botId,
+          null,
+          'active',
+          request.expectedAccountId,
+        );
         if (blocked !== null) return blocked;
         // Rule Q: no create without an identity Stop can reach. The create
         // is saved first as a pending record under the id the keyed create
@@ -1059,17 +1238,23 @@ export function createBotShareHandlers(
         // Rule N again, immediately before the create is sent. Unless the
         // record now reads as another share or can't be read, the pending
         // create this queue saved is cleared on a refusal: nothing was sent.
+        // Rule N (c): another signed-in account is `changed_elsewhere` while
+        // the record still holds this pending create, so it is cleared too;
+        // nothing was sent, so there is nothing to fence (rule Q″).
         const late = await beforeWrite(
           botId,
           pending.sharedBotId,
           'active',
+          request.expectedAccountId,
           SHARE_RECORD_UNREADABLE_MESSAGE,
           createKey,
         );
         if (late !== null) {
           if (
-            late.reason !== 'changed_elsewhere' &&
-            late.reason !== 'share_state_unreadable'
+            late.reason !== 'share_state_unreadable' &&
+            (late.reason !== 'changed_elsewhere' ||
+              (await storedShare(botId).catch(() => undefined))?.pendingCreate
+                ?.key === createKey)
           )
             await dependencies
               .recordShare(botId, null, { allowArchived: true })
@@ -1119,7 +1304,12 @@ export function createBotShareHandlers(
         const marksPending =
           stored.audience !== 'public' || request.audience !== 'public';
         // Rule N, immediately before the first write (after the reread).
-        const blocked = await beforeWrite(botId, stored.sharedBotId, 'active');
+        const blocked = await beforeWrite(
+          botId,
+          stored.sharedBotId,
+          'active',
+          request.expectedAccountId,
+        );
         if (blocked !== null) return blocked;
         if (marksPending) {
           // A guard refusal here wrote nothing (the handler types it).
@@ -1129,12 +1319,21 @@ export function createBotShareHandlers(
           // Rule N again, immediately before the update is sent. This queue
           // wrote the record, so unless it now reads as another share or
           // can't be read, the pending mark goes back on any refusal (Labs
-          // off, the Bot archived), as for a definite refusal.
-          const late = await beforeWrite(botId, stored.sharedBotId, 'active');
+          // off, the Bot archived, rule N (c): another signed-in account,
+          // which is `changed_elsewhere` while the record is still this
+          // share), as for a definite refusal.
+          const late = await beforeWrite(
+            botId,
+            stored.sharedBotId,
+            'active',
+            request.expectedAccountId,
+          );
           if (late !== null) {
             if (
-              late.reason !== 'changed_elsewhere' &&
-              late.reason !== 'share_state_unreadable'
+              late.reason !== 'share_state_unreadable' &&
+              (late.reason !== 'changed_elsewhere' ||
+                (await storedShare(botId).catch(() => undefined))
+                  ?.sharedBotId === stored.sharedBotId)
             )
               await dependencies
                 .recordShare(botId, stored, { allowArchived: true })
@@ -1264,6 +1463,7 @@ export function createBotShareHandlers(
           publicShareId: publicShareIdOf(detail),
         },
         credential,
+        request.expectedAccountId,
       );
       if (link.kind === 'published') {
         publicShare = link.publicShare;
@@ -1337,10 +1537,14 @@ export function createBotShareHandlers(
   const retryLinkNow = async (
     botId: BotId,
     expectedSharedBotId: string,
+    expectedAccountId: string,
     reviewed: ReviewedVersion,
   ): Promise<BotSharePublishResponse> => {
     const account = await signedIn();
     if (account === null) return failure('failed', SIGNED_OUT_MESSAGE);
+    // Rule N (c): only under the account the dialog reviewed.
+    if (account.accountId !== expectedAccountId)
+      return failure('changed_elsewhere', CHANGED_ELSEWHERE_MESSAGE);
     const stored = await shareBeforeWrite(botId);
     if (stored === undefined)
       return failure('share_state_unreadable', SHARE_RECORD_UNREADABLE_MESSAGE);
@@ -1373,6 +1577,7 @@ export function createBotShareHandlers(
       stored.sharedBotId,
       reviewed,
       account.credential,
+      expectedAccountId,
     );
     // Rule R3: once the reread confirmed the cloud row public at the
     // reviewed revision, a reply without the link is built from that row
@@ -1444,13 +1649,16 @@ export function createBotShareHandlers(
         return failure('experiment_off', EXPERIMENT_OFF_MESSAGE);
       const botId: BotId = retry.data.botId;
       const expectedSharedBotId = retry.data.expectedSharedBotId;
+      const expectedAccountId = retry.data.expectedAccountId;
       const reviewed: ReviewedVersion = {
         contentHash: retry.data.expectedContentHash,
         updatedAt: retry.data.expectedUpdatedAt,
         publicShareId: retry.data.expectedPublicShareId,
       };
       return serialized(botId, () =>
-        typedRefusals(() => retryLinkNow(botId, expectedSharedBotId, reviewed)),
+        typedRefusals(() =>
+          retryLinkNow(botId, expectedSharedBotId, expectedAccountId, reviewed),
+        ),
       );
     }
     const parsed = publishRequestSchema.safeParse(request);
@@ -1495,6 +1703,7 @@ export function createBotShareHandlers(
             botId,
             MALFORMED_SHARE_RECORD,
             'active_or_archived',
+            null,
             SHARE_STATE_UNREADABLE_MESSAGE,
           );
           if (blocked !== null) return blocked;
@@ -1536,6 +1745,7 @@ export function createBotShareHandlers(
           botId,
           expected,
           'active_or_archived',
+          null,
           SHARE_STATE_UNREADABLE_MESSAGE,
         );
         if (blocked !== null) return blocked;
@@ -1549,12 +1759,13 @@ export function createBotShareHandlers(
         if (account === null)
           return failure('failed', 'Log in to stop sharing this Bot.');
         const refusal = otherAccountRefusal(stored, account.accountId);
-        if (refusal !== null) return failure('failed', refusal);
+        if (refusal !== null) return failure('other_account', refusal);
         // Rule N, immediately before the delete.
         const blocked = await beforeWrite(
           botId,
           expected,
           'active_or_archived',
+          account.accountId,
           SHARE_STATE_UNREADABLE_MESSAGE,
         );
         if (blocked !== null) return blocked;
@@ -1581,16 +1792,21 @@ export function createBotShareHandlers(
     return serialized(botId, () => typedRefusals(stopNow));
   };
 
-  return { getState, publish, stop };
+  return { getState, getRecord, publish, stop };
 }
 
 export function registerBotShareHandlers(
   dependencies: BotShareHandlerDependencies,
 ): void {
   const handlers = createBotShareHandlers(dependencies);
-  registerIpcHandler<[unknown], BotShareState>(
+  // The record-only read (rule N a′) shares the state channel, as the link
+  // retry shares the publish channel.
+  registerIpcHandler<[unknown], BotShareState | BotShareRecordState>(
     IPC_CHANNELS.botsShareGetState,
-    (event, request) => handlers.getState(event, request),
+    (event, request) =>
+      recordRequestSchema.safeParse(request).success
+        ? handlers.getRecord(event, request)
+        : handlers.getState(event, request),
   );
   registerIpcHandler<[unknown], BotSharePublishResponse>(
     IPC_CHANNELS.botsSharePublish,

@@ -135,6 +135,46 @@ export const HOSTED_MESSAGING_TURN_STATUS_CHANNEL =
   'app-advisor:messaging-turn-status';
 
 /**
+ * A Slack session's relevance check (CAN-9803): how relevant an untagged
+ * Slack post is to this computer's owner, scored 0 to 100 by the computer's
+ * background helper model against its own interest profile. Served by the
+ * computer itself for Slack sessions only, never through the bridge. Takes
+ * exactly `{ text }`, the post as data; answers
+ * {@link HostedSlackRelevanceReply}.
+ */
+export const HOSTED_SLACK_RELEVANCE_CHANNEL = 'app-advisor:slack-relevance';
+
+/** The longest post text a relevance check takes. */
+export const HOSTED_SLACK_RELEVANCE_TEXT_MAX = 4_000;
+
+/**
+ * A relevance check's answer: a whole-number score from 0 to 100, or null
+ * when this computer can't score (Slack listening off, the helper model
+ * blocked or failed, or an Orchestrator that can't hold an ambient turn).
+ */
+export interface HostedSlackRelevanceReply {
+  readonly score: number | null;
+}
+
+/** A relevance answer, or null when it isn't one. */
+export function parseHostedSlackRelevanceReply(
+  value: unknown,
+): HostedSlackRelevanceReply | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    return null;
+  const keys = Object.keys(value);
+  if (keys.length !== 1 || keys[0] !== 'score') return null;
+  const score: unknown = Reflect.get(value, 'score');
+  if (score === null) return { score: null };
+  return typeof score === 'number' &&
+    Number.isInteger(score) &&
+    score >= 0 &&
+    score <= 100
+    ? { score }
+    : null;
+}
+
+/**
  * Channels the hosted Tasks tools reach for CAN-7445, each with an exact
  * argument policy in {@link hostedInvocationAllowed}. `workEntriesUpdate` and
  * `worktreeSetTrackedBaseBranch` are not in the protocol's
@@ -233,7 +273,9 @@ export const HOSTED_ARCHIVE_CHANNELS = {
  * Orchestrator turn stands. Only a Slack session may use it; the computer
  * serves it itself, never through the bridge. CAN-9004 adds its neutral
  * twin, `app-advisor:messaging-turn-status`, for any messaging channel's
- * session, under the same rule.
+ * session, under the same rule. CAN-9803 adds
+ * `app-advisor:slack-relevance`, a Slack session's relevance check, under
+ * the same rule.
  */
 export const HOSTED_DIRECT_CHANNELS: readonly string[] = [
   'activity:changed-files',
@@ -249,6 +291,7 @@ export const HOSTED_DIRECT_CHANNELS: readonly string[] = [
   ...Object.values(HOSTED_ARCHIVE_CHANNELS),
   HOSTED_SLACK_TURN_STATUS_CHANNEL,
   HOSTED_MESSAGING_TURN_STATUS_CHANNEL,
+  HOSTED_SLACK_RELEVANCE_CHANNEL,
   ...Object.values(WORKFLOW_WEBHOOK_COMPUTER_CHANNELS),
 ];
 
@@ -991,6 +1034,44 @@ export interface HostedSlackTurnStatus {
    * missing value as unknown, never as "nothing pending".
    */
   readonly watchers?: HostedSlackTurnWatchers;
+  /**
+   * The owner's named Bot whose Slack conversation holds the tab (CAN-9804),
+   * so the reply's attribution line names it. Absent for the Orchestrator,
+   * and from a desktop that predates Bot routing.
+   */
+  readonly agent?: HostedSlackTurnAgent;
+}
+
+/** The named Bot a Slack turn ran in (CAN-9804). */
+export interface HostedSlackTurnAgent {
+  readonly kind: 'bot';
+  /** The Bot's name, as its owner wrote it. */
+  readonly name: string;
+}
+
+/** The longest Bot name a turn status carries. */
+const HOSTED_SLACK_TURN_AGENT_NAME_MAX = 200;
+
+function parseHostedSlackTurnAgent(
+  value: unknown,
+): HostedSlackTurnAgent | null {
+  if (!isPlainRecord(value)) return null;
+  if (
+    Object.keys(value).length !== 2 ||
+    value.kind !== 'bot' ||
+    typeof value.name !== 'string'
+  )
+    return null;
+  const name = value.name.trim();
+  if (name === '' || name.length > HOSTED_SLACK_TURN_AGENT_NAME_MAX)
+    return null;
+  return { kind: 'bot', name };
+}
+
+/** A malformed `agent` drops only that field: the line names the Orchestrator. */
+function withAgent(value: unknown): { readonly agent?: HostedSlackTurnAgent } {
+  const agent = parseHostedSlackTurnAgent(value);
+  return agent === null ? {} : { agent };
 }
 
 /** What a settled Slack turn left armed in its tab. */
@@ -1037,6 +1118,7 @@ export function parseHostedSlackTurnStatus(
       : {}),
     ...(value.closed === true ? { closed: true } : {}),
     ...withWatchers(value.watchers),
+    ...withAgent(value.agent),
   };
 }
 
@@ -1086,6 +1168,15 @@ function messagingOrchestratorCallAllowed(
       isId(value.chatId) &&
       isId(value.userMessageId)
     );
+  // Only Slack checks a post's relevance (CAN-9803).
+  if (channel === HOSTED_SLACK_RELEVANCE_CHANNEL)
+    return (
+      client === 'slack' &&
+      hasShape(value, ['text']) &&
+      typeof value.text === 'string' &&
+      value.text.length >= 1 &&
+      value.text.length <= HOSTED_SLACK_RELEVANCE_TEXT_MAX
+    );
   switch (channel) {
     case HOSTED_CHAT_COMMAND_CHANNEL: {
       if (
@@ -1103,12 +1194,20 @@ function messagingOrchestratorCallAllowed(
       )
         return false;
       const command = value.command;
+      // Only Slack names an ambient turn (CAN-9801); every other channel's
+      // send keeps its exact four fields.
       return (
-        hasShape(command, ['type', 'chatId', 'userMessageId', 'text']) &&
+        hasShape(
+          command,
+          ['type', 'chatId', 'userMessageId', 'text'],
+          client === 'slack' ? ['turn'] : [],
+        ) &&
         command.type === 'chat.send_message' &&
         isId(command.chatId) &&
         isId(command.userMessageId) &&
-        isBoundedText(command.text, 1)
+        isBoundedText(command.text, 1) &&
+        (command.turn === undefined ||
+          command.turn === HOSTED_SLACK_AMBIENT_TURN)
       );
     }
     case HOSTED_TRANSCRIPT_PAGE_CHANNEL:
@@ -1181,6 +1280,7 @@ const MESSAGING_TURN_STATUS_CHANNELS: ReadonlySet<string> = new Set([
  *
  * - `slack` (CAN-7604): the message, transcript and turn-status calls above,
  *   to `slack-conversations`, with either turn status name.
+ *   CAN-9803 adds the relevance check, `{ text }` only.
  * - `telegram`, `discord`, `webhook` (CAN-9004): the same three calls, each to
  *   its own reserved target (`telegram-conversations` and so on), with the
  *   neutral turn status name only. Reviewed for CAN-9004 by Aaron Quirk.
@@ -1249,6 +1349,7 @@ export function hostedInvocationAllowed(
   switch (channel) {
     case HOSTED_SLACK_TURN_STATUS_CHANNEL:
     case HOSTED_MESSAGING_TURN_STATUS_CHANNEL:
+    case HOSTED_SLACK_RELEVANCE_CHANNEL:
       return false;
     case HOSTED_IPC_CHANNELS.providerUsageLimitsGet:
       return (
@@ -1382,6 +1483,44 @@ export const SLACK_THREAD_JUST_CLOSED_REFUSAL =
 export const SLACK_THREAD_TOO_LONG_REFUSAL =
   "This Slack thread's chat is too long to check for a repeated message.";
 
+/**
+ * The `turn` a Slack session's Orchestrator send names for an ambient turn
+ * (CAN-9801): a message someone other than the computer's owner wrote in a
+ * thread the owner's agent replied in. The computer runs it read-only, with
+ * every approval denied and nothing that starts work, or refuses it with
+ * {@link SLACK_AMBIENT_UNAVAILABLE_REFUSAL}. A computer that predates the
+ * field refuses the whole send ({@link hostedInvocationAllowed} holds the
+ * send to its exact shape), so an ambient turn never runs unrestricted.
+ */
+export const HOSTED_SLACK_AMBIENT_TURN = 'ambient';
+
+/**
+ * What an ambient Slack message's `userMessageId` starts with (CAN-9801). The
+ * computer reads a turn as ambient from its message ID, which every retry,
+ * resume and reload of the turn keeps, so no path that drops a request field
+ * can run it unrestricted. A send names {@link HOSTED_SLACK_AMBIENT_TURN}
+ * exactly when its ID has this prefix; the computer refuses any other pair.
+ */
+export const SLACK_AMBIENT_MESSAGE_ID_PREFIX = 'ambient-';
+
+/** Whether a message ID is an ambient Slack message's (CAN-9801). */
+export function isSlackAmbientMessageId(
+  messageId: string | undefined,
+): boolean {
+  return (
+    messageId !== undefined &&
+    messageId.startsWith(SLACK_AMBIENT_MESSAGE_ID_PREFIX)
+  );
+}
+
+/**
+ * The computer can't hold an ambient turn to its restricted tools (its
+ * Orchestrator runs on a harness without that policy), so it refuses the
+ * send. The web drops the message silently.
+ */
+export const SLACK_AMBIENT_UNAVAILABLE_REFUSAL =
+  "This computer can't answer Slack messages from other people.";
+
 /*
  * The whole final answer an Orchestrator gives to a Slack thread follow-up
  * that isn't meant for it (CAN-7832). The web's reply worker posts nothing
@@ -1389,6 +1528,22 @@ export const SLACK_THREAD_TOO_LONG_REFUSAL =
  * in the Slack turn prompt. A contract between desktop and web: never edit it.
  */
 export const SLACK_NO_REPLY_MARKER = '[[no-reply-needed]]';
+
+/**
+ * How the note an untagged Slack thread follow-up (CAN-7832) is sent with
+ * starts. The computer reads it (CAN-9804): a follow-up never moves its
+ * thread to another agent. A contract between desktop and web: never edit it.
+ */
+export const SLACK_FOLLOW_UP_NOTE_PREFIX = '[Slack follow-up:';
+
+/**
+ * The token an ambient Slack reply (CAN-9801) writes where it addresses the
+ * computer's owner ("I can pick this up if [[owner]] gives the go-ahead").
+ * The web's reply worker turns it into a mention of the owner, which the
+ * Orchestrator can't write itself: its Markdown is escaped. A contract
+ * between desktop and web: never edit it.
+ */
+export const SLACK_OWNER_MENTION_TOKEN = '[[owner]]';
 
 /*
  * The first-line markers an Orchestrator puts on a watcher-started Slack

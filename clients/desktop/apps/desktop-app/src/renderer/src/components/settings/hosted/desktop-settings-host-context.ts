@@ -59,7 +59,14 @@ export function hostedSettingsAccountFrom(
   return accountId ? { status: 'signed_in', accountId } : SIGNED_OUT_ACCOUNT;
 }
 
+/**
+ * Where the host's pages render: the Settings overlay, or the main window's
+ * `hosted-page` page (Timeline, Statistics and Digests).
+ */
+export type DesktopSettingsHostSurface = 'settings' | 'page';
+
 export interface DesktopSettingsHostContextValue {
+  readonly surface: DesktopSettingsHostSurface;
   readonly account: HostedSettingsAccount;
   /** The configured web origin, `''` until main has answered. */
   readonly webOrigin: string;

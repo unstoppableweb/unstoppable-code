@@ -53,7 +53,6 @@ import {
 } from './speed-policy';
 import { CODEX_NATIVE_REASONING_ROUTE_FAMILY } from '@canopy/execution-engine/lib/gateway-model-availability';
 import { formatAskUserAnswers } from '../canopy-tools/core';
-import { requestAnswersFromRenderer } from '../canopy-tools/session-runtime';
 import { rejectAllForSession } from '../mcp/pending-requests';
 import type {
   ApprovalCheckDisplay,
@@ -61,7 +60,7 @@ import type {
   ApprovalSessionHandle,
 } from '../approvals/approval-service';
 import { APPROVAL_REQUEST_RESOLVED } from '../approvals/approval-service';
-import type { SendableBrowserWindow } from '../lib/window-send';
+import type { AgentBrokerPort } from '../agents/agent-broker-port';
 import {
   logMainProcessError,
   logMainProcessWarn,
@@ -2462,7 +2461,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
   private readonly cwd: string;
   private readonly onEvent: ChatEventEmitter;
   private notificationAdmissions: Promise<void>[] | null = null;
-  private readonly getWindow: () => SendableBrowserWindow | null;
+  private readonly requestUserAnswers: AgentBrokerPort['requestUserAnswers'];
   private readonly projectId: string;
   private readonly worktreeId: string;
   private readonly chatId: string;
@@ -2781,7 +2780,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     initialThreadId?: string;
     initialExecutionUserMessageId?: string;
     onEvent: ChatEventEmitter;
-    getWindow: () => SendableBrowserWindow | null;
+    requestUserAnswers: AgentBrokerPort['requestUserAnswers'];
     extraEnv?: Record<string, string>;
     /** Extra `-c key=value` app-server config overrides (e.g. gateway provider). */
     configArgs?: string[];
@@ -2967,7 +2966,7 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
       }
       return;
     };
-    this.getWindow = opts.getWindow;
+    this.requestUserAnswers = opts.requestUserAnswers;
     this.mcpServersConfig = opts.mcpServersConfig;
     this.onMcpToolEvidence = opts.onMcpToolEvidence;
     this.threadConfig = opts.threadConfig;
@@ -5639,13 +5638,12 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     try {
       const cancellationGeneration =
         this.rendererQuestionCancellationGeneration;
-      const answers = await requestAnswersFromRenderer({
+      const answers = await this.requestUserAnswers({
         sessionKey: this.sessionKey,
         projectId: this.projectId,
         worktreeId: this.worktreeId,
         chatId: this.chatId,
         questions,
-        getWindow: this.getWindow,
         toolUseId,
         providerType: 'codex',
         onAwaitingUser: this.onAwaitingUser,
@@ -6486,13 +6484,12 @@ export class CodexAppServerClient implements CodexInteractiveOwner {
     try {
       const cancellationGeneration =
         this.rendererQuestionCancellationGeneration;
-      const answers = await requestAnswersFromRenderer({
+      const answers = await this.requestUserAnswers({
         sessionKey: this.sessionKey,
         projectId: this.projectId,
         worktreeId: this.worktreeId,
         chatId: this.chatId,
         questions: form.questions,
-        getWindow: this.getWindow,
         providerType: 'codex',
         onAwaitingUser: this.onAwaitingUser,
         signal: questionSignal,

@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 import { CanopyRequestMetadataSchema } from '../../common';
 import { CanopyJsonValueSchema } from '../../errors';
+import { boundedRecord } from '../../bounded-record';
 import {
   defineCanopyInstruction,
   defineCanopyInstructionRegistry,
@@ -140,12 +141,11 @@ export type CapabilitySetupConnectorToolLimit = z.output<
 >;
 
 /** Tool limits by connection external id. */
-const ConnectorToolLimitsSchema = z
-  .record(HostedIdSchema, CapabilitySetupConnectorToolLimitSchema)
-  .refine(
-    (limits) => Object.keys(limits).length <= CAPABILITY_SETUP_ITEM_LIMIT,
-    'Too many connection limits.',
-  );
+const ConnectorToolLimitsSchema = boundedRecord(
+  z.record(HostedIdSchema, CapabilitySetupConnectorToolLimitSchema),
+  CAPABILITY_SETUP_ITEM_LIMIT,
+  'Too many connection limits.',
+);
 
 /** A project's own connector setup, as stored and as written. */
 export const StoredProjectConnectorSetupSchema = z.strictObject({

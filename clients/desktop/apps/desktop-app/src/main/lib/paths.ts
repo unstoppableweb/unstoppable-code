@@ -366,6 +366,14 @@ export function getBotTaskResultsFilePath(): string {
   return join(getDataDir(), 'bot-task-results.json');
 }
 
+/**
+ * Slack interest terms the person removed (CAN-9803): never shared with the
+ * web again.
+ */
+export function getSlackInterestBlockListFilePath(): string {
+  return join(getDataDir(), 'slack-interest-block-list.json');
+}
+
 /** What each Bot chat's provider session started with (CAN-8236). */
 export function getBotChatMemorySessionsFilePath(): string {
   return join(getDataDir(), 'bot-chat-memory-sessions.json');

@@ -1,5 +1,6 @@
 import { saveChatPluginSelections } from '@/lib/chatPluginSelectionSave';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
+import { isPlanProposal } from '@canopy/desktop-shared/plan-review';
 import { mintFenceTokenFor } from '@/stores/chat/paired-computer/dispatch-fence';
 import { activeChatSelection } from '@/stores/chat/active-chat-selection';
 import { createPairedChat } from '@/stores/chat/paired-create-chat';
@@ -137,6 +138,7 @@ import {
 import { useChatAgentSecrets } from '@/hooks/useChatAgentSecrets';
 import { useWebCoreChatSecrets } from '@/hooks/useWebCoreChatSecrets';
 import { usePastedSecretGuard } from './usePastedSecretGuard';
+import { useActivityStore } from '@/stores/activityStore';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useComposerQuestions } from './useComposerQuestions';
 import {
@@ -2074,9 +2076,6 @@ function ChatInputContent({
   const lastEventAt = tab?.lastEventAt;
   const tabDiscovery = tab?.discovery;
   const trackedPlanId = tab?.trackedPlanId;
-  // Revision numbers belong to the tracked plan; without one, the first heading.
-  const planRevised =
-    trackedPlanId !== undefined && (tab?.latestRevisionNumber ?? 0) > 1;
   // This composer's chat in the composer's worktree. Its selectors run only
   // when this chat's tab changes, never for another chat's commit.
   const composerScope = targetOverride ?? selectedWorktree;
@@ -3422,6 +3421,75 @@ function ChatInputContent({
   });
   const pendingExit = pairedPlan.hidden ? null : resolvedExit;
   const planReadOnlyHint = pairedPlan.readOnlyHint;
+  const planExitRequestId = pendingExit?.requestId;
+  const displayedExitIsProposal = isPlanProposal({
+    reviewMode: pendingExit?.toolInput.reviewMode,
+    source: pendingExit?.source,
+  });
+  const proposalTracksAfterExit =
+    displayedExitIsProposal &&
+    (pendingExit?.source === 'codex' ||
+      pendingExit?.source === 'cursor' ||
+      pendingExit?.source === 'antigravity');
+  const tabRevisionNumber = tab?.latestRevisionNumber;
+  const hasTrackedProposalRevision = useActivityStore((state) => {
+    if (
+      !proposalTracksAfterExit ||
+      !planExitRequestId ||
+      !composerProjectId ||
+      !composerWorktreeId
+    )
+      return false;
+    const plan = state.trackedPlans[
+      `${composerProjectId}/${composerWorktreeId}`
+    ]?.find((entry) => entry.id === trackedPlanId);
+    if (!plan) return false;
+    return pairedComputerProjectId !== undefined
+      ? plan.latestRevisionNumber === tabRevisionNumber &&
+          plan.latestProposalRequestId === planExitRequestId
+      : plan.revisions.some(
+          (revision) =>
+            revision.revisionNumber === tabRevisionNumber &&
+            revision.proposalRequestId === planExitRequestId,
+        );
+  });
+  useEffect(() => {
+    if (
+      !proposalTracksAfterExit ||
+      !planExitRequestId ||
+      !trackedPlanId ||
+      !composerProjectId ||
+      !composerWorktreeId
+    )
+      return;
+    const activity = useActivityStore.getState();
+    const read =
+      pairedComputerProjectId !== undefined
+        ? activity.loadTrackedPlans(composerProjectId, composerWorktreeId)
+        : activity.ensureTrackedPlanLoaded(
+            composerProjectId,
+            composerWorktreeId,
+            trackedPlanId,
+          );
+    void read.catch((error: unknown) => {
+      reportClientAppError(error);
+    });
+  }, [
+    proposalTracksAfterExit,
+    planExitRequestId,
+    trackedPlanId,
+    composerProjectId,
+    composerWorktreeId,
+    pairedComputerProjectId,
+  ]);
+  const planRevisionNumber =
+    displayedExitIsProposal &&
+    trackedPlanId &&
+    planExitRequestId &&
+    planExitRequestId === tab?.pendingPlanExitRequestId &&
+    (pendingExit?.source === 'opencode' || hasTrackedProposalRevision)
+      ? tabRevisionNumber
+      : undefined;
 
   // The waiting plan whose unsent comments the prompt warns about. The exit
   // must be in this composer's own scope; identifiers from another scope
@@ -10752,7 +10820,9 @@ function ChatInputContent({
               pairedComputerProjectId === undefined ? planCommentsTarget : null
             }
             options={planReadOnlyHint === undefined ? planApprovalOptions : []}
-            revised={planRevised}
+            {...(planRevisionNumber === undefined
+              ? {}
+              : { revisionNumber: planRevisionNumber })}
             {...(planReadOnlyHint === undefined
               ? {}
               : { readOnlyHint: planReadOnlyHint })}

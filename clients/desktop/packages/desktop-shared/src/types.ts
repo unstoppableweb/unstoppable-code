@@ -26,13 +26,12 @@ import type {
   VoiceMediaEvent,
 } from './voice-call/media-channels';
 import type { CloneJobSnapshot } from '@canopy/protocol/clone-jobs';
-import type { BotId, PrimaryChatRefusal } from '@canopy/protocol/chat-targets';
+import type { BotId } from '@canopy/protocol/chat-targets';
 import {
   isLegacyWorkflowArchiveScopeId,
   isWorkflowAssistantScopeId,
+  PIPELINE_EDITOR_PROJECT_ID,
 } from '@canopy/protocol/chat-targets';
-import type { APP_SCOPE_PROJECT_IDS } from '@canopy/protocol/chat-targets';
-import type { ClaudeConnectorAvailability } from '@canopy/protocol/remote-control/shell';
 import type { ProjectDeletionPendingRecovery } from '@canopy/protocol/remote-control/shell/project-deletion-discard';
 import type { AntigravityModelEntry } from '@canopy/execution-engine/lib/antigravity-models';
 import type { OrganizationLayerView } from './lib/organization-capabilities';
@@ -337,7 +336,6 @@ import type {
 import type { InstallSharedAutomationBindings } from './lib/automation-install';
 import type { BotProposalsApi, BotsApi } from './lib/bot-proposals';
 import type {
-  AgentSendAcceptanceFacts,
   ChatCreationAction,
   ChatSendAction,
   ProjectMessageControlAction,
@@ -414,10 +412,6 @@ export type {
   CodeGraphReadFailure,
 } from './types/code-graph-tools';
 import type { WorktreeReplicaState } from './worktree-replica';
-import type {
-  TrackedPlanImplementationInput,
-  ChatPlanReviewApproval,
-} from '@canopy/protocol/remote-control/shell';
 import type { AppAdvisorCodeGraphAction } from './types/app-advisor-code-graph';
 import type { DataSharingOptInFeature } from '@canopy/protocol/canopy-server';
 import type { StarSourceRepositoryResult } from '@canopy/protocol/onboarding';
@@ -547,7 +541,6 @@ import type {
   RemoteControlApi,
 } from './types/remote-control';
 import type { BrowserProfileErrorCode } from '@canopy/protocol/browser-profiles';
-import type { FileDiffContext } from './types/code-review';
 import type { OrgProjectDeepLinkOpenEvent } from '@canopy/protocol/org-projects';
 import type {
   OrganizationInviteResult,
@@ -603,14 +596,6 @@ import type {
 } from '@canopy/protocol/ledger-view';
 import type { ConfiguredPromptReference } from '@canopy/protocol/configured-prompt-references';
 export type { ConfiguredPromptReference } from '@canopy/protocol/configured-prompt-references';
-import type {
-  ChatInputDeliveryAction,
-  SendWhileRunning,
-  ChatTurnPhase,
-  QueuedMessageRetryBlockedReason,
-  QueuedMessageWaitingReason,
-  SettingsHeldChange,
-} from '@canopy/protocol/remote-control/shell';
 export type { ChatTurnPhase } from '@canopy/protocol/remote-control/shell';
 export type { SendWhileRunning } from '@canopy/protocol/remote-control/shell';
 export type { QueuedMessageWaitingReason } from '@canopy/protocol/remote-control/shell';
@@ -642,7 +627,6 @@ import type { CopilotModelEntry } from '@canopy/execution-engine/types/copilot-m
 export { isCopilotModel } from '@canopy/execution-engine/lib/copilot-models';
 export type { CopilotModelEntry } from '@canopy/execution-engine/types/copilot-models';
 import type { TranscriptPage } from '@canopy/agent-transcript/transcript-storage';
-import type { PersistedVisualReference } from '@canopy/agent-transcript/types';
 import type {
   LocalMemoryScopeRequest,
   LocalMemoryFileSummary,
@@ -1043,7 +1027,6 @@ import type {
   StepLogLocator,
 } from '@canopy/execution-engine/types/pipeline';
 import type {
-  AgentArtifactCarryByTurn,
   AgentArtifactNavigationRequest,
   AgentArtifactNavigationResponse,
 } from './types/agent-artifacts';
@@ -2615,15 +2598,7 @@ export { LEGACY_DEFAULT_COWORK_WORKSPACE_NAMES } from '@canopy/protocol';
  */
 export const PLAN_EXPLORE_CHAT_PROJECT_ID = 'plan-explore-chat';
 
-/**
- * Sentinel project id used by the Code Review chat scope. A code-review chat
- * reuses the existing worktree-chat machinery with
- * `projectId = CODE_REVIEW_CHAT_PROJECT_ID` and `worktreeId = <real
- * worktreeId>`. The main process resolves the sentinel's real working
- * directory and chat-tabs file via a persisted worktreeId → project registry,
- * mirroring {@link PLAN_EXPLORE_CHAT_PROJECT_ID}.
- */
-export const CODE_REVIEW_CHAT_PROJECT_ID = 'code-review-chat';
+export { CODE_REVIEW_CHAT_PROJECT_ID } from '@canopy/protocol/chat-targets';
 
 /**
  * Sentinel project id for the local Cursor approval-check diagnostic. Main
@@ -2638,21 +2613,7 @@ export const CURSOR_APPROVAL_CHECK_PROJECT_ID = 'cursor-approval-check';
  */
 export const CLOUD_REACH_BACK_APPROVAL_PROJECT_ID = 'cloud-reach-back';
 
-/**
- * Reserved app-managed workspace id used to key view state (panel layout and
- * other worktree-scoped renderer state) for the shared-container recipient
- * surface, with the containerId in the `worktreeId` slot — the same shape App
- * Advisor uses. It is NOT a user workspace and must never appear in
- * `workspaces/index.json`; `paths.ts` routes it to
- * `app-workspaces/shared-container-viewer/` so nothing is written under the
- * user workspace root. Sealed replica content stays at
- * `shared-containers/{containerId}/revisions/{revisionId}/`, so purging a
- * revision never rewrites view state.
- */
-// A literal, so the storage ownership census can resolve the paths keyed by
-// it; `satisfies` keeps it equal to the reserved ID.
-export const SHARED_CONTAINER_VIEWER_PROJECT_ID =
-  'shared-container-viewer' satisfies typeof APP_SCOPE_PROJECT_IDS.sharedContainerViewer;
+export { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/protocol/chat-targets';
 
 /**
  * Scope key for the code-review chat sentinel scope: the sentinel scope's
@@ -2692,15 +2653,7 @@ export const APP_ADVISOR_WORKTREE_ID = 'global';
 // Pipeline Editor chat identity constants
 // ---------------------------------------------------------------------------
 
-/**
- * Synthetic project id used by the embedded Pipeline-Editor chat drawer (the
- * AI assistant that edits the mounted pipeline YAML live and auto-saves). Lives
- * alongside the other chat-scope sentinels so storage keyed by
- * `(projectId, worktreeId)` keeps pipeline-editor sessions isolated from real
- * projects and from the App Advisor. Co-located chat tabs are keyed on this
- * projectId by `resolveChatTabsFilePath`.
- */
-export const PIPELINE_EDITOR_PROJECT_ID = 'pipeline-editor';
+export { PIPELINE_EDITOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
 
 /**
  * Synthetic worktree id paired with {@link PIPELINE_EDITOR_PROJECT_ID}.
@@ -4197,13 +4150,6 @@ export interface WorktreeCreationIdentity {
 
 export type WorktreeLabelSource = 'generated' | 'manual';
 
-/**
- * Who created a task (BOTS-21). Set only from the trusted caller that
- * created it, never from an agent's input, and kept after the Bot stops
- * monitoring it, so it is also provenance.
- */
-export type TaskCreator = { kind: 'bot'; botId: BotId };
-
 export interface WorktreeData {
   creation?: WorktreeCreationIdentity;
   /** The Bot that created this worktree, when a Bot did (BOTS-21). */
@@ -4511,17 +4457,6 @@ export interface ProjectsFile {
 export interface WorktreesFile {
   version: 2;
   worktrees: WorktreeData[];
-}
-
-/** Compact reference to a chat that contributes to a worktree badge. */
-export interface WorktreeChatBadgeChatRef {
-  chatId: string;
-  title?: string;
-  providerType?: AgentProviderType;
-  /** Short last-agent-response snippet for the unread hover popover. */
-  preview?: string;
-  /** Set when the user marked the chat unread themselves. */
-  markedUnread?: boolean;
 }
 
 /**
@@ -8375,88 +8310,9 @@ export interface ChatSendMessageResult {
   watcherDeliveryHeld?: ChatWatcherHeldOutcome;
 }
 
-export interface HostQueuedMessageView {
-  id: string;
-  /** Stable transcript identity retained across separate queue/message events. */
-  supersedesUserMessageId?: string;
-  /** Host-owned human/automated attribution, shared with the Portal projection. */
-  promptSource?: 'human' | 'automated';
-  autoResume?: AutoResumeMetadata;
-  text: string;
-  fileReferences?: FileReference[];
-  attachmentPaths?: string[];
-  attachmentPromptContexts?: ChatAttachmentPromptContext[];
-  inputMode?: 'typed' | 'voice';
-  origin: ChatQueueOrigin;
-  enqueuedAtMs: number;
-  /** The entry's revision (CAN-4112); send it back as the queue command's revision. */
-  revision?: number;
-  turnPhase?: ChatTurnPhase;
-  editLocked?: boolean;
-  /**
-   * Transient: Run now is locked while edit and delete still work, as for a
-   * row queued behind a turn its worktree's Git setup holds.
-   */
-  forceLocked?: true;
-  /** Host-authoritative eligibility for moving this row into the active turn. */
-  canSteer?: boolean;
-  /** Steer must wait for the next turn to apply this message's tool selections. */
-  steerBlockedByCapabilityChange?: boolean;
-  /** Transient, like `turnPhase`: why main is holding this row. */
-  waitingReason?: QueuedMessageWaitingReason;
-  /**
-   * Transient, with `waitingReason: 'remote_held'`: the name of the computer
-   * that sent this held row, from this computer's pairing record. Display
-   * only (CAN-7947).
-   */
-  heldRemoteSenderLabel?: string;
-  /** Transient host-owned send restriction; never persisted with the queue. */
-  retryBlockedReason?: QueuedMessageRetryBlockedReason;
-  /** A held row still requires explicit Retry after funding is confirmed. */
-  retryable?: boolean;
-  /**
-   * Transient: sending this row would restart the session with changed
-   * settings and stop live native background work, so main holds it.
-   */
-  blockedByBackgroundWork?: true;
-  /**
-   * Transient: sending this row's saved request now would restart the session
-   * and stop live native background work. Names the settings that differ.
-   */
-  restartHeldChanges?: readonly SettingsHeldChange[];
-  /** Present when the queued message was generated by a fired Canopy watcher. */
-  watcherFired?: ChatWatcherFiredInfo;
-  /** Public captured sender labels only; no hidden context or owner evidence. */
-  agentSent?: AgentSentInfo;
-}
-
-export interface ChatQueueTarget {
-  projectId: string;
-  worktreeId: string;
-  chatId: string;
-}
-
-export interface ChatQueueUpdatedEvent extends ChatQueueTarget {
-  queue: HostQueuedMessageView[];
-  /**
-   * Delegations whose request to this chat is queued and not yet claimed, in
-   * queue order. Carries ids only; internal rows never appear in `queue`.
-   */
-  waitingDelegationIds?: string[];
-  /**
-   * The chat's current settings would restart its session while native
-   * background work is live, so a send would wait for that work to end.
-   */
-  restartHeldByBackgroundWork?: true;
-}
-
 export interface ChatQueueSnapshotRequest {
   projectId: string;
   worktreeId: string;
-}
-
-export interface ChatQueueEntryRequest extends ChatQueueTarget {
-  entryId: string;
 }
 
 /** `chat:queue-force` (CAN-7947). */
@@ -8469,21 +8325,6 @@ export interface ChatQueueForceRequest extends ChatQueueEntryRequest {
   releaseHold?: true;
   /** The entry revision the person saw (CAN-4112). */
   entryRevision?: number;
-}
-
-export interface ChatQueueEditRequest extends ChatQueueEntryRequest {
-  text: string;
-  fileReferences?: FileReference[];
-  attachmentPaths?: string[];
-  attachmentPromptContexts?: ChatAttachmentPromptContext[];
-  inputMode?: 'typed' | 'voice';
-  /**
-   * Host-only (CAN-8335): another computer wrote this text, so the edited
-   * row's request carries {@link ChatSendMessageRequest.remoteInput}.
-   */
-  remoteInput?: true;
-  /** Host-only; see {@link ChatSendMessageRequest.remoteSenderLabel}. */
-  remoteSenderLabel?: string;
 }
 
 export interface ChatQueueSetEditLockRequest extends ChatQueueEntryRequest {
@@ -9512,75 +9353,6 @@ export function canSwitchProviderInPlace(
   );
 }
 
-/** Renderer-adjustable tab metadata. Unknown keys are rejected at IPC. */
-export interface ChatTabSettingsPatch {
-  /** Omission preserves the user-owned name; null clears it. */
-  customTitle?: string | null;
-  /** Main-owned read state, used by atomic lifecycle transactions. */
-  unread?: boolean;
-  /** Main-generated chat summary shown on hover. */
-  description?: string;
-  /** Null clears the one-turn auto-archive marker. */
-  autoArchive?: boolean | null;
-  pinned?: boolean;
-  /** Omission preserves the view mode; null removes it (raw fallback). */
-  fileViewMode?: FileTabViewMode | null;
-  fileDiffContext?: FileDiffContext;
-  /**
-   * File-tab-only: assigns a file into an empty file tab (or retargets the
-   * tab). Rejected for chat tabs.
-   */
-  filePath?: string;
-  /** File-tab-only: the display title accompanying a `filePath` assignment. */
-  title?: string;
-  providerType?: AgentProviderType;
-  model?: ChatModel;
-  /** Null returns a persisted Auto chat to manual mode. */
-  modelSelectionMode?: 'auto' | null;
-  modelExplicitlyChosen?: boolean;
-  billingExplicitlyChosen?: boolean;
-  thinkingLevelExplicit?: boolean;
-  // Approval mode changes only through `chat.set_approval_mode`.
-  /** Durable Claude resume id or Codex thread id; null clears continuity. */
-  sdkSessionId?: string | null;
-  /** Global Instructions block captured with the durable provider session. */
-  globalInstructionsSnapshot?: string;
-  modelConfig?: AgentModelConfig;
-  thinkingLevel?: ThinkingLevel;
-  codexFastModeEnabled?: boolean | null;
-  planMode?: boolean;
-  proposalMode?: 'optional' | 'required';
-  pluginSelections?: ChatTabPluginSelections;
-  deferredToolsAllowed?: boolean;
-  interfaceMode?: ChatInterfaceMode | null;
-  selectedRepoId?: string | null;
-  /** Null clears a dismissal when a newer attention-worthy state arrives. */
-  attentionDismissedAt?: number | null;
-  aiCreditsRouting?: AiCreditsRoutingState | null;
-  subscriptionBillingOverride?: boolean;
-  /** Null revokes the persisted shared-run consent marker. */
-  sharedRun?: SharedRunMetadata | null;
-  scheduledSendDraft?: { runAt: string } | null;
-  /** Null clears the one-shot reset-to-point attachment after consumption. */
-  pendingRevertAttachmentPath?: string | null;
-  /** Main-owned one-shot watcher transition fields. */
-  newChatStartedWatcherPending?: boolean | null;
-  newChatStartedWatcherFiredAt?: string | null;
-  /** Opaque provider plan proposal; null explicitly clears restored approval. */
-  pendingPlanExit?: Record<string, unknown> | null;
-  pendingPlanExitRequestId?: string | null;
-  /** Registration is atomic with send; settings may replay its identity or clear. */
-  trackedPlanImplementation?: TrackedPlanImplementationInput | null;
-  trackedPlanId?: string | null;
-  trackedPlanSource?: TrackedPlanSource | null;
-  trackedPlanReviewStatus?: TrackedPlanReviewStatus | null;
-  hasOutstandingProposal?: boolean;
-  latestRevisionNumber?: number | null;
-  pendingSystemInstructions?: PendingSystemInstruction[] | null;
-  /** Durable agent-run receipts keyed by the owning user turn. */
-  agentArtifactCarryByTurn?: AgentArtifactCarryByTurn | null;
-}
-
 /**
  * Canonical metadata keys supported by compatibility snapshot compaction.
  * Compaction also carries `approvalMode`, which no settings patch accepts.
@@ -9632,411 +9404,6 @@ export const CHAT_TAB_SETTINGS_PATCH_KEYS = [
   'pendingSystemInstructions',
   'agentArtifactCarryByTurn',
 ] as const satisfies readonly (keyof ChatTabSettingsPatch | 'approvalMode')[];
-
-export type RemoteControlChatSendReceiptProbe =
-  | { outcome: 'missing' | 'conflict' }
-  | { outcome: 'matched'; receipt: PersistedCommandReceipt };
-
-export interface ChatCreateTabCommand {
-  type: 'chat.create_tab';
-  tabId: string;
-  /**
-   * Optional complete persisted seed for cross-scope operations such as
-   * branching a chat into a newly created worktree. Main validates the seed
-   * and commits it atomically instead of relying on removed renderer snapshot
-   * persistence.
-   */
-  seedTab?: PersistedChatTab;
-  /**
-   * The empty chat a client adds because it saw the scope without one. Main
-   * creates nothing when the scope already has a chat by then (another client
-   * or a main-side send won the race) and reports that chat as `entityId`.
-   */
-  starter?: boolean;
-  title?: string;
-  providerType?: AgentProviderType;
-  model?: ChatModel;
-  /** Model seeded from the current default and safe to reconcile while pristine. */
-  defaultStampModel?: ChatModel;
-  modelConfig?: AgentModelConfig;
-  planMode?: boolean;
-  proposalMode?: 'optional' | 'required';
-  pluginSelections?: ChatTabPluginSelections;
-  deferredToolsAllowed?: boolean;
-  interfaceMode?: ChatInterfaceMode;
-  selectedRepoId?: string;
-  approvalMode?: ApprovalMode;
-  aiCreditsRouting?: AiCreditsRoutingState;
-  subscriptionBillingOverride?: boolean;
-}
-
-export interface ChatCreateFileTabCommand {
-  type: 'chat.create_file_tab';
-  tabId: string;
-  filePath: string;
-  /** False creates the tab without changing the canonical active tab. */
-  activate?: boolean;
-  title?: string;
-  viewMode?: FileTabViewMode;
-  pinned?: boolean;
-}
-
-export interface ChatSendMessageCommand {
-  /** Registered durably with admission, before any provider can run. */
-  trackedPlanImplementation?: TrackedPlanImplementationInput;
-  /** Checked and committed with the implementation message. */
-  planReviewApproval?: ChatPlanReviewApproval;
-  type: 'chat.send_message';
-  chatId: string;
-  userMessageId: string;
-  text: string;
-  model?: ChatModel;
-  providerType?: ChatSendMessageRequest['providerType'];
-  /** Captured with the accepted message so queued dispatch cannot change it. */
-  modelSelectionMode?: 'auto';
-  /** Optional send-time repository selection persisted before dispatch. */
-  selectedRepoId?: string;
-  /** Explicit composer settings committed with the message before dispatch. */
-  modelConfig?: AgentModelConfig;
-  planMode?: boolean;
-  codexProposalMode?: 'optional' | 'required';
-  inputMode?: 'typed' | 'voice';
-  /** Absent means `queue`. Carried untouched; no host reads it yet (CAN-7349). */
-  sendWhileRunning?: SendWhileRunning;
-  steerTurnId?: string;
-  fileReferences?: FileReference[];
-  attachmentPaths?: string[];
-  /** Attach-time prompt treatment cannot be reconstructed from paths. */
-  attachmentPromptContexts?: ChatAttachmentPromptContext[];
-  /**
-   * Main-only trusted agent-send fields; see
-   * {@link ChatSendMessageRequest.agentSent}. Renderer IPC, Portal commands and
-   * public tool schemas must reject them.
-   */
-  agentSent?: ChatSendMessageRequest['agentSent'];
-  /** Main-only; see {@link ChatSendMessageRequest.remoteInput}. */
-  remoteInput?: ChatSendMessageRequest['remoteInput'];
-  /** Main-only; see {@link ChatSendMessageRequest.remoteSenderLabel}. */
-  remoteSenderLabel?: ChatSendMessageRequest['remoteSenderLabel'];
-  agentSenderProvenance?: ChatSendMessageRequest['agentSenderProvenance'];
-  hiddenContext?: ChatSendMessageRequest['hiddenContext'];
-  agentSendSetup?: ChatSendMessageRequest['agentSendSetup'];
-  /**
-   * Main-only: a pipeline send's per-turn settings (D2), accepted only with
-   * pipeline sender metadata. Renderer IPC, Portal commands and public tool
-   * schemas must reject it.
-   */
-  turnOverride?: ChatSendTurnOverride;
-  /**
-   * Main-only: accepted only with an automation-only pipeline sender.
-   * Renderer IPC, Portal commands and public tool schemas must reject it.
-   */
-  automationDispatch?: ChatSendAutomationDispatch;
-}
-
-/**
- * Records a prompt delivered directly to a Claude terminal, including an
- * initial CLI argument or a replay-safe watcher write. Unlike
- * chat.send_message, this command must not dispatch a second provider turn.
- */
-export interface ChatCommitTerminalInitialPromptCommand {
-  type: 'chat.commit_terminal_initial_prompt';
-  chatId: string;
-  userMessageId: string;
-  turnTimerMessageId: string;
-  text: string;
-  inputMode?: 'typed' | 'voice';
-  fileReferences?: FileReference[];
-  attachmentPaths?: string[];
-  attachmentPromptContexts?: ChatAttachmentPromptContext[];
-  pendingSystemInstructionIds?: string[];
-  /** Attribution persisted with watcher-generated terminal prompts. */
-  watcherFired?: ChatWatcherFiredInfo;
-}
-
-export type ChatCommand =
-  | ChatCreateTabCommand
-  | ChatCreateFileTabCommand
-  | { type: 'chat.activate_tab'; tabId: string }
-  | { type: 'chat.reorder_tabs'; tabIds: string[] }
-  | {
-      type: 'chat.close_tab';
-      tabId: string;
-      /**
-       * `archive` moves the tab into the worktree archive; `discard_empty`
-       * removes only a deliberately blank starter (or file tab). `discard`
-       * hard-removes a contentful chat and is accepted only for the synthetic
-       * sentinel scopes whose closes never archive (plan explore, code
-       * review, pipeline editor) — a real worktree/cowork chat can never be
-       * silently deleted through it.
-       */
-      mode: 'archive' | 'discard_empty' | 'discard';
-      /** Optional fresh starter created atomically when closing the last tab. */
-      replacementTabId?: string;
-      /** Fully resolved fresh starter persisted by the same close revision. */
-      replacementTab?: ChatCreateTabCommand;
-    }
-  | {
-      /** Close several tabs in one revision so one close cannot stale another. */
-      type: 'chat.close_tabs';
-      targets: Array<{
-        tabId: string;
-        mode: 'archive' | 'discard_empty' | 'discard';
-      }>;
-      /** Optional fresh starter created atomically when every tab is closed. */
-      replacementTabId?: string;
-      /** Fully resolved fresh starter persisted by the same close revision. */
-      replacementTab?: ChatCreateTabCommand;
-    }
-  | {
-      type: 'chat.patch_tab_settings';
-      tabId: string;
-      patch: ChatTabSettingsPatch;
-      /** Rejects a stale plan-resolution patch aimed at an older proposal. */
-      expectedPendingPlanExitRequestId?: string;
-      /** Rejects an approval of a revision the chat no longer links (CAN-9448). */
-      expectedTrackedPlanRevision?: { planId: string; revisionNumber: number };
-      /**
-       * Rejects a selection patch computed from selections that changed
-       * since the caller read them, so the patch cannot drop a newer edit.
-       */
-      expectedPluginSelections?: ChatTabPluginSelections;
-    }
-  | {
-      /** Main-owned atomic model/provider transition. */
-      type: 'chat.set_model';
-      /** Desired execution harness for a fresh chat, validated by main. */
-      executionHarness?: ModelHarness;
-      tabId: string;
-      model: ChatModel;
-      providerType: AgentProviderType;
-      settings?: {
-        thinkingLevel: ThinkingLevel;
-        modelConfig: AgentModelConfig;
-        codexFastModeEnabled: boolean;
-        interfaceMode: ChatInterfaceMode | null;
-      };
-      /** Main-only Auto transitions update the model without exiting Auto. */
-      preserveModelSelectionMode?: true;
-      /** Main-only: the user message whose turn Auto routed to this model. */
-      autoRoutedMessageId?: string;
-      /** Optional system notice persisted atomically with an automatic change. */
-      notice?: ChatModelChangeNotice;
-    }
-  | {
-      /**
-       * Main-only durable half of an approval-mode transition. Main orders it
-       * against the live runtimes; chat command IPC rejects it.
-       */
-      type: 'chat.set_approval_mode';
-      tabId: string;
-      approvalMode: ApprovalMode;
-    }
-  | {
-      type: 'chat.mark_read';
-      chatId: string;
-      /**
-       * The chat's marker revision the acknowledgement saw
-       * (`markerRevision`, CAN-7866). Required from another computer's
-       * window; this computer's own windows omit it.
-       */
-      attentionVersion?: number;
-      /** The chat's committed transcript revision it saw (CAN-7866). */
-      transcriptRevision?: number;
-    }
-  | { type: 'chat.mark_unread'; chatId: string; manual?: true }
-  | {
-      type: 'chat.dismiss_attention';
-      chatId: string;
-      /** The chat's marker revision the acknowledgement saw (CAN-7866). */
-      attentionVersion?: number;
-      /** The chat's committed transcript revision it saw (CAN-7866). */
-      transcriptRevision?: number;
-    }
-  | ChatSendMessageCommand
-  | ChatCommitTerminalInitialPromptCommand
-  | {
-      /** Report refusal before an admitted plan implementation reaches its provider. */
-      type: 'chat.reject_plan_implementation_delivery';
-      chatId: string;
-      userMessageId: string;
-    }
-  | {
-      type: 'chat.edit_queued_message';
-      chatId: string;
-      queuedMessageId: string;
-      text: string;
-      inputMode?: 'typed' | 'voice';
-      fileReferences?: FileReference[];
-      attachmentPaths?: string[];
-      attachmentPromptContexts?: ChatAttachmentPromptContext[];
-      /** The entry revision the caller read (CAN-4112). */
-      queuedMessageRevision?: number;
-    }
-  | {
-      /** Places the queued entry before `beforeQueuedMessageId`; null moves it to the tail. */
-      type: 'chat.move_queued_message';
-      chatId: string;
-      queuedMessageId: string;
-      beforeQueuedMessageId: string | null;
-      /** The entry revision the caller read (CAN-4112). */
-      queuedMessageRevision?: number;
-    }
-  | {
-      type: 'chat.cancel_queued_message';
-      chatId: string;
-      queuedMessageId: string;
-      /** The entry revision the caller read (CAN-4112). */
-      queuedMessageRevision?: number;
-    }
-  | {
-      type: 'chat.force_queued_message';
-      chatId: string;
-      queuedMessageId: string;
-      /** The entry revision the caller read (CAN-4112). */
-      queuedMessageRevision?: number;
-    }
-  | {
-      type: 'chat.steer_queued_message';
-      chatId: string;
-      queuedMessageId: string;
-      /** Main-only: the steering agent; IPC and Portal never accept it. */
-      agentSteeringActor?: ChatAgentSentInfo['sender'];
-      /** The entry revision the caller read (CAN-4112). */
-      queuedMessageRevision?: number;
-    }
-  | {
-      /** Hold or release a queued message for editing (CAN-4112). */
-      type: 'chat.set_queued_message_edit_lock';
-      chatId: string;
-      queuedMessageId: string;
-      locked: boolean;
-      /** The holder's acquisition; an unlock names the acquisition it releases. */
-      acquisitionId?: string;
-      /** The entry revision the caller read. */
-      queuedMessageRevision?: number;
-    }
-  | {
-      type: 'chat.input_delivery_action';
-      chatId: string;
-      rowId: string;
-      rowRevision: number;
-      action: ChatInputDeliveryAction;
-      text?: string;
-      /**
-       * A controller's edit session (CAN-8815): minted at its Edit, sent with
-       * that editor's draft, Save and Close. A UUID.
-       */
-      editToken?: string;
-    }
-  | {
-      type: 'chat.answer_question';
-      chatId: string;
-      questionId: string;
-      answers: McpQuestionAnswer[];
-    }
-  | { type: 'chat.dismiss_question'; chatId: string; questionId: string }
-  | {
-      type: 'chat.archive_tab';
-      tabId: string;
-      unread?: boolean;
-      keepSession?: boolean;
-    }
-  | {
-      type: 'chat.restore_archive';
-      archiveEntryId: string;
-      targetTabId?: string;
-    }
-  | {
-      type: 'chat.mark_archive_read';
-      archiveEntryId: string;
-      unread: boolean;
-    }
-  | { type: 'chat.mark_all_archives_read' }
-  | {
-      type: 'chat.fork_tab';
-      sourceTabId: string;
-      targetTabId: string;
-      atMessageId?: string;
-      sourceSdkSessionId?: string;
-      syncWarning?: string;
-      cloneMode?: 'continuation';
-      /** Empty target metadata combined with the canonical source transcript. */
-      destinationTab?: PersistedChatTab;
-    }
-  | {
-      type: 'chat.reset_to_point';
-      chatId: string;
-      userMessageId: string;
-      blockId?: string;
-    }
-  | {
-      type: 'chat.import_session';
-      targetChatId: string;
-      source:
-        | { kind: 'session_export'; exportId: string }
-        | {
-            kind: 'transcript';
-            providerType: AgentProviderType;
-            content: string;
-          };
-    }
-  | {
-      type: 'chat.set_scheduled_send_draft';
-      chatId: string;
-      draft: { runAt: string } | null;
-      clearPendingRevertAttachment?: boolean;
-    };
-
-export interface ChatCommandEnvelope<T extends ChatCommand = ChatCommand> {
-  schemaVersion: 1;
-  commandId: string;
-  projectId: string;
-  worktreeId: string;
-  /** Host dispatch origin; omitted renderer commands default to desktop. */
-  origin?: ChatQueueOrigin;
-  expectedRevision?: number;
-  expectedTabRevision?: number;
-  command: T;
-}
-
-export interface ChatCommandResult {
-  commandId: string;
-  revision: number;
-  outcome: ChatCommandOutcome;
-  reason?: string;
-  /** Set with `outcome: 'rejected'` when a Primary chat refused the command. */
-  refusal?: PrimaryChatRefusal;
-  entityId?: string;
-  messageId?: string;
-  /** The `archivedAt` of the archive entries an archiving command wrote. */
-  archivedAt?: string;
-}
-
-export interface ChatStateSnapshot {
-  schemaVersion: 1;
-  projectId: string;
-  worktreeId: string;
-  revision: number;
-  tabsFile: ChatTabsFile;
-  archives: ArchivedChatSummary[];
-  runtimeByChatId: Record<string, ChatRuntimeState>;
-  queue: ChatQueueUpdatedEvent[];
-  /** Non-destructive snapshot recovery warning surfaced by the renderer. */
-  recoveryError?: string;
-}
-
-export interface ChatStateChangedEvent {
-  schemaVersion: 1;
-  /** Stable producer identity used for reconnect and duplicate-delivery dedupe. */
-  eventId: string;
-  occurredAt: string;
-  projectId: string;
-  worktreeId: string;
-  baseRevision: number;
-  revision: number;
-  changes: ChatStateChange[];
-}
 
 /**
  * The chat scopes whose `chat:state-changed` events a window's renderer
@@ -10099,25 +9466,6 @@ export interface ChatInterestDeclaration {
 export interface ChatToolOutputCancelRequest {
   requestId: string;
 }
-/** A byte-range transcript result with optional run-level truncation evidence. */
-export interface ChatTranscriptContentResponse extends ChatToolOutputResponse {
-  /** Present only when the delegation run is known to have truncated output. */
-  runTruncated?: true;
-}
-/** One raw byte range of a promoted chat visual; see `core.chat.visual.read`. */
-export interface ChatVisualReadRequest extends ChatGetStateRequest {
-  archivedContainerId?: string;
-  standaloneHistory?: boolean;
-  chatId: string;
-  messageId: string;
-  toolUseId: string;
-  /** The full reference on the owning `tool_result` block. */
-  reference: PersistedVisualReference;
-  /** Raw byte offset, 0 to `reference.byteLength`. */
-  offset: number;
-  /** Raw bytes to read, 1 to 1,048,576. */
-  limit: number;
-}
 /** IPC result: the `core.chat.visual.read` result with base64 `data`. */
 export interface ChatVisualReadResult {
   data: string;
@@ -10127,173 +9475,8 @@ export interface ChatVisualReadResult {
   sha256: string;
 }
 
-export type ChatCommandRequest = ChatCommandEnvelope<ChatCommand>;
 export type ChatGetStateResponse = ChatStateSnapshot;
 export type ChatCommandResponse = ChatCommandResult;
-
-export type PreparedChatCreateTabResult =
-  | {
-      outcome: 'ready';
-      command: Extract<ChatCommand, { type: 'chat.create_tab' }>;
-      /** Host-only post-commit work, run only when the create applies. */
-      onCommitted?: () => void;
-    }
-  | {
-      outcome: 'rejected';
-      reason: string;
-    };
-
-export interface ChatCommandExecutionOptions {
-  canCommitCreate?: () => boolean;
-  /**
-   * Optional async guard re-run at the durable publication boundary for
-   * `chat.create_tab` (for example verifying a remote one-window target is
-   * still registered on the host). Returns a rejection reason to abort, or
-   * null/undefined to allow commit.
-   */
-  verifyCanCommitCreate?: () => Promise<string | null | undefined>;
-  canCommitSend?: () => boolean;
-  /**
-   * Host-only: a one-window controller's queue action acts only on a live
-   * queued row, never a terminal's retained input (CAN-8532).
-   */
-  queueLiveRowsOnly?: true;
-  /**
-   * Host-only: a remote controller's pairing for a settings patch or model
-   * change, checked again as the write publishes, so one that waited for
-   * admission while the pairing went changes nothing (CAN-7868).
-   */
-  canCommitSettings?: () => boolean;
-  /**
-   * Host-only: the provider a remote caller's model change was decided on.
-   * The change is refused if the saved chat moved to another provider
-   * while it waited, so a confirmation never applies to a state it didn't
-   * see, and a move to another provider waits for a running turn
-   * (CAN-7868).
-   */
-  expectedProviderType?: AgentProviderType;
-  /**
-   * Host-only: a remote caller's model change that wasn't confirmed as a
-   * provider switch. The write refuses it if the saved chat has started and
-   * the change moves it to another provider, whatever the caller saw before
-   * its wait for admission (CAN-7868).
-   */
-  requireProviderSwitchConfirmation?: true;
-  /**
-   * Host-only: resolves a new chat tab's host defaults for a fresh command ID
-   * after receipt lookup, so retries replay the saved receipt without
-   * re-seeding and refused creates write nothing before commit (CAN-7907).
-   */
-  prepareCreateTab?: (
-    scope: { projectId: string; worktreeId: string },
-    command: Extract<ChatCommand, { type: 'chat.create_tab' }>,
-  ) => Promise<PreparedChatCreateTabResult>;
-  portalSend?: RemoteControlChatSendIdentity;
-  /**
-   * Host-only: reports the queue's acceptance decision for a trusted agent
-   * send, under the accepting command. Never on a portable receipt.
-   */
-  onAgentSendAccepted?: (acceptance: AgentSendAcceptanceFacts) => void;
-  /**
-   * Host-only: a trusted agent creation keeps the scope's active tab. The new
-   * tab becomes active only when the scope has none.
-   */
-  preserveActiveTab?: true;
-  /**
-   * Host-only: a remote controller's bridge or a hosted controller sent this
-   * command (CAN-7865). Its answer or dismissal of a secret or person-only
-   * question is refused, and so is its Auto for a started chat Auto would
-   * move to another provider (CAN-7868).
-   */
-  remoteController?: true;
-  /**
-   * Host-only: the remote controller is another desktop's one-window main
-   * window (CAN-8569), not a separate window or web Remote Control.
-   */
-  oneWindowController?: true;
-  /**
-   * Host-only: this send or answer is another computer's input (CAN-8335).
-   * The accepted message carries {@link ChatSendMessageRequest.remoteInput}.
-   */
-  remoteInput?: true;
-  /** Host-only; see {@link ChatSendMessageRequest.remoteSenderLabel}. */
-  remoteSenderLabel?: string;
-  /**
-   * Host-only (CAN-8548): the remote controller session that owns the queued
-   * message edit holds this command takes. Another session can't edit or
-   * release them, and they are released when the session ends.
-   */
-  remoteHoldOwner?: string;
-  /**
-   * Host-only (CAN-7947): a Run now pressed in this computer's window, the
-   * only force that may release a held row. Set only by the
-   * `chat:queue-force` handler for this computer's own window; no request,
-   * command or core operation carries it.
-   */
-  releaseHold?: true;
-}
-
-/** Structural backend seam consumed by IPC and Portal transport adapters. */
-export interface ChatStateCommandPort {
-  getRemoteControlSendReceipt?(request: {
-    projectId: string;
-    worktreeId: string;
-    commandId: string;
-    identity: RemoteControlChatSendIdentity;
-  }): Promise<RemoteControlChatSendReceiptProbe>;
-  /** Read a durable command receipt without replaying the command's effects. */
-  getCommandReceipt?(request: {
-    projectId: string;
-    worktreeId: string;
-    commandId: string;
-  }): Promise<PersistedCommandReceipt | null>;
-  searchTranscript(
-    request: ChatTranscriptSearchRequest,
-    signal?: AbortSignal,
-  ): Promise<ChatTranscriptSearchResult>;
-  getState(request: ChatGetStateRequest): Promise<ChatStateSnapshot>;
-  getTranscriptPage(
-    request: ChatTranscriptPageRequest,
-  ): Promise<TranscriptPage>;
-  readToolOutput(
-    request: ChatToolOutputRequest,
-    signal?: AbortSignal,
-  ): Promise<ChatToolOutputResponse>;
-  /** A byte range of one stored body field; absent on hosts without it. */
-  readTranscriptContent?(
-    request: ChatTranscriptContentRequest,
-    signal?: AbortSignal,
-  ): Promise<ChatTranscriptContentResponse>;
-  /** One page of a row's logical blocks; absent on hosts without it. */
-  getTranscriptBlocks?(
-    request: ChatTranscriptBlocksRequest,
-    signal?: AbortSignal,
-  ): Promise<ChatTranscriptBlocksPage>;
-  readVisual(
-    request: ChatVisualReadRequest,
-    signal?: AbortSignal,
-  ): Promise<ChatVisualReadResponse>;
-  /**
-   * The stored `attachmentPaths` of one committed user message of a live
-   * chat (`attachmentPaths` absent when the scope has no such chat or
-   * message), or `unavailable` when the scope is not loaded: the read never
-   * loads, migrates or repairs a scope. Absent on hosts without it.
-   */
-  readMessageAttachmentPaths?(request: {
-    projectId: string;
-    worktreeId: string;
-    chatId: string;
-    messageId: string;
-  }): Promise<
-    | { readonly kind: 'read'; readonly attachmentPaths?: readonly string[] }
-    | { readonly kind: 'unavailable' }
-  >;
-  command(
-    request: ChatCommandRequest,
-    options?: ChatCommandExecutionOptions,
-  ): Promise<ChatCommandResult>;
-  subscribe(listener: (event: ChatStateChangedEvent) => void): () => void;
-}
 
 /**
  * Measured on-disk footprint of one archived container. Computed in the
@@ -11503,25 +10686,6 @@ export interface McpExpireAskUserEvent {
   requestId: string;
 }
 
-// ---------------------------------------------------------------------------
-// Plan mode types
-// ---------------------------------------------------------------------------
-
-export interface PlanExitRequestEvent {
-  /** Reject completions from a turn superseded by a later user message. */
-  turnUserMessageId?: string;
-  requestId: string;
-  projectId: string;
-  worktreeId: string;
-  chatId: string;
-  toolInput: Record<string, unknown>;
-  source?: AgentProviderType;
-  reviewMode?: 'manual' | 'proposal';
-  planId?: string;
-  revisionNumber?: number;
-  pendingSystemInstructions?: PendingSystemInstruction[];
-}
-
 export interface PlanExitApproveRequest {
   requestId: string;
 }
@@ -11648,6 +10812,10 @@ export interface TrackedPlanData {
    * field existed (and `TrackedPlansFile.version` 1) must still load.
    */
   share?: TrackedPlanShareState;
+}
+
+export interface TrackedPlanListEntry extends TrackedPlanData {
+  latestProposalRequestId?: string;
 }
 
 export interface TrackedPlansFile {
@@ -13169,12 +12337,6 @@ export interface ModelChangeRequest {
   notice?: ChatModelChangeNotice;
 }
 
-export interface ChatModelChangeNotice {
-  id: string;
-  timestamp: number;
-  text: string;
-}
-
 // ---------------------------------------------------------------------------
 // Standalone chat types
 // ---------------------------------------------------------------------------
@@ -13223,83 +12385,6 @@ export interface StandaloneChatReadSummaryRequest {
 
 export interface StandaloneChatReadSummaryResponse {
   summary: string;
-}
-
-// ---------------------------------------------------------------------------
-// Cowork Work Entries
-// ---------------------------------------------------------------------------
-
-/**
- * Persisted registry row for one cowork Work Entry — a worktree-like
- * multi-chat container. Entries occupy the `worktreeId` slot everywhere a
- * code worktree does: chat tabs at `chats/{id}.json`, archives at
- * `chat-archives/{id}.json`, summaries at `summaries/{id}.json`, and runtime
- * state under `worktree-data/{id}/`. The backing working directory stays the
- * shared cowork root — entries are application-layer isolation only.
- */
-export interface CoworkWorkEntryData {
-  id: string;
-  /** The Bot that created this Work Entry, when a Bot did (BOTS-21). */
-  createdBy?: TaskCreator;
-  /** User customization keeps an empty entry visible and prevents reuse. */
-  hasUserChanges?: boolean;
-  /** User pin within the owning cowork workspace's sidebar section. */
-  pinned?: boolean;
-  /** User rename override; display titles otherwise derive from the chats. */
-  title?: string;
-  createdAt: string;
-  /** Durable activity watermark used by workspace Auto Delete. */
-  lastTouchedAt?: string;
-  /**
-   * User-driven completion flag, mirroring `WorktreeData.status` for code
-   * worktrees. Cowork has no PR-merge signal, so this is the only "finished"
-   * marker an entry can carry; unset is equivalent to `'active'`.
-   */
-  status?: 'active' | 'done';
-  /**
-   * Compact projection of the entry's chat file. Main-side chat persistence
-   * keeps this current so listing hundreds of entries never has to decode
-   * every complete transcript. Absent on legacy rows and backfilled lazily.
-   */
-  summary?: CoworkWorkEntrySummary;
-}
-
-export interface CoworkWorkEntrySummary {
-  version: 1;
-  /** Nanosecond mtime of the chat-tabs file used to derive this projection. */
-  sourceMtimeNs?: string;
-  /** Derived title before applying the registry row's rename override. */
-  title: string;
-  lastMessageAt?: string;
-  providerType?: AgentProviderType;
-  chatCount: number;
-  sharedRun?: SharedRunMetadata;
-  unreadChats?: WorktreeChatBadgeChatRef[];
-  /**
-   * Compact per-chat projection used by desktop/Portal shell snapshots. This
-   * deliberately excludes messages so startup never decodes every transcript.
-   */
-  chats: CoworkWorkEntryChatSummary[];
-}
-
-export interface CoworkWorkEntryChatSummary {
-  claudeConnectorAvailability?: ClaudeConnectorAvailability;
-  id: string;
-  title: string;
-  customTitle?: string;
-  description?: string;
-  createdAt: string;
-  lastMessageAt: string;
-  lastMessageRole?: 'user' | 'assistant';
-  providerType?: AgentProviderType;
-  executionHarness?: ModelHarness;
-  model?: ChatModel;
-  unread?: boolean;
-  /**
-   * The chat's normalized plugin selections, empty when nothing is selected.
-   * Absent on summaries written before selections were projected.
-   */
-  pluginSelections?: ChatTabPluginSelections;
 }
 
 /** Versioned `workspaces/{workspaceId}/work-entries.json` shape. */
@@ -19467,6 +18552,7 @@ export const NAVIGATION_PAGE_MAP: { readonly [Page in NavigationPage]: Page } =
     'shared-artifacts': 'shared-artifacts',
     bots: 'bots',
     feed: 'feed',
+    'hosted-page': 'hosted-page',
     'header-states': 'header-states',
     'worktree-states': 'worktree-states',
     'activity-states': 'activity-states',
@@ -22632,33 +21718,6 @@ export interface AppAdvisorWatcher {
   failureKind?: 'delivery' | 'source';
 }
 
-/**
- * Renderer-facing projection of {@link AppAdvisorWatcher}. The summary omits
- * fields the renderer should not consume (e.g. `dedupeKey`, `updatedAt`,
- * `createdByToolUseId`) and is the payload of both
- * {@link AppAdvisorApi.listWatchers} and {@link AppAdvisorApi.onWatchersChanged}.
- *
- * Renderer code should treat the visible status set as `active | delivery_failed`;
- * the `firing` and `fired` variants of {@link AppAdvisorWatcherStatus} are
- * filtered out by the backend before broadcast.
- *
- * `failureKind` is the only piece of {@link AppAdvisorWatcher}'s backend-only
- * failure state that crosses to the renderer, and it surfaces solely as a
- * status label (see the frontend plan): `delivery` → `Delivery failed`,
- * `source` → `Source unavailable`. The runtime state (`runtimeState`) never
- * crosses this boundary.
- */
-export type ChatWatcherAvailability =
-  | 'owner_boundary'
-  | 'advisor_access_disabled'
-  | 'migration_required'
-  | 'runtime_unavailable';
-
-export type ChatWatcherHeldOutcome = {
-  outcome: 'held';
-  reason: ChatWatcherAvailability;
-};
-
 /** Public target kind of a canonical chat watcher (catalog and projections). */
 export type PublicChatWatcherTargetKind =
   | 'project_task_chat'
@@ -25014,6 +24073,7 @@ export const IPC_CHANNELS = {
   // CAN-9555: moves a legacy Orchestrator task into a new Bot. This
   // computer's own app windows only.
   botsMigrateLegacyTask: 'bots:migrate-legacy-task',
+  botsLegacyTaskMigrationState: 'bots:legacy-task-migration-state',
   // CAN-7405: Bot settings for a custom Bot. This computer's own app windows only.
   botsEdit: 'bots:edit',
   botsDelete: 'bots:delete',
@@ -25192,6 +24252,10 @@ export const IPC_CHANNELS = {
   // messaging channel's session, read in that channel's own conversations
   // entries.
   appAdvisorMessagingTurnStatus: 'app-advisor:messaging-turn-status',
+  // Served by this computer's host session to a Slack session only
+  // (CAN-9803): how relevant an untagged Slack post is to this computer's
+  // owner. No renderer or preload calls it.
+  appAdvisorSlackRelevance: 'app-advisor:slack-relevance',
   // Served by this computer's host session to a workflow webhook session
   // only (`webhook-workflow` first-party client): the binding authority's
   // six calls. No renderer or preload calls them.
@@ -26158,14 +25222,11 @@ import type {
   WorktreeDiscovery,
   AdhocMultiRepoMode,
   TelemetryScopeKey,
-  AiCreditsRoutingState,
   AgentSenderProvenance,
   ClaudeTerminalRuntimeState,
   ChatSendMessageRequest,
-  ChatQueueOrigin,
   ChatCancelRequest,
   ExternalProjectProvider,
-  FileTabViewMode,
   ShowFilesWorkspaceTarget,
   ShowFilesChatOrigin,
   ShowFilesPresentation,
@@ -26175,23 +25236,12 @@ import type {
   PersistedChatTab,
   ChatTabsFile,
   ArchivedChatSummary,
-  ChatRuntimeState,
-  ChatCommandOutcome,
-  PersistedCommandReceipt,
-  RemoteControlChatSendIdentity,
-  ChatSendTurnOverride,
-  ChatSendAutomationDispatch,
-  ChatStateChange,
   ChatGetStateRequest,
   ChatTranscriptPageRequest,
   ChatTranscriptSearchRequest,
   ChatTranscriptSearchResult,
   ChatToolOutputRequest,
-  ChatTranscriptContentRequest,
-  ChatTranscriptBlocksRequest,
-  ChatTranscriptBlocksPage,
   ChatToolOutputResponse,
-  ChatVisualReadResponse,
   ArchivedContainerKind,
   ArchivedContainerViewerTab,
   ApprovalRequestEvent,
@@ -26211,6 +25261,22 @@ import type {
   AppAdvisorUiStateEnvelope,
   AppAdvisorWindowLayout,
   AuthTerminalProvider,
+  ChatQueueUpdatedEvent,
+  ChatQueueEntryRequest,
+  ChatQueueEditRequest,
+  ChatTabSettingsPatch,
+  ChatCommandResult,
+  ChatStateSnapshot,
+  ChatStateChangedEvent,
+  ChatVisualReadRequest,
+  ChatCommandRequest,
+  PlanExitRequestEvent,
+  ChatModelChangeNotice,
+  TaskCreator,
+  WorktreeChatBadgeChatRef,
+  CoworkWorkEntryData,
+  ChatWatcherAvailability,
+  ChatWatcherHeldOutcome,
 } from '@canopy/agent-transcript/chat-state/types';
 export type {
   TargetUpdateRelation,
@@ -26301,6 +25367,37 @@ export type {
   AppAdvisorUiStateEnvelope,
   AppAdvisorWindowLayout,
   AuthTerminalProvider,
+  HostQueuedMessageView,
+  ChatQueueTarget,
+  ChatQueueUpdatedEvent,
+  ChatQueueEntryRequest,
+  ChatQueueEditRequest,
+  ChatTabSettingsPatch,
+  RemoteControlChatSendReceiptProbe,
+  ChatCreateTabCommand,
+  ChatCreateFileTabCommand,
+  ChatSendMessageCommand,
+  ChatCommitTerminalInitialPromptCommand,
+  ChatCommand,
+  ChatCommandEnvelope,
+  ChatCommandResult,
+  ChatStateSnapshot,
+  ChatStateChangedEvent,
+  ChatTranscriptContentResponse,
+  ChatVisualReadRequest,
+  ChatCommandRequest,
+  PreparedChatCreateTabResult,
+  ChatCommandExecutionOptions,
+  ChatStateCommandPort,
+  PlanExitRequestEvent,
+  ChatModelChangeNotice,
+  TaskCreator,
+  WorktreeChatBadgeChatRef,
+  CoworkWorkEntryData,
+  CoworkWorkEntrySummary,
+  CoworkWorkEntryChatSummary,
+  ChatWatcherAvailability,
+  ChatWatcherHeldOutcome,
 } from '@canopy/agent-transcript/chat-state/types';
 export {
   TELEMETRY_SHARING_SCOPES,

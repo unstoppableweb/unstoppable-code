@@ -103,6 +103,9 @@ export const NAVIGATION_PAGE_REPLAY_PRIVACY = Object.freeze({
   // Bot names and descriptions carry the mask class; the rest is fixed copy.
   bots: 'reviewed',
   feed: 'reviewed',
+  // Its content takes the hosted page's own classification
+  // (`HOSTED_SETTINGS_PAGE_REPLAY_PRIVACY`), as in Settings.
+  'hosted-page': 'reviewed',
   'header-states': 'reviewed',
   'worktree-states': 'reviewed',
   'activity-states': 'reviewed',
@@ -182,6 +185,9 @@ export const HOSTED_SETTINGS_PAGE_REPLAY_PRIVACY = Object.freeze({
   // Own provider keys: the key editor and its suffix, blocked whole. Desktop
   // hides the page today (web-only nav flag).
   'account/model-providers': 'blocked',
+  // Own provider keys (blocked like Model providers, whose section it now
+  // holds) beside the two delegation pickers.
+  'account/cloud-chats': 'blocked',
   // Gateway name, URL and key suffix carry their own masks.
   'account/ai-gateway': 'reviewed',
   'account/billing': 'reviewed',

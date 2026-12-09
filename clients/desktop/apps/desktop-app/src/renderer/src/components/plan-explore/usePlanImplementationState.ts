@@ -279,10 +279,19 @@ export function selectPlanRevisionInProgress(
 }
 
 /**
+ * Why Implement and Workflow are off while the plan header's picker selects
+ * a numbered revision: only Latest is executable (CAN-9481).
+ */
+export const PLAN_PINNED_REVISION_EXECUTE_TITLE =
+  'Switch to Latest to implement this plan.';
+
+/**
  * Execute's availability for the plan's controls, shared by the plan header
  * and the Activity Plans card. An existing restriction, a dispatch in flight
  * or an active implementation keeps its own explanation; revising adds its
- * title only when it is the sole reason.
+ * title only when it is the sole reason. A pinned revision (any numbered
+ * picker selection, even one equal to the latest) disables execution only
+ * when nothing else already does, so the existing explanation stands.
  */
 export function planExecuteAvailability(
   plan: Pick<TrackedPlanData, 'source'>,
@@ -290,6 +299,7 @@ export function planExecuteAvailability(
     PlanImplementationState,
     'revising' | 'dispatchInFlight'
   > & { readonly status: Pick<PlanDisplayStatus, 'kind'> },
+  isPinnedRevision = false,
 ): { executeDisabled: boolean; executeTitle?: string } {
   if (
     isCursorPlanExecutionUnavailable(plan) ||
@@ -298,8 +308,14 @@ export function planExecuteAvailability(
   ) {
     return { executeDisabled: true };
   }
-  return implementation.revising
-    ? { executeDisabled: true, executeTitle: PLAN_REVISING_EXECUTE_TITLE }
+  if (implementation.revising) {
+    return { executeDisabled: true, executeTitle: PLAN_REVISING_EXECUTE_TITLE };
+  }
+  return isPinnedRevision
+    ? {
+        executeDisabled: true,
+        executeTitle: PLAN_PINNED_REVISION_EXECUTE_TITLE,
+      }
     : { executeDisabled: false };
 }
 

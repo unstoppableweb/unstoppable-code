@@ -58,18 +58,6 @@
   background: transparent;
 }
 
-/* Canopy's default border color (`* { border-color: var(--line-base) }` in
-   canopy-tokens-core.css) is unlayered, and the kit's unlayered guard loads
-   after it and hands borders back to the layers, so inside a stage a divider
-   with no color of its own fell back to the text color. Restating the
-   default in Tailwind's base layer puts it where the guard falls back to:
-   color utilities and the kit's own parts still win over it. */
-@layer base {
-  .canopy-lab-stage .ss-stage * {
-    border-color: var(--line-base);
-  }
-}
-
 /* Pinned top and sides, off the bottom (references/framing.md, Fade crop
    and Close-up): one gutter of 40px, 16px in the phone column. */
 .canopy-lab-stage .canopy-lab-window {

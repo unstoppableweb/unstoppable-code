@@ -1,13 +1,19 @@
 import type { WakeLockHolderKind } from '../power/wake-lock-policy';
 
 /** Work whose admission and lifetime core execution accounting owns. */
-export type ExecutionFamily = 'pipeline' | 'script' | 'terminal' | 'codeGraph';
+export type ExecutionFamily =
+  | 'pipeline'
+  | 'script'
+  | 'terminal'
+  | 'codeGraph'
+  | 'agent';
 
 export const EXECUTION_FAMILIES: readonly ExecutionFamily[] = [
   'pipeline',
   'script',
   'terminal',
   'codeGraph',
+  'agent',
 ];
 
 export interface ExecutionFamilyPolicy {
@@ -24,6 +30,7 @@ export const EXECUTION_FAMILY_POLICIES: Readonly<
   script: { memoryGuarded: false, keepAwake: null },
   terminal: { memoryGuarded: false, keepAwake: null },
   codeGraph: { memoryGuarded: false, keepAwake: null },
+  agent: { memoryGuarded: true, keepAwake: null },
 };
 
 export type ExecutionResourceGroupId =

@@ -56,6 +56,7 @@ export const HOSTED_SETTINGS_PAGE_SKELETONS: {
   'account.delegation': 'form',
   'account.security': 'form',
   'account.model-providers': 'list',
+  'account.cloud-chats': 'list',
   'account.ai-gateway': 'form',
   'account.billing': 'form',
   'account.invoice': 'table',

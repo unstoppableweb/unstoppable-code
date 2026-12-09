@@ -24,8 +24,13 @@ import {
   MoreHorizontalIcon,
   PinIcon,
   SettingsIcon,
+  ShareIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
-import { BOTS_COPY, BOTS_WRITE_FAILURE_COPY } from './bots-copy';
+import {
+  BOT_SHARE_COPY,
+  BOTS_COPY,
+  BOTS_WRITE_FAILURE_COPY,
+} from './bots-copy';
 
 /** A project a Bot can be pinned to: the host's projects in context. */
 export interface BotsMenuProject {
@@ -35,6 +40,7 @@ export interface BotsMenuProject {
 
 type BotRowMenuKey =
   | 'settings'
+  | 'share'
   | 'pin-to-top'
   | 'pin-to-project'
   | 'hide-from-sidebar'
@@ -56,6 +62,8 @@ export interface BotRowMenuInput {
    * stays enabled while a placement write is in flight: it writes nothing.
    */
   readonly onOpenSettings?: () => void;
+  /** CAN-9525: opens Share. Omitted, or for the default Bot, no Share item. */
+  readonly onShare?: () => void;
 }
 
 /**
@@ -77,6 +85,7 @@ export function botRowMenuItems({
   pinnedProjectId,
   testIdFor,
   onOpenSettings,
+  onShare,
 }: BotRowMenuInput): ActionMenuItem<BotRowMenuKey>[] {
   const pending = actions.pendingBotIds.has(bot.botId);
   const disabled = pending || !actions.writable;
@@ -95,6 +104,15 @@ export function botRowMenuItems({
             onSelect: onOpenSettings,
           },
         ];
+  // Share opens the dialog only; it writes nothing, so it stays enabled.
+  if (onShare !== undefined && bot.kind === 'custom')
+    settingsItems.push({
+      key: 'share',
+      label: BOT_SHARE_COPY.share,
+      icon: <ShareIcon />,
+      testId: testIdFor('-share'),
+      onSelect: onShare,
+    });
   if (pinnedProjectId !== undefined) {
     return [
       ...settingsItems,

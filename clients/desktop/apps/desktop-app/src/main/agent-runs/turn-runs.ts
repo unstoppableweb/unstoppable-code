@@ -18,7 +18,10 @@ import type {
 } from '@canopy/core-runtime/node/agent/turns';
 import { CanopyOperationError } from '@canopy/core-runtime';
 import { readFilesystemScope } from '@canopy/core-runtime/node';
-import type { UsageInitiationSource } from '@canopy/desktop-shared/types';
+import {
+  PIPELINE_EDITOR_PROJECT_ID,
+  type UsageInitiationSource,
+} from '@canopy/desktop-shared/types';
 import { getActiveDesktopRuntimeIfAccepting } from '../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { stopChatTurnExactly } from '../canopy-runtime/chat-turn-stop';
@@ -33,10 +36,23 @@ import {
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { resolveWorktreeTargetIds } from '../lib/resolve-worktree';
 import { isRecord } from '../lib/type-guards';
+import type { ServedTurnRecord } from './served-turn';
+import { SERVED_TURN_SURFACES } from './served-turn-surfaces';
 import { StagedAgentRun, discardStagedAgentRun } from './staged-agent-run';
 import type { ChatTurnAdmittedRules } from './turn-approval-revision';
 import { toPortableTurnLaunch } from './turn-launch';
 import { stageTurn, type TurnLaunchShadow } from './turn-worker-host';
+import type { ServedRunRouteState } from './turn-route-registry';
+import { beginServedTurnHandle } from './served-turn-handle';
+import {
+  isAppManagedRootId,
+  resolveAppManagedTurnRoot,
+} from './app-managed-turn-root';
+
+export {
+  ServedTurnFailedError,
+  ServedTurnHostWorkError,
+} from './served-turn-handle';
 
 export class TurnWorkerUnavailableError extends Error {
   declare readonly cause?: unknown;
@@ -87,6 +103,20 @@ export interface ChatTurnLaunchInput {
   approvalRevision: number;
   /** The canonical user message; null when it cannot cross yet. */
   prompt: string | null;
+  /**
+   * What the worker serves the turn with when its surface is served
+   * (CAN-6995 S1b-2c): the host-class members as data, the route state the
+   * session's lifecycle reads, and the host's transcript handler.
+   */
+  serving?: ServedTurnInput;
+}
+
+export interface ServedTurnInput {
+  readonly record: ServedTurnRecord;
+  readonly route: ServedRunRouteState;
+  readonly transcript: ChatTurnEventHandler;
+  /** Writes the turn's accepted marker durably; the core calls it once. */
+  readonly acceptedWriter: () => Promise<void>;
 }
 
 /**
@@ -105,6 +135,8 @@ export type ChatTurnEventHandler = (
 
 export interface ChatTurnRunHandle {
   readonly turnRunId: string;
+  /** The worker serves the turn from its launch; the host runs no provider work. */
+  readonly served: boolean;
   /** Aborted when the run is cancelled; checked before the provider send. */
   readonly signal: AbortSignal;
   execute<T>(fn: () => T | Promise<T>): Promise<T>;
@@ -119,6 +151,12 @@ export interface ChatTurnRunHandle {
   settle(outcome: WorkerAgentTurnOutcome): void;
   /** The dispatch ended without settling: failed when `error` is given, else cancelled. No-op once accepted or settled. */
   abandon(error?: unknown): void;
+  /**
+   * Settles when the turn is accepted, or rejects with the run's pre-send
+   * failure if it ends first. A staged run resolves at once: its dispatch
+   * sends and accepts the turn itself.
+   */
+  untilAccepted(): Promise<void>;
 }
 
 /** getChatTurnAuditStatus mapped to the run outcome (D9). */
@@ -219,12 +257,17 @@ const canonical = (path: string): Promise<string | null> =>
 
 /**
  * The catalog root the daemon resolves to the session's directory, read from
- * the tracking records the daemon reads; null when none matches.
+ * the tracking records the daemon reads; null when none matches. A Pipeline
+ * Editor scope runs in its app-managed home instead (CAN-9113).
  */
 async function findWorkerRoot(
   scope: { workspaceId: string; worktreeId: string },
   cwd: string,
 ): Promise<{ id: string; path: string } | null> {
+  if (scope.workspaceId === PIPELINE_EDITOR_PROJECT_ID) {
+    const root = await resolveAppManagedTurnRoot(scope);
+    return root !== null && (await canonical(cwd)) === root.path ? root : null;
+  }
   const ids = resolveWorktreeTargetIds(scope.workspaceId, scope.worktreeId);
   if (!ids) return null;
   const wanted = await canonical(cwd);
@@ -240,7 +283,7 @@ async function findWorkerRoot(
       'roots',
     );
     for (const root of catalog.roots) {
-      if (root.kind === 'attachments') continue;
+      if (root.kind === 'attachments' || isAppManagedRootId(root.id)) continue;
       if ((await canonical(root.absolutePath)) === wanted)
         return { id: root.id, path: root.absolutePath };
     }
@@ -311,6 +354,20 @@ export async function beginChatTurnRun(
   const prepared = request.launch
     ? await prepareTurnLaunch(request, request.launch)
     : null;
+  const serving = request.launch?.serving;
+  if (
+    prepared &&
+    serving &&
+    request.launch &&
+    SERVED_TURN_SURFACES[request.launch.surface]
+  )
+    return beginServedChatTurnRun(
+      runtime,
+      request,
+      turnRunId,
+      prepared,
+      serving,
+    );
   const staged = new StagedAgentRun({ kind: 'turn', runId: turnRunId });
   const controller = new AbortController();
   let resolveSettlement: (result: WorkerAgentTurnRunResult) => void = () =>
@@ -486,7 +543,9 @@ export async function beginChatTurnRun(
   let observed = false;
   const handle: ChatTurnRunHandle = {
     turnRunId,
+    served: false,
     signal: controller.signal,
+    untilAccepted: () => Promise.resolve(),
     execute: <T>(fn: () => T | Promise<T>): Promise<T> => staged.execute(fn),
     // Cancellation aborts the signal before its exact-turn Stop settles the
     // run: a cancelled run never sends.
@@ -559,4 +618,96 @@ export async function beginChatTurnRun(
     liveRootTerminalRuns.set(chatKey, { run: handle, turnId });
   }
   return handle;
+}
+
+/**
+ * A served run is live to an ordinary Stop and to a newer turn exactly as a
+ * staged run is; the returned release drops it once the run settles.
+ */
+export function registerServedRunLive(
+  request: BeginChatTurnRunRequest,
+  handle: ChatTurnRunHandle,
+): () => void {
+  const { scope, turnId } = request;
+  const runKey = hostRunKey(
+    {
+      projectId: scope.workspaceId,
+      worktreeId: scope.worktreeId,
+      chatId: scope.chatId,
+    },
+    turnId,
+  );
+  const chatKey = [scope.workspaceId, scope.worktreeId, scope.chatId].join(
+    '\u0000',
+  );
+  const cancelForStop = (): void => handle.settle('cancelled');
+  const live = liveHostRuns.get(runKey) ?? new Set<() => void>();
+  live.add(cancelForStop);
+  liveHostRuns.set(runKey, live);
+  if (request.settleOn === 'root-terminal') {
+    const older = liveRootTerminalRuns.get(chatKey);
+    older?.run.settle(older.turnId === turnId ? 'completed' : 'cancelled');
+    liveRootTerminalRuns.set(chatKey, { run: handle, turnId });
+  }
+  return (): void => {
+    if (liveRootTerminalRuns.get(chatKey)?.run === handle)
+      liveRootTerminalRuns.delete(chatKey);
+    const current = liveHostRuns.get(runKey);
+    current?.delete(cancelForStop);
+    if (current?.size === 0) liveHostRuns.delete(runKey);
+  };
+}
+
+/**
+ * A turn the worker serves from its launch (CAN-6995 S1b-2c). Its route
+ * state is registered before the core begins, so the worker finds it before
+ * creating the session, and is released on every way the run ends (R11).
+ */
+async function beginServedChatTurnRun(
+  runtime: NonNullable<ReturnType<typeof getActiveDesktopRuntimeIfAccepting>>,
+  request: BeginChatTurnRunRequest,
+  turnRunId: string,
+  prepared: PreparedTurnLaunch,
+  serving: ServedTurnInput,
+): Promise<ChatTurnRunHandle> {
+  const { scope, turnId } = request;
+  const controller = new AbortController();
+  try {
+    return await beginServedTurnHandle({
+      turnRunId,
+      route: serving.route,
+      controller,
+      begin: () =>
+        runtime.chatTurnRuns.begin(
+          {
+            params: {
+              turnRunId,
+              scope,
+              turnId,
+              eventNamespace: request.eventNamespace,
+              providerId: request.providerId.slice(0, 64),
+              model: request.model?.slice(0, 256) || null,
+              materializationId: null,
+              launch: prepared.launch,
+            },
+            approval: prepared.approval,
+            serving: { hostMembers: serving.record },
+            origin: turnOrigin(request.initiationSource),
+            owner: { kind: 'system', id: LOCAL_DESKTOP_AUTHORITY_ID },
+            transcript: async (event, local) => {
+              await serving.transcript(
+                event.payload,
+                local.markPersistenceSettled,
+              );
+            },
+            acceptedWriter: () => serving.acceptedWriter(),
+          },
+          { cancelledBy: 'local-desktop-user', signal: controller.signal },
+        ),
+      onBegun: (handle) => registerServedRunLive(request, handle),
+    });
+  } catch (cause) {
+    if (isTurnRunActive(cause)) throw cause;
+    throw new TurnWorkerUnavailableError({ cause });
+  }
 }

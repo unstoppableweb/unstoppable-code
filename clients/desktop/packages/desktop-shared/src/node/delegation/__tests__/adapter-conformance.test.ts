@@ -349,3 +349,440 @@ it('routes both third-harness modes through the durable broker and replays third
     await fs.rm(directory, { recursive: true, force: true });
   }
 });
+
+// CAN-9184: the delegation broker and its records live in core-runtime and
+// read the host OS and the brand's tool namespace only through the ports their
+// host installed.
+describe('delegation host ports (CAN-9184)', () => {
+  const EARLIER_MODULES = new Set([
+    'card-state-rules',
+    'managed-message-receipt-v2',
+    'receipt-reply',
+    'settlement-identity',
+    'transcript-port',
+  ]);
+  const PORT_MODULE = 'delegation-host-ports';
+  const CORE_SPEC = '@canopy/core-runtime/node/chat/delegation/';
+  const SKIPPED_DIRECTORIES = new Set([
+    'node_modules',
+    '__tests__',
+    '__scratch__',
+    'out',
+    'dist',
+    '.next',
+    'generated',
+  ]);
+  let root: string;
+
+  async function paths(): Promise<{
+    repo: string;
+    oldDir: string;
+    coreDir: string;
+  }> {
+    const nodePath = await import('node:path');
+    const repo = nodePath.join(__dirname, '..', '..', '..', '..', '..', '..');
+    return {
+      repo,
+      oldDir: nodePath.join(
+        repo,
+        'packages/desktop-shared/src/node/delegation',
+      ),
+      coreDir: nodePath.join(
+        repo,
+        'packages/core-runtime/src/node/chat/delegation',
+      ),
+    };
+  }
+
+  async function moduleNames(directory: string): Promise<string[]> {
+    const { readdir } = await import('node:fs/promises');
+    return (await readdir(directory, { withFileTypes: true }))
+      .filter(
+        (entry) =>
+          entry.isFile() &&
+          entry.name.endsWith('.ts') &&
+          !entry.name.endsWith('.d.ts'),
+      )
+      .map((entry) => entry.name.replace(/\.ts$/, ''))
+      .sort();
+  }
+
+  async function sourceFiles(directory: string): Promise<string[]> {
+    const { readdir } = await import('node:fs/promises');
+    const nodePath = await import('node:path');
+    const files: string[] = [];
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      const path = nodePath.join(directory, entry.name);
+      if (entry.isDirectory()) {
+        if (!SKIPPED_DIRECTORIES.has(entry.name))
+          files.push(...(await sourceFiles(path)));
+      } else if (
+        /\.tsx?$/.test(entry.name) &&
+        !/\.(d|test)\.tsx?$/.test(entry.name)
+      )
+        files.push(path);
+    }
+    return files;
+  }
+
+  beforeEach(async () => {
+    const { mkdtemp } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const nodePath = await import('node:path');
+    root = await mkdtemp(nodePath.join(tmpdir(), 'delegation-host-ports-'));
+  });
+
+  afterEach(async () => {
+    jest.useRealTimers();
+    const { rm } = await import('node:fs/promises');
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it('refuses with a typed error while nothing is installed, and renames nothing', async () => {
+    const { existsSync } = await import('node:fs');
+    const { writeFile } = await import('node:fs/promises');
+    const nodePath = await import('node:path');
+    await jest.isolateModulesAsync(async (): Promise<void> => {
+      const ports =
+        await import('@canopy/core-runtime/node/chat/delegation/delegation-host-ports');
+      const storage =
+        await import('@canopy/core-runtime/node/chat/delegation/private-storage');
+      const tombstone =
+        await import('@canopy/core-runtime/node/chat/delegation/watch-delegates-tombstone');
+      const from = nodePath.join(root, 'record.tmp');
+      const to = nodePath.join(root, 'record.json');
+      await writeFile(from, '{}');
+      await expect(storage.renameWithRetry(from, to)).rejects.toBeInstanceOf(
+        ports.DelegationHostPortsUnavailableError,
+      );
+      await expect(
+        storage.assertPrivateDirectoryAcl(root),
+      ).rejects.toBeInstanceOf(ports.DelegationHostPortsUnavailableError);
+      expect(() =>
+        tombstone.isWatchDelegatesCompatibilityName('WatchDelegates', 'claude'),
+      ).toThrow(ports.DelegationHostPortsUnavailableError);
+      expect(existsSync(from)).toBe(true);
+      expect(existsSync(to)).toBe(false);
+    });
+  });
+
+  it('installs once: the same ports again are a no-op, different ones throw', async () => {
+    await jest.isolateModulesAsync(async (): Promise<void> => {
+      const ports =
+        await import('@canopy/core-runtime/node/chat/delegation/delegation-host-ports');
+      const operatingSystem = (): 'linux' => 'linux';
+      ports.installDelegationHostPorts({
+        operatingSystem,
+        toolsNamespace: 'brand-a',
+      });
+      expect(() =>
+        ports.installDelegationHostPorts({
+          operatingSystem,
+          toolsNamespace: 'brand-a',
+        }),
+      ).not.toThrow();
+      expect(() =>
+        ports.installDelegationHostPorts({
+          operatingSystem: (): 'linux' => 'linux',
+          toolsNamespace: 'brand-a',
+        }),
+      ).toThrow(ports.DelegationHostPortsConflictError);
+      expect(() =>
+        ports.installDelegationHostPorts({
+          operatingSystem,
+          toolsNamespace: 'brand-b',
+        }),
+      ).toThrow(ports.DelegationHostPortsConflictError);
+      expect(ports.delegationHostOperatingSystem()).toBe('linux');
+      expect(ports.delegationBrand.tools.namespace).toBe('brand-a');
+    });
+  });
+
+  it("installs core-platform's host OS and the current brand when reached through an old path", async () => {
+    const { existsSync } = await import('node:fs');
+    const { readFile, writeFile } = await import('node:fs/promises');
+    const nodePath = await import('node:path');
+    const { BRAND } = await import('@canopy/brand/current');
+    const { hostOperatingSystem } =
+      await import('@canopy/core-platform/host-platform');
+    await jest.isolateModulesAsync(async (): Promise<void> => {
+      const storage = await import('../private-storage');
+      const ports =
+        await import('@canopy/core-runtime/node/chat/delegation/delegation-host-ports');
+      expect(ports.delegationHostOperatingSystem()).toBe(hostOperatingSystem());
+      expect(ports.delegationBrand.tools.namespace).toBe(BRAND.tools.namespace);
+      const from = nodePath.join(root, 'record.tmp');
+      const to = nodePath.join(root, 'record.json');
+      await writeFile(from, '{"ok":true}');
+      await storage.renameWithRetry(from, to);
+      expect(existsSync(from)).toBe(false);
+      expect(await readFile(to, 'utf8')).toBe('{"ok":true}');
+    });
+  });
+
+  it('every old-path module of the moved broker installs the host ports before re-exporting', async () => {
+    const { readFile } = await import('node:fs/promises');
+    const nodePath = await import('node:path');
+    const { oldDir, coreDir } = await paths();
+    const moved = (await moduleNames(coreDir)).filter(
+      (name) => !EARLIER_MODULES.has(name) && name !== PORT_MODULE,
+    );
+    expect(moved.length).toBeGreaterThanOrEqual(29);
+    for (const name of moved) {
+      const text = await readFile(nodePath.join(oldDir, `${name}.ts`), 'utf8');
+      expect(text.trim().split('\n')).toEqual([
+        "import './core-host-ports';",
+        `export * from '${CORE_SPEC}${name}';`,
+      ]);
+    }
+  });
+
+  it('no production module reaches a moved module around its old path', async () => {
+    const { readFile } = await import('node:fs/promises');
+    const nodePath = await import('node:path');
+    const { repo, oldDir, coreDir } = await paths();
+    const moved = new Set(
+      (await moduleNames(coreDir)).filter((name) => !EARLIER_MODULES.has(name)),
+    );
+    const roots = [
+      'apps/desktop-app/src',
+      'apps/desktop-cli/src',
+      'apps/core-daemon/src',
+      'packages/desktop-shared/src',
+      'packages/execution-engine/src',
+    ].map((directory) => nodePath.join(repo, directory));
+    const allowed = new Set(
+      [...moved].map((name) => nodePath.join(oldDir, `${name}.ts`)),
+    );
+    allowed.add(nodePath.join(oldDir, 'core-host-ports.ts'));
+    const offenders: string[] = [];
+    for (const directory of roots)
+      for (const file of await sourceFiles(directory)) {
+        if (allowed.has(file)) continue;
+        const text = await readFile(file, 'utf8');
+        for (const match of text.matchAll(
+          /['"]@canopy\/core-runtime\/node\/chat\/delegation\/([\w-]+)['"]/g,
+        ))
+          if (moved.has(match[1]))
+            offenders.push(
+              `${nodePath.relative(repo, file).split(nodePath.sep).join('/')}: ${match[1]}`,
+            );
+      }
+    expect(offenders).toEqual([]);
+  });
+
+  it('retries a busy Windows rename on a setTimeout backoff and stops at the attempt bound', async () => {
+    jest.useFakeTimers({
+      doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'],
+    });
+    await jest.isolateModulesAsync(async (): Promise<void> => {
+      const ports =
+        await import('@canopy/core-runtime/node/chat/delegation/delegation-host-ports');
+      const storage =
+        await import('@canopy/core-runtime/node/chat/delegation/private-storage');
+      ports.installDelegationHostPorts({
+        operatingSystem: (): 'win32' => 'win32',
+        toolsNamespace: 'brand-a',
+      });
+      const busy = Object.assign(new Error('busy'), { code: 'EBUSY' });
+      let calls = 0;
+      const settled = storage.renameWithRetry(
+        'record.tmp',
+        'record.json',
+        undefined,
+        () => {
+          calls += 1;
+          return calls < 3 ? Promise.reject(busy) : Promise.resolve();
+        },
+      );
+      await jest.advanceTimersByTimeAsync(0);
+      expect(calls).toBe(1);
+      await jest.advanceTimersByTimeAsync(49);
+      expect(calls).toBe(1);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(calls).toBe(2);
+      await jest.advanceTimersByTimeAsync(100);
+      await settled;
+      expect(calls).toBe(3);
+
+      let attempts = 0;
+      const exhausted = expect(
+        storage.renameWithRetry('record.tmp', 'record.json', undefined, () => {
+          attempts += 1;
+          return Promise.reject(busy);
+        }),
+      ).rejects.toBe(busy);
+      await jest.advanceTimersByTimeAsync(50 * 45);
+      await exhausted;
+      expect(attempts).toBe(storage.WINDOWS_RENAME_ATTEMPTS);
+    });
+  });
+
+  it("bounds a parent's delegation wait with its setTimeout and reports timedOut", async () => {
+    const { AgentDelegationBroker } = await import('../broker');
+    const { FileDelegationStorage } = await import('../storage');
+    const parent = new FakeParent();
+    const registry = new AgentRunnerRegistry();
+    registry.register({
+      apiVersion: 1,
+      registrationId: 'third-local',
+      adapter: new FakeRunner('local-sdk'),
+    });
+    parent.callers.set('native', {
+      harnessId: parent.harnessId,
+      projectId: 'p',
+      worktreeId: 'w',
+      chatId: 'c',
+      sessionKey: 'p/w/c',
+      turnId: 't',
+      toolCallId: 'call',
+      depth: 0,
+      runtimeGeneration: 1,
+    });
+    const broker = new AgentDelegationBroker({
+      registry,
+      storage: new FileDelegationStorage(root),
+      cwd: root,
+      capacity: 2,
+      resolveRoute: (): Promise<
+        AgentDelegationResult<ReturnType<typeof routeFixture>>
+      > =>
+        Promise.resolve({
+          ok: true,
+          value: routeFixture({
+            selectedModelId: 'local-model',
+            supportedThinkingLevels: ['low'],
+            capabilities: ['read'],
+          }),
+        }),
+      authorize: (): Promise<{ ok: true; value: undefined }> =>
+        Promise.resolve({ ok: true, value: undefined }),
+    });
+    try {
+      await broker.initialize();
+      const owner = parent.getParentContext('native');
+      const spawned = await broker.spawn(owner, {
+        modelId: 'local-model',
+        description: 'Independent review',
+        prompt: 'Read the error handling.',
+        thinkingLevel: 'low',
+      });
+      if (!spawned.ok) throw new Error(spawned.error.message);
+      jest.useFakeTimers({
+        doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'],
+      });
+      let result: unknown;
+      const waited = broker
+        .wait(owner, {
+          delegationIds: [spawned.value.delegationId],
+          timeoutMs: 1_000,
+        })
+        .then((value) => {
+          result = value;
+          return value;
+        });
+      await jest.advanceTimersByTimeAsync(999);
+      expect(result).toBeUndefined();
+      await jest.advanceTimersByTimeAsync(1);
+      expect(await waited).toMatchObject({
+        ok: true,
+        value: { timedOut: true },
+      });
+    } finally {
+      jest.useRealTimers();
+      await broker.close();
+    }
+  });
+
+  it('bounds a session-end admission with its setTimeout, aborts the work and reports unknown', async () => {
+    const { AgentDelegationBroker } = await import('../broker');
+    const { FileDelegationStorage } = await import('../storage');
+    const parent = new FakeParent();
+    const registry = new AgentRunnerRegistry();
+    registry.register({
+      apiVersion: 1,
+      registrationId: 'third-local',
+      adapter: new FakeRunner('local-sdk'),
+    });
+    parent.callers.set('native', {
+      harnessId: parent.harnessId,
+      projectId: 'p',
+      worktreeId: 'w',
+      chatId: 'c',
+      sessionKey: 'p/w/c',
+      turnId: 't',
+      toolCallId: 'call',
+      depth: 0,
+      runtimeGeneration: 1,
+    });
+    const broker = new AgentDelegationBroker({
+      registry,
+      storage: new FileDelegationStorage(root),
+      cwd: root,
+      capacity: 2,
+      resolveRoute: (): Promise<
+        AgentDelegationResult<ReturnType<typeof routeFixture>>
+      > =>
+        Promise.resolve({
+          ok: true,
+          value: routeFixture({
+            selectedModelId: 'local-model',
+            supportedThinkingLevels: ['low'],
+            capabilities: ['read'],
+          }),
+        }),
+      authorize: (): Promise<{ ok: true; value: undefined }> =>
+        Promise.resolve({ ok: true, value: undefined }),
+    });
+    try {
+      await broker.initialize();
+      const spawned = await broker.spawn(parent.getParentContext('native'), {
+        modelId: 'local-model',
+        description: 'Independent review',
+        prompt: 'Read the error handling.',
+        thinkingLevel: 'low',
+      });
+      if (!spawned.ok) throw new Error(spawned.error.message);
+      jest.useFakeTimers({
+        doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'],
+      });
+      let applyStarted: () => void = () => undefined;
+      const started = new Promise<void>((resolve) => {
+        applyStarted = resolve;
+      });
+      let aborted = false;
+      let outcome: string | undefined;
+      const admission = broker
+        .withSessionEndAdmission(
+          spawned.value.delegationId,
+          1,
+          (signal) =>
+            new Promise<void>((resolve) => {
+              applyStarted();
+              signal.addEventListener(
+                'abort',
+                () => {
+                  aborted = true;
+                  resolve();
+                },
+                { once: true },
+              );
+            }),
+        )
+        .then((value) => {
+          outcome = value;
+          return value;
+        });
+      await started;
+      await jest.advanceTimersByTimeAsync(2_999);
+      expect(outcome).toBeUndefined();
+      expect(aborted).toBe(false);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(await admission).toBe('unknown');
+      expect(aborted).toBe(true);
+    } finally {
+      jest.useRealTimers();
+      await broker.close();
+    }
+  });
+});

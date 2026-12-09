@@ -9,15 +9,13 @@ import type { OperationalStatus } from './operational-status-colors';
  * Status badges are the shared Badge capsule: a `*-subtle` tint and the
  * tone's strong ink, with no ring or border. Secondary controls sit on the
  * shared {@link SECONDARY_SURFACE_CLASS} and differ by ink only. Neither
- * uses a `border-<color>` utility, which the unlayered base border rule
- * paints over (CAN-2734).
+ * draws a border.
  */
 
 /**
  * One physical-pixel inset edge for tinted notices and rows: the width comes
  * from `--border-hairline` (1px, 0.5px on Retina) so it matches the house
- * hairline, and it is a ring rather than a border because `border-<color>`
- * utilities are inert under the unlayered base border rule (CAN-2734).
+ * hairline, and it is a ring rather than a border so it adds no layout box.
  * Pair it with a `ring-line-*` or `ring-status-*` colour.
  */
 export const HAIRLINE_INSET_RING_CLASS =

@@ -92,7 +92,15 @@ import { getResourceMonitorService } from '../resource-monitor';
 import { createAppAdvisorToolRuntime } from './runtime';
 import type { AppAdvisorToolRuntimeSurfaces } from './runtime';
 import { messagingTurnGuidanceFor } from './messaging-turn-guidance';
-import { APP_ADVISOR_SYSTEM_PROMPT } from './system-prompt';
+import {
+  APP_ADVISOR_SYSTEM_PROMPT,
+  SLACK_AMBIENT_TURN_GUIDANCE,
+} from './system-prompt';
+import { SLACK_AMBIENT_UNAVAILABLE_REFUSAL } from '@canopy/protocol/remote-control/channels';
+import {
+  isSlackAmbientMessageId,
+  recordOrchestratorTurn,
+} from './ambient-turn-policy';
 import { chatAddressPrompt } from '@canopy/desktop-shared/lib/chat-address-prompt';
 import { isBotProjectId, type BotId } from '@canopy/protocol/chat-targets';
 import {
@@ -396,6 +404,24 @@ export async function dispatchAppAdvisorChatMessage(
   // continues the same turn and keeps its origin.
   if (!request.deferredToolsReloadRequestId)
     recordBotChatDispatchOrigin(request);
+  // CAN-9801: whether this turn answers someone else's Slack message, read
+  // from its message ID, recorded before the provider sees the message so
+  // the tool gates hold it. A reload of the same turn keeps its ID; a resume
+  // never makes an ambient chat unrestricted.
+  const ambientTurn = isSlackAmbientMessageId(request.userMessageId);
+  recordOrchestratorTurn(
+    {
+      projectId: request.projectId,
+      worktreeId: request.worktreeId,
+      chatId: request.chatId,
+    },
+    request.userMessageId,
+    {
+      resumes:
+        request.autoResume !== undefined ||
+        request.deferredToolsReloadRequestId !== undefined,
+    },
+  );
   const resourceGuard =
     await getResourceMonitorService().reserveChatTurnStart();
   let advisorTurnRun: ChatTurnRunHandle | undefined;
@@ -541,6 +567,14 @@ export async function dispatchAppAdvisorChatMessage(
         : undefined) ??
       getExecutionHarnessForModel(selectedModel) ??
       (selectedProviderType === 'codex' ? 'codex' : 'claude');
+    // Only Claude routes every tool through the ambient gates (CAN-9801);
+    // any other harness refuses the turn before anything runs. The chat was
+    // already recorded as ambient above, on purpose: it stays restricted
+    // until the owner's next ordinary turn, so keep this check after that
+    // record.
+    if (ambientTurn && authoritativeExecutionHarness !== 'claude') {
+      throw new Error(SLACK_AMBIENT_UNAVAILABLE_REFUSAL);
+    }
     if (
       request.executionHarness !== undefined &&
       request.executionHarness !== authoritativeExecutionHarness &&
@@ -556,6 +590,7 @@ export async function dispatchAppAdvisorChatMessage(
     // base prompt and the address (CAN-7608 for Slack, unchanged; CAN-9004
     // for every other channel); Global Instructions still come last.
     const slackTurnGuidance = await messagingTurnGuidanceFor(
+      request.projectId,
       request.worktreeId,
       request.chatId,
     );
@@ -675,6 +710,7 @@ export async function dispatchAppAdvisorChatMessage(
     // the same rule as the tools (R8-D02); resolved once at turn admission
     // (BOTS-25 phase 02c).
     const botMemory =
+      !ambientTurn &&
       botMemorySession.tools &&
       botChatTurnGetsMemoryBlock({
         projectId: request.projectId,
@@ -702,8 +738,14 @@ export async function dispatchAppAdvisorChatMessage(
         }),
       )
       .catch(() => null);
+    // An ambient turn's own guidance comes first, from this computer: the
+    // message's note is the web's, and its text is someone else's.
     const hiddenContextText =
-      [taskResultContext, request.hiddenContext?.text]
+      [
+        ambientTurn ? SLACK_AMBIENT_TURN_GUIDANCE : null,
+        taskResultContext,
+        request.hiddenContext?.text,
+      ]
         .filter(
           (value): value is string =>
             typeof value === 'string' && value.length > 0,

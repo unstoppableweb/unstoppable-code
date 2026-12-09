@@ -21,7 +21,6 @@ import { logMainProcessWarn } from '../lib/main-process-logging';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { BrowserWindow } from 'electron';
 import type { AgentInterfacePort } from './agent-interface-port';
 import {
   getRawCopilotModelId,
@@ -63,10 +62,7 @@ import {
 } from '@canopy/copilot-recipient/tool-receipts';
 import { clampThinkingLevelToDeclared } from '@canopy/protocol/thinking';
 import type { TurnBinding } from '@canopy/protocol/canopy-core';
-import {
-  createApprovalSession,
-  type ApprovalSessionHandle,
-} from '../approvals/approval-service';
+import { type ApprovalSessionHandle } from '../approvals/approval-service';
 import {
   assertCopilotConnectionGeneration,
   assertCopilotModelAvailable,
@@ -88,7 +84,6 @@ import { resolvePlugins } from '../plugins/plugin-resolver';
 import { discoverHomeCapabilities } from '../plugins/home-capabilities';
 import { refreshInvocableInventoryAfterMutation } from '../plugins/invocable-inventory-service';
 import { getMcpHttpProxyService } from '../mcp/http-proxy-service';
-import { requestAnswersFromRenderer } from '../canopy-tools/session-runtime';
 import {
   buildCoworkInjectedToolPrompt,
   buildWorktreeInjectedToolPrompt,
@@ -248,7 +243,6 @@ export class CopilotProvider implements AgentProvider {
     interfacePort: AgentInterfacePort,
   ): AgentSession {
     assertAgentWorkerContext('CopilotProvider.createSession');
-    const getWindow = (): BrowserWindow | null => interfacePort.legacyWindow();
     const key = buildSessionKey(opts.projectId, opts.worktreeId, opts.chatId);
     const lifecycleScope = {
       projectId: opts.projectId,
@@ -596,7 +590,7 @@ export class CopilotProvider implements AgentProvider {
           }
         };
         if (needsRetry) await withNoticeHistory(saveNoticeHistory);
-        const currentApproval = createApprovalSession({
+        const currentApproval = interfacePort.broker.createApprovalSession({
           sessionKey: key,
           getTurnUserMessageId: () => userMessageId,
           projectId: opts.projectId,
@@ -606,7 +600,6 @@ export class CopilotProvider implements AgentProvider {
           workspaceRoot: opts.cwd,
           mode: approvalMode,
           sessionRules: opts.sessionApprovalRules ?? [],
-          getWindow,
           promptTimeoutMs: 60_000,
         });
         approval = currentApproval;
@@ -1383,13 +1376,12 @@ export class CopilotProvider implements AgentProvider {
                 'Copilot question could not be matched to its tool call.',
               );
             const [question] = nativeQuestions.splice(index, 1);
-            const answers = await requestAnswersFromRenderer({
+            const answers = await interfacePort.broker.requestUserAnswers({
               toolUseId: question.id,
               sessionKey: key,
               projectId: opts.projectId,
               worktreeId: opts.worktreeId,
               chatId: opts.chatId,
-              getWindow,
               providerType: 'copilot',
               model: turnModel,
               signal: abort.signal,

@@ -194,7 +194,15 @@ export const BOT_SETTINGS_FAILURE_COPY = {
   experiment_off: 'Bots are turned off in Labs.',
   offline:
     'The change may not have been saved. Check the settings and try again.',
+  // Retention saves last, after the Bot's identity and instructions, so
+  // only it is named as unsaved (CAN-9525).
+  settings_unreadable:
+    'Couldn’t save how long to keep chats, because this Bot’s settings file couldn’t be read. Your other changes were saved.',
   fallback: 'The change wasn’t saved. Try again.',
+  // Plugins save on their own as soon as they change, so nothing else is
+  // claimed as saved.
+  pluginsUnreadable:
+    'Couldn’t save plugins, because this Bot’s settings file couldn’t be read. Try again.',
 } as const;
 
 export const NEW_BOT_FIELD_ERRORS = {
@@ -321,4 +329,65 @@ export const BOTS_WRITE_FAILURE_COPY = {
   archive_in_progress:
     'This Bot is being archived. Try again when it finishes.',
   fallback: 'Try again in a moment.',
+} as const;
+
+/** Share a Bot (CAN-9525). */
+export const BOT_SHARE_COPY = {
+  share: 'Share…',
+  neverShared: 'Memory, chats and logins are never shared.',
+  instructions: 'Instructions',
+  instructionsEmpty: 'No instructions yet.',
+  plugins: 'Plugins',
+  pluginCount: (count: number): string =>
+    count === 1 ? '1 plugin' : `${String(count)} plugins`,
+  routines: 'Routines',
+  comingSoon: 'Coming soon',
+  notIncluded: 'Not included',
+  exclusionReason: {
+    'local-only': 'only on this computer',
+    'project-target': 'runs in a project',
+    'if-command': 'has a custom condition',
+    'one-time': 'runs only once',
+  },
+  warning: {
+    'local-path': (line: number): string =>
+      `Line ${String(line)} looks like a path on this computer. People you share with won’t have it.`,
+    email: (line: number): string =>
+      `Line ${String(line)} has an email address. Check that you want to share it.`,
+  },
+  /** A finding outside the instructions, named by its field. */
+  fieldWarning: {
+    'local-path': (field: string): string =>
+      `${field}: looks like a path on this computer. People you share with won’t have it.`,
+    email: (field: string): string =>
+      `${field}: has an email address. Check that you want to share it.`,
+  },
+  field: {
+    name: 'Name',
+    description: 'Description',
+    glyph: 'Icon',
+    plugins: 'Plugins',
+    routine: (index: number): string => `Routine ${String(index)}`,
+  },
+  archiveStopSharing: 'This Bot is shared. Stop sharing too?',
+  archiveStopSharingUnknown:
+    'Couldn’t check whether this Bot is shared. Stop any sharing too?',
+  deleteStopsSharing:
+    'This also stops sharing it. People who already added a copy keep theirs.',
+  deleteStopsSharingUnknown:
+    'Couldn’t check whether this Bot is shared. Deleting it also stops any sharing.',
+  unconfirmedShare:
+    'Couldn’t confirm whether this Bot is still shared. This account may have lost access to the team or organization it was shared with. Forget this share to stop tracking it here; anyone who still has access keeps it.',
+  forgetShare: 'Forget this share',
+  /** Rule Q″: the share read cancelled an earlier Share that didn't finish. */
+  earlierShareCancelled:
+    'Your earlier share didn’t finish, so it was cancelled. Share again to share it.',
+  /** Rule U: the share couldn't be read or confirmed gone; nothing stopped. */
+  deleteAnyway: 'Delete anyway',
+  archiveAnyway: 'Archive anyway',
+  deleteAnywayForgets:
+    'Delete anyway forgets this share on this computer. Anyone it was shared with may keep it.',
+  archiveAnywayForgets:
+    'Archive anyway forgets this share on this computer. Anyone it was shared with may keep it.',
+  loading: 'Checking what this Bot shares…',
 } as const;

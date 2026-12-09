@@ -318,6 +318,7 @@ export function createConformanceFeedLedger(
         if (plan.kind === 'refuse')
           throw refuse('OPEN_CHILDREN', {
             openChildEntryIds: [...plan.openChildEntryIds],
+            ...(plan.limit === undefined ? {} : { limit: plan.limit }),
           });
         if (plan.kind === 'cycle') throw refuse('STORAGE_UNAVAILABLE');
         const revise = (

@@ -29,7 +29,6 @@ import {
   getAppAdvisorLedgerToolNames,
 } from '@canopy/desktop-shared/lib/app-advisor-tools';
 import { watchCommandSchema } from '../canopy-tools/local-watcher-definitions';
-import type { BrowserWindow } from 'electron';
 import type { AgentInterfacePort } from './agent-interface-port';
 import { managedDelegationEnabled } from './delegation/gate';
 import type { ManagedDelegationSession } from './delegation/service';
@@ -90,7 +89,6 @@ import {
 } from '../auth/provider-auth-state';
 import { isCodeGraphAvailableForWorkspace } from '../lib/code-graph-availability';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
-import { requestSecrets } from '../agent-secrets/request-secrets';
 import { agentSecretUseTools } from '../agent-secrets/secret-tool-runtime';
 import {
   ambientSecretModeChanged,
@@ -99,7 +97,10 @@ import {
 } from '../agent-secrets/ambient-env';
 import {
   clearSessionProxyFailure,
+  clearSessionStreamOutcome,
+  consumeLocalStreamInterruption,
   consumeSessionProxyFailure,
+  isCodexStreamDisconnectFailure,
   detectCodexQuotaReached,
   detectAiCreditsNoBillingSource,
   markProviderQuotaReached,
@@ -150,10 +151,7 @@ import {
   type ThinkingLevel,
   type PlanExitRequestEvent,
 } from '@canopy/desktop-shared/types';
-import {
-  createApprovalSession,
-  type ApprovalSessionHandle,
-} from '../approvals/approval-service';
+import { type ApprovalSessionHandle } from '../approvals/approval-service';
 import {
   registerSession,
   unregisterSession,
@@ -249,7 +247,6 @@ import {
   searchLocalMemory,
   searchChats,
   readChatExcerpt,
-  requestAnswersFromRenderer,
   respondToFileCommentInSession,
 } from '../canopy-tools/session-runtime';
 import { codexNativeMemoryThreadConfig } from '@canopy/execution-engine/node/lib/native-memory';
@@ -991,7 +988,6 @@ export class CodexProvider implements AgentProvider {
     onEvent: (data: unknown) => void | Promise<void>,
     interfacePort: AgentInterfacePort,
   ): AgentSession {
-    const getWindow = (): BrowserWindow | null => interfacePort.legacyWindow();
     const key = buildSessionKey(opts.projectId, opts.worktreeId, opts.chatId);
     const lifecycleScope = {
       projectId: opts.projectId,
@@ -1205,6 +1201,7 @@ export class CodexProvider implements AgentProvider {
       }
     };
     let activeTurn: QueuedCodexMessage | undefined;
+    let activeTurnStartedAt = 0;
     let lastExecutionUserMessageId: string | undefined;
     let activeProviderOwnedEvidence:
       | {
@@ -1219,7 +1216,7 @@ export class CodexProvider implements AgentProvider {
     let managedDelegation: ManagedDelegationSession | undefined;
     let managedInitialization: Promise<void> | undefined;
     let currentApprovalMode: ApprovalMode = opts.approvalMode ?? 'ask';
-    const rawApprovalSession: ApprovalSessionHandle = createApprovalSession({
+    const rawApprovalSession = interfacePort.broker.createApprovalSession({
       sessionKey: key,
       getTurnUserMessageId: () => activeTurn?.userMessageId,
       projectId: opts.projectId,
@@ -1230,7 +1227,6 @@ export class CodexProvider implements AgentProvider {
       mode: currentApprovalMode,
       // The live rule list children's approvals are evaluated against.
       sessionRules: sessionOpts.sessionApprovalRules ?? [],
-      getWindow,
       onAwaitingUser: () => turnState.markTurnAwaitingUser(),
     });
     const approvalSession: ApprovalSessionHandle = {
@@ -1962,9 +1958,15 @@ export class CodexProvider implements AgentProvider {
       // covers bodies that do survive. The latch is read-and-clear, hence the
       // failure-shape gate first — consuming it on a delta or a completed turn
       // would discard the verdict the failing turn needs.
+      // A hosted refusal wins; otherwise a broken stream whose loopback the
+      // harness side closed while the gateway was still sending is named as
+      // a local connection cut (CAN-9084).
       const proxyFailure =
         accountScope === 'ai_credits' && isAiCreditsFailureEvent(data)
-          ? consumeSessionProxyFailure(key)
+          ? (consumeSessionProxyFailure(key) ??
+            (isCodexStreamDisconnectFailure(data)
+              ? consumeLocalStreamInterruption(key, activeTurnStartedAt)
+              : undefined))
           : undefined;
       const restoredData = proxyFailure
         ? withProxyFailureRestored(data, proxyFailure)
@@ -1977,6 +1979,7 @@ export class CodexProvider implements AgentProvider {
         withTurnMetadata(stampedData, activeTurn),
       );
       const rawTerminalOutcome = readCodexTurnTerminalOutcome(eventData);
+      if (rawTerminalOutcome === 'interrupted') clearSessionStreamOutcome(key);
       const providerOwnedTerminal =
         trustedRun?.origin === 'provider_owned' &&
         rawTerminalOutcome !== undefined &&
@@ -2275,6 +2278,7 @@ export class CodexProvider implements AgentProvider {
         (message) => {
           activeTurn = message;
           if (message === undefined) return;
+          activeTurnStartedAt = Date.now();
           beginCodexSessionTurn(key, message.userMessageId);
           // Clears a prior plan-review or terminal-error attention edge when the
           // human starts the next turn.
@@ -2538,7 +2542,6 @@ export class CodexProvider implements AgentProvider {
       attached: () => void;
     }>,
   ): Promise<void> {
-    const getWindow = (): BrowserWindow | null => interfacePort.legacyWindow();
     const codeGraphToolsAdvertised =
       opts.codeGraphToolsAdvertised ??
       isCodeGraphAvailableForWorkspace(opts.projectId);
@@ -3153,7 +3156,7 @@ export class CodexProvider implements AgentProvider {
           ...(includeSecretRequests
             ? {
                 requestSecrets: (input, requestOptions) =>
-                  requestSecrets(
+                  interfacePort.broker.requestSecrets(
                     {
                       scope: {
                         projectId: opts.projectId,
@@ -3161,7 +3164,6 @@ export class CodexProvider implements AgentProvider {
                         chatId: opts.chatId,
                       },
                       sessionKey: key,
-                      getWindow,
                       providerType: 'codex',
                       getApprovalMode,
                       onAwaitingUser: (): void =>
@@ -3207,13 +3209,12 @@ export class CodexProvider implements AgentProvider {
             allowed: opts.deferredToolsAllowed !== false,
           },
           requestUserAnswers: (questions, requestOptions) =>
-            requestAnswersFromRenderer({
+            interfacePort.broker.requestUserAnswers({
               sessionKey: key,
               projectId: opts.projectId,
               worktreeId: opts.worktreeId,
               chatId: opts.chatId,
               questions,
-              getWindow,
               toolUseId: requestOptions?.toolUseId,
               providerType: 'codex',
               model: getModel() ?? opts.model,
@@ -3302,14 +3303,13 @@ export class CodexProvider implements AgentProvider {
                     threadId,
                     body,
                     resolve,
-                    getWindow,
                   }),
               }
             : {}),
           ...(opts.assistantMode !== 'app-advisor' &&
           opts.assistantMode !== 'pipeline-editor'
             ? {
-                worktreeActionRuntime: {
+                worktreeActionRuntime: interfacePort.worktreeActionRuntime({
                   projectId: opts.projectId,
                   worktreeId: opts.worktreeId,
                   chatId: opts.chatId,
@@ -3325,9 +3325,7 @@ export class CodexProvider implements AgentProvider {
                   ...(isCoworkWorkspace(opts.projectId)
                     ? { executionScope: 'directory' as const }
                     : {}),
-                  getWindow,
-                  interfacePort,
-                },
+                }),
                 worktreeWatcherRuntime: {
                   projectId: opts.projectId,
                   worktreeId: opts.worktreeId,
@@ -3480,7 +3478,7 @@ export class CodexProvider implements AgentProvider {
           onIngestionLagSample: (sample: ChatIngestionLag): void => {
             handleIngestionLagSample(ingestionLagOwner, sample);
           },
-          getWindow,
+          requestUserAnswers: interfacePort.broker.requestUserAnswers,
           extraEnv: Object.keys(clientEnv).length > 0 ? clientEnv : undefined,
           spawnProfile: {
             ...(preparedInvocationState.extraEnv ||

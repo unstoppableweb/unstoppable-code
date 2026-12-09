@@ -342,7 +342,7 @@ export function ChatBackgroundTray({
               ...(watcher.ownerDelegate
                 ? [
                     {
-                      label: 'Delegate',
+                      label: 'Helper agent',
                       value: watcherOwnerDelegateDisplay(watcher.ownerDelegate)
                         .name,
                     },

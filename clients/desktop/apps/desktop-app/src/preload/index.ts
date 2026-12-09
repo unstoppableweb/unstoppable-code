@@ -6568,6 +6568,8 @@ const canopyApi: CanopyApi = {
     create: (request) => ipcRenderer.invoke(IPC_CHANNELS.botsCreate, request),
     migrateLegacyTask: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsMigrateLegacyTask, request),
+    migrationState: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botsLegacyTaskMigrationState, request),
     edit: (request) => ipcRenderer.invoke(IPC_CHANNELS.botsEdit, request),
     delete: (request) => ipcRenderer.invoke(IPC_CHANNELS.botsDelete, request),
     loadSettings: (request) =>
@@ -6576,6 +6578,8 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.botsSettingsSave, request),
     // CAN-9525: Share a Bot; main admits only this computer's own windows.
     shareGetState: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botsShareGetState, request),
+    shareGetRecord: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsShareGetState, request),
     sharePublish: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsSharePublish, request),

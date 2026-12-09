@@ -153,6 +153,21 @@ const EDGE_SELECT = `SELECT e.id, r.repo_id AS repository_id, e.kind, e.source_s
 const FILE_SELECT = `SELECT f.id, r.repo_id AS repository_id, f.relative_path, f.absolute_path, f.language, f.content_hash, f.size_bytes, f.mtime_ns, f.line_count, f.grammar_id, f.grammar_abi, f.parse_status, f.has_errors, f.updated_at
    FROM files f JOIN repositories r ON r.id = f.repository_id`;
 
+// The page queries keep the cursor out of an `OR` so the
+// (repository_id, relative_path) and (repository_id, qualified_name) unique
+// indexes seek to it; `? IS NULL OR col > ?` makes every page rescan from the
+// repository's first row.
+const FILES_PAGE_FIRST_SQL = `${FILE_SELECT} WHERE f.repository_id = ?
+   ORDER BY f.relative_path LIMIT ?`;
+export const FILES_PAGE_AFTER_SQL = `${FILE_SELECT} WHERE f.repository_id = ? AND f.relative_path > ?
+   ORDER BY f.relative_path LIMIT ?`;
+const SYMBOLS_PAGE_SELECT = `SELECT s.qualified_name, s.kind, s.signature, f.relative_path
+   FROM symbols s JOIN files f ON f.id = s.file_id`;
+const SYMBOLS_PAGE_FIRST_SQL = `${SYMBOLS_PAGE_SELECT} WHERE s.repository_id = ?
+   ORDER BY s.qualified_name LIMIT ?`;
+export const SYMBOLS_PAGE_AFTER_SQL = `${SYMBOLS_PAGE_SELECT} WHERE s.repository_id = ? AND s.qualified_name > ?
+   ORDER BY s.qualified_name LIMIT ?`;
+
 // Row shape returned by `CodeGraphStore.listSymbols` — see that method's
 // comment for why this is a narrower projection than `CodeGraphSymbolRecord`.
 export interface CodeGraphSymbolSummary {
@@ -160,6 +175,20 @@ export interface CodeGraphSymbolSummary {
   kind: CodeGraphSymbolKind;
   signature: string | null;
   filePath: string;
+}
+
+function symbolSummaryFromRow(value: unknown): CodeGraphSymbolSummary {
+  const row = requireRow(value);
+  return {
+    qualifiedName: requireString(row, 'qualified_name'),
+    kind: narrowEnum(
+      requireString(row, 'kind'),
+      CODE_GRAPH_SYMBOL_KINDS,
+      'symbol kind',
+    ),
+    signature: optionalString(row, 'signature'),
+    filePath: requireString(row, 'relative_path'),
+  };
 }
 
 // --- Derived analyses (Phase 6): communities + flows ------------------------
@@ -539,6 +568,38 @@ export class CodeGraphStore {
       .map(edgeFromRow);
   }
 
+  /**
+   * Inserts symbols of files already stored, as `replaceFileFacts` inserts
+   * its file's symbols. The streamed snapshot import writes symbols in
+   * batches this way and rebuilds the full-text index once at the end.
+   */
+  public insertSymbols(symbols: readonly CodeGraphSymbolRecord[]): void {
+    withImmediateTransaction(this.db, () => {
+      const insertSymbol = this.db.prepare(
+        `INSERT OR REPLACE INTO symbols (${SYMBOL_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      for (const symbol of symbols) {
+        insertSymbol.run(
+          symbol.id,
+          repositoryRowId(symbol.repositoryId),
+          symbol.fileId,
+          symbol.kind,
+          symbol.name,
+          symbol.qualifiedName,
+          symbol.parentSymbolId,
+          symbol.lineStart,
+          symbol.lineEnd,
+          symbol.byteStart,
+          symbol.byteEnd,
+          symbol.signature,
+          symbol.exported ? 1 : 0,
+          symbol.isTest ? 1 : 0,
+          JSON.stringify(symbol.extra),
+        );
+      }
+    });
+  }
+
   public insertEdges(edges: readonly CodeGraphEdgeRecord[]): void {
     withImmediateTransaction(this.db, () => {
       for (const edge of edges) {
@@ -795,6 +856,78 @@ export class CodeGraphStore {
     return this.db
       .prepare(`${EDGE_SELECT} ${where} ORDER BY e.id`)
       .all(...params)
+      .map(edgeFromRow);
+  }
+
+  /**
+   * At most `limit` of `listFiles`' rows, in its order, after
+   * `afterRelativePath` (`null` starts at the first file). The streamed
+   * snapshot export reads files in these pages instead of all at once.
+   */
+  public listFilesPage(
+    repoId: string,
+    afterRelativePath: string | null,
+    limit: number,
+  ): CodeGraphFileRecord[] {
+    const repositoryRow = repositoryRowId(repoId);
+    const rows =
+      afterRelativePath === null
+        ? this.db.prepare(FILES_PAGE_FIRST_SQL).all(repositoryRow, limit)
+        : this.db
+            .prepare(FILES_PAGE_AFTER_SQL)
+            .all(repositoryRow, afterRelativePath, limit);
+    return rows.map(fileFromRow);
+  }
+
+  /**
+   * At most `limit` of `listSymbols`' rows, in its order, after
+   * `afterQualifiedName` (`null` starts at the first symbol). A qualified
+   * name is unique within a repository, so the pages never skip or repeat a
+   * row.
+   */
+  public listSymbolsPage(
+    repoId: string,
+    afterQualifiedName: string | null,
+    limit: number,
+  ): CodeGraphSymbolSummary[] {
+    const repositoryRow = repositoryRowId(repoId);
+    const rows =
+      afterQualifiedName === null
+        ? this.db.prepare(SYMBOLS_PAGE_FIRST_SQL).all(repositoryRow, limit)
+        : this.db
+            .prepare(SYMBOLS_PAGE_AFTER_SQL)
+            .all(repositoryRow, afterQualifiedName, limit);
+    return rows.map(symbolSummaryFromRow);
+  }
+
+  /** The distinct source file ids of a repository's edges. */
+  public listEdgeSourceFileIds(repoId: string): string[] {
+    return this.db
+      .prepare(
+        'SELECT DISTINCT e.source_file_id FROM edges e WHERE e.repository_id = ?',
+      )
+      .all(repositoryRowId(repoId))
+      .map((value) => requireString(requireRow(value), 'source_file_id'));
+  }
+
+  /**
+   * A repository's edges whose source is one of `sourceFileIds`, in
+   * `listEdges`' `ORDER BY e.id`.
+   */
+  public listEdgesForSourceFiles(
+    repoId: string,
+    sourceFileIds: readonly string[],
+  ): CodeGraphEdgeRecord[] {
+    if (sourceFileIds.length === 0) {
+      return [];
+    }
+    const placeholders = sourceFileIds.map(() => '?').join(', ');
+    return this.db
+      .prepare(
+        `${EDGE_SELECT} WHERE e.repository_id = ? AND e.source_file_id IN (${placeholders})
+         ORDER BY e.id`,
+      )
+      .all(repositoryRowId(repoId), ...sourceFileIds)
       .map(edgeFromRow);
   }
 

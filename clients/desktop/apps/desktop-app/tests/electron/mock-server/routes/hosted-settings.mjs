@@ -47,6 +47,10 @@
 //     delegationEnabled: false,    // true: bootstrap lists Delegation and
 //                                  // /api/v1/settings/delegation answers
 //     delegation: { maxDepth, maxConcurrent }, // saved limits; default 3, 5
+//     providerKeysEnabled: false,  // true: bootstrap offers Cloud chats'
+//                                  // API keys and /api/v1/settings/
+//                                  // model-providers answers; a saved key
+//                                  // is any non-empty value
 //     slack: {                     // Account → Integrations → Slack (CAN-7606);
 //                                  // absent: page data slack false, read 404
 //       available: true, unavailableReason: null,
@@ -353,6 +357,8 @@ function initialState(config, scenario) {
     incomingInvitations,
     aiGatewayEnabled: config.aiGatewayEnabled === true,
     delegationEnabled: config.delegationEnabled === true,
+    providerKeysEnabled: config.providerKeysEnabled === true,
+    providerKeys: { anthropic: null, openai: null },
     webhook: config.webhook
       ? {
           tokens: clone(config.webhook.tokens ?? []),
@@ -1001,6 +1007,61 @@ const OPERATION_ROUTES = [
       const id = decodeURIComponent(match[1]);
       keys[id] = 'none';
       respond(ctx, 200, { status: keys[id] });
+    },
+  },
+
+  /* Account → Cloud chats → API keys ----------------------------------- */
+  {
+    operation: 'account.settings.model-providers.read',
+    method: 'GET',
+    path: /^\/api\/v1\/settings\/model-providers$/,
+    handle(ctx) {
+      if (!ctx.state.providerKeysEnabled)
+        return respond(ctx, 404, { error: 'Not found' });
+      respond(ctx, 200, { keys: providerKeyStatuses(ctx.state) });
+    },
+  },
+  {
+    operation: 'account.settings.model-providers.save',
+    method: 'PUT',
+    path: /^\/api\/v1\/settings\/model-providers$/,
+    handle(ctx) {
+      if (!ctx.state.providerKeysEnabled)
+        return respond(ctx, 404, { error: 'Not found' });
+      const provider = ctx.body?.provider;
+      const apiKey = ctx.body?.apiKey;
+      if (
+        !(provider in ctx.state.providerKeys) ||
+        typeof apiKey !== 'string' ||
+        apiKey.trim() === ''
+      )
+        return respond(ctx, 400, { error: 'Enter an API key.' });
+      const previous = ctx.state.providerKeys[provider];
+      ctx.state.providerKeys[provider] = {
+        hint: apiKey.trim().slice(-4),
+        revision: (previous?.revision ?? 0) + 1,
+      };
+      respond(ctx, 200, {
+        key: providerKeyStatus(ctx.state, provider),
+      });
+    },
+  },
+  {
+    operation: 'account.settings.model-providers.remove',
+    method: 'DELETE',
+    path: /^\/api\/v1\/settings\/model-providers$/,
+    handle(ctx) {
+      if (!ctx.state.providerKeysEnabled)
+        return respond(ctx, 404, { error: 'Not found' });
+      const provider = ctx.url.searchParams.get('provider');
+      if (!(provider in ctx.state.providerKeys))
+        return respond(ctx, 400, { error: 'Unknown provider' });
+      const previous = ctx.state.providerKeys[provider];
+      ctx.state.providerKeys[provider] =
+        previous === null
+          ? null
+          : { hint: null, revision: previous.revision + 1 };
+      respond(ctx, 200, { key: providerKeyStatus(ctx.state, provider) });
     },
   },
 
@@ -3080,4 +3141,26 @@ export function resetHostedSettingsSessions() {
   codeOwners.clear();
   sessionOwners.clear();
   unauthenticatedRequests.length = 0;
+}
+
+/** One provider's key status, in `ProviderKeyStatusSchema`'s shape. */
+function providerKeyStatus(state, provider) {
+  const key = state.providerKeys[provider];
+  const saved = key !== null && key.hint !== null;
+  return {
+    provider,
+    status: saved ? 'saved' : 'none',
+    keyHint: saved ? key.hint : null,
+    modelCount: saved ? 3 : 0,
+    modelsListed: saved,
+    savedAt: saved ? '2026-01-01T00:00:00.000Z' : null,
+    revision: key?.revision ?? 0,
+  };
+}
+
+/** Every provider's key status. */
+function providerKeyStatuses(state) {
+  return Object.keys(state.providerKeys).map((provider) =>
+    providerKeyStatus(state, provider),
+  );
 }

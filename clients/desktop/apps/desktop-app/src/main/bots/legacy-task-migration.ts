@@ -1,49 +1,67 @@
 /**
- * CAN-9553 and CAN-9618 (CAN-9530 slices 1a and 1b): moves a legacy Orchestrator task into a new
- * Bot in main, the process that owns every effect: admit the task, create the
- * Bot as the person, make sure its Primary exists, send the handoff into that
- * Primary, then archive the task.
+ * CAN-9553, CAN-9618 and CAN-9556 (CAN-9530 slices 1a, 1b and 4b-1): moves a
+ * legacy Orchestrator task into a new Bot in main, the process that owns
+ * every effect: admit the task, create the Bot as the person, make sure its
+ * Primary exists, then archive the task. Nothing is sent: `done` names the
+ * Bot and its Primary chat, where the dialog leaves the handoff as a draft
+ * for the person to send (CAN-9556 decision 1).
  *
+ * - Rule 1 (CAN-9556): main decides at the effect. Any decision that depends
+ *   on the task, the journal or the Bot is made inside the task's queue, and
+ *   the archive's last check runs inside its own write fence: both of the
+ *   archive's `admit` calls apply the normal Archive's own busy check
+ *   (`assertTaskRemovable`, `task_busy`), the Labs gate and the Bot read. No
+ *   other liveness or source read is made (scope cut, below).
+ * - Rule 2 (CAN-9556): one destination per task. The journal is the task's
+ *   durable destination record, written before `createBot`. It is removed
+ *   only on proof that there is no Bot (a definite create refusal), that the
+ *   person retired it (`bot_inactive` with the Bot `retired`), or that the
+ *   task is gone (`source_removed`, `done`). Every other exit keeps it, a
+ *   `start` over it answers `journal_exists`, and a `resume` goes on into the
+ *   same Bot.
  * - Rule A: a step advances only on main's record of that exact operation
  *   (the journaled create key's receipt, the registry's Primary, the
- *   dispatch's `dispatched` result, the archive's own result). An unknown
- *   outcome answers `pending`, and the next call resumes from the journal:
- *   one file per task, written atomically before each effect. A definite
- *   refusal before the Bot exists removes it; after that only the commit or
- *   archive step does, on a proven outcome (Rule U).
- * - Rule A′: the handoff counts as delivered only on evidence main writes
- *   once the send went through, kept in the journal for as long as it lives.
- *   Main's `:accepted` receipt for a local send is written before that, so it
- *   proves nothing.
- * - Rule E: the Primary's dispatch admission is held only while a turn this
- *   send started runs; `already_accepted` or a throw releases it.
- * - Rule F: the archive commits only when dispatch resolved `dispatched` for
- *   the journal's message id and that message is durably in the Primary's
- *   history (see `hasPersistedMessage`).
+ *   archive's own result). An unknown outcome answers `pending`, and the
+ *   next call resumes from the journal: one file per task, written
+ *   atomically before each effect.
  * - Rule W: one effect per journaled step. Create makes only the Bot; its id
  *   is journaled before the instruction save, a step of its own on every
- *   path. A late send outcome stays in memory until the journal holds it.
+ *   path.
  * - Rule V: nothing reaches disk that the journal's reader would refuse; a
- *   first request it cannot hold is `failed('admission', 'invalid_request')`.
+ *   request it cannot hold is `failed('admission', 'invalid_request')`.
  * - Rule G: a journaled Bot is never created again; its instructions are
  *   re-saved.
  * - Rule D: only a strict registry read of `absent` means the task is gone.
  *   An unreadable registry answers `pending` and keeps the journal.
- * - Rule U: the journal and its key go only on a proven outcome: a definite
- *   create refusal (`isDefiniteCreateRefusal`), or a task gone while
- *   archiving with or without this archive's locked container.
+ * - Rule U: a task gone while archiving is `done` only with this archive's
+ *   locked container; otherwise it is `source_removed`.
  * - Rule J: every exit keeps the journal resumable (an unknown outcome or a
- *   refusal that can clear), rewinds it (a Primary handed off before
- *   delivery sends afresh to the new one), or deletes it with a named reason
- *   (a definite create refusal, `bot_inactive` for a Bot the person retired,
- *   `source_removed`). The PR's exit table lists each.
+ *   refusal that can clear) or deletes it with a named reason under Rule 2.
+ *   The PR's exit table lists each.
+ *   A registry read that does not find the migrated Bot's record is
+ *   unknown, never retired: it answers `pending` with the journal kept
+ *   (`readMigratedBot`).
+ * - Rule M (CAN-9556): a call names what its caller saw. `start` asserts
+ *   there is no journal and carries the fields; `resume` names the journal
+ *   by its `create.idempotencyKey` and carries nothing else.
+ * - Rule A (CAN-9556): admission reads never write. Every check before the
+ *   archive commits (Labs gate, row state, `assertTaskRemovable`, the Bot
+ *   read) is a pure read, so a refused admission leaves the data dir as it
+ *   was.
+ * - Rule B (CAN-9556): `done` carries the journal's `handoffText`, which the
+ *   caller drafts as is.
+ * - Scope cut (CAN-9556 round 4): main does not prove that the handoff saw
+ *   every turn. A turn that commits between the summary and the archive is
+ *   archived with the task, which can be restored, and the handoff is a
+ *   draft the person reads before sending. A follow-up ticket owns it.
  * - Rule B′/H: the archive is admitted and bound at its commit point, inside
  *   `archiveWorkEntry`'s drains and lock, before its teardown and again just
- *   before its capture: Bots on, task removable, Bot active. A refusal is
- *   a retryable `failed('commit', …)`, except a retired Bot (Rule J). An
+ *   before its capture: Bots on, task removable, Bot active. A refusal is a
+ *   retryable `failed('commit', …)`, except a retired Bot (Rule J). An
  *   archive throw with the row still listed is classified by this admission
  *   first, whichever guard threw, so a typed refusal wins over
- *   `archive_failed` (CAN-9618).
+ *   `archive_failed`. A retry after `archive_failed` runs the archive again
+ *   through its own capture path, as a normal Archive retry does.
  * - Rule X (CAN-9618): until the task's row is removed, an archive failure
  *   leaves the task as it was: the task row, its chats and the archive. The
  *   archive itself starts no telemetry flush or drain before a successful
@@ -51,38 +69,23 @@
  *   slot. Best-effort telemetry upload is outside this invariant: the
  *   session teardown's flush is window 10. A capture published before a
  *   stop is never reset (window 9).
- * - Rule C: the send is a system send: `automation` origin, the journal's
- *   text and message id, no attachments.
  * - Rule K: admission applies Bot task discovery's own predicate
- *   (`isBotTaskId`) before any journal read or write, Bot create or send; a
+ *   (`isBotTaskId`) before any journal read or write or Bot create; a
  *   reserved non-task slot, such as the Orchestrator's global slot, answers
  *   `failed('admission', 'not_a_task')` with nothing written.
  *
- * Guarantee boundary (Rule B). These windows are accepted, not narrowed:
+ * Guarantee boundary (Rule B). These windows are accepted, not narrowed
+ * (windows 3, 4, 6 and 7 went with the send step in CAN-9556):
  * 1. Between the archive's second `admit` (after its session teardown,
  *    before its capture) and its manifest publication, the person can
- *    archive the Bot (no archive lock). The handoff stays in that
- *    Bot (Rule F persisted it), and the task is archived restorably. Closing
- *    it needs a lock shared by the Bot registry and the archive.
+ *    archive the Bot (no archive lock). The task is archived restorably.
+ *    Closing it needs a lock shared by the Bot registry and the archive.
  * 2. A crash after core commits the Bot but before its id is journaled, or a
  *    lost create reply, replays the key; past the receipt's life (7 days or
  *    256 newer receipts) that answers `failed('create', 'name_conflict')`:
  *    the first Bot stays listed and the task is untouched.
- * 3. A crash that loses a `dispatched` reply: the retry's same id answers
- *    `already_accepted` and the handoff goes again under a new id.
- * 4. A provider failure after `dispatched` (Rule F, `hasPersistedMessage`).
  * 5. A task gone while archiving whose locked container came from another
  *    caller's archive reads as this one's `done`; the end state is the same.
- * 6. A Primary handed off after `dispatched` but before `delivered` is
- *    journaled rewinds and sends again to the new Primary; the first copy
- *    stays in the old chat, inside the same Bot.
- * 7. A Primary handed off while this call's dispatch is in flight (after the
- *    send step's Primary check, before `delivered` is written) is not read
- *    again: the delivery to the chat that was the Primary when the send
- *    started is recorded. Rewinding there would leave a second copy of the
- *    handoff in the Bot. The end state is the post-delivery one of Rule J:
- *    the handoff is persisted in the Bot, and the old Primary stays there as
- *    an ordinary chat.
  * 8. Under window 2, the person archives the new Bot before the retry: the
  *    replay restores it from the receipt, provisioning refuses an archived
  *    Bot, and create answers `pending('create')` while the receipt lives. No
@@ -93,11 +96,10 @@
  *    `ChatStorageV2.copyTo` refuses different contents): a run that published
  *    its capture but did not remove the row, followed by a new chat or a
  *    transcript edit in the still-listed task, makes each retry answer
- *    `failed('archive', 'archive_failed')`. The task stays listed, the
- *    archive keeps the original chats, and the journal stays `archiving`
- *    with its Bot (Rule G), so it resumes once the capture can proceed.
- *    CAN-9637 owns the fix: a durable cleanup-started marker and a
- *    merge-or-append capture.
+ *    `failed('archive', 'archive_failed')`. The task stays listed, the archive keeps the
+ *    original chats, and the journal keeps its Bot (Rule G), so it resumes
+ *    once the capture can proceed. CAN-9637 owns the fix: a durable
+ *    cleanup-started marker and a merge-or-append capture.
  * 10. The archive's session teardown (`destroyWorktreeSessions`) runs before
  *    its second `admit` and its capture, as on develop for every Work Entry
  *    archive (lines below are develop `87bf62a9ea1`'s:
@@ -119,22 +121,18 @@ import type {
   BotCreateFailureReason,
   BotCreateResponse,
 } from '@canopy/desktop-shared/lib/bot-proposals';
-import type {
-  ArchivedContainerManifest,
-  ChatSendMessageDisposition,
-  ChatSendMessageRequest,
-} from '@canopy/desktop-shared/types';
+import type { ArchivedContainerManifest } from '@canopy/desktop-shared/types';
+import type { BotRecord } from '@canopy/protocol/canopy-core';
 import {
   APP_ADVISOR_PROJECT_ID,
-  BOT_PRIMARY_SCOPE_ID,
   isBotId,
-  projectIdForBotId,
   type BotId,
 } from '@canopy/protocol/chat-targets';
 import { writeFileAtomically } from '../lib/atomic-file';
 import { getLegacyTaskMigrationsDir } from '../lib/paths';
 import { isBotTaskId } from './bot-task-eligibility';
 import { isErrnoException } from '../lib/type-guards';
+import type * as BotRegistryModule from './registry-store';
 import {
   BotCreateRequestSchema,
   createBotAsPerson,
@@ -143,25 +141,59 @@ import {
   type BotCreateFields,
 } from '../ipc/bot-create';
 
+/** What Rule J's registry read knows about the migrated Bot. */
+export type MigratedBotState = 'active' | 'archiving' | 'retired' | 'unknown';
+
+/**
+ * `done`'s one registry read: the migrated Bot's lifecycle and its Primary
+ * chat from the same record, so the gate and the draft it names cannot see
+ * two different registry states.
+ */
+export interface MigratedBotRead {
+  state: MigratedBotState;
+  /** Null when that record names no Primary, or there is no record. */
+  primaryChatId: string | null;
+}
+
 export type LegacyTaskMigrationStep =
   | 'admission'
   | 'create'
   | 'primary'
-  | 'send'
   | 'commit'
   | 'archive';
 
 export type LegacyTaskMigrationResult =
-  | { status: 'done'; botId: BotId }
+  /**
+   * `chatId` is the Bot's Primary chat, where the handoff draft goes, and
+   * `handoffText` is the journal's summary (Rule B): the caller drafts
+   * exactly this text.
+   */
+  | { status: 'done'; botId: BotId; chatId: string; handoffText: string }
   | { status: 'failed'; step: LegacyTaskMigrationStep; reason: string }
   | { status: 'pending'; step: LegacyTaskMigrationStep };
 
-export interface LegacyTaskMigrationRequest {
-  taskId: string;
-  /** Used on the first call only; a resumed migration sends its journal's. */
-  handoffText: string;
-  bot: Omit<BotCreateFields, 'idempotencyKey'>;
-}
+/** Rule M: `start` with the fields, or `resume` by the journal's key. */
+export type LegacyTaskMigrationRequest =
+  | {
+      taskId: string;
+      mode: 'start';
+      handoffText: string;
+      bot: Omit<BotCreateFields, 'idempotencyKey'>;
+    }
+  | { taskId: string; mode: 'resume'; key: string };
+
+/** A task's journal as a caller sees it; `key` is what `resume` names. */
+export type LegacyTaskMigrationJournalState =
+  | { state: 'none' }
+  | { state: 'unreadable' }
+  | {
+      state: 'journal';
+      key: string;
+      handoffText: string;
+      bot: Omit<BotCreateFields, 'idempotencyKey'>;
+      /** Rule 2: the Bot this task migrates into, once created. */
+      botId?: BotId;
+    };
 
 /** Main's records and effects, injected so the rules are tested as they run. */
 export interface LegacyTaskMigrationDependencies {
@@ -196,50 +228,33 @@ export interface LegacyTaskMigrationDependencies {
   /** Loads the Bot registry for the synchronous reads below. */
   loadRegistry: () => Promise<void>;
   readPrimaryChatId: (botId: BotId) => string | null;
+  /**
+   * `done`'s one read: Rule J's lifecycle (as `readBotState`) and the Primary
+   * chat, both from one record of one strict registry read. `done` decides
+   * and names its draft from it without another registry read.
+   */
+  readBot: (botId: BotId) => Promise<MigratedBotRead>;
   /** Known, not deleted, not archiving or archived. */
   isBotActive: (botId: BotId) => boolean;
   /**
-   * Rule J, read when `isBotActive` is false: `retired` only when a readable
-   * registry has the Bot deleted, archived or gone; `unknown` while it is
-   * unreadable or the Bot is still archiving (that can revert).
+   * Rule J's strict read, made before each step that provisions or archives
+   * for the Bot (only `active` lets it run; `done` reads `readBot`) and when
+   * `isBotActive` is false: `retired` only when a read that saw the Bot has it deleted or
+   * archived; `archiving` while its archive can still revert; `unknown` when
+   * the read did not find its record (see `readMigratedBot`).
    */
-  readBotState: (botId: BotId) => Promise<'active' | 'retired' | 'unknown'>;
-  /**
-   * Resolves `dispatched` once main persisted the prompt and started its turn.
-   * For Codex that means the session queued it; the provider turn starts
-   * asynchronously, so this alone is not the archive's evidence.
-   */
-  dispatch: (
-    request: ChatSendMessageRequest,
-  ) => Promise<ChatSendMessageDisposition>;
-  /**
-   * Rule F, the archive's commit evidence with a `dispatched` result for the
-   * same id: the handoff user message is durably in the destination Primary
-   * chat's history, read from main's chat store. Rejects when unreadable.
-   *
-   * Decision (CAN-9553 review round 2): no provider acknowledgement or
-   * turn-start event is awaited. If the provider fails later, the handoff
-   * stays visible in the Bot's Primary, where the person can resend it, and
-   * the archived task can be restored from Archived.
-   */
-  hasPersistedMessage: (
-    scope: { projectId: string; worktreeId: string },
-    chatId: string,
-    userMessageId: string,
-  ) => Promise<boolean>;
+  readBotState: (botId: BotId) => Promise<MigratedBotState>;
   archiveWorkEntry: (options: {
     workspaceId: string;
     entryId: string;
     lockAfterArchive: boolean;
     /**
      * Runs under the archive's drains and lock, before its teardown and again
-     * just before its capture; a throw aborts it with the
-     * task kept.
+     * inside its write fence just before its capture; a throw aborts it with
+     * the task kept.
      */
-    admit: () => void;
+    admit: () => void | Promise<void>;
   }) => Promise<unknown>;
-  /** How long one call waits for the send's acceptance. */
-  acceptanceWaitMs?: number;
 }
 
 /**
@@ -267,34 +282,16 @@ const JournalSchema = z
   .strictObject({
     version: z.literal(1),
     taskId: z.string().min(1).max(256),
-    phase: z.enum(['creating', 'created', 'sending', 'accepted', 'archiving']),
+    phase: z.enum(['creating', 'created', 'ready', 'archiving']),
     handoffText: z.string().min(1).max(200_000),
     /** The create request exactly as first sent, with its key. */
     create: BotCreateRequestSchema,
-    userMessageId: z.uuid(),
     botId: z.string().refine(isBotId).optional(),
+    /** The Bot's Primary chat, from `ready` on. */
     chatId: z.string().min(1).max(256).optional(),
-    /** Written once dispatch resolved `dispatched` for this message. */
-    dispatched: z
-      .strictObject({ userMessageId: z.uuid(), at: z.iso.datetime() })
-      .optional(),
-    /** Rule F: `dispatched`, then the message read back from the history. */
-    delivered: z
-      .strictObject({
-        userMessageId: z.uuid(),
-        confirmedBy: z.literal('dispatched_and_persisted'),
-        at: z.iso.datetime(),
-      })
-      .optional(),
     updatedAt: z.iso.datetime(),
   })
-  // Past the send, the journal itself carries the delivery evidence.
-  .refine(
-    (journal) =>
-      (journal.phase !== 'accepted' && journal.phase !== 'archiving') ||
-      journal.delivered?.userMessageId === journal.userMessageId,
-  )
-  // Past create it names its Bot, and from the send on its Primary.
+  // Past create it names its Bot, and from `ready` on its Primary.
   .refine(
     (journal) =>
       (journal.phase === 'creating' || journal.botId !== undefined) &&
@@ -303,19 +300,68 @@ const JournalSchema = z
         journal.chatId !== undefined),
   );
 type Journal = z.output<typeof JournalSchema>;
-type SendOutcome = ChatSendMessageDisposition | 'refused';
+
+const journalPath = (dir: string, taskId: string): string =>
+  join(dir, `${encodeURIComponent(taskId)}.json`);
+
+/** Null when absent; 'unreadable' authorizes nothing and is kept. */
+async function readJournalAt(
+  dir: string,
+  taskId: string,
+): Promise<Journal | null | 'unreadable'> {
+  try {
+    const parsed = JournalSchema.safeParse(
+      JSON.parse(await readFile(journalPath(dir, taskId), 'utf8')),
+    );
+    return parsed.success && parsed.data.taskId === taskId
+      ? parsed.data
+      : 'unreadable';
+  } catch (error) {
+    return isErrnoException(error) && error.code === 'ENOENT'
+      ? null
+      : 'unreadable';
+  }
+}
+
+/**
+ * A task's migration journal as main reads it (CAN-9556), so the dialog
+ * resumes it by key, into its Bot, instead of its own checks and a new Bot.
+ * Reads only. `unreadable` is reported as such: the next call refuses it
+ * (`journal_unreadable`), so the dialog writes no summary for it.
+ */
+export async function readLegacyTaskMigrationJournal(
+  taskId: string,
+  dir = getLegacyTaskMigrationsDir(),
+): Promise<LegacyTaskMigrationJournalState> {
+  // Rule K: before any journal read.
+  if (!isBotTaskId(taskId)) return { state: 'none' };
+  const journal = await readJournalAt(dir, taskId);
+  if (journal === null) return { state: 'none' };
+  if (journal === 'unreadable') return { state: 'unreadable' };
+  const { name, description, glyph, pins, instructions, idempotencyKey } =
+    journal.create;
+  const { botId } = journal;
+  return {
+    state: 'journal',
+    key: idempotencyKey,
+    handoffText: journal.handoffText,
+    bot: {
+      name,
+      description,
+      pins,
+      ...(glyph === undefined ? {} : { glyph }),
+      ...(instructions === undefined ? {} : { instructions }),
+    },
+    ...(botId !== undefined && isBotId(botId) ? { botId } : {}),
+  };
+}
 
 export function createLegacyTaskMigration(
   deps: LegacyTaskMigrationDependencies,
 ): (request: LegacyTaskMigrationRequest) => Promise<LegacyTaskMigrationResult> {
   const queues = new Map<string, Promise<unknown>>();
-  /** A send still running after its call's wait ran out, reused by the next. */
-  const sends = new Map<
-    string,
-    { userMessageId: string; outcome: Promise<SendOutcome> }
-  >();
   const path = (taskId: string): string =>
-    join(deps.journalDir(), `${encodeURIComponent(taskId)}.json`);
+    journalPath(deps.journalDir(), taskId);
   /** Rule D: an unreadable registry is never an absence. */
   const taskRow = async (
     taskId: string,
@@ -326,25 +372,8 @@ export function createLegacyTaskMigration(
       return 'unreadable';
     }
   };
-  const scope = (botId: BotId): { projectId: string; worktreeId: string } => ({
-    projectId: projectIdForBotId(botId),
-    worktreeId: BOT_PRIMARY_SCOPE_ID,
-  });
-  const dispatched = (journal: Journal, userMessageId: string): Journal => ({
-    ...journal,
-    dispatched: { userMessageId, at: new Date().toISOString() },
-  });
-  const delivered = (journal: Journal): Journal => ({
-    ...journal,
-    phase: 'accepted',
-    delivered: {
-      userMessageId: journal.userMessageId,
-      confirmedBy: 'dispatched_and_persisted',
-      at: new Date().toISOString(),
-    },
-  });
 
-  /** Calls for one task, and late send outcomes, run one at a time. */
+  /** Calls for one task run one at a time. */
   function serialize<T>(taskId: string, task: () => Promise<T>): Promise<T> {
     const next = (queues.get(taskId) ?? Promise.resolve()).then(task, task);
     queues.set(taskId, next);
@@ -355,23 +384,10 @@ export function createLegacyTaskMigration(
     return next;
   }
 
-  /** Null when absent; 'unreadable' authorizes nothing and is kept. */
-  async function readJournal(
+  const readJournal = (
     taskId: string,
-  ): Promise<Journal | null | 'unreadable'> {
-    try {
-      const parsed = JournalSchema.safeParse(
-        JSON.parse(await readFile(path(taskId), 'utf8')),
-      );
-      return parsed.success && parsed.data.taskId === taskId
-        ? parsed.data
-        : 'unreadable';
-    } catch (error) {
-      return isErrnoException(error) && error.code === 'ENOENT'
-        ? null
-        : 'unreadable';
-    }
-  }
+  ): Promise<Journal | null | 'unreadable'> =>
+    readJournalAt(deps.journalDir(), taskId);
 
   /** Rule V: refuses, before any write, what `readJournal` would refuse. */
   async function write(journal: Journal): Promise<Journal> {
@@ -398,64 +414,62 @@ export function createLegacyTaskMigration(
     }
   }
 
-  async function send(
+  /**
+   * Rule J's allow-list: a step that provisions or archives for the migrated
+   * Bot runs only after this call's strict read (`readBotState`) found it
+   * `active`, and then this returns null (`done` applies the same answers to
+   * its own one read, `readBot`). Otherwise it returns the
+   * step's answer: `retired` ends the migration (`bot_inactive`, journal
+   * removed), `archiving` fails as `bot_inactive` with the journal kept, and
+   * `unknown`, a read that did not find the Bot, is `pending` with the
+   * journal kept.
+   */
+  async function requireActive(
+    taskId: string,
     botId: BotId,
+    step: LegacyTaskMigrationStep,
+  ): Promise<LegacyTaskMigrationResult | null> {
+    return await answerFor(taskId, await deps.readBotState(botId), step);
+  }
+
+  /** `requireActive`'s answer for a state the caller already read. */
+  async function answerFor(
+    taskId: string,
+    state: MigratedBotState,
+    step: LegacyTaskMigrationStep,
+  ): Promise<LegacyTaskMigrationResult | null> {
+    if (state === 'active') return null;
+    if (state === 'unknown') return { status: 'pending', step };
+    if (state === 'retired') await rm(path(taskId), { force: true });
+    return { status: 'failed', step, reason: 'bot_inactive' };
+  }
+
+  /**
+   * The one `done` exit. One strict registry read (`readBot`) gives both the
+   * gate's state and the draft's chat, so an archive that lands between two
+   * reads cannot pass the gate and then name an `archiving` Bot: `active`
+   * finishes with that record's Primary (the journaled chat when it names
+   * none), and any other state gets `requireActive`'s answer from the same
+   * record. Only then is the journal cleared; no registry read runs between
+   * that decision and the removal.
+   */
+  async function done(
     journal: Journal,
+    botId: BotId,
     chatId: string,
-  ): Promise<SendOutcome | 'timeout'> {
-    const { taskId, userMessageId } = journal;
-    let entry = sends.get(taskId);
-    if (entry?.userMessageId !== userMessageId) {
-      const outcome = deps
-        .dispatch({
-          ...scope(botId),
-          chatId,
-          userMessageId,
-          text: journal.handoffText,
-          initiationSource: 'automation',
-        })
-        .then(
-          (disposition): SendOutcome => disposition,
-          (): SendOutcome => 'refused',
-        );
-      const started = { userMessageId, outcome };
-      sends.set(taskId, started);
-      entry = started;
-      // A send that outlives its call's wait still records its evidence,
-      // unless a later call already consumed the outcome and wrote it.
-      // Rule W: the outcome is dropped only once the journal holds it or has
-      // moved past this id; after a failed read or write the next call's
-      // main path reuses it and writes it, with no resend.
-      void outcome.then((settled) =>
-        serialize(taskId, async () => {
-          if (sends.get(taskId) !== started) return;
-          if (settled === 'dispatched') {
-            const current = await readJournal(taskId);
-            if (current === 'unreadable') return;
-            if (
-              current?.phase === 'sending' &&
-              current.userMessageId === userMessageId &&
-              current.dispatched?.userMessageId !== userMessageId
-            )
-              await write(dispatched(current, userMessageId));
-          }
-          sends.delete(taskId);
-        }).catch(() => undefined),
-      );
-    }
-    const sent = entry.outcome;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<'timeout'>((resolve) => {
-      timer = setTimeout(
-        () => resolve('timeout'),
-        deps.acceptanceWaitMs ?? 60_000,
-      );
-    });
-    try {
-      return await Promise.race([sent, timeout]);
-    } finally {
-      clearTimeout(timer);
-    }
+    step: LegacyTaskMigrationStep,
+  ): Promise<LegacyTaskMigrationResult> {
+    const read = await deps.readBot(botId);
+    const blocked = await answerFor(journal.taskId, read.state, step);
+    if (blocked !== null) return blocked;
+    const draft = read.primaryChatId ?? chatId;
+    await rm(path(journal.taskId), { force: true });
+    return {
+      status: 'done',
+      botId,
+      chatId: draft,
+      handoffText: journal.handoffText,
+    };
   }
 
   /**
@@ -463,13 +477,15 @@ export function createLegacyTaskMigration(
    * archive committed its locked container, stamped after the `archiving`
    * write. Unreadable answers `pending`. No such container: something else
    * removed the task, so `failed('commit', 'source_removed')` clears the
-   * journal, as no step can resume and the Bot and its handoff exist. A
-   * wall clock stepped back past the `archiving` write also reads as
-   * `source_removed`; the task is then still archived and restorable.
+   * journal, as no step can resume and the Bot exists. A wall clock stepped
+   * back past the `archiving` write also reads as `source_removed`; the task
+   * is then still archived and restorable.
    */
   async function archived(
     journal: Journal,
     botId: BotId,
+    chatId: string,
+    step: LegacyTaskMigrationStep,
   ): Promise<LegacyTaskMigrationResult> {
     let container;
     try {
@@ -477,58 +493,67 @@ export function createLegacyTaskMigration(
     } catch {
       return { status: 'pending', step: 'commit' };
     }
-    await rm(path(journal.taskId), { force: true });
-    return container?.lockedAt !== undefined &&
+    if (
+      container?.lockedAt !== undefined &&
       container.archivedAt >= journal.updatedAt
-      ? { status: 'done', botId }
-      : { status: 'failed', step: 'commit', reason: 'source_removed' };
+    )
+      return await done(journal, botId, chatId, step);
+    await rm(path(journal.taskId), { force: true });
+    return { status: 'failed', step: 'commit', reason: 'source_removed' };
   }
 
-  async function run({
-    taskId,
-    handoffText,
-    bot,
-  }: LegacyTaskMigrationRequest): Promise<LegacyTaskMigrationResult> {
+  async function run(
+    request: LegacyTaskMigrationRequest,
+  ): Promise<LegacyTaskMigrationResult> {
+    const { taskId } = request;
     let step: LegacyTaskMigrationStep = 'admission';
     const fail = (reason: string): LegacyTaskMigrationResult => ({
       status: 'failed',
       step,
       reason,
     });
-    /** Rule J: no later call can progress and none can duplicate the Bot. */
+    /** Rule 2: only on proof of no Bot, a retired Bot or a task gone. */
     const terminal = async (
       reason: string,
     ): Promise<LegacyTaskMigrationResult> => {
       await rm(path(taskId), { force: true });
       return fail(reason);
     };
-    /** Rule J: a Bot the person retired ends it; a later fresh one may follow. */
-    const inactive = async (
-      botId: BotId,
-    ): Promise<LegacyTaskMigrationResult> =>
-      (await deps.readBotState(botId)) === 'retired'
-        ? await terminal('bot_inactive')
-        : fail('bot_inactive');
+    /**
+     * Rule J, once a step found the Bot inactive: a Bot the person retired
+     * ends it; a later fresh one may follow. A read that did not find the
+     * Bot is unknown, never retired: `pending`, with the journal kept.
+     */
+    const inactive = async (botId: BotId): Promise<LegacyTaskMigrationResult> =>
+      (await requireActive(taskId, botId, step)) ?? fail('bot_inactive');
     try {
       // Rule K: before anything is read or written.
       if (!isBotTaskId(taskId)) return fail('not_a_task');
       let journal = await readJournal(taskId);
       if (journal === 'unreadable') return fail('journal_unreadable');
+      // Rule M: the caller's view must still be main's, checked under this
+      // task's queue, so a read made outside it never starts or resumes the
+      // wrong migration. A mismatch has no effect.
       const unwritten = journal === null;
       if (journal === null) {
+        if (request.mode === 'resume') return fail('journal_changed');
         // Rule V: a first request the journal could not reload writes nothing.
         const first = JournalSchema.safeParse({
           version: 1,
           taskId,
           phase: 'creating',
-          handoffText,
-          create: { ...bot, idempotencyKey: `legacy-task-${randomUUID()}` },
-          userMessageId: randomUUID(),
+          handoffText: request.handoffText,
+          create: {
+            ...request.bot,
+            idempotencyKey: `legacy-task-${randomUUID()}`,
+          },
           updatedAt: new Date().toISOString(),
         });
         if (!first.success) return fail('invalid_request');
         journal = first.data;
-      }
+      } else if (request.mode === 'start') return fail('journal_exists');
+      else if (journal.create.idempotencyKey !== request.key)
+        return fail('journal_changed');
       if (journal.phase === 'creating') {
         const row = await taskRow(taskId);
         if (row === 'unreadable') return { status: 'pending', step };
@@ -566,103 +591,43 @@ export function createLegacyTaskMigration(
 
       if (journal.phase === 'created') {
         step = 'primary';
-        // Rule J: Bot-bound provisioning refuses an archived Bot before the
-        // check below can run, so read strictly first, and again on a refusal
-        // (an archive racing it). Only an unreadable registry stays pending.
-        const retired = async (): Promise<boolean> => {
-          await deps.loadRegistry();
-          return (
-            !deps.isBotActive(botId) &&
-            (await deps.readBotState(botId)) === 'retired'
-          );
-        };
-        if (await retired()) return await terminal('bot_inactive');
+        // Rule J: provisioning loads the registry as a writer, which can
+        // quarantine a malformed file, and refuses an archived Bot, so it
+        // runs only after a strict read found the Bot active. A refusal reads
+        // again (an archive racing it).
+        const before = await requireActive(taskId, botId, step);
+        if (before !== null) return before;
         try {
           await deps.ensurePrimary(botId);
         } catch (error) {
-          if (await retired()) return await terminal('bot_inactive');
+          const after = await requireActive(taskId, botId, step);
+          if (after !== null) return after;
           throw error;
         }
         await deps.loadRegistry();
         if (!deps.isBotActive(botId)) return await inactive(botId);
         const primary = deps.readPrimaryChatId(botId);
         if (primary === null) return { status: 'pending', step };
-        journal = await write({
-          ...journal,
-          phase: 'sending',
-          chatId: primary,
-        });
+        journal = await write({ ...journal, phase: 'ready', chatId: primary });
       }
       const { chatId } = journal;
       if (chatId === undefined) return fail('journal_unreadable');
 
-      if (journal.phase === 'sending') {
-        step = 'send';
-        await deps.loadRegistry();
-        if (!deps.isBotActive(botId)) return await inactive(botId);
-        if (deps.readPrimaryChatId(botId) !== chatId) {
-          // Rule J rewind: before delivery a handed-off Primary sends afresh
-          // to the new one, in the same Bot, under a new id.
-          await write({
-            ...journal,
-            phase: 'created',
-            userMessageId: randomUUID(),
-            chatId: undefined,
-            dispatched: undefined,
-            delivered: undefined,
-          });
-          return { status: 'pending', step };
-        }
-        if (journal.dispatched?.userMessageId !== journal.userMessageId) {
-          let outcome = await send(botId, journal, chatId);
-          if (outcome === 'already_accepted') {
-            // Only main's early receipt is known for this id: a send refused
-            // after it, or one whose reply was lost. That id never reaches
-            // the provider again, so the handoff goes afresh under a new one.
-            journal = await write({ ...journal, userMessageId: randomUUID() });
-            outcome = await send(botId, journal, chatId);
-          }
-          if (outcome === 'timeout') return { status: 'pending', step };
-          if (outcome !== 'dispatched') {
-            sends.delete(taskId);
-            return outcome === 'refused'
-              ? fail('send_refused')
-              : { status: 'pending', step };
-          }
-          journal = await write(dispatched(journal, journal.userMessageId));
-          // Kept until written, so a failed write leaves it to the late writer.
-          sends.delete(taskId);
-        }
-        // Rule F: `dispatched` is not enough alone; the handoff must also be
-        // durably in the Primary's history. Until it reads back, stay pending
-        // and never resend (a replay of this id only answers `already_accepted`).
-        if (
-          !(await deps.hasPersistedMessage(
-            scope(botId),
-            chatId,
-            journal.userMessageId,
-          ))
-        )
-          return { status: 'pending', step };
-        journal = await write(delivered(journal));
-      }
-
       step = 'commit';
       const row = await taskRow(taskId);
       if (row === 'absent' && journal.phase === 'archiving')
-        return await archived(journal, botId);
+        return await archived(journal, botId, chatId, step);
       if (row === 'unreadable') return { status: 'pending', step };
       // The archive never removes the registry file, so a missing one is not
       // "archived": like an absent row, it fails with the journal kept.
       if (row !== 'present') return fail('task_not_listed');
-      if (journal.delivered?.userMessageId !== journal.userMessageId)
-        return fail('not_accepted');
-      await deps.loadRegistry();
-      // Rule J: once delivered, the Primary is not checked. The handoff is in
-      // the Bot, and a handed-off Primary stays there as an ordinary chat.
-      const bound = (): string | null =>
-        admit(taskId) ?? (deps.isBotActive(botId) ? null : 'bot_inactive');
-      const early = bound();
+      // Rule J's allow-list at the archive: the strict read must find the Bot
+      // active, with the synchronous admission right before the effect.
+      const bound = async (): Promise<string | null> => {
+        const active = (await deps.readBotState(botId)) === 'active';
+        return admit(taskId) ?? (active ? null : 'bot_inactive');
+      };
+      const early = await bound();
       if (early === 'bot_inactive') return await inactive(botId);
       if (early !== null) return fail(early);
       journal = await write({ ...journal, phase: 'archiving' });
@@ -673,8 +638,10 @@ export function createLegacyTaskMigration(
           workspaceId: APP_ADVISOR_PROJECT_ID,
           entryId: taskId,
           lockAfterArchive: true,
-          admit: () => {
-            lock.refusal = bound();
+          // Rule 1: the normal Archive's busy check, the Labs gate and the
+          // Bot read, before the teardown and again inside the write fence.
+          admit: async () => {
+            lock.refusal = await bound();
             if (lock.refusal !== null) throw new Error(lock.refusal);
           },
         });
@@ -683,20 +650,22 @@ export function createLegacyTaskMigration(
         // Rule B′/H (CAN-9618): with the row still listed, this admission
         // classifies the throw, whichever archive guard raised it (its busy
         // guard runs before `admit`), so a typed refusal wins.
-        const refusal = after === 'present' ? (lock.refusal ?? bound()) : null;
+        const refusal =
+          after === 'present' ? (lock.refusal ?? (await bound())) : null;
         if (refusal !== null) {
+          // Rule 2: the task is still listed and the Bot exists, so the
+          // journal stays, back at `ready`, for a resume into the same Bot.
+          await write({ ...journal, phase: 'ready' });
           step = 'commit';
-          await write({ ...journal, phase: 'accepted' });
           return refusal === 'bot_inactive'
             ? await inactive(botId)
             : fail(refusal);
         }
         if (after === 'present') return fail('archive_failed');
         if (after !== 'absent') return { status: 'pending', step };
-        return await archived(journal, botId);
+        return await archived(journal, botId, chatId, step);
       }
-      await rm(path(taskId), { force: true });
-      return { status: 'done', botId };
+      return await done(journal, botId, chatId, step);
     } catch {
       // Unknown outcome: the journal holds what is known; call again.
       return { status: 'pending', step };
@@ -704,44 +673,6 @@ export function createLegacyTaskMigration(
   }
 
   return (request) => serialize(request.taskId, () => run(request));
-}
-
-/**
- * Rule E: a host send with no queue row takes ordinary admission, which
- * issues the dispatch capability the chat service requires (contracts §6).
- * The admission is held only while a turn this send started runs: any other
- * result, `already_accepted` included, releases it, as `hook-chat.ts` does
- * for `already_claimed`. Otherwise every later send to the chat is refused.
- */
-export function dispatchUnderAdmission<Authorization>(
-  runAdmitted: (
-    target: { projectId: string; worktreeId: string; chatId: string },
-    userMessageId: string,
-    run: (authorization: Authorization | undefined) => Promise<boolean>,
-  ) => Promise<void>,
-  send: (
-    request: ChatSendMessageRequest,
-    authorization: Authorization | undefined,
-  ) => Promise<ChatSendMessageDisposition>,
-): LegacyTaskMigrationDependencies['dispatch'] {
-  return async (request) => {
-    const sent: { disposition?: ChatSendMessageDisposition } = {};
-    await runAdmitted(
-      {
-        projectId: request.projectId,
-        worktreeId: request.worktreeId,
-        chatId: request.chatId,
-      },
-      request.userMessageId,
-      async (authorization) => {
-        sent.disposition = await send(request, authorization);
-        return sent.disposition === 'dispatched';
-      },
-    );
-    if (sent.disposition === undefined)
-      throw new Error('The handoff was not dispatched.');
-    return sent.disposition;
-  };
 }
 
 async function loadProductionDependencies(): Promise<LegacyTaskMigrationDependencies> {
@@ -761,14 +692,10 @@ async function loadProductionDependencies(): Promise<LegacyTaskMigrationDependen
       import('./primary-chat'),
       import('../lib/archived-containers'),
     ]);
-  const [registry, registryLoad, queue, advisor, chatService] =
-    await Promise.all([
-      import('./registry-store'),
-      import('../project-discovery/bots/registry'),
-      import('../services/chat-queue-service'),
-      import('../app-advisor/chat-service'),
-      import('../services/chat-service'),
-    ]);
+  const [registry, registryLoad] = await Promise.all([
+    import('./registry-store'),
+    import('../project-discovery/bots/registry'),
+  ]);
   const instructions: Pick<
     BotCreateDependencies,
     'readInstructions' | 'saveInstructions'
@@ -813,6 +740,7 @@ async function loadProductionDependencies(): Promise<LegacyTaskMigrationDependen
       ),
     loadRegistry: registryLoad.ensureBotRegistryLoaded,
     readPrimaryChatId: (botId) => primary.readBotPrimary(botId)?.chatId ?? null,
+    readBot: (botId) => readMigratedBotRead(registry, botId),
     isBotActive: (botId) => {
       const record = registry
         .getBotRegistryStore()
@@ -820,37 +748,66 @@ async function loadProductionDependencies(): Promise<LegacyTaskMigrationDependen
         .find((entry) => entry.botId === botId);
       return record?.deletedAt === null && record.archive === undefined;
     },
-    readBotState: async (botId) => {
-      const { status, record } = await registry.readBotRegistryLoadState(
-        registry.getBotRegistryStore(),
-        botId,
-        { readOnly: true },
-      );
-      if (status === 'unreadable' || status === 'unsupported') return 'unknown';
-      if (record === null || record.deletedAt !== null) return 'retired';
-      if (record.archive === undefined) return 'active';
-      return record.archive.state === 'archived' ? 'retired' : 'unknown';
-    },
-    dispatch: dispatchUnderAdmission(
-      queue.runAdmittedDirectDispatch,
-      (request, authorization) => {
-        const surfaces = chatService.getRegisteredAppAdvisorSurfaces();
-        if (surfaces === undefined)
-          throw new Error('The Orchestrator is not ready.');
-        return advisor.dispatchAppAdvisorChatMessage(request, {
-          getMainWindow: surfaces.getMainWindow,
-          getAppAdvisorWindow: surfaces.getAppAdvisorWindow,
-          toolSurfaces: surfaces,
-          ...(authorization ? { authorization } : {}),
-        });
-      },
-    ),
-    hasPersistedMessage: (scope, chatId, userMessageId) =>
-      chatService.isWorktreeChatMessageCommitted(
-        { ...scope, chatId },
-        userMessageId,
-      ),
+    readBotState: (botId) => readMigratedBotState(registry, botId),
     archiveWorkEntry,
+  };
+}
+
+type MigrationRegistry = Pick<
+  typeof BotRegistryModule,
+  'getBotRegistryStore' | 'readBotRegistryLoadState'
+>;
+
+/**
+ * The migration's one strict registry read of the migrated Bot: its record,
+ * a deletion tombstone included, or `unknown` when the read did not find it.
+ * A failed read leaves only the default Bot, at load (`unreadable`,
+ * `unsupported`) or after a failed reload that keeps the store `loaded`, so
+ * a missing record is never proof that the Bot is gone. A Bot purged after
+ * its retention reads the same way and fails closed: `pending`, with the
+ * journal kept.
+ */
+async function readMigratedBot(
+  registry: MigrationRegistry,
+  botId: BotId,
+): Promise<BotRecord | 'unknown'> {
+  const { record } = await registry.readBotRegistryLoadState(
+    registry.getBotRegistryStore(),
+    botId,
+    { readOnly: true },
+  );
+  return record ?? 'unknown';
+}
+
+/** Rule J's lifecycle of one record (`readMigratedBot`). */
+function migratedBotState(record: BotRecord | 'unknown'): MigratedBotState {
+  if (record === 'unknown') return 'unknown';
+  if (record.deletedAt !== null) return 'retired';
+  if (record.archive === undefined) return 'active';
+  return record.archive.state === 'archived' ? 'retired' : 'archiving';
+}
+
+/** Rule J's read (`readBotState`) over main's registry. */
+export async function readMigratedBotState(
+  registry: MigrationRegistry,
+  botId: BotId,
+): Promise<MigratedBotState> {
+  return migratedBotState(await readMigratedBot(registry, botId));
+}
+
+/**
+ * `done`'s read (`readBot`) over main's registry: the lifecycle and the
+ * Primary from one record of one read. `done` finishes only on `active`, so
+ * an `unknown` read answers `pending` with the journal kept.
+ */
+export async function readMigratedBotRead(
+  registry: MigrationRegistry,
+  botId: BotId,
+): Promise<MigratedBotRead> {
+  const record = await readMigratedBot(registry, botId);
+  return {
+    state: migratedBotState(record),
+    primaryChatId: record === 'unknown' ? null : record.primaryChatId,
   };
 }
 

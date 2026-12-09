@@ -14,10 +14,12 @@ import { getGitHubOwnerAvatarUrl } from '@canopy/desktop-shared/lib/github-owner
 import { formatCompactAge } from '@canopy/ui-shared/lib';
 import { shortLocation } from '@/components/import-projects/importProjectsCopy';
 import {
+  bulkSelection,
   isBulkSelectable,
   isDirectPick,
   orderPickedGroups,
   reconcileSelection,
+  selectAllExclusive,
   selectExclusive,
 } from '@/components/import-projects/pickedFolders';
 import { useClaudeAuthStatus } from '@/hooks/useClaudeAuthStatus';
@@ -55,6 +57,13 @@ export interface OnboardingProjects {
   readonly folderLimitReached: boolean;
   readonly fresh: ReadonlySet<string>;
   readonly toggle: (id: string) => void;
+  /**
+   * Every project `Select all` picks is picked: it then drops them all,
+   * otherwise it picks them all.
+   */
+  readonly allPicked: boolean;
+  /** Absent when Select all would pick nothing. */
+  readonly toggleAll: (() => void) | undefined;
   readonly retry: () => void;
   readonly chooseFolder: () => void;
   /** What the last step hands to the app once the dialog closes. */
@@ -532,6 +541,24 @@ export function useOnboardingProjects(
       return next;
     });
 
+  // As the first-run page's Select all: folders holding repositories and
+  // uncertain picks are left to a press of their own.
+  const bulk = bulkSelection(offered);
+  const allPicked = bulk.size > 0 && [...bulk].every((id) => picked.has(id));
+  const toggleAll =
+    bulk.size === 0
+      ? undefined
+      : (): void =>
+          setPicked((current) => {
+            // From `current`, not the render's `allPicked`: two queued presses
+            // must not take the same branch.
+            if (![...bulk].every((id) => current.has(id)))
+              return selectAllExclusive(current, bulk, scan?.candidates ?? []);
+            const next = new Set(current);
+            for (const id of bulk) next.delete(id);
+            return next;
+          });
+
   return {
     scan: state,
     projects,
@@ -541,6 +568,8 @@ export function useOnboardingProjects(
     folderLimitReached,
     fresh,
     toggle,
+    allPicked,
+    toggleAll,
     // Not while a folder is checked: its search would be overtaken.
     retry: (): void => {
       if (adding === null) setAttempt((value) => value + 1);

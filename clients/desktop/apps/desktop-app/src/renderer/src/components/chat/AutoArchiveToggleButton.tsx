@@ -41,7 +41,7 @@ export function AutoArchiveToggleButton({
       label={
         enabled
           ? hasLiveDelegates
-            ? 'Archives after this turn and its delegates finish'
+            ? 'Archives after this turn and its helper agents finish'
             : 'Archives after this turn'
           : 'Auto-archive is off'
       }

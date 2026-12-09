@@ -42,6 +42,7 @@ import {
   createDelegateCanopyTools,
   DELEGATE_SCRIPT_ACTION_TYPES,
 } from '../../agents/delegation/canopy-tools';
+import { windowAgentInterfacePort } from '../../agents/agent-interface-port';
 import { McpHttpProxyService } from '../../mcp/http-proxy-service';
 
 const AGENT_ACTION_TOOL_KEYS: readonly CanopyInjectedToolKey[] = [
@@ -167,7 +168,7 @@ describe('agent action tool surface golden', () => {
         parentCwd: '/worktrees/project',
         executionCwd: '/worktrees/project',
         codeGraphAvailable: false,
-        getWindow: (): null => null,
+        interfaces: () => windowAgentInterfacePort(() => null),
         authorizeCommand: (): Promise<boolean> => Promise.resolve(false),
       },
       (): Promise<boolean> => Promise.resolve(true),

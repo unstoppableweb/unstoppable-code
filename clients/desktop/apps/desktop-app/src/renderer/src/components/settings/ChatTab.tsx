@@ -118,7 +118,7 @@ import {
   defaultBotModelPatch,
   readDefaultBotModel,
 } from './default-bot-model-selection';
-import { useDefaultBotModelNotice } from './default-bot-model-notice';
+import { useDefaultBotModelRow } from './default-bot-model-row';
 
 /**
  * Settings, Models (2026-11-23): the one default model new chats start with
@@ -596,8 +596,9 @@ export function ChatTab(): JSX.Element {
   // (BOTS-26, decision N1): every Bot chat, the Orchestrator's included,
   // starts on it. Off, the page is as before.
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
-  const defaultBotNotice = useDefaultBotModelNotice(
-    prefs && botsEnabled ? readDefaultBotModel(prefs).model : undefined,
+  // A stand-in new Bot chats start on is shown in place of the saved model.
+  const defaultBotRow = useDefaultBotModelRow(
+    prefs && botsEnabled ? readDefaultBotModel(prefs) : undefined,
   );
   const workflowMonitorPickerRef = useRef<HTMLButtonElement>(null);
 
@@ -822,7 +823,7 @@ export function ChatTab(): JSX.Element {
         ? `${description} Uses its automatic model while the default is a Gemini one.`
         : description,
     );
-  const botSelection = readDefaultBotModel(prefs);
+  const botSelection = defaultBotRow?.shown ?? readDefaultBotModel(prefs);
   const botProvider =
     getProviderForModel(botSelection.model) ?? prefs.defaultBotProvider;
   const botGroups = modelGroups({
@@ -1044,7 +1045,7 @@ export function ChatTab(): JSX.Element {
               }
             >
               <RowModelNotice
-                facts={defaultBotNotice}
+                facts={defaultBotRow?.notice ?? null}
                 scope="defaultBot"
                 pickerRef={defaultBotPickerRef}
                 testId="settings-models-default-bot-model-replaced"
@@ -1073,19 +1074,23 @@ export function ChatTab(): JSX.Element {
                         includeLow={botExposesSolLow}
                         onChange={(next: ThinkingLevel | undefined): void => {
                           if (next === undefined) return;
-                          const shownModel = botSelection.model;
-                          // The level was chosen for the model shown; once
-                          // another window changed the model, nothing is saved.
+                          const configuredModel =
+                            defaultBotRow?.configuredModel ??
+                            botSelection.model;
+                          // Only the level is saved, against the saved
+                          // model, even while a stand-in shows; the seed
+                          // clamps it to the model a chat starts on. Once
+                          // another window changed the model, nothing is
+                          // saved.
                           save(
-                            (stored) => {
-                              const current = readDefaultBotModel(stored);
-                              return current.model === shownModel
+                            (stored) =>
+                              readDefaultBotModel(stored).model ===
+                              configuredModel
                                 ? defaultBotModelPatch(stored, {
-                                    model: current.model,
+                                    model: configuredModel,
                                     thinkingLevel: next,
                                   })
-                                : null;
-                            },
+                                : null,
                             (saved) =>
                               saved.defaultBotModelByProvider !== undefined,
                           );

@@ -1109,7 +1109,6 @@ export class CanopyToolRouter {
           threadId,
           body,
           resolve,
-          getWindow: () => this.options.interfaceRequests.legacyWindow(),
         }),
       ...(route.pipelineAgentActions &&
       isPipelineAgentActionToolKey(canonicalKey)

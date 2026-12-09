@@ -39,11 +39,11 @@ import { findWorktreeRemovalRefusal } from '@/lib/worktreeRemovalAdmission';
 
 /** Tooltip on the disabled tab × while delegates keep the chat open. */
 export const DELEGATES_BLOCK_CLOSE_TOOLTIP =
-  'Stop its delegates to close this chat';
+  'Stop its helper agents to close this chat';
 
 /** Notice when a close request is refused because delegates are running. */
 export const DELEGATES_BLOCK_CLOSE_NOTICE =
-  'Delegates are still running. Open background work and stop them to close this chat.';
+  'Helper agents are still running. Open background work and stop them to close this chat.';
 
 export function delegatesBlockCloseNotice(): string {
   return DELEGATES_BLOCK_CLOSE_NOTICE;
@@ -51,11 +51,11 @@ export function delegatesBlockCloseNotice(): string {
 
 /** Appended to the auto-archive toggle tooltip while delegates are running. */
 export const DELEGATES_DEFER_AUTO_ARCHIVE_TOOLTIP =
-  'Archives after its delegates finish.';
+  'Archives after its helper agents finish.';
 
 /** Refusal copy for removing a worktree or Work Entry with live delegates. */
 export const DELEGATES_BLOCK_REMOVAL_TOOLTIP =
-  'Delegates are still running here. Stop them first.';
+  'Helper agents are still running here. Stop them first.';
 
 /** Tooltip on the disabled tab × while provider agents or workflows run. */
 export const BACKGROUND_BLOCKS_CLOSE_TOOLTIP =

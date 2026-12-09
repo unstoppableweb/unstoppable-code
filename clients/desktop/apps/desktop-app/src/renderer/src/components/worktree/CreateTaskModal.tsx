@@ -150,7 +150,6 @@ function LinearTicketCard({
             href={ticket.url}
             target="_blank"
             rel="noopener noreferrer"
-            variant="informational"
             size="xs"
             className="inline-block break-all"
           >

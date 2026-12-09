@@ -1,0 +1,174 @@
+// ---------------------------------------------------------------------------
+// The Slack interest profile this computer shares (CAN-9803): derived terms
+// that say what its owner works on, each with its kind and the agent it
+// belongs to. The web matches untagged Slack posts against them, so a post
+// about the owner's work can reach their agent.
+//
+// Only derived terms, only from sources that are connected: project and repo
+// names (`name`), open pull request numbers (`id`) and titles (`phrase`),
+// issues assigned to the owner in an active state (identifier `id`, title
+// `phrase`), and the owner's custom Bots' names and descriptions (`phrase`,
+// that Bot's). Never chat text, file contents or memory. Text the person
+// removed (`block-list.ts`) is left out for every agent, since the web stores
+// terms without one, and the profile holds at most
+// `SLACK_INTEREST_PROFILE_MAX_TERMS`, identifiers first.
+// ---------------------------------------------------------------------------
+
+import {
+  normalizeSlackInterestText,
+  SLACK_INTEREST_PROFILE_MAX_TERMS,
+  SLACK_INTEREST_TERM_MAX_LENGTH,
+  type SlackInterestTerm,
+  type SlackInterestTermKind,
+} from '@canopy/protocol/canopy-core';
+
+/** Which agent a term belongs to: the Orchestrator or one custom Bot. */
+export type SlackInterestSource =
+  | { readonly kind: 'orchestrator' }
+  | { readonly kind: 'bot'; readonly botId: string };
+
+/** One term as this computer keeps it: shared without its source. */
+export interface LocalSlackInterestTerm extends SlackInterestTerm {
+  readonly source: SlackInterestSource;
+}
+
+/**
+ * Where the terms come from. A read answers nothing when its source isn't
+ * connected, and rejects when it fails.
+ */
+export interface SlackInterestSources {
+  projects(): Promise<
+    readonly { readonly name: string; readonly repos: readonly string[] }[]
+  >;
+  /** Open pull requests, drafts included. */
+  openPullRequests(): Promise<
+    readonly { readonly number: number; readonly title: string }[]
+  >;
+  /** Issues assigned to the owner in an active state. */
+  assignedIssues(): Promise<
+    readonly { readonly identifier: string; readonly title: string }[]
+  >;
+  /** The owner's active custom Bots; none while Bots are off. */
+  bots(): Promise<
+    readonly {
+      readonly botId: string;
+      readonly name: string;
+      readonly description: string | null;
+    }[]
+  >;
+}
+
+export const ORCHESTRATOR_SOURCE: SlackInterestSource = {
+  kind: 'orchestrator',
+};
+
+/** The block list's key for a term: its agent and its normalized text. */
+export function slackInterestTermKey(
+  source: SlackInterestSource,
+  text: string,
+): string {
+  const agent = source.kind === 'bot' ? `bot:${source.botId}` : 'orchestrator';
+  return `${agent}\u0000${normalizeSlackInterestText(text)}`;
+}
+
+/** A block-list key's normalized text, without its agent. */
+function blockedText(key: string): string {
+  return key.slice(key.indexOf('\u0000') + 1);
+}
+
+/** A profile as built, with the sources that failed to read this time. */
+export interface SlackInterestTermsBuild {
+  readonly terms: readonly LocalSlackInterestTerm[];
+  /** Sources that failed (not ones that aren't connected); their terms are missing. */
+  readonly failedSources: readonly string[];
+}
+
+function cut(text: string): string {
+  return Array.from(text.trim().replace(/\s+/g, ' '))
+    .slice(0, SLACK_INTEREST_TERM_MAX_LENGTH)
+    .join('');
+}
+
+/** The order kinds fill the cap in: identifiers first. */
+const KIND_ORDER: readonly SlackInterestTermKind[] = ['id', 'name', 'phrase'];
+
+/**
+ * The profile: every source's terms, without blocked text, each distinct
+ * agent, kind and normalized text once, identifiers first, at most
+ * `SLACK_INTEREST_PROFILE_MAX_TERMS`. `blocked` holds block-list keys.
+ */
+export async function buildSlackInterestTerms(
+  sources: SlackInterestSources,
+  blocked: ReadonlySet<string>,
+): Promise<SlackInterestTermsBuild> {
+  const failedSources: string[] = [];
+  /** Settles a read; a source that fails or isn't connected adds nothing. */
+  const read = async <T>(
+    load: () => Promise<readonly T[]>,
+    source: string,
+  ): Promise<readonly T[]> => {
+    try {
+      return await load();
+    } catch {
+      failedSources.push(source);
+      return [];
+    }
+  };
+  const [projects, pullRequests, issues, bots] = await Promise.all([
+    read(() => sources.projects(), 'projects'),
+    read(() => sources.openPullRequests(), 'pull_requests'),
+    read(() => sources.assignedIssues(), 'issues'),
+    read(() => sources.bots(), 'bots'),
+  ]);
+  const blockedTexts = new Set(Array.from(blocked, blockedText));
+  const candidates: LocalSlackInterestTerm[] = [];
+  const add = (
+    text: string,
+    kind: SlackInterestTermKind,
+    source: SlackInterestSource,
+  ): void => {
+    const term = cut(text);
+    if (normalizeSlackInterestText(term) === '') return;
+    candidates.push({ text: term, kind, source });
+  };
+  for (const pullRequest of pullRequests) {
+    if (Number.isSafeInteger(pullRequest.number) && pullRequest.number > 0)
+      add(`#${pullRequest.number}`, 'id', ORCHESTRATOR_SOURCE);
+  }
+  for (const issue of issues) add(issue.identifier, 'id', ORCHESTRATOR_SOURCE);
+  for (const project of projects) {
+    add(project.name, 'name', ORCHESTRATOR_SOURCE);
+    for (const repo of project.repos) add(repo, 'name', ORCHESTRATOR_SOURCE);
+  }
+  for (const pullRequest of pullRequests)
+    add(pullRequest.title, 'phrase', ORCHESTRATOR_SOURCE);
+  for (const issue of issues) add(issue.title, 'phrase', ORCHESTRATOR_SOURCE);
+  for (const bot of bots) {
+    const source: SlackInterestSource = { kind: 'bot', botId: bot.botId };
+    add(bot.name, 'phrase', source);
+    if (bot.description !== null) add(bot.description, 'phrase', source);
+  }
+
+  const seen = new Set<string>();
+  const kept: LocalSlackInterestTerm[] = [];
+  for (const kind of KIND_ORDER) {
+    for (const term of candidates) {
+      if (term.kind !== kind) continue;
+      const key = slackInterestTermKey(term.source, term.text);
+      if (blockedTexts.has(blockedText(key)) || seen.has(`${kind}\u0000${key}`))
+        continue;
+      seen.add(`${kind}\u0000${key}`);
+      kept.push(term);
+      if (kept.length === SLACK_INTEREST_PROFILE_MAX_TERMS)
+        return { terms: kept, failedSources };
+    }
+  }
+  return { terms: kept, failedSources };
+}
+
+/** The terms as the web stores them: text and kind, without their agent. */
+export function sharedSlackInterestTerms(
+  terms: readonly LocalSlackInterestTerm[],
+): readonly SlackInterestTerm[] {
+  return terms.map((term) => ({ text: term.text, kind: term.kind }));
+}

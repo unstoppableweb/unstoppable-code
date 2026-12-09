@@ -60,16 +60,19 @@ const appName = BRAND.displayName;
 const cloudName = `${appName} Cloud`;
 
 /**
- * Page ids that only survive as compatibility aliases opening another
- * destination, so the catalog never advertises them. The agent should call that
- * destination's own action instead: plugins.open_management with section mcp,
- * or navigation.open_settings with section environment.
+ * Page ids the catalog never advertises: compatibility aliases opening
+ * another destination, and the hosted page, which opens only with its route.
+ * The agent should call that destination's own action instead:
+ * plugins.open_management with section mcp, navigation.open_settings with
+ * section environment, or the settings route action for a Timeline,
+ * Statistics or Digests page.
  */
 const COMPATIBILITY_ALIAS_NAVIGATION_PAGES: ReadonlySet<NavigationPage> =
   new Set<NavigationPage>([
     'mcp-account-connections',
     'environments',
     'cloud-chat',
+    'hosted-page',
   ]);
 
 export type AppAdvisorActionField = AgentActionField;

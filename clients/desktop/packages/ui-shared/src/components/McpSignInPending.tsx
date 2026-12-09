@@ -1,9 +1,9 @@
-import { TextLink } from '../primitives/TextLink';
 import type { JSX } from 'react';
 import { CloseIcon } from '../icons/AppIcons';
 import { badgeClassName } from '../lib/badge';
 import { Dot } from '../primitives/Badge';
 import { Button } from '../primitives/Button';
+import { ReservedLabel } from '../primitives/busy-layers';
 import { LoadingSpinner } from '../primitives/LoadingSpinner';
 import { Tooltip } from '../primitives/Tooltip';
 
@@ -94,8 +94,9 @@ export function McpSignInPendingActions({
   if (variant === 'compact')
     return (
       <span className="flex items-center gap-0.5 pointer-coarse:gap-2">
-        <TextLink
-          variant="mcp-action"
+        <Button
+          variant="secondary"
+          size="compact"
           href={authorizationUrl}
           target="_blank"
           rel="noopener noreferrer"
@@ -107,7 +108,7 @@ export function McpSignInPendingActions({
           data-testid={`${dataTestId}-reopen`}
         >
           Reopen
-        </TextLink>
+        </Button>
         {onCancel !== undefined && (
           <Tooltip label={MCP_SIGN_IN_CANCEL_LABEL}>
             <Button
@@ -165,8 +166,9 @@ interface McpSignInPendingLineProps {
 
 /**
  * New Customize's row status for a sign-in waiting in another tab, in place
- * of the status line: a small spinner, a "Signing in…" link that reopens the
- * sign-in page, and a cancel icon. Nothing else sits beside the row's status
+ * of the status line: a button holding only a spinner, as wide as the
+ * compact row's Reopen, which reopens the sign-in page (its tooltip and name
+ * say so), and a cancel icon. Nothing else sits beside the row's status
  * control (Sergii's QA).
  */
 export function McpSignInPendingLine({
@@ -184,10 +186,10 @@ export function McpSignInPendingLine({
       aria-label={serviceName ? `Waiting for ${serviceName} login` : undefined}
       data-testid={dataTestId}
     >
-      <LoadingSpinner decorative />
       <Tooltip label={MCP_SIGN_IN_REOPEN_LABEL} showOnTouch>
-        <TextLink
-          variant="mcp-action"
+        <Button
+          variant="secondary"
+          size="compact"
           href={authorizationUrl}
           target="_blank"
           rel="noopener noreferrer"
@@ -198,8 +200,16 @@ export function McpSignInPendingLine({
           }
           data-testid={dataTestId && `${dataTestId}-reopen`}
         >
-          Logging in…
-        </TextLink>
+          {/* Reopen's width held under the spinner, so the two states match. */}
+          <span className="grid place-items-center">
+            <span className="invisible col-start-1 row-start-1">
+              <ReservedLabel label="Reopen" />
+            </span>
+            <span className="col-start-1 row-start-1 inline-flex">
+              <LoadingSpinner decorative />
+            </span>
+          </span>
+        </Button>
       </Tooltip>
       {onCancel !== undefined && (
         <Tooltip label={MCP_SIGN_IN_CANCEL_LABEL}>

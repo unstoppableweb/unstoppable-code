@@ -42,7 +42,6 @@ import {
   resolveSharedSkillUrl,
 } from '@/lib/share-links';
 import { canManagePublicLink } from '@/components/shared/share/canManagePublicLink';
-import { ErrorBanner } from '@canopy/ui-shared/components';
 
 const COLLECTIONS_CRUD_CAPABILITY = 'collections-crud-v1';
 const SHARE_SCOPES: readonly ShareResourceScope[] = [
@@ -169,13 +168,8 @@ export function ShareCollectionModal({
       if (collection.mcpServers.length > 0) {
         return {
           status: 'blocked',
-          body: (
-            <ErrorBanner
-              errorSource="share-collection-modal"
-              className=""
-              error="Collections containing MCP servers cannot be shared."
-            />
-          ),
+          errorSource: 'share-collection-modal',
+          message: 'Collections containing MCP servers cannot be shared.',
         } satisfies ShareResourcePreflightResult;
       }
       assertCurrent?.();

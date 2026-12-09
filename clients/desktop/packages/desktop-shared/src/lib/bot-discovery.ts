@@ -10,6 +10,8 @@ import {
   botReadActionSchema as botActionSchema,
   type BotReadAction as BotAction,
 } from '@canopy/agent-actions/families/bots/actions';
+import type { BotChatAddress } from '@canopy/agent-transcript/chat-state/bot-discovery';
+export type { BotChatAddress } from '@canopy/agent-transcript/chat-state/bot-discovery';
 
 // The schemas moved to the shared bots action family. This module's bot
 // actions are its discovery and reads; the writes live in chat-send-actions.
@@ -40,12 +42,6 @@ export {
   type BotsListTasksAction,
   type BotsReadHistoryAction,
 } from '@canopy/agent-actions/families/bots/actions';
-
-export type BotChatAddress = {
-  botId: string;
-  taskId: string;
-  chatId: string;
-};
 
 export type BotRow = {
   botId: string;

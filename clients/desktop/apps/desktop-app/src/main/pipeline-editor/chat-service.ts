@@ -10,6 +10,9 @@ import {
   isOwnedDelegationEvent,
 } from '../agents/session-event-router';
 import { windowAgentInterfacePort } from '../agents/agent-interface-port';
+import { getAppManagedWorkflowAssistantHomeDir } from '../agent-runs/app-managed-turn-root';
+import { SERVED_TURN_SURFACES } from '../agent-runs/served-turn-surfaces';
+import type { ServedRunRouteState } from '../agent-runs/turn-route-registry';
 import {
   beginChatTurnRun,
   deferredReloadEventNamespace,
@@ -44,7 +47,6 @@ import { validateId } from '../lib/validation';
 import { buildSubmittedMessageText } from '../lib/chat-submitted-message';
 import {
   getPipelineEditorHomeDir,
-  getWorkflowAssistantHomeDir,
   getWorktreeAttachmentsDir,
 } from '../lib/paths';
 import { getWorkflowAttachmentStore } from './workflow-attachments';
@@ -164,8 +166,11 @@ function isWorkflowAssistantHarness(harness: ModelHarness): boolean {
 export async function resolvePipelineEditorCwd(
   worktreeId: string,
 ): Promise<string> {
-  if (isWorkflowAssistantScopeId(worktreeId)) {
-    const home = getWorkflowAssistantHomeDir(worktreeId);
+  const home = getAppManagedWorkflowAssistantHomeDir({
+    workspaceId: PIPELINE_EDITOR_PROJECT_ID,
+    worktreeId,
+  });
+  if (home !== null) {
     await mkdir(home, { recursive: true, mode: 0o700 });
     return home;
   }
@@ -263,6 +268,9 @@ export async function dispatchPipelineEditorChatMessage(
   const resourceGuard =
     await getResourceMonitorService().reserveChatTurnStart();
   let editorTurnRun: ChatTurnRunHandle | undefined;
+  // A served launch opens its observed turn before begin; until the turn is
+  // accepted, a failure here completes it once.
+  let observedTurnOpenBeforeSend = false;
   try {
     const deferredToolsReloadEnabledResources =
       request.deferredToolsReloadEnabledResources;
@@ -694,262 +702,7 @@ export async function dispatchPipelineEditorChatMessage(
       toolProfileHash,
       pipelineEditorRuntime,
     };
-    const turnRun = await beginChatTurnRun({
-      scope: {
-        workspaceId: request.projectId,
-        worktreeId: request.worktreeId,
-        chatId: request.chatId,
-      },
-      turnId: request.userMessageId,
-      eventNamespace: request.deferredToolsReloadRequestId
-        ? deferredReloadEventNamespace(request.deferredToolsReloadRequestId)
-        : 'initial',
-      providerId: providerType,
-      model: model ?? null,
-      initiationSource: 'user',
-      settleOn: 'root-terminal',
-      launch: {
-        surface: 'pipeline_editor',
-        options: sessionOptions,
-        approvalRevision,
-        // Only the person's own message crosses; a turn whose provider is
-        // sent more carries no launch (CAN-6995).
-        prompt:
-          !request.deferredToolsReloadRequestId &&
-          providerSubmittedText === request.text
-            ? request.text
-            : null,
-      },
-    });
-    editorTurnRun = turnRun;
-    const session = await turnRun.execute(() =>
-      getOrCreateRoutedSession(
-        sessionOptions,
-        turnRun.observe(
-          (
-            data: unknown,
-            markPersistenceSettled?: () => void,
-          ): Promise<void> => {
-            // Route acceptance is keyed by this original routed event object.
-            const turnRootAcceptance = getTurnRootAcceptance(data);
-            const sequence = providerEventSequence;
-            providerEventSequence += 1;
-            providerEventCommitTail = providerEventCommitTail
-              .then(async () => {
-                const pickupRootUserMessageId =
-                  isRecord(data) &&
-                  data.type === 'canopy_input_delivery' &&
-                  data.phase === 'picked-up' &&
-                  data.startsTurn === true &&
-                  typeof data.userMessageId === 'string'
-                    ? data.userMessageId
-                    : undefined;
-                const eventData = isRecord(data) ? data : undefined;
-                const taggedRootUserMessageId =
-                  typeof eventData?.canopy_turn_user_message_id === 'string'
-                    ? eventData.canopy_turn_user_message_id
-                    : undefined;
-                const rejectedRootLease = taggedRootUserMessageId
-                  ? rejectedRoutedRoots.get(taggedRootUserMessageId)
-                  : undefined;
-                const isIdleStatusEvent =
-                  eventData?.type === 'system' &&
-                  eventData.subtype === 'status' &&
-                  eventData.status === 'idle';
-                if (
-                  isIdleStatusEvent &&
-                  (rejectedRootLease !== undefined ||
-                    (taggedRootUserMessageId === undefined &&
-                      rejectedRoutedRoots.size > 0))
-                ) {
-                  // Idle is lifecycle-only for a rejected route. Let phase-13a
-                  // reconciliation inspect provider liveness, but never persist
-                  // an idle continuation under the prior execution root.
-                  getChatQueueService().reconcileSessionActivity();
-                  markPersistenceSettled?.();
-                  return;
-                }
-                if (
-                  pickupRootUserMessageId === undefined &&
-                  rejectedRootLease !== undefined &&
-                  !isOwnedDelegationEvent(data)
-                ) {
-                  // Never canonicalize rejected-root output under the previous
-                  // execution root. A tagged terminal retries cleanup using only
-                  // the rejected route's exact lease and cannot release a newer
-                  // same-id gate through the ordinary execution-root terminal.
-                  // A delegate's snapshot keeps the tag of the turn that started
-                  // it, so it is delivered even when that root was rejected.
-                  if (isTerminalChatEventData(data)) {
-                    getChatQueueService().rollbackTurnRevival(
-                      request,
-                      rejectedRootLease,
-                    );
-                  }
-                  markPersistenceSettled?.();
-                  return;
-                }
-                if (
-                  pickupRootUserMessageId === undefined &&
-                  isTerminalChatEventData(data) &&
-                  taggedRootUserMessageId === undefined &&
-                  rejectedRoutedRoots.size > 0
-                ) {
-                  // Untagged terminals have no safe root owner while a rejected
-                  // route is pending; never let one release the execution root.
-                  markPersistenceSettled?.();
-                  return;
-                }
-                const result =
-                  await chatStateService.ingestProviderEventWithResult({
-                    projectId: request.projectId,
-                    worktreeId: request.worktreeId,
-                    chatId: request.chatId,
-                    data,
-                    mutationId: request.deferredToolsReloadRequestId
-                      ? `${request.chatId}:${request.userMessageId}:deferred-reload:${request.deferredToolsReloadRequestId}:provider:${sequence}`
-                      : `${request.chatId}:${request.userMessageId}:provider:${sequence}`,
-                    providerType,
-                    turnUserMessageId: executionUserMessageId,
-                  });
-                markPersistenceSettled?.();
-                if (
-                  pickupRootUserMessageId !== undefined &&
-                  turnRootAcceptance?.accepted === true &&
-                  turnRootAcceptance.lease !== undefined
-                ) {
-                  const isCanonicalPickupAccepted =
-                    result.pickup === 'accepted' ||
-                    result.pickup === 'already-accepted';
-                  if (isCanonicalPickupAccepted) {
-                    const confirmed = getChatQueueService().confirmTurnRevival(
-                      request,
-                      turnRootAcceptance.lease,
-                    );
-                    if (confirmed) {
-                      executionUserMessageId = pickupRootUserMessageId;
-                      rejectedRoutedRoots.delete(pickupRootUserMessageId);
-                    } else {
-                      getChatQueueService().rollbackTurnRevival(
-                        request,
-                        turnRootAcceptance.lease,
-                      );
-                      if (pickupRootUserMessageId !== executionUserMessageId) {
-                        rejectedRoutedRoots.set(
-                          pickupRootUserMessageId,
-                          turnRootAcceptance.lease,
-                        );
-                      }
-                    }
-                  } else if (
-                    pickupRootUserMessageId === executionUserMessageId
-                  ) {
-                    // Stop may make canonical pickup arbitration reject a retry
-                    // for the currently executing root. Router arbitration can
-                    // still have re-armed that same-root gate, so rejecting this
-                    // attempt must not release it or stop its output.
-                  } else {
-                    getChatQueueService().rollbackTurnRevival(
-                      request,
-                      turnRootAcceptance.lease,
-                    );
-                    rejectedRoutedRoots.set(
-                      pickupRootUserMessageId,
-                      turnRootAcceptance.lease,
-                    );
-                  }
-                }
-                // Activity-only events carry no durable change but are live.
-                if (result.outcome === 'not-applied') return;
-                deliverProviderEvent(data);
-              })
-              .catch((error: unknown) => {
-                markPersistenceSettled?.();
-                logMainProcessError(
-                  `Failed to durably commit Pipeline Editor chat event for ${request.chatId}`,
-                  error,
-                );
-              });
-            return providerEventCommitTail;
-          },
-        ),
-        windowAgentInterfacePort(options.getMainWindow),
-        {
-          turnUserMessageId: executionUserMessageId,
-          acceptTurnRoot: async (turnUserMessageId) => {
-            await providerEventCommitTail;
-            return getChatQueueService().acceptTurnRevival(
-              request,
-              turnUserMessageId,
-            );
-          },
-          drainEventsBeforeRemoval: () => providerEventCommitTail,
-          onRemoved: (): void => {
-            rejectedRoutedRoots.clear();
-          },
-        },
-      ),
-    );
-
-    deferredToolsReloadCoordinator.registerResumeHandler(
-      {
-        projectId: request.projectId,
-        worktreeId: request.worktreeId,
-        chatId: request.chatId,
-      },
-      async (reloadRequest) => {
-        reloadRequest.signal.throwIfAborted();
-        await dispatchPipelineEditorChatMessage(
-          {
-            ...request,
-            userMessageId: reloadRequest.userMessageId,
-            text: reloadRequest.continuationText,
-            providerType: reloadRequest.providerType ?? providerType,
-            pluginSelections:
-              reloadRequest.pluginSelections ?? pluginSelections,
-            hiddenContext: undefined,
-            fileReferences: undefined,
-            attachmentPaths: undefined,
-            attachmentPromptContexts: undefined,
-            deferredToolsReloadEnabledResources: reloadRequest.enabledResources,
-            deferredToolsReloadRequestId: reloadRequest.requestId,
-          },
-          options,
-        );
-        if (reloadRequest.signal.aborted) {
-          await destroySession(
-            request.projectId,
-            request.worktreeId,
-            request.chatId,
-          );
-          reloadRequest.signal.throwIfAborted();
-        }
-      },
-    );
-
-    // Apply the exact requested Codex speed before any turn effect (audit
-    // turn, provider send, acceptance). A session that cannot receive Ultra
-    // fast rejects the send here instead of running at another speed; the
-    // in-session admission runs again right before `turn/start`.
-    await applyAgentSessionCodexSpeed(session, modelConfig.speed);
-    await session.setContextWindow?.(modelConfig.contextWindow);
-
-    if (deferredToolsReloadEnabledResources) {
-      getExecutionObservabilityIngest().recordInjectedPromptForOpenChatTurn(
-        request.projectId,
-        request.worktreeId,
-        request.chatId,
-        {
-          kind: 'system_prompt_append',
-          provider: providerType,
-          applicationCondition: 'deferred_tools_reload_continuation',
-          text: request.text,
-          deferredToolsReload: buildDeferredToolsReloadMetadata(
-            deferredToolsReloadEnabledResources,
-          ),
-        },
-      );
-    } else {
+    const startObservedChatTurn = (): void => {
       getExecutionObservabilityIngest().startChatTurn({
         projectId: request.projectId,
         worktreeId: request.worktreeId,
@@ -983,6 +736,336 @@ export async function dispatchPipelineEditorChatMessage(
         assistantMode: 'pipeline-editor',
         initiationSource: request.initiationSource ?? 'user',
       });
+    };
+    const registerDeferredToolsResume = (): void => {
+      deferredToolsReloadCoordinator.registerResumeHandler(
+        {
+          projectId: request.projectId,
+          worktreeId: request.worktreeId,
+          chatId: request.chatId,
+        },
+        async (reloadRequest) => {
+          reloadRequest.signal.throwIfAborted();
+          await dispatchPipelineEditorChatMessage(
+            {
+              ...request,
+              userMessageId: reloadRequest.userMessageId,
+              text: reloadRequest.continuationText,
+              providerType: reloadRequest.providerType ?? providerType,
+              pluginSelections:
+                reloadRequest.pluginSelections ?? pluginSelections,
+              hiddenContext: undefined,
+              fileReferences: undefined,
+              attachmentPaths: undefined,
+              attachmentPromptContexts: undefined,
+              deferredToolsReloadEnabledResources:
+                reloadRequest.enabledResources,
+              deferredToolsReloadRequestId: reloadRequest.requestId,
+            },
+            options,
+          );
+          if (reloadRequest.signal.aborted) {
+            await destroySession(
+              request.projectId,
+              request.worktreeId,
+              request.chatId,
+            );
+            reloadRequest.signal.throwIfAborted();
+          }
+        },
+      );
+    };
+    const handleProviderEvent = (
+      data: unknown,
+      markPersistenceSettled?: () => void,
+    ): Promise<void> => {
+      // Route acceptance is keyed by this original routed event object.
+      const turnRootAcceptance = getTurnRootAcceptance(data);
+      const sequence = providerEventSequence;
+      providerEventSequence += 1;
+      providerEventCommitTail = providerEventCommitTail
+        .then(async () => {
+          const pickupRootUserMessageId =
+            isRecord(data) &&
+            data.type === 'canopy_input_delivery' &&
+            data.phase === 'picked-up' &&
+            data.startsTurn === true &&
+            typeof data.userMessageId === 'string'
+              ? data.userMessageId
+              : undefined;
+          const eventData = isRecord(data) ? data : undefined;
+          const taggedRootUserMessageId =
+            typeof eventData?.canopy_turn_user_message_id === 'string'
+              ? eventData.canopy_turn_user_message_id
+              : undefined;
+          const rejectedRootLease = taggedRootUserMessageId
+            ? rejectedRoutedRoots.get(taggedRootUserMessageId)
+            : undefined;
+          const isIdleStatusEvent =
+            eventData?.type === 'system' &&
+            eventData.subtype === 'status' &&
+            eventData.status === 'idle';
+          if (
+            isIdleStatusEvent &&
+            (rejectedRootLease !== undefined ||
+              (taggedRootUserMessageId === undefined &&
+                rejectedRoutedRoots.size > 0))
+          ) {
+            // Idle is lifecycle-only for a rejected route. Let phase-13a
+            // reconciliation inspect provider liveness, but never persist
+            // an idle continuation under the prior execution root.
+            getChatQueueService().reconcileSessionActivity();
+            markPersistenceSettled?.();
+            return;
+          }
+          if (
+            pickupRootUserMessageId === undefined &&
+            rejectedRootLease !== undefined &&
+            !isOwnedDelegationEvent(data)
+          ) {
+            // Never canonicalize rejected-root output under the previous
+            // execution root. A tagged terminal retries cleanup using only
+            // the rejected route's exact lease and cannot release a newer
+            // same-id gate through the ordinary execution-root terminal.
+            // A delegate's snapshot keeps the tag of the turn that started
+            // it, so it is delivered even when that root was rejected.
+            if (isTerminalChatEventData(data)) {
+              getChatQueueService().rollbackTurnRevival(
+                request,
+                rejectedRootLease,
+              );
+            }
+            markPersistenceSettled?.();
+            return;
+          }
+          if (
+            pickupRootUserMessageId === undefined &&
+            isTerminalChatEventData(data) &&
+            taggedRootUserMessageId === undefined &&
+            rejectedRoutedRoots.size > 0
+          ) {
+            // Untagged terminals have no safe root owner while a rejected
+            // route is pending; never let one release the execution root.
+            markPersistenceSettled?.();
+            return;
+          }
+          const result = await chatStateService.ingestProviderEventWithResult({
+            projectId: request.projectId,
+            worktreeId: request.worktreeId,
+            chatId: request.chatId,
+            data,
+            mutationId: request.deferredToolsReloadRequestId
+              ? `${request.chatId}:${request.userMessageId}:deferred-reload:${request.deferredToolsReloadRequestId}:provider:${sequence}`
+              : `${request.chatId}:${request.userMessageId}:provider:${sequence}`,
+            providerType,
+            turnUserMessageId: executionUserMessageId,
+          });
+          markPersistenceSettled?.();
+          if (
+            pickupRootUserMessageId !== undefined &&
+            turnRootAcceptance?.accepted === true &&
+            turnRootAcceptance.lease !== undefined
+          ) {
+            const isCanonicalPickupAccepted =
+              result.pickup === 'accepted' ||
+              result.pickup === 'already-accepted';
+            if (isCanonicalPickupAccepted) {
+              const confirmed = getChatQueueService().confirmTurnRevival(
+                request,
+                turnRootAcceptance.lease,
+              );
+              if (confirmed) {
+                executionUserMessageId = pickupRootUserMessageId;
+                rejectedRoutedRoots.delete(pickupRootUserMessageId);
+              } else {
+                getChatQueueService().rollbackTurnRevival(
+                  request,
+                  turnRootAcceptance.lease,
+                );
+                if (pickupRootUserMessageId !== executionUserMessageId) {
+                  rejectedRoutedRoots.set(
+                    pickupRootUserMessageId,
+                    turnRootAcceptance.lease,
+                  );
+                }
+              }
+            } else if (pickupRootUserMessageId === executionUserMessageId) {
+              // Stop may make canonical pickup arbitration reject a retry
+              // for the currently executing root. Router arbitration can
+              // still have re-armed that same-root gate, so rejecting this
+              // attempt must not release it or stop its output.
+            } else {
+              getChatQueueService().rollbackTurnRevival(
+                request,
+                turnRootAcceptance.lease,
+              );
+              rejectedRoutedRoots.set(
+                pickupRootUserMessageId,
+                turnRootAcceptance.lease,
+              );
+            }
+          }
+          // Activity-only events carry no durable change but are live.
+          if (result.outcome === 'not-applied') return;
+          deliverProviderEvent(data);
+        })
+        .catch((error: unknown) => {
+          markPersistenceSettled?.();
+          logMainProcessError(
+            `Failed to durably commit Pipeline Editor chat event for ${request.chatId}`,
+            error,
+          );
+        });
+      return providerEventCommitTail;
+    };
+    const servedRoute: ServedRunRouteState = {
+      acceptTurnRoot: async (turnUserMessageId) => {
+        await providerEventCommitTail;
+        return getChatQueueService().acceptTurnRevival(
+          request,
+          turnUserMessageId,
+        );
+      },
+      drainEventsBeforeRemoval: () => providerEventCommitTail,
+      onRemoved: (): void => {
+        rejectedRoutedRoots.clear();
+      },
+    };
+    const launchPrompt =
+      !request.deferredToolsReloadRequestId &&
+      providerSubmittedText === request.text
+        ? request.text
+        : null;
+    // Served turns record their observability start before begin: the
+    // worker sends as soon as it takes the run (CAN-6995 S1b-2c).
+    const servesFromLaunch =
+      SERVED_TURN_SURFACES.pipeline_editor && launchPrompt !== null;
+    if (servesFromLaunch) {
+      startObservedChatTurn();
+      observedTurnOpenBeforeSend = true;
+    }
+    const turnRun = await beginChatTurnRun({
+      scope: {
+        workspaceId: request.projectId,
+        worktreeId: request.worktreeId,
+        chatId: request.chatId,
+      },
+      turnId: request.userMessageId,
+      eventNamespace: request.deferredToolsReloadRequestId
+        ? deferredReloadEventNamespace(request.deferredToolsReloadRequestId)
+        : 'initial',
+      providerId: providerType,
+      model: model ?? null,
+      initiationSource: 'user',
+      settleOn: 'root-terminal',
+      launch: {
+        surface: 'pipeline_editor',
+        options: sessionOptions,
+        approvalRevision,
+        // Only the person's own message crosses; a turn whose provider is
+        // sent more carries no launch (CAN-6995).
+        prompt: launchPrompt,
+        serving: {
+          record: {
+            members: {
+              nativeHistory: {
+                persist: false,
+                continuedUserMessageId: continuedUserMessageId ?? null,
+              },
+              ...(pluginSelections ? { pluginSelections } : {}),
+              assistantMode: 'pipeline-editor',
+              toolProfileHash,
+              pipelineEditorRuntime: {
+                projectId: PIPELINE_EDITOR_PROJECT_ID,
+                worktreeId: request.worktreeId,
+                chatId: request.chatId,
+                providerType,
+                model: model ?? null,
+                pluginSelections: pluginSelections ?? null,
+                deferredToolsAllowed:
+                  executionHarness !== 'cursor' &&
+                  request.deferredToolsAllowed !== false,
+              },
+            },
+            send: {
+              userInitiatedTurn: isDirectChatTurn(request),
+              approval: {
+                ...(request.approvalMode
+                  ? { approvalMode: request.approvalMode }
+                  : {}),
+                ...(request.sessionApprovalRules
+                  ? { sessionApprovalRules: request.sessionApprovalRules }
+                  : {}),
+                ...(request.admittedApproval
+                  ? { admittedApproval: request.admittedApproval }
+                  : {}),
+              },
+            },
+          },
+          route: servedRoute,
+          transcript: handleProviderEvent,
+          acceptedWriter: async () => {
+            await chatStateService.ingestProviderEvent({
+              projectId: request.projectId,
+              worktreeId: request.worktreeId,
+              chatId: request.chatId,
+              data: {
+                type: 'canopy_user_prompt_accepted',
+                canopy_turn_user_message_id: request.userMessageId,
+              },
+              mutationId: `${request.chatId}:${request.userMessageId}:accepted`,
+              providerType,
+              turnUserMessageId: request.userMessageId,
+            });
+          },
+        },
+      },
+    });
+    editorTurnRun = turnRun;
+    if (turnRun.served) {
+      registerDeferredToolsResume();
+      await turnRun.untilAccepted();
+      observedTurnOpenBeforeSend = false;
+      return;
+    }
+    const session = await turnRun.execute(() =>
+      getOrCreateRoutedSession(
+        sessionOptions,
+        turnRun.observe(handleProviderEvent),
+        windowAgentInterfacePort(options.getMainWindow),
+        {
+          turnUserMessageId: executionUserMessageId,
+          ...servedRoute,
+        },
+      ),
+    );
+
+    registerDeferredToolsResume();
+
+    // Apply the exact requested Codex speed before any turn effect (audit
+    // turn, provider send, acceptance). A session that cannot receive Ultra
+    // fast rejects the send here instead of running at another speed; the
+    // in-session admission runs again right before `turn/start`.
+    await applyAgentSessionCodexSpeed(session, modelConfig.speed);
+    await session.setContextWindow?.(modelConfig.contextWindow);
+
+    if (deferredToolsReloadEnabledResources) {
+      getExecutionObservabilityIngest().recordInjectedPromptForOpenChatTurn(
+        request.projectId,
+        request.worktreeId,
+        request.chatId,
+        {
+          kind: 'system_prompt_append',
+          provider: providerType,
+          applicationCondition: 'deferred_tools_reload_continuation',
+          text: request.text,
+          deferredToolsReload: buildDeferredToolsReloadMetadata(
+            deferredToolsReloadEnabledResources,
+          ),
+        },
+      );
+    } else if (!servesFromLaunch) {
+      startObservedChatTurn();
     }
 
     await session.setPlanMode(false);
@@ -1024,6 +1107,7 @@ export async function dispatchPipelineEditorChatMessage(
       }),
     );
     turnRun.accepted();
+    observedTurnOpenBeforeSend = false;
     if (deferredToolsReloadEnabledResources === undefined) {
       await chatStateService.ingestProviderEvent({
         projectId: request.projectId,
@@ -1039,6 +1123,15 @@ export async function dispatchPipelineEditorChatMessage(
       });
     }
   } catch (error) {
+    if (observedTurnOpenBeforeSend)
+      getExecutionObservabilityIngest().completeChatTurn(
+        request.projectId,
+        request.worktreeId,
+        request.chatId,
+        editorTurnRun?.signal.aborted ? 'cancelled' : 'failure',
+        error instanceof Error ? error.message : String(error),
+        { setupFailure: true },
+      );
     editorTurnRun?.abandon(error);
     throw error;
   } finally {

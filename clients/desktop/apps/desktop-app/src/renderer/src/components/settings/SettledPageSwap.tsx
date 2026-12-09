@@ -10,6 +10,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { HiddenSubtreeContext } from '@canopy/ui-shared/primitives';
 import { SETTINGS_OFFSCREEN_ATTRIBUTE } from './settings-scroll-target';
 
 /**
@@ -326,31 +327,35 @@ export function SettledPageSwap<Page>({
             key={entry.key}
             mode={shown || arriving ? 'visible' : 'hidden'}
           >
-            {arriving ? (
-              <div
-                ref={waitingRef}
-                inert
-                aria-hidden="true"
-                className="invisible absolute inset-x-0 top-0 h-0 overflow-hidden"
-                {...OFFSCREEN}
-              >
-                <Suspense fallback={<PageCodeLoading />}>
-                  {render(entry.page)}
-                </Suspense>
-              </div>
-            ) : (
-              // `contents`: the page lays out as the scroller's own child.
-              <div
-                ref={shown ? shownRef : undefined}
-                className="contents"
-                data-settings-page-shown={shown ? '' : undefined}
-                {...(shown ? {} : OFFSCREEN)}
-              >
-                <Suspense fallback={<PageCodeLoading />}>
-                  {render(entry.page)}
-                </Suspense>
-              </div>
-            )}
+            {/* A dialog left open on a hidden page portals out of it; this
+                keeps it from showing over the page on screen. */}
+            <HiddenSubtreeContext.Provider value={!(shown || arriving)}>
+              {arriving ? (
+                <div
+                  ref={waitingRef}
+                  inert
+                  aria-hidden="true"
+                  className="invisible absolute inset-x-0 top-0 h-0 overflow-hidden"
+                  {...OFFSCREEN}
+                >
+                  <Suspense fallback={<PageCodeLoading />}>
+                    {render(entry.page)}
+                  </Suspense>
+                </div>
+              ) : (
+                // `contents`: the page lays out as the scroller's own child.
+                <div
+                  ref={shown ? shownRef : undefined}
+                  className="contents"
+                  data-settings-page-shown={shown ? '' : undefined}
+                  {...(shown ? {} : OFFSCREEN)}
+                >
+                  <Suspense fallback={<PageCodeLoading />}>
+                    {render(entry.page)}
+                  </Suspense>
+                </div>
+              )}
+            </HiddenSubtreeContext.Provider>
           </Activity>
         );
       })}

@@ -72,7 +72,11 @@ export const SLACK_THREAD_PORT_TEXTS = Object.freeze({
 
 export interface DesktopSlackThreadDeps {
   flagEnabled(): boolean;
-  isSlackChat(worktreeId: string, chatId: string): Promise<boolean>;
+  isSlackChat(
+    projectId: string,
+    worktreeId: string,
+    chatId: string,
+  ): Promise<boolean>;
   readonly client: SlackThreadContextClient;
   readonly decodeImage: FitImageDecoder;
   /** Logs one outcome code; never content, handles or cursors. */
@@ -81,6 +85,8 @@ export interface DesktopSlackThreadDeps {
 
 export interface DesktopSlackThreadCall {
   readonly requestId: string;
+  /** The turn's agent: the Orchestrator, or a custom Bot (CAN-9804). */
+  readonly projectId: string;
   readonly worktreeId: string;
   readonly chatId: string;
   /** The provider adapter's image budget; 1 MB when it sets none. */
@@ -357,7 +363,11 @@ export function createDesktopSlackThread(deps: DesktopSlackThreadDeps): {
   const gate = async (call: DesktopSlackThreadCall): Promise<boolean> => {
     try {
       if (!deps.flagEnabled()) return false;
-      return await deps.isSlackChat(call.worktreeId, call.chatId);
+      return await deps.isSlackChat(
+        call.projectId,
+        call.worktreeId,
+        call.chatId,
+      );
     } catch {
       return false;
     }

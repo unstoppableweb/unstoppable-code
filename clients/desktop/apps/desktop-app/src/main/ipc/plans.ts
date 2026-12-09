@@ -27,6 +27,7 @@ import {
   type ShareTrackedPlanRequest,
   type TrackedPlanData,
   type TrackedPlanGetRequest,
+  type TrackedPlanListEntry,
   type TrackedPlanListRequest,
   type TrackedPlanListWithSkippedResult,
   type UnshareTrackedPlanRequest,
@@ -128,7 +129,7 @@ export async function listTrackedPlansForIpc(
  * comments and share state stay on this computer. Other Remote Control
  * windows open plans from this list, so they still get them whole.
  */
-function remotePlanCard(plan: TrackedPlanData): TrackedPlanData {
+function remotePlanCard(plan: TrackedPlanData): TrackedPlanListEntry {
   return {
     id: plan.id,
     projectId: plan.projectId,
@@ -140,6 +141,9 @@ function remotePlanCard(plan: TrackedPlanData): TrackedPlanData {
     createdAt: plan.createdAt,
     updatedAt: plan.updatedAt,
     latestRevisionNumber: plan.latestRevisionNumber,
+    latestProposalRequestId: plan.revisions.find(
+      (revision) => revision.revisionNumber === plan.latestRevisionNumber,
+    )?.proposalRequestId,
     approvedAt: plan.approvedAt,
     dismissedAt: plan.dismissedAt,
     hidden: plan.hidden,
@@ -410,7 +414,7 @@ export function registerPlansHandlers(
   dispatcher: PlanDispatcher,
   resolveCaller: DesktopIpcCallerResolver,
 ): void {
-  registerIpcHandler<[TrackedPlanListRequest], TrackedPlanData[]>(
+  registerIpcHandler<[TrackedPlanListRequest], TrackedPlanListEntry[]>(
     IPC_CHANNELS.trackedPlansList,
     async (event, request) => {
       const { plans } = await listTrackedPlansForIpc(

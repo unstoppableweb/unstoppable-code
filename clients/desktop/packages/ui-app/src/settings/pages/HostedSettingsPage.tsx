@@ -102,6 +102,10 @@ function RenderHostedPage({
       const Page = HOSTED_SETTINGS_PAGES['account.model-providers'];
       return <Page route={route} page={page} />;
     }
+    case 'account.cloud-chats': {
+      const Page = HOSTED_SETTINGS_PAGES['account.cloud-chats'];
+      return <Page route={route} page={page} />;
+    }
     case 'account.ai-gateway': {
       const Page = HOSTED_SETTINGS_PAGES['account.ai-gateway'];
       return <Page route={route} page={page} />;

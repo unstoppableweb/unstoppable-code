@@ -19,6 +19,12 @@ import type {
   CodeGraphStore,
   CodeGraphSymbolSummary,
 } from '../store/graph-store';
+import {
+  hasActiveCodeGraphWriteTransaction,
+  type CodeGraphDatabase,
+} from '../store/database';
+import { randomUUID } from 'node:crypto';
+import { scanSnapshotJsonFile, type SnapshotJsonShape } from './stream-json';
 
 /**
  * Thrown by {@link exportCodeGraphSnapshotToFile} when the destination file
@@ -368,4 +374,359 @@ export async function exportCodeGraphSnapshotToFile(input: {
     ...(input.force === undefined ? {} : { force: input.force }),
   });
   return built;
+}
+
+/** About how much text the streamed export hands its sink at once. */
+export const CODE_GRAPH_SNAPSHOT_STREAM_CHUNK_CHARS = 1024 * 1024;
+
+const SNAPSHOT_STREAM_PAGE_ROWS = 2_000;
+const SNAPSHOT_ELEMENT_INDENT = '    ';
+
+export interface CodeGraphSnapshotStreamCounts {
+  fileCount: number;
+  symbolCount: number;
+  edgeCount: number;
+}
+
+interface SnapshotTextSink {
+  push(text: string): void;
+  /** Hands the buffered text to the writer once it holds a chunk's worth. */
+  drain(): Promise<void>;
+  flush(): Promise<void>;
+}
+
+function createSnapshotTextSink(
+  write: (chunk: string) => Promise<void>,
+  chunkChars: number,
+): SnapshotTextSink {
+  let parts: string[] = [];
+  let size = 0;
+  const flush = async (): Promise<void> => {
+    if (size === 0) {
+      return;
+    }
+    const chunk = parts.join('');
+    parts = [];
+    size = 0;
+    await write(chunk);
+  };
+  return {
+    push(text) {
+      parts.push(text);
+      size += text.length;
+    },
+    async drain() {
+      if (size >= chunkChars) {
+        await flush();
+      }
+    },
+    flush,
+  };
+}
+
+// One top-level array of the envelope, written element by element so its
+// text matches what `JSON.stringify(envelope, null, 2)` gives that array.
+function openSnapshotArray(
+  sink: SnapshotTextSink,
+  key: 'files' | 'symbols' | 'edges',
+): { add(element: unknown): void; close(): number } {
+  let count = 0;
+  sink.push(`,\n  ${JSON.stringify(key)}: [`);
+  return {
+    add(element) {
+      const text = JSON.stringify(element, null, 2).replace(
+        /\n/g,
+        `\n${SNAPSHOT_ELEMENT_INDENT}`,
+      );
+      sink.push(
+        `${count === 0 ? '\n' : ',\n'}${SNAPSHOT_ELEMENT_INDENT}${text}`,
+      );
+      count += 1;
+    },
+    close() {
+      sink.push(count === 0 ? ']' : '\n  ]');
+      return count;
+    },
+  };
+}
+
+// Distinct paths that `localeCompare` calls equal (one with a soft hyphen or
+// another ignorable character, say) tie on `compareSnapshotEdges`' first key,
+// so their edges interleave by the later keys and then by id; each such group
+// of source files is read together, in id order, for that reason.
+function edgeSourceGroups(
+  sourceFileIds: readonly string[],
+  fileIdToRelativePath: ReadonlyMap<string, string>,
+): string[][] {
+  const sources = sourceFileIds.map((id) => {
+    const relativePath = fileIdToRelativePath.get(id);
+    if (relativePath === undefined) {
+      throw new Error(
+        'Snapshot export: edge references an unknown source file.',
+      );
+    }
+    return { id, relativePath };
+  });
+  sources.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+  const groups: string[][] = [];
+  let previous: string | null = null;
+  for (const source of sources) {
+    const group = groups[groups.length - 1];
+    if (
+      group !== undefined &&
+      previous !== null &&
+      previous.localeCompare(source.relativePath) === 0
+    ) {
+      group.push(source.id);
+    } else {
+      groups.push([source.id]);
+    }
+    previous = source.relativePath;
+  }
+  return groups;
+}
+
+async function writeSnapshotText(input: {
+  store: CodeGraphStore;
+  repoId: string;
+  generatedAt: string;
+  grammars: readonly CodeGraphSnapshotGrammar[];
+  sink: SnapshotTextSink;
+}): Promise<CodeGraphSnapshotStreamCounts> {
+  const { store, repoId, sink } = input;
+  const repository = store
+    .listRepositories()
+    .find((candidate) => candidate.repoId === repoId);
+  if (repository === undefined) {
+    throw new Error(`No repository "${repoId}" found in this code graph.`);
+  }
+  const head = JSON.stringify(
+    {
+      schemaVersion: CODE_GRAPH_SNAPSHOT_SCHEMA_VERSION,
+      generatedAt: input.generatedAt,
+      repository: { repoId: repository.repoId, gitHead: repository.gitHead },
+      grammars: input.grammars,
+    },
+    null,
+    2,
+  );
+  sink.push(head.slice(0, head.lastIndexOf('\n}')));
+  await sink.drain();
+
+  const fileIdToRelativePath = new Map<string, string>();
+  const files = openSnapshotArray(sink, 'files');
+  for (let after: string | null = null; ; ) {
+    const page = store.listFilesPage(repoId, after, SNAPSHOT_STREAM_PAGE_ROWS);
+    for (const file of page) {
+      fileIdToRelativePath.set(
+        fileRowId(repoId, file.relativePath),
+        file.relativePath,
+      );
+      files.add(toSnapshotFile(file));
+      await sink.drain();
+    }
+    const last = page[page.length - 1];
+    if (last === undefined || page.length < SNAPSHOT_STREAM_PAGE_ROWS) {
+      break;
+    }
+    after = last.relativePath;
+  }
+  const fileCount = files.close();
+
+  const symbolIdToQualifiedName = new Map<string, string>();
+  const symbols = openSnapshotArray(sink, 'symbols');
+  for (let after: string | null = null; ; ) {
+    const page = store.listSymbolsPage(
+      repoId,
+      after,
+      SNAPSHOT_STREAM_PAGE_ROWS,
+    );
+    for (const symbol of page) {
+      symbolIdToQualifiedName.set(
+        symbolRowId(repoId, symbol.qualifiedName),
+        symbol.qualifiedName,
+      );
+      symbols.add(toSnapshotSymbol(symbol));
+      await sink.drain();
+    }
+    const last = page[page.length - 1];
+    if (last === undefined || page.length < SNAPSHOT_STREAM_PAGE_ROWS) {
+      break;
+    }
+    after = last.qualifiedName;
+  }
+  const symbolCount = symbols.close();
+
+  const edges = openSnapshotArray(sink, 'edges');
+  const maps = { fileIdToRelativePath, symbolIdToQualifiedName };
+  for (const group of edgeSourceGroups(
+    store.listEdgeSourceFileIds(repoId),
+    fileIdToRelativePath,
+  )) {
+    const groupEdges = store
+      .listEdgesForSourceFiles(repoId, group)
+      .map((edge) => toSnapshotEdge(edge, maps))
+      .sort(compareSnapshotEdges);
+    for (const edge of groupEdges) {
+      edges.add(edge);
+      await sink.drain();
+    }
+  }
+  const edgeCount = edges.close();
+
+  sink.push('\n}\n');
+  await sink.flush();
+  return { fileCount, symbolCount, edgeCount };
+}
+
+/**
+ * Writes the text `serializeCodeGraphSnapshot` gives for
+ * `buildCodeGraphSnapshot`'s envelope, byte for byte, without holding the
+ * whole document or every row: files and symbols are read in pages and edges
+ * one source-file group at a time. The text reaches `write` in chunks of
+ * about `chunkChars`, each awaited before the next is built. One read
+ * transaction covers every read, so the text is one state of the graph while
+ * a writer on another connection commits; nothing else may use this
+ * connection until the returned promise settles.
+ */
+export async function writeCodeGraphSnapshotStream(input: {
+  store: CodeGraphStore;
+  db: CodeGraphDatabase;
+  repoId: string;
+  generatedAt: string;
+  grammars: readonly CodeGraphSnapshotGrammar[];
+  write: (chunk: string) => Promise<void>;
+  chunkChars?: number;
+}): Promise<CodeGraphSnapshotStreamCounts> {
+  const sink = createSnapshotTextSink(
+    input.write,
+    input.chunkChars ?? CODE_GRAPH_SNAPSHOT_STREAM_CHUNK_CHARS,
+  );
+  // Inside a caller's write transaction the reads already see one state.
+  const ownsTransaction = !hasActiveCodeGraphWriteTransaction(input.db);
+  if (ownsTransaction) {
+    input.db.exec('BEGIN;');
+  }
+  try {
+    const counts = await writeSnapshotText({ ...input, sink });
+    if (ownsTransaction) {
+      input.db.exec('COMMIT;');
+    }
+    return counts;
+  } catch (error) {
+    if (ownsTransaction) {
+      try {
+        input.db.exec('ROLLBACK;');
+      } catch {
+        // The read transaction may already be gone; keep the original error.
+      }
+    }
+    throw error;
+  }
+}
+
+// `readPreviousSnapshotSymbolCount`'s answer, counted while streaming the old
+// file (every array is parsed, as `JSON.parse` of the whole file would), so a
+// snapshot larger than any string can hold is still compared.
+async function readPreviousSnapshotSymbolCountStreamed(
+  outPath: string,
+): Promise<number | null> {
+  let count = 0;
+  let shape: SnapshotJsonShape;
+  try {
+    shape = await scanSnapshotJsonFile({
+      path: outPath,
+      arrays: ['files', 'symbols', 'edges'],
+      onElement: (key) => {
+        if (key === 'symbols') {
+          count += 1;
+        }
+      },
+    });
+  } catch (error) {
+    if (isNodeErrnoException(error)) {
+      if (error.code === 'ENOENT') {
+        return null;
+      }
+      throw error;
+    }
+    return null; // Not valid JSON: nothing sensible to compare against.
+  }
+  if (!isRecord(shape.skeleton) || !Array.isArray(shape.skeleton.symbols)) {
+    return null;
+  }
+  return count;
+}
+
+/**
+ * `exportCodeGraphSnapshotToFile` for a graph of any size: streams the text
+ * (see {@link writeCodeGraphSnapshotStream}) into a temporary file beside
+ * `outPath`, applies the same refuse-to-shrink guard, then renames it into
+ * place, so a refused or failed export leaves `outPath` as it was.
+ */
+export async function exportCodeGraphSnapshotStreamToFile(input: {
+  store: CodeGraphStore;
+  db: CodeGraphDatabase;
+  repoId: string;
+  generatedAt: string;
+  outPath: string;
+  force?: boolean;
+}): Promise<CodeGraphSnapshotStreamCounts> {
+  const grammars = await readBundledGrammarManifest();
+  const directory = path.dirname(input.outPath);
+  const tempPath = path.join(
+    directory,
+    `.${path.basename(input.outPath)}.${randomUUID()}.tmp`,
+  );
+  let handle: fs.FileHandle | null = null;
+  const openTemp = async (): Promise<fs.FileHandle> => {
+    if (handle === null) {
+      await fs.mkdir(directory, { recursive: true });
+      handle = await fs.open(tempPath, 'wx');
+    }
+    return handle;
+  };
+  try {
+    let counts: CodeGraphSnapshotStreamCounts;
+    try {
+      counts = await writeCodeGraphSnapshotStream({
+        store: input.store,
+        db: input.db,
+        repoId: input.repoId,
+        generatedAt: input.generatedAt,
+        grammars,
+        write: async (chunk) => {
+          await (await openTemp()).writeFile(chunk, 'utf8');
+        },
+      });
+    } finally {
+      await closeTemp(handle);
+    }
+    const previousSymbolCount = await readPreviousSnapshotSymbolCountStreamed(
+      input.outPath,
+    );
+    if (
+      previousSymbolCount !== null &&
+      previousSymbolCount > 0 &&
+      !(input.force ?? false) &&
+      counts.symbolCount < previousSymbolCount * 0.5
+    ) {
+      throw new CodeGraphSnapshotShrinkError(
+        previousSymbolCount,
+        counts.symbolCount,
+        input.outPath,
+      );
+    }
+    await fs.rename(tempPath, input.outPath);
+    return counts;
+  } catch (error) {
+    await fs.rm(tempPath, { force: true });
+    throw error;
+  }
+}
+
+async function closeTemp(handle: fs.FileHandle | null): Promise<void> {
+  if (handle !== null) {
+    await handle.close();
+  }
 }

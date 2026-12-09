@@ -111,6 +111,27 @@ export const TEAM_NAV_ITEMS: readonly TeamNavItem[] = [
   },
 ];
 
+/**
+ * The page header's line for a page to read (Timeline, Statistics, Digests)
+ * in an organization: the page opens in the main window, where no settings
+ * rail names the organization, so the line does. `null` for other tabs.
+ */
+export function organizationReadingPageDescription(
+  tab: TeamTab,
+  organizationName: string,
+): string | null {
+  switch (tab) {
+    case 'feed':
+      return `Recent work from everyone in ${organizationName}.`;
+    case 'statistics':
+      return `Usage, savings and impact across ${organizationName}.`;
+    case 'digests':
+      return `Regular summaries of work in ${organizationName}.`;
+    default:
+      return null;
+  }
+}
+
 /** The item for a tab; the page header reads its label and description. */
 export function teamNavItem(tab: TeamTab): TeamNavItem {
   const item = TEAM_NAV_ITEMS.find((candidate) => candidate.key === tab);

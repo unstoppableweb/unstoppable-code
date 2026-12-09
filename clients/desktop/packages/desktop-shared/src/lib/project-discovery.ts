@@ -13,6 +13,14 @@ import {
   projectDiscoveryActionSchema,
   type ProjectDiscoveryAction,
 } from '@canopy/agent-actions/families/projects/actions';
+import type {
+  RuntimeState,
+  ProjectChatAddress,
+} from '@canopy/agent-transcript/chat-state/project-discovery';
+export type {
+  RuntimeState,
+  ProjectChatAddress,
+} from '@canopy/agent-transcript/chat-state/project-discovery';
 
 // The schemas moved to the shared projects action family.
 export {
@@ -37,13 +45,6 @@ export type ProjectType = 'code' | 'cowork';
 export type TaskKind = 'worktree' | 'work_entry';
 export type TaskStatus = 'active' | 'done';
 export type RetentionState = 'retained' | 'archived';
-export type RuntimeState =
-  | 'idle'
-  | 'running'
-  | 'queued'
-  | 'interrupted'
-  | 'error'
-  | 'unknown';
 
 export type PageResult<T> = {
   items: T[];
@@ -52,12 +53,6 @@ export type PageResult<T> = {
   nextCursor: string | null;
   generatedAt: string;
   revision: string;
-};
-
-export type ProjectChatAddress = {
-  projectId: string;
-  taskId: string;
-  chatId: string;
 };
 
 export type CodeProjectDetails = {

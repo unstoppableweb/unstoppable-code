@@ -112,7 +112,7 @@ import {
 import { reviewApprovalRunOwnerOf } from './ReviewApprovalLinkNotice';
 import { PullRequestSection } from './sections/PullRequestSection';
 import { ItemListSection } from './sections/ItemListSection';
-import { PlansSection } from './sections/PlansSection';
+import { PlansSection, type PlansSectionProps } from './sections/PlansSection';
 import {
   PipelineRunsSection,
   isActivePipelineStatus,
@@ -697,7 +697,7 @@ export interface ActivityPanelHostActions {
   readonly onToggleAllHooksPause?: (paused: boolean) => void;
   readonly onReviewChanges?: () => void;
   readonly onRefreshSummary?: () => void;
-  readonly onGetPlan?: (plan: RemoteControlPlan) => void;
+  readonly onGetPlan?: PlansSectionProps['onGetPlan'];
   readonly onImplementPlan?: (plan: RemoteControlPlan) => void;
   /**
    * Dispatch a `plan_ready` pipeline from a finished plan (CAN-3019). Supplied
@@ -1616,6 +1616,7 @@ export function ActivityPanel({
       case 'plans':
         return (
           <PlansSection
+            key={JSON.stringify([workspaceLocalId, worktreeLocalId])}
             plans={selectWorktreeItems(snapshot?.plans, worktreeLocalId)}
             onGetPlan={hostActions?.onGetPlan}
             onImplementPlan={hostActions?.onImplementPlan}

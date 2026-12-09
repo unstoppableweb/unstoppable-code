@@ -75,10 +75,9 @@ export type PipelineDetailsSelection =
 
 /**
  * The selected row's left accent line: a painted element on the row's
- * leading edge. It is not a `border-l` color, because the unlayered
- * `* { border-color }` base rule overrides every `border-<color>` utility
- * (CAN-2734), which drew the same base-colored line on every row. The row
- * carries `relative` so the line spans its full height.
+ * leading edge, so selecting a row never shifts its content the way a
+ * `border-l` would. The row carries `relative` so the line spans its full
+ * height.
  */
 function SelectionMarker(): JSX.Element {
   return (
@@ -328,9 +327,8 @@ function PipelineNavJob({
         {parentActive && <SelectionMarker />}
       </WorkflowNavJobRow>
       {expanded && (
-        // A neutral rail: the base `* { border-color }` rule paints
-        // `--line-base` on any `border-<color>` (CAN-2734), so the rail
-        // names no color utility of its own.
+        // A neutral rail: it names no color utility, so the base
+        // `* { border-color }` rule draws it in `--line-base`.
         <Surface
           as="ul"
           variant="section"

@@ -25,7 +25,7 @@ import {
   broadcastArchivedContainersChanged,
   withArchivedWorkspaceOperationLock,
 } from './archived-containers';
-import { listWorkEntries, removeWorkEntryRow } from './cowork-work-entries';
+import { readWorkEntryMeta, removeWorkEntryRow } from './cowork-work-entries';
 import { cleanupPersistedWorktreeData } from './worktree-data-cleanup';
 import { validateId } from './validation';
 import { WorkspaceTargetAutoArchiveExcludedError } from './workspace-target-exclusion';
@@ -148,8 +148,8 @@ async function archiveWorkEntryWithoutOperationLock({
     throw new Error('The legacy App Advisor global slot cannot be deleted');
   }
 
-  const entries = await listWorkEntries(workspaceId);
-  const entry = entries.find((candidate) => candidate.id === entryId);
+  // A pure read: nothing is written before `admit` can refuse (CAN-9556).
+  const entry = await readWorkEntryMeta(workspaceId, entryId);
   if (!entry) {
     throw new Error(`Unknown work entry ${entryId}`);
   }

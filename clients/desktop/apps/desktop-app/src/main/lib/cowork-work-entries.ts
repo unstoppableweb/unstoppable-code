@@ -75,6 +75,8 @@ import { readChatArchivesFile } from './chat-archives';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
 import { isErrnoException } from './type-guards';
 import { validateId } from './validation';
+import { IdentifierValidationError } from './identifier-validation-error';
+import { NEW_ID_MAX_LENGTH } from './new-id-cap';
 import { logMainProcessWarn } from './main-process-logging';
 import { isWorkEntryWorkspace } from './workspace-registry';
 import { panelLayoutPersistenceStore } from '../panels/persistence';
@@ -959,6 +961,31 @@ export async function listWorkEntries(
 }
 
 /**
+ * One Work Entry as `listWorkEntries` lists it, read without its summary
+ * backfill write: admission paths (Archive) must not write before they can
+ * refuse (CAN-9556 Rule A). Undefined when the row is not listed.
+ */
+export async function readWorkEntryMeta(
+  projectId: string,
+  entryId: string,
+): Promise<CoworkWorkEntryMeta | undefined> {
+  const workspaceId = resolveWorkEntryWorkspaceId(projectId);
+  const file = await readWorkEntriesFile(workspaceId, { strict: false });
+  const entry = file.entries.find((candidate) => candidate.id === entryId);
+  if (!entry) return undefined;
+  return entryMetaFromSummary(
+    workspaceId,
+    entry,
+    (await hydratedSummary(workspaceId, entry)) ?? {
+      version: 1,
+      title: `New ${CHAT_UNIT_LABEL}`,
+      chatCount: 0,
+      chats: [],
+    },
+  );
+}
+
+/**
  * One Work Entry's compact shell projection: identity, the ordering facts the
  * desktop sidebar sorts by (`orderWorkEntryRows`), and its live chats.
  */
@@ -1199,6 +1226,10 @@ export async function createWorkEntry(
 
     const id = options?.id ?? randomUUID();
     validateId(id, 'work entry id');
+    if (id.length > NEW_ID_MAX_LENGTH)
+      throw new IdentifierValidationError(
+        `Invalid work entry id: must be at most ${String(NEW_ID_MAX_LENGTH)} characters`,
+      );
     if (file.entries.some((entry) => entry.id === id)) {
       const row = file.entries.find((entry) => entry.id === id) ?? {
         id,

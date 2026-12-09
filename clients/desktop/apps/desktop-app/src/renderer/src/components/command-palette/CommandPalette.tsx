@@ -314,6 +314,7 @@ export function CommandPalette({
       hostedLayout && workspaceContext.hydrated,
       workspaceContext,
       accountFacts.personalOrganizationId,
+      digestsEnabled,
     );
     return [
       ...baseCommands,
@@ -337,6 +338,7 @@ export function CommandPalette({
     workspaceContext,
     hostedLayout,
     accountFacts.personalOrganizationId,
+    digestsEnabled,
   ]);
 
   const settingSections = useMemo(() => {

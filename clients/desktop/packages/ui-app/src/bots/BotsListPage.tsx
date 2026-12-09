@@ -31,7 +31,10 @@ import {
   pageFilter,
 } from '@canopy/ui-shared/components';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
-import { BotArchiveDialog } from './BotArchiveDialog';
+import {
+  BotArchiveDialog,
+  type BotArchiveStopSharing,
+} from './BotArchiveDialog';
 import { botsWriteFailureCopy } from './bot-sidebar-menus';
 import { BOTS_COPY, NEW_BOT_COPY } from './bots-copy';
 
@@ -59,6 +62,8 @@ export interface BotsListPageProps {
    * offers neither; archived Bots still show in their own section.
    */
   readonly archive?: BotArchiveControls;
+  /** CAN-9525: the archive's "stop sharing too" choice for a shared Bot. */
+  readonly archiveStopSharing?: BotArchiveStopSharing;
   /**
    * How many workflows run in each Bot (BOTS-15), by Bot ID, from the
    * host's workflows-by-Bot feed. Omitted or `null`, no row shows a count.
@@ -309,6 +314,7 @@ export function BotsListPage({
   canOpenBot,
   focusBotId = null,
   archive,
+  archiveStopSharing,
   workflowCounts = null,
   onOpenBotWorkflows,
   onNewBot,
@@ -482,7 +488,14 @@ export function BotsListPage({
           />
         </Stack>
       )}
-      {archive !== undefined && <BotArchiveDialog archive={archive} />}
+      {archive !== undefined && (
+        <BotArchiveDialog
+          archive={archive}
+          {...(archiveStopSharing === undefined
+            ? {}
+            : { stopSharing: archiveStopSharing })}
+        />
+      )}
     </Stack>
   );
 }

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { APP_ADVISOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   CanopyCloudClientError,
   resolveCanopyCloudCredentialContext,
@@ -114,7 +114,11 @@ export interface SlackThreadUpdatesNotifierHost {
   ): () => void;
   /** The Slack requests flag is on and the build allows the wake. */
   wakeAllowed(): boolean;
-  isSlackChat(worktreeId: string, chatId: string): Promise<boolean>;
+  isSlackChat(
+    projectId: string,
+    worktreeId: string,
+    chatId: string,
+  ): Promise<boolean>;
   /** The cloud credentials, or null when signed out or cloud is off. */
   credentials(): Promise<CanopyCloudCredentialContext | null>;
   readonly client: SlackThreadUpdatesClient;
@@ -195,11 +199,16 @@ export class SlackThreadUpdatesNotifier {
   }
 
   private observe(commit: ChatTurnStateCommit): void {
-    // Chat commits elsewhere do no extra work.
-    if (commit.scope.projectId !== APP_ADVISOR_PROJECT_ID) return;
+    // Chat commits outside the Orchestrator and the Bots do no extra work: a
+    // custom Bot's Slack conversation is a Slack tab too (CAN-9804).
+    if (!isBotProjectId(commit.scope.projectId)) return;
     if (!turnEnded(commit) || !this.host.wakeAllowed()) return;
     const scope: ChatTurnStateScope = { ...commit.scope };
-    const key = JSON.stringify([scope.worktreeId, scope.chatId]);
+    const key = JSON.stringify([
+      scope.projectId,
+      scope.worktreeId,
+      scope.chatId,
+    ]);
     // Trailing edge: the last turn end in a burst is always sent.
     const previous = this.timers.get(key);
     if (previous !== undefined) this.host.clearTimer(previous);
@@ -219,7 +228,13 @@ export class SlackThreadUpdatesNotifier {
   private async send(scope: ChatTurnStateScope): Promise<void> {
     try {
       if (!this.host.wakeAllowed()) return;
-      if (!(await this.host.isSlackChat(scope.worktreeId, scope.chatId)))
+      if (
+        !(await this.host.isSlackChat(
+          scope.projectId,
+          scope.worktreeId,
+          scope.chatId,
+        ))
+      )
         return;
       const credentials = await this.host.credentials();
       const { memory } = this.host;

@@ -5,6 +5,7 @@ import {
   CanopyRequestMetadataSchema,
 } from '../../common';
 import { canopyJsonValueSchemaWithin } from '../../errors';
+import { boundedRecord } from '../../bounded-record';
 import {
   defineCanopyInstruction,
   defineCanopyInstructionRegistry,
@@ -39,7 +40,12 @@ export const WatcherJsonObjectSchema = z
         WATCHER_REQUEST_JSON_MAX_BYTES,
     'A watcher request is too large.',
   );
-const JSON_OBJECT = WatcherJsonObjectSchema;
+/** The most top-level keys a watcher request's JSON may hold (CAN-9223). */
+export const WATCHER_REQUEST_MAX_ENTRIES = 1_000;
+const JSON_OBJECT = boundedRecord(
+  WatcherJsonObjectSchema,
+  WATCHER_REQUEST_MAX_ENTRIES,
+);
 const FOLLOW_UP = z.string().max(8000).optional();
 
 /**

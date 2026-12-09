@@ -1060,6 +1060,7 @@ let uninstallFeatureFlagRecoveryTriggers: (() => void) | null = null;
 let disposeTurnFeedbackFlush: (() => void) | null = null;
 let disposeSharedItemSubscriptionFlush: (() => void) | null = null;
 let stopArchivedContainerRetention: (() => void) | null = null;
+let stopSlackInterestProfileSync: (() => void) | null = null;
 let workEntryAutoDeleteScheduler: ReturnType<
   typeof startWorkEntryAutoDeleteScheduler
 > | null = null;
@@ -2655,6 +2656,8 @@ async function cleanupRuntimeResources(
     disposeSharedItemSubscriptionFlush = null;
     stopArchivedContainerRetention?.();
     stopArchivedContainerRetention = null;
+    stopSlackInterestProfileSync?.();
+    stopSlackInterestProfileSync = null;
     // Kill any in-flight/queued off-main code-graph build workers so quitting
     // Canopy can never leave a `code-graph-build` utilityProcess orphaned or
     // still writing to a worktree's graph.db after the app exits. Kills are
@@ -5785,6 +5788,18 @@ void app.whenReady().then(async (): Promise<void> => {
     });
   });
   stopArchivedContainerRetention ??= startArchivedContainerRetentionScheduler();
+  // The Slack interest profile (CAN-9803): shared only while Slack listening
+  // is on; the first sync waits a minute. Loaded off the startup path.
+  void import('./slack-interest/desktop-sync')
+    .then(({ startSlackInterestProfileSync }) => {
+      stopSlackInterestProfileSync ??= startSlackInterestProfileSync();
+    })
+    .catch((error: unknown): void => {
+      // eslint-disable-next-line no-console
+      console.warn('Failed to start the Slack interest profile sync.', {
+        error,
+      });
+    });
   setAutoArchiveResultListener(publishAutoArchiveNotification);
   startLocalMemoryConsolidationScheduler();
   // Repeat-task skill suggestions (CAN-385): recording taps, idle scans and
@@ -7354,6 +7369,8 @@ void app.whenReady().then(async (): Promise<void> => {
       ),
     readSettings: async (botId) =>
       (await import('./bots/bot-settings')).readBotSettings(botId),
+    lifecycleProbe: async () =>
+      (await import('./bots/bot-home')).customBotLifecycleProbe(),
     readShareForCleanup: async (botId) =>
       (await import('./bots/bot-settings')).readBotShareForCleanup(botId),
     updateSettings: async (botId, patch, options) =>
@@ -7384,6 +7401,10 @@ void app.whenReady().then(async (): Promise<void> => {
     // Loaded on first use: the migration is not on the startup path.
     migrate: async (request) =>
       (await import('./bots/legacy-task-migration')).migrateLegacyTask(request),
+    readJournal: async (taskId) =>
+      (
+        await import('./bots/legacy-task-migration')
+      ).readLegacyTaskMigrationJournal(taskId),
   });
   registerBotSettingsHandlers({
     isTrustedSender: (event) =>

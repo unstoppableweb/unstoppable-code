@@ -8,7 +8,7 @@ import type { PersonalOrganizationUpgradeFailure } from '@canopy/app-state/perso
 export const TEAM_UPGRADE_COPY = {
   createTitle: 'Create an organization from Personal',
   inviteTitle: 'Invite someone',
-  inviteTeamTitle: 'Invite people',
+  inviteTeamTitle: 'Invite teammates',
   description:
     'Work together in one shared place. Teammates see the projects you include and use the same settings.',
   nameLabel: 'Organization name',
@@ -37,7 +37,8 @@ export const TEAM_UPGRADE_COPY = {
   creating: 'Creating organization…',
   inviteSubmit: 'Send invite',
   inviting: 'Sending invite…',
-  manage: 'Manage',
+  // Names where it goes: the organization's settings.
+  manage: 'Organization settings',
   createAnotherTeam: 'Create another organization',
   restartUnavailable: "Couldn't open a new organization setup. Try again.",
   retryProjects: 'Try projects again',

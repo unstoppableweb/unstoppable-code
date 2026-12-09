@@ -14,6 +14,7 @@ import {
 } from '@canopy/core-runtime/node/agent/turns';
 import type { AgentSessionOptions } from '../agents/types';
 import { logMainProcessWarn } from '../lib/main-process-logging';
+import { runInAgentWorker } from './agent-worker-context';
 import {
   stageAgentRun,
   takeStagedAgentRun,
@@ -156,7 +157,36 @@ export const desktopTurnWorker: TurnExecutionWorker = {
   run: async (params, signal, sink): Promise<WorkerAgentTurnRunResult> => {
     const run = takeStagedAgentRun(params.turnRunId);
     const turn = run ? stagedTurns.get(run) : undefined;
-    if (!turn) throw agentRunLaunchUnavailableError();
+    if (!turn) {
+      // Loaded on the first unstaged turn: the runtime and the serving host
+      // reach modules that import turn runs, which imports this module.
+      const [
+        { getActiveDesktopRuntimeIfAccepting },
+        { serveTurn },
+        servingHost,
+      ] = await Promise.all([
+        import('../canopy-runtime/desktop-runtime'),
+        import('./served-turn'),
+        import('./turn-serving-host'),
+      ]);
+      const serving =
+        getActiveDesktopRuntimeIfAccepting()?.chatTurnRuns.servingFor(
+          params.turnRunId,
+        ) ?? null;
+      if (!serving) throw agentRunLaunchUnavailableError();
+      const { desktopTurnServingHost } = servingHost;
+      // The whole served turn runs in its worker execution, as a staged
+      // run's session work does through its execute.
+      return runInAgentWorker({ kind: 'turn', runId: params.turnRunId }, () =>
+        serveTurn(
+          params,
+          serving.hostMembers,
+          desktopTurnServingHost(),
+          signal,
+          sink,
+        ),
+      );
+    }
     if (turn.shadow) checkLaunchShadow(params, turn.shadow);
     turn.attach(sink);
     const onAbort = (): void => {

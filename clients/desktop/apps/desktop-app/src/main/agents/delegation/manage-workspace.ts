@@ -32,7 +32,7 @@ import {
 } from '@canopy/desktop-shared/node/delegation/file-access';
 import { assertPrivateDirectoryAcl } from '@canopy/desktop-shared/node/delegation/private-storage';
 import type { AgentSessionOptions } from '../types';
-import { createApprovalSession } from '../../approvals/approval-service';
+import type { AgentBrokerPort } from '../agent-broker-port';
 import { canonicalDelegationRoot, openDelegationFiles } from './file-process';
 import {
   discardIsolatedDelegationWorktree,
@@ -922,7 +922,7 @@ export async function manageIsolatedDelegationWorkspace(options: {
   operation: 'apply' | 'discard';
   directory: string;
   owner: () => AgentSessionOptions | undefined;
-  getWindow: Parameters<typeof createApprovalSession>[0]['getWindow'];
+  broker: AgentBrokerPort;
   signal: AbortSignal;
   hooks: DelegationWorkspaceHooks;
 }): Promise<void> {
@@ -985,7 +985,7 @@ export async function manageIsolatedDelegationWorkspace(options: {
   const capturedSessionApprovalRules = JSON.stringify(
     owner.sessionApprovalRules ?? [],
   );
-  const approval = createApprovalSession({
+  const approval = options.broker.createApprovalSession({
     sessionKey: `${record.parent.sessionKey}:delegation-workspace:${record.state.delegationId}`,
     projectId: record.parent.projectId,
     worktreeId: record.parent.worktreeId,
@@ -1003,7 +1003,6 @@ export async function manageIsolatedDelegationWorkspace(options: {
     workspaceRoot: owner.cwd,
     mode: owner.approvalMode ?? 'auto',
     sessionRules: [...(owner.sessionApprovalRules ?? [])],
-    getWindow: options.getWindow,
     onAwaitingUser: (): void => hooks.awaitingUser(),
   });
   const cancel = (): void => approval.invalidatePending?.();

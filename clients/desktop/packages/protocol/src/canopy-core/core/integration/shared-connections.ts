@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import { CanopyJsonValueSchema } from '../../errors';
+import { boundedRecord } from '../../bounded-record';
 import { CanopyRequestMetadataSchema } from '../../common';
 import {
   defineCanopyInstruction,
@@ -39,22 +40,26 @@ export const SHARED_CONNECTION_CLAIM_HEADER = 'x-canopy-connection-claim';
 
 const ProjectIdSchema = z.string().min(1).max(128);
 
+/** The most connections a scheduled run's write list may name. */
+export const SHARED_CONNECTION_WRITE_LIST_MAX_CONNECTIONS = 16;
+
 /**
  * A scheduled run's allowed writes (CAN-6252): tool names by shared
  * connection id. Read-only tools are always allowed; any other tool a
  * scheduled run calls must be listed. Bounded so the claim stays a header.
  */
-export const SharedConnectionWriteListSchema = z
-  .record(
-    z.string().min(1).max(128),
-    z.array(z.string().min(1).max(128)).max(64),
-  )
-  .refine((writes) => Object.keys(writes).length <= 16, {
-    message: 'At most 16 connections may list writes.',
-  })
-  .refine((writes) => JSON.stringify(writes).length <= 2048, {
-    message: 'The write list is too long.',
-  });
+export const SharedConnectionWriteListSchema = boundedRecord(
+  z
+    .record(
+      z.string().min(1).max(128),
+      z.array(z.string().min(1).max(128)).max(64),
+    )
+    .refine((writes) => JSON.stringify(writes).length <= 2048, {
+      message: 'The write list is too long.',
+    }),
+  SHARED_CONNECTION_WRITE_LIST_MAX_CONNECTIONS,
+  'At most 16 connections may list writes.',
+);
 export type SharedConnectionWriteList = z.output<
   typeof SharedConnectionWriteListSchema
 >;

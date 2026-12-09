@@ -57,7 +57,7 @@ const TimestampSchema = z.iso
 export const CoreSearchQueryParamsSchema = z.strictObject({
   query: z.string().min(1).max(4096),
   scope: CanopyWorkspaceScopeSchema,
-  sources: z.array(z.enum(CORE_SEARCH_SOURCES)),
+  sources: z.array(z.enum(CORE_SEARCH_SOURCES)).max(CORE_SEARCH_SOURCES.length),
   cursor: OpaqueIdSchema.nullable(),
   limit: z.number().int().min(1).max(200),
 });

@@ -339,6 +339,128 @@ describe('main terminal routing (CAN-7051)', () => {
       expect(source).toMatch(/outputDemandWiring\.readsDirectly\)/);
     });
   });
+
+  describe('reload (W4)', () => {
+    // A page that reloads or whose renderer goes ends its asks with its
+    // window instance, in the same step.
+    type Call = { operation: string };
+    let calls: Call[];
+
+    const daemonSession = (): unknown => {
+      const controller = new AbortController();
+      const client = {
+        manifest: {
+          has: (): boolean => true,
+          schemaRevisions: new Map([['worker.terminal.create', 2]]),
+        },
+        identity: { runtimeId: 'runtime-1', daemonEpoch: 1 },
+        signal: controller.signal,
+        instruction: (operation: string): Promise<unknown> => {
+          calls.push({ operation });
+          if (operation === 'core.client.window.issue')
+            return Promise.resolve({
+              ticketId: `ticket-${calls.length}`,
+              secret: 'secret',
+              expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            });
+          return Promise.resolve({ revoked: true });
+        },
+      };
+      return {
+        client,
+        signal: controller.signal,
+        lease: {
+          register: (
+            _name: string,
+            listener: (lease: { leaseId: string }, connected: unknown) => void,
+          ) => listener({ leaseId: 'lease-1' }, client),
+        },
+      };
+    };
+
+    const compose = (): {
+      admission: TerminalWindowAdmission;
+      demand: TerminalOutputDemand;
+      wants: (terminalId: string) => boolean;
+    } => {
+      const demand = createTerminalOutputDemand({
+        classicListening: () => false,
+      });
+      let id = 0;
+      const wiring = wireTerminalOutputDemand(() => admission, demand);
+      const admission = createTerminalWindowAdmission({
+        session: () => Promise.resolve(daemonSession()),
+        latched: () => false,
+        endpointOf: () => ({
+          kind: 'socket',
+          path: '/tmp/canopyd.sock',
+          auth: { secret: 's', dataRootHash: '0'.repeat(64) },
+        }),
+        terminal: (terminalId: string) => ({
+          scope: { kind: 'worktree', projectId: 'p', worktreeId: 'w' },
+          session: {
+            id: terminalId,
+            projectId: 'p',
+            worktreeId: 'w',
+            kind: 'shell',
+          },
+        }),
+        createId: () => `id-${++id}`,
+        log: () => undefined,
+        granting: wiring.granting,
+        windowReset: wiring.windowReset,
+      } as unknown as TerminalWindowAdmissionPort);
+      const wants = (terminalId: string): boolean =>
+        demand.wants(terminalId, wiring.readsDirectly);
+      return { admission, demand, wants };
+    };
+
+    const window = (): TerminalWindowContents & EventEmitter => {
+      const emitter = new EventEmitter() as TerminalWindowContents &
+        EventEmitter;
+      Object.assign(emitter, { isDestroyed: () => false });
+      return emitter;
+    };
+
+    beforeEach(() => {
+      calls = [];
+    });
+
+    it.each(['did-navigate', 'render-process-gone'])(
+      'ends a window’s own asks in the step its %s resets it, while another window keeps its relay',
+      async (event) => {
+        const { admission, demand, wants } = compose();
+        const reloading = window();
+        const other = window();
+        await expect(
+          admission.connect(reloading, 'main'),
+        ).resolves.not.toBeNull();
+        await expect(admission.connect(other, 'main')).resolves.not.toBeNull();
+        demand.noteReplayAsked(reloading, 't-shared');
+        demand.noteReplayAsked(reloading, 't-own');
+        demand.noteReplayAsked(other, 't-shared');
+        expect(wants('t-own')).toBe(true);
+
+        reloading.emit(event);
+
+        expect(
+          calls.filter(
+            ({ operation }) => operation === 'core.client.window.revoke',
+          ),
+        ).toHaveLength(1);
+        expect(wants('t-own')).toBe(false);
+        expect(wants('t-shared')).toBe(true);
+      },
+    );
+
+    it('wires the reset through wireTerminalOutputDemand in main', () => {
+      const source = readFileSync(
+        join(__dirname, '..', 'daemon-terminal-route.ts'),
+        'utf8',
+      );
+      expect(source).toMatch(/windowReset: outputDemandWiring\.windowReset,/);
+    });
+  });
 });
 
 describe("a paired computer's terminal (CAN-7779, CAN-9478)", () => {

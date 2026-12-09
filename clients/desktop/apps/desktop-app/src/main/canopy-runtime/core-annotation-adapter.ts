@@ -2,7 +2,9 @@ import {
   CanopyOperationError,
   type CanopyHandlerContext,
 } from '@canopy/core-runtime';
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { flushDirectory } from '@canopy/core-platform/directory-flush';
+import { DAEMON_ANNOTATION_WRITE_PLATFORMS } from '@canopy/core-runtime/node/annotations/daemon-writer-row';
 import {
   createAnnotationOperations,
   createFileAnnotationEngine,
@@ -11,6 +13,7 @@ import {
 } from '@canopy/core-runtime/node/annotations';
 import {
   assertStorageWriteAllowed,
+  evaluateStorageWrite,
   STORAGE_OWNERSHIP,
 } from '@canopy/core-runtime/storage';
 import type {
@@ -141,12 +144,21 @@ export function getDesktopAnnotationOperations(): AnnotationOperations {
       dataRoot: getDataDir,
       flushDirectory,
       // Refused once the daemon owns the store; reads stay open (CAN-4735).
-      admitWrite: () =>
+      // Windows keeps it with main even where the rows name the daemon, and
+      // skips the check for that refusal only.
+      admitWrite: () => {
+        if (
+          !DAEMON_ANNOTATION_WRITE_PLATFORMS[hostPlatformOperatingSystem()] &&
+          evaluateStorageWrite('file_annotations', 'daemon', STORAGE_OWNERSHIP)
+            .allowed
+        )
+          return;
         assertStorageWriteAllowed(
           'file_annotations',
           'electron_main',
           STORAGE_OWNERSHIP,
-        ),
+        );
+      },
     }),
     roots: readAnnotationFileRoots,
     // Shared-container recipient scopes stay read-only for every binding,

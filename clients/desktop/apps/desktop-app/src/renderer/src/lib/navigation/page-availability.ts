@@ -91,12 +91,16 @@ export function isPageFeatureFlagGateOpen(page: NavigationPage): boolean {
   return !gate || gate.open();
 }
 
-/** Compatibility aliases are valid navigation payloads but not pages to list. */
+/**
+ * Compatibility aliases are valid navigation payloads but not pages to list;
+ * neither is the hosted page, which opens only with its route.
+ */
 const COMPATIBILITY_ALIAS_PAGES: ReadonlySet<NavigationPage> =
   new Set<NavigationPage>([
     'mcp-account-connections',
     'environments',
     'cloud-chat',
+    'hosted-page',
   ]);
 
 export function getPageAvailability(page: NavigationPage): PageAvailability {

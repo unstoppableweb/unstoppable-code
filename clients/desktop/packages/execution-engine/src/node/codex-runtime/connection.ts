@@ -7,6 +7,7 @@ import {
   getBundledCodexBinaryPath,
   getEnhancedEnv,
 } from '@canopy/execution-engine/pipelines/config-paths';
+import { applyLoopbackProxyBypass } from '../loopback-proxy-bypass';
 import {
   DEFAULT_CODEX_APP_SERVER_IDLE_TIMEOUT_MINUTES,
   type ResourceMetadata,
@@ -3220,16 +3221,26 @@ export class CodexAppServerConnection {
         cwd: resolveCodexAppServerSpawnCwd(),
         env:
           this.options.environmentPolicy === 'restricted'
-            ? { ...this.extraEnv }
-            : {
-                ...getEnhancedEnv({
-                  environment: false,
-                  ...(this.options.includeCanopySecrets === false
-                    ? { includeCanopySecrets: false }
-                    : {}),
-                }),
-                ...this.extraEnv,
-              },
+            ? // The allowlist carries no proxy variables, but Codex still
+              // reads the system proxy, so loopback is bypassed here too.
+              applyLoopbackProxyBypass(
+                { ...this.extraEnv },
+                { replaceWindowsBypassList: true },
+              )
+            : // Codex reaches the gateway proxy over loopback; on Windows
+              // this also sets NO_PROXY when the user has none (CAN-9084).
+              applyLoopbackProxyBypass(
+                {
+                  ...getEnhancedEnv({
+                    environment: false,
+                    ...(this.options.includeCanopySecrets === false
+                      ? { includeCanopySecrets: false }
+                      : {}),
+                  }),
+                  ...this.extraEnv,
+                },
+                { replaceWindowsBypassList: true },
+              ),
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: hostOperatingSystem() !== 'win32',
         windowsHide: true,

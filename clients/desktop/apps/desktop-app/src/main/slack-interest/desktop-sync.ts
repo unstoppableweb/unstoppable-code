@@ -1,0 +1,214 @@
+// ---------------------------------------------------------------------------
+// This computer's Slack interest profile sync (CAN-9803), wired to Electron
+// main: the desktop sources, the block list, Slack listening, and the web
+// core's `core.slack.interestProfile.put` as the signed-in account. A
+// local-only build never shares one: its web core connection is a cloud
+// client the chokepoint refuses, which reads as unavailable.
+// ---------------------------------------------------------------------------
+
+import { app } from 'electron';
+import { CanopyClientError, createCanopyClient } from '@canopy/core-client';
+import {
+  CORE_SLACK_INTEREST_PROFILE_INSTRUCTIONS,
+  CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
+  CORE_TRANSPORT_QUERY_DEFINITIONS,
+  SLACK_INTEREST_PROFILE_ERROR_CODES,
+  SlackInterestProfilePutResultSchema,
+  composeCanopyInstructionRegistries,
+  type SlackInterestTerm,
+} from '@canopy/protocol/canopy-core';
+import { messagingChannelListening } from '@canopy/protocol/messaging-channels';
+import { connectWebCore } from '../canopy-cloud/web-core-connection';
+import { desktopWebCoreBindingOptions } from '../ipc/cloud-chats';
+import { logMainProcessInfo } from '../lib/main-process-logging';
+import { readPreferencesFile } from '../lib/preferences-store';
+import { messagingChannelEnabled } from '../remote-control/messaging-channel-enabled';
+import { readSlackInterestBlockList } from './block-list';
+import { DESKTOP_SLACK_INTEREST_SOURCES } from './desktop-sources';
+import {
+  buildSlackInterestTerms,
+  type LocalSlackInterestTerm,
+  type SlackInterestTermsBuild,
+} from './interest-terms';
+import {
+  createSlackInterestSync,
+  type SlackInterestListening,
+  type SlackInterestPushOutcome,
+  type SlackInterestSync,
+} from './profile-sync';
+
+const PUT = 'core.slack.interestProfile.put';
+const CALL_TIMEOUT_MS = 20_000;
+
+const DEFINITIONS = {
+  queries: CORE_TRANSPORT_QUERY_DEFINITIONS,
+  instructions: composeCanopyInstructionRegistries(
+    CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
+    CORE_SLACK_INTEREST_PROFILE_INSTRUCTIONS,
+  ),
+  streams: {},
+};
+
+/** Whether this computer listens for Slack: the flag and the person's setting. */
+export async function slackListeningOn(): Promise<boolean> {
+  return (
+    messagingChannelEnabled('slack') &&
+    messagingChannelListening(await readPreferencesFile(), 'slack')
+  );
+}
+
+/**
+ * Slack listening for the sync: `never` when the person never turned it on
+ * on this computer (neither its channel entry, which every writer since
+ * CAN-9039 sets, nor the older key), so such an install never calls the web.
+ */
+async function slackListeningState(): Promise<SlackInterestListening> {
+  const preferences = await readPreferencesFile();
+  if (
+    messagingChannelEnabled('slack') &&
+    messagingChannelListening(preferences, 'slack')
+  )
+    return 'on';
+  // Listening from before CAN-9039 kept only the older key.
+  return preferences.messagingChannelRequestsEnabled.slack === undefined &&
+    !preferences.slackOrchestratorRequestsEnabled
+    ? 'never'
+    : 'off';
+}
+
+/** Shares `terms` with the web core as the signed-in account. */
+async function pushSlackInterestProfile(
+  terms: readonly SlackInterestTerm[],
+): Promise<SlackInterestPushOutcome> {
+  const signal = AbortSignal.timeout(CALL_TIMEOUT_MS);
+  let client;
+  try {
+    // Not behind the cloud chats flag: the web core gates the operation.
+    client = await createCanopyClient({
+      connection: await connectWebCore(
+        { ...desktopWebCoreBindingOptions(), isEnabled: (): boolean => true },
+        signal,
+      ),
+      clientName: 'canopy-desktop-slack-interest',
+      clientVersion: app.getVersion(),
+      definitions: DEFINITIONS,
+      signal,
+    });
+  } catch {
+    return 'unavailable';
+  }
+  try {
+    if (!client.manifest.has('operations', PUT)) return 'unavailable';
+    SlackInterestProfilePutResultSchema.parse(
+      await client.instruction(PUT, { terms: [...terms] }),
+    );
+    return 'stored';
+  } catch (error) {
+    return error instanceof CanopyClientError &&
+      error.payload.code === SLACK_INTEREST_PROFILE_ERROR_CODES.notLinked
+      ? 'not_linked'
+      : 'failed';
+  } finally {
+    await client.close();
+  }
+}
+
+/** The profile from the desktop sources, or null when the block list can't be read. */
+async function buildDesktopTerms(): Promise<SlackInterestTermsBuild | null> {
+  const blocked = await readSlackInterestBlockList();
+  if (blocked === null) return null;
+  const built = await buildSlackInterestTerms(
+    DESKTOP_SLACK_INTEREST_SOURCES,
+    blocked,
+  );
+  for (const source of built.failedSources)
+    logMainProcessInfo('Slack interest source unavailable', { source });
+  return built;
+}
+
+let sync: SlackInterestSync | null = null;
+
+/**
+ * The latest Slack interest profile this computer built (CAN-9803), or null
+ * before the first: a relevance check never waits on the profile's sources.
+ */
+export function currentSlackInterestTerms():
+  | readonly LocalSlackInterestTerm[]
+  | null {
+  return sync === null ? null : sync.currentTerms();
+}
+
+/** The signed-in account's id, or null when signed out. */
+async function signedInAccount(): Promise<string | null> {
+  try {
+    return (await desktopWebCoreBindingOptions().readCredentials()).accountId;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Starts the sync and its change listeners; returns the stop. Idempotent:
+ * a second start returns the first one's stop.
+ */
+export function startSlackInterestProfileSync(): () => void {
+  if (sync !== null) return stopSlackInterestProfileSync;
+  const started = createSlackInterestSync({
+    account: signedInAccount,
+    listening: slackListeningState,
+    build: buildDesktopTerms,
+    push: pushSlackInterestProfile,
+    now: () => Date.now(),
+    setTimeout: (callback, ms) => {
+      const handle = setTimeout(callback, ms);
+      handle.unref?.();
+      return { cancel: (): void => clearTimeout(handle) };
+    },
+    log: (message, meta) => logMainProcessInfo(message, meta),
+  });
+  sync = started;
+  void (async (): Promise<void> => {
+    const [
+      { subscribeCommittedPreferences },
+      {
+        addWorktreePrStatusChangeListener,
+        removeWorktreePrStatusChangeListener,
+      },
+      { onBotRegistryCommitted },
+      { onSlackInterestBlockListChanged },
+    ] = await Promise.all([
+      import('../lib/preferences-committed'),
+      import('../lib/pr-status-change-emitter'),
+      import('../bots/registry-store'),
+      import('./block-list'),
+    ]);
+    if (sync !== started) return;
+    let listening: boolean | null = null;
+    const onPullRequest = (): void => started.request();
+    addWorktreePrStatusChangeListener(onPullRequest);
+    const unsubscribes = [
+      subscribeCommittedPreferences((preferences) => {
+        const next = messagingChannelListening(preferences, 'slack');
+        if (listening !== null && next !== listening) started.request();
+        listening = next;
+      }),
+      onBotRegistryCommitted(() => started.request()),
+      // A removal shares the smaller profile at once.
+      onSlackInterestBlockListChanged(() => void started.syncNow()),
+      (): void => removeWorktreePrStatusChangeListener(onPullRequest),
+    ];
+    stopListeners = (): void => {
+      for (const unsubscribe of unsubscribes) unsubscribe();
+    };
+  })();
+  return stopSlackInterestProfileSync;
+}
+
+let stopListeners: () => void = () => undefined;
+
+function stopSlackInterestProfileSync(): void {
+  stopListeners();
+  stopListeners = (): void => undefined;
+  sync?.dispose();
+  sync = null;
+}

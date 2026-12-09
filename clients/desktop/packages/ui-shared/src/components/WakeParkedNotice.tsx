@@ -33,7 +33,7 @@ const WAKE_PARKED_MESSAGES: Record<WakeParkedReason, string> = {
   // The delegates' results wait; a message to the chat or to a delegate
   // lets the agent read them too.
   delegation_limit:
-    'The agent replied to its delegates several times in a row without you. Their results wait until you continue or send a message.',
+    'The agent replied to its helper agents several times in a row without you. Their results wait until you continue or send a message.',
   other:
     "The agent won't reply to finished background work for now. Continue to let it reply again.",
 };

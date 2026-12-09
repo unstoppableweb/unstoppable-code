@@ -43,18 +43,37 @@ export interface BotShareStateRequest {
   readonly include?: BotShareInclude;
 }
 
+/**
+ * Rule N (a′): only this computer's share record. No preview is built and
+ * the cloud isn't asked, so Archive and Delete can name a Bot's share even
+ * when the Bot can't be shared as it is now.
+ */
+export interface BotShareRecordRequest {
+  readonly botId: string;
+  readonly recordOnly: true;
+}
+
+export interface BotShareRecordState {
+  /** The share this computer's record holds, or null for none. */
+  readonly sharedBotId: string | null;
+}
+
 export interface BotShareState {
   readonly share: BotShareView | null;
   /**
    * The cloud's copy of the share: `unconfirmed` when the cloud answered
    * "not found", which may only mean this account lost access (no 404
-   * proves a share gone), `unavailable` when it couldn't be read.
+   * proves a share gone), `unavailable` when it couldn't be read, and
+   * `other_account` when this computer's record belongs to another account:
+   * a known, read-only state (not a failure) with main's message. Only that
+   * account can change or stop the share, so nothing is read or written.
    */
   readonly remote:
     | { readonly status: 'none' }
     | { readonly status: 'ok'; readonly summary: SharedBotSummary }
     | { readonly status: 'unconfirmed' }
-    | { readonly status: 'unavailable' };
+    | { readonly status: 'unavailable' }
+    | { readonly status: 'other_account'; readonly message: string };
   readonly include: BotShareInclude;
   /**
    * The hash of the copy Share would send now. Publish sends it back, and
@@ -115,8 +134,22 @@ export interface BotSharePublishRequest {
    * create (rule Q″) and makes a new one.
    */
   readonly expectedSharedBotId?: string;
+  /**
+   * The signed-in account the dialog reviewed under. Main refuses with
+   * `changed_elsewhere`, and sends nothing, when another account (or none)
+   * is signed in by the time it writes (rule N).
+   */
+  readonly expectedAccountId: string;
   /** `BotShareState.currentContentHash` of the preview the person saw. */
   readonly previewContentHash: string;
+  /**
+   * Rule U′: Publish update. It names the share it updates and the cloud
+   * copy reviewed (all four parts above); main refuses with
+   * `changed_elsewhere`, and sends nothing, when that share is not this
+   * computer's confirmed share any more (stopped elsewhere, or a create
+   * that didn't finish). An update never creates a share.
+   */
+  readonly update?: true;
 }
 
 /**
@@ -132,6 +165,8 @@ export interface BotShareRetryLinkRequest {
    * when this computer's share record is another share (rule N).
    */
   readonly expectedSharedBotId: string;
+  /** The signed-in account the dialog reviewed under (rule N). */
+  readonly expectedAccountId: string;
   /**
    * The shared version the dialog reviewed: the content hash and revision
    * of `remote.summary`, or of the publish answer's `share` (its
@@ -189,6 +224,11 @@ export type BotShareFailureReason =
    * on Stop the person may forget the share (`forget`) and go on.
    */
   | 'share_state_unreadable'
+  /**
+   * The share was made from another account; only that account may stop
+   * it. On Stop the person may forget the share here (`forget`) and go on.
+   */
+  | 'other_account'
   | 'failed';
 
 export type BotSharePublishResponse =
@@ -222,6 +262,11 @@ export type BotShareStopResponse =
 export interface BotShareApi {
   /** What Share would send now, and the current share. Rejects on failure. */
   shareGetState(request: BotShareStateRequest): Promise<BotShareState>;
+  /**
+   * The share this computer's record holds, read only (rule N a′). Rejects
+   * when the record can't be read.
+   */
+  shareGetRecord(request: BotShareRecordRequest): Promise<BotShareRecordState>;
   /** Shares or re-shares the Bot; never reachable remotely. */
   sharePublish(
     request: BotSharePublishRequest | BotShareRetryLinkRequest,

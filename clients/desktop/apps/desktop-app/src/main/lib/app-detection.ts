@@ -130,6 +130,16 @@ const MACOS_APP_CANDIDATES: AppCandidate[] = [
     category: 'terminal',
   },
   {
+    id: 'rex',
+    name: 'Rex',
+    appName: 'Rex',
+    appPaths: [
+      '/Applications/Rex.app',
+      join(homedir(), 'Applications/Rex.app'),
+    ],
+    category: 'terminal',
+  },
+  {
     id: 'warp',
     name: 'Warp',
     appName: 'Warp',

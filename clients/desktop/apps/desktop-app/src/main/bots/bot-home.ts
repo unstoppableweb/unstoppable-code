@@ -128,6 +128,26 @@ async function assertCustomBotActive(
 }
 
 /**
+ * CAN-9525 (rule Z): loads the registry, then returns a synchronous check
+ * of the custom Bot's lifecycle as the registry holds it at the moment the
+ * check runs: the refusal reason, or null while the Bot is active. A share
+ * write runs it after its last await, so an archive or delete that started
+ * during any of its awaited reads is seen.
+ */
+export async function customBotLifecycleProbe(): Promise<
+  (botId: BotId) => 'unknown_bot' | 'archived' | null
+> {
+  const store = getBotRegistryStore();
+  await store.loadForRead();
+  return (botId) => {
+    const record = store.snapshot().find((entry) => entry.botId === botId);
+    if (record?.kind !== 'custom' || record.deletedAt !== null)
+      return 'unknown_bot';
+    return record.archive === undefined ? null : 'archived';
+  };
+}
+
+/**
  * The Bot's folder and its home are real directories, or missing: no link
  * (a junction on Windows) from `app-workspaces` down, so the app never
  * scaffolds or runs a turn through a link an agent left in the folder.

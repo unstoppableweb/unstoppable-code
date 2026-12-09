@@ -117,7 +117,7 @@ function dateTime(
  * Win32 strips trailing dots and spaces, so `.. ` would traverse there; any
  * segment ending in either is refused, which also covers `.` and `..`.
  */
-function backupPathError(path: string): string | undefined {
+export function backupPathError(path: string): string | undefined {
   if (path.includes('\0')) return 'backupPath must not contain NUL';
   if (path.includes('\\') || path.includes(':'))
     return 'backupPath must not contain backslashes or colons';

@@ -26,6 +26,7 @@ import {
   MenuItem,
   MenuItemIcon,
   Notice,
+  NoticeButton,
   Popover,
   Sheet,
   ShareStateGlyph,
@@ -164,6 +165,14 @@ export interface SharePanelProps {
   readonly openLink?: (url: string) => void;
   readonly notify?: ShareNotify;
   readonly resolveErrorMessage?: (error: unknown) => string;
+  /**
+   * What the person is reviewing (e.g. a preview's content hash, the
+   * shared copy's revision and the share's id). The public and Stop sharing
+   * confirmations are bound to the value they opened with: when this
+   * changes, they close and the panel shows the refreshed review and the
+   * error, and only a new confirmation goes ahead. Absent: never changes.
+   */
+  readonly reviewRevision?: string;
   readonly onClose: () => void;
 }
 
@@ -399,7 +408,9 @@ function GeneralAccess({
             {SHARE_PANEL_COPY.loading}
           </p>
         );
-      if (options.status === 'failed')
+      // Already shared: the access and its link stay (the footer keeps
+      // Copy link); a calm note says only changing it waits.
+      if (options.status === 'failed' && access.kind === 'none')
         return (
           <Notice
             intent="destructive"
@@ -455,6 +466,10 @@ function GeneralAccess({
         {body}
       </section>
     );
+  const optionsFailed =
+    !readOnly && locked === undefined && options?.status === 'failed'
+      ? options
+      : null;
 
   return (
     <section className="flex flex-col gap-2" aria-labelledby={headingId}>
@@ -518,7 +533,21 @@ function GeneralAccess({
           )}
         </div>
       </div>
-      {disabled !== undefined && !readOnly && (
+      {optionsFailed !== null && (
+        <Notice
+          intent="neutral"
+          className="w-full"
+          data-testid={`${p}-options-offline`}
+          actions={
+            <NoticeButton onClick={optionsFailed.retry}>
+              {SHARE_PANEL_COPY.tryAgain}
+            </NoticeButton>
+          }
+        >
+          {SHARE_PANEL_COPY.loadFailedShared}
+        </Notice>
+      )}
+      {disabled !== undefined && !readOnly && optionsFailed === null && (
         // Aligned with the access label, under the glyph's column.
         <div
           className="pl-10 text-xs text-pretty fg-secondary"
@@ -598,6 +627,7 @@ export function SharePanel({
   openLink,
   notify,
   resolveErrorMessage = defaultErrorMessage,
+  reviewRevision,
   onClose,
 }: SharePanelProps): JSX.Element {
   const narrow = useIsPhone();
@@ -606,9 +636,48 @@ export function SharePanel({
   const [gearOpen, setGearOpen] = useState(false);
   const [applying, setApplying] = useState<ShareAccessChoice | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [confirmingPublic, setConfirmingPublic] = useState(false);
+  // The open public confirmation, with the review it was opened for.
+  const [publicConfirm, setPublicConfirm] = useState<{
+    readonly reviewRevision: string | undefined;
+  } | null>(null);
+  const reviewRevisionRef = useRef(reviewRevision);
+  reviewRevisionRef.current = reviewRevision;
+  // A confirmation for an earlier review is closed: what it confirmed is
+  // no longer what Share would send.
+  const confirmingPublic =
+    publicConfirm !== null && publicConfirm.reviewRevision === reviewRevision;
   const [publicError, setPublicError] = useState<string | null>(null);
-  const [confirmingStop, setConfirmingStop] = useState(false);
+  // Rule P: a refusal that refreshes the review (the content changed since
+  // its preview) can reach the panel before the refreshed review renders.
+  // It lands on the confirmation, which the new review then closes: its
+  // error moves to the panel, beside the refreshed review.
+  useEffect(() => {
+    if (
+      publicConfirm === null ||
+      publicConfirm.reviewRevision === reviewRevision
+    )
+      return;
+    setPublicConfirm(null);
+    if (publicError !== null) {
+      setError(publicError);
+      setPublicError(null);
+    }
+  }, [publicConfirm, publicError, reviewRevision]);
+  // The open Stop sharing confirmation, with the review it was opened for:
+  // a refresh that shows another share closes it, so it never stops a share
+  // the person didn't confirm.
+  const [stopConfirm, setStopConfirm] = useState<{
+    readonly reviewRevision: string | undefined;
+  } | null>(null);
+  const confirmingStop =
+    stopConfirm !== null && stopConfirm.reviewRevision === reviewRevision;
+  useEffect(() => {
+    setStopConfirm((current) =>
+      current === null || current.reviewRevision === reviewRevision
+        ? current
+        : null,
+    );
+  }, [reviewRevision]);
   const [stopping, setStopping] = useState(false);
   const [stopError, setStopError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -658,6 +727,7 @@ export function SharePanel({
     async (next: ShareAccessChoice): Promise<boolean> => {
       if (onChangeAccess === undefined) return false;
       const before = access;
+      const reviewed = reviewRevisionRef.current;
       setApplying(next);
       setError(null);
       try {
@@ -674,7 +744,11 @@ export function SharePanel({
       } catch (failure) {
         if (!mounted.current) return false;
         const message = resolveErrorMessage(failure);
-        if (next.kind === 'public') setPublicError(message);
+        // The review changed while it was refused (e.g. the content changed
+        // since its preview): its confirmation closed, so the panel shows
+        // the error beside the refreshed review.
+        if (next.kind === 'public' && reviewRevisionRef.current === reviewed)
+          setPublicError(message);
         else setError(message);
         return false;
       } finally {
@@ -688,7 +762,7 @@ export function SharePanel({
     if (busy || sameShareAccess(next, access)) return;
     if (next.kind === 'public') {
       setPublicError(null);
-      setConfirmingPublic(true);
+      setPublicConfirm({ reviewRevision: reviewRevisionRef.current });
       return;
     }
     void apply(next);
@@ -716,7 +790,7 @@ export function SharePanel({
             testId: `${p}-stop-sharing`,
             onSelect: (): void => {
               setStopError(null);
-              setConfirmingStop(true);
+              setStopConfirm({ reviewRevision: reviewRevisionRef.current });
             },
           },
         ]
@@ -882,7 +956,20 @@ export function SharePanel({
         owner={owner}
         testIdPrefix={p}
       />
-      {blocked ?? (
+      {blocked !== undefined ? (
+        // One rendering for every blocked state: under General access, so
+        // it never reads as part of the row above it.
+        <section
+          className="flex flex-col gap-2"
+          aria-labelledby={`${p}-blocked-heading`}
+          data-testid={`${p}-general-access-blocked`}
+        >
+          <Heading level={3} variant="label" id={`${p}-blocked-heading`}>
+            {SHARE_PANEL_COPY.generalAccess}
+          </Heading>
+          {blocked}
+        </section>
+      ) : (
         <GeneralAccess
           access={applying ?? access}
           options={options}
@@ -924,13 +1011,18 @@ export function SharePanel({
           errorSource="share-panel-public"
           focusCancel
           onConfirm={(): void => {
+            // Only the review this confirmation was opened for may go ahead.
+            if (publicConfirm?.reviewRevision !== reviewRevisionRef.current) {
+              setPublicConfirm(null);
+              return;
+            }
             void apply({ kind: 'public' }).then((ok) => {
-              if (ok && mounted.current) setConfirmingPublic(false);
+              if (ok && mounted.current) setPublicConfirm(null);
             });
           }}
           onCancel={(): void => {
             if (applying !== null) return;
-            setConfirmingPublic(false);
+            setPublicConfirm(null);
           }}
           dataTestId={`${p}-public-confirm`}
           confirmTestId={`${p}-public-confirm-action`}
@@ -939,7 +1031,13 @@ export function SharePanel({
       )}
       {confirmingStop && stopSharing !== undefined && (
         <ConfirmDialog
-          title={SHARE_PANEL_COPY.stopSharingTitle(title)}
+          title={
+            <>
+              {SHARE_PANEL_COPY.stopSharingTitle.before}
+              <span className={REPLAY_MASK_CLASS}>{title}</span>
+              {SHARE_PANEL_COPY.stopSharingTitle.after}
+            </>
+          }
           message={stopSharing.body}
           confirmLabel={SHARE_PANEL_COPY.stopSharing}
           busyLabel={SHARE_PANEL_COPY.stopSharingBusy}
@@ -949,6 +1047,12 @@ export function SharePanel({
           errorSource="share-panel-stop"
           onConfirm={(): void => {
             if (stopping) return;
+            // Only the review this confirmation was opened for may stop.
+            const reviewed = stopConfirm?.reviewRevision;
+            if (reviewed !== reviewRevisionRef.current) {
+              setStopConfirm(null);
+              return;
+            }
             setStopping(true);
             setStopError(null);
             stopSharing
@@ -956,7 +1060,7 @@ export function SharePanel({
               .then(() => {
                 // The share is gone even if the host already unmounted the
                 // panel, so the toast and close still happen.
-                if (mounted.current) setConfirmingStop(false);
+                if (mounted.current) setStopConfirm(null);
                 notify?.({
                   tone: 'success',
                   message:
@@ -965,7 +1069,14 @@ export function SharePanel({
                 onClose();
               })
               .catch((failure: unknown) => {
-                if (mounted.current) setStopError(resolveErrorMessage(failure));
+                if (!mounted.current) return;
+                const message = resolveErrorMessage(failure);
+                // The review changed while it was refused (e.g. the share
+                // was replaced elsewhere): its confirmation closed, so the
+                // panel shows the error beside the refreshed review.
+                if (reviewRevisionRef.current === reviewed)
+                  setStopError(message);
+                else setError(message);
               })
               .finally(() => {
                 if (mounted.current) setStopping(false);
@@ -973,7 +1084,7 @@ export function SharePanel({
           }}
           onCancel={(): void => {
             if (stopping) return;
-            setConfirmingStop(false);
+            setStopConfirm(null);
           }}
           dataTestId={`${p}-stop-confirm`}
           confirmTestId={`${p}-stop-confirm-action`}
@@ -995,7 +1106,7 @@ export function SharePanel({
         side="right"
         open
         onClose={dismiss}
-        ariaLabel={title}
+        ariaLabel={SHARE_PANEL_COPY.sheetLabel(resourceNoun)}
         closeOnBackdrop={!busy && !confirming}
         dataTestId={`${p}-sheet`}
       >

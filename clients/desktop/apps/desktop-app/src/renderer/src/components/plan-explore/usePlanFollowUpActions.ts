@@ -19,7 +19,10 @@ import { extractIpcErrorMessage } from '@/lib/errors';
 import { buildPlanReadyExecuteOptions } from '@/lib/planReadyPipelineExecuteOptions';
 import { implementTrackedPlan } from '@/lib/plans/plan-follow-up';
 import { PLAN_DISPATCH_BUSY_MESSAGE } from '@/stores/chat/plan-utils';
-import { beginPlanWorkflowDispatch } from './usePlanImplementationState';
+import {
+  beginPlanWorkflowDispatch,
+  PLAN_PINNED_REVISION_EXECUTE_TITLE,
+} from './usePlanImplementationState';
 import { reconcileExecutedPlan } from '@/lib/plans/reconcile-tracked-plans';
 import { planLinkedExecutionIds } from '@/lib/plans/linked-executions';
 import { SHARE_PLAN_GATE_CONTEXT } from '@/lib/share-gate-context';
@@ -39,7 +42,10 @@ export interface PlanLinkedExecution {
 }
 
 export interface UsePlanFollowUpActionsOptions {
-  /** Revision on screen; `null` is Latest. Sharing needs the latest plan. */
+  /**
+   * Revision on screen; `null` is Latest. Sharing, Implement and Workflow
+   * need Latest: any numbered selection is pinned (CAN-9481).
+   */
   viewedRevision: number | null;
   /**
    * Implement chose the plan's worktree chat. Called once, as soon as that
@@ -108,10 +114,14 @@ function useLinkedExecutions(
 
 function useImplementAction(
   plan: TrackedPlanData,
+  isPinnedRevision: boolean,
   onImplemented: ((chatId: string) => void) | undefined,
 ): () => void {
   const addToast = useGitHubStore((s) => s.addToast);
   return useCallback((): void => {
+    // Implement sends the latest plan, so a pinned revision never starts an
+    // attempt, whatever control asked (CAN-9481).
+    if (isPinnedRevision) return;
     // Show the chat as soon as it is chosen, not after the send, the
     // approval, and the plan reload settle (and never again after them).
     void implementTrackedPlan(
@@ -130,7 +140,7 @@ function useImplementAction(
         },
       );
     });
-  }, [plan, onImplemented, addToast]);
+  }, [plan, isPinnedRevision, onImplemented, addToast]);
 }
 
 interface PipelineRunState {
@@ -144,6 +154,7 @@ interface PipelineRunState {
 
 function usePipelineRun(
   plan: TrackedPlanData,
+  isPinnedRevision: boolean,
   onPipelineStarted: (() => void) | undefined,
 ): PipelineRunState {
   const markTrackedPlanExecuted = useChatStore(
@@ -161,6 +172,12 @@ function usePipelineRun(
       selectedRepoId: string | undefined,
       pluginCollectionContext: PipelinePluginCollectionRunContext,
     ): Promise<void> => {
+      // A workflow receives the latest plan, so a confirmation that lands
+      // after the picker pinned a revision starts nothing.
+      if (isPinnedRevision) {
+        setPipelineRunError(PLAN_PINNED_REVISION_EXECUTE_TITLE);
+        return;
+      }
       const { projectId, worktreeId } = plan;
       const release = beginPlanWorkflowDispatch(plan);
       if (!release) {
@@ -214,7 +231,7 @@ function usePipelineRun(
         }
       }
     },
-    [plan, markTrackedPlanExecuted, onPipelineStarted],
+    [plan, isPinnedRevision, markTrackedPlanExecuted, onPipelineStarted],
   );
 
   return {
@@ -296,8 +313,9 @@ export function usePlanFollowUpActions(
   const { viewedRevision, onImplemented, onPipelineStarted } = options;
   const linkedExecutions = useLinkedExecutions(plan);
   const [executionsOpen, setExecutionsOpen] = useState(false);
-  const implement = useImplementAction(plan, onImplemented);
-  const pipeline = usePipelineRun(plan, onPipelineStarted);
+  const isPinnedRevision = viewedRevision !== null;
+  const implement = useImplementAction(plan, isPinnedRevision, onImplemented);
+  const pipeline = usePipelineRun(plan, isPinnedRevision, onPipelineStarted);
   const share = usePlanShare(plan, viewedRevision);
   const { requestShare: requestGatedShare, shareGateModal } = useShareAccess();
   // Personal has no Team/Organization destination for a brand-new share, so
@@ -325,10 +343,25 @@ export function usePlanFollowUpActions(
     setSharing,
   ]);
 
+  // Pinning a revision closes a workflow dialog that is not yet running, so
+  // it cannot start the latest plan from a pinned view.
+  useEffect(() => {
+    if (isPinnedRevision && !pipelineRunning) {
+      setPipelineModalOpen(false);
+      setPipelineRunError(null);
+    }
+  }, [
+    isPinnedRevision,
+    pipelineRunning,
+    setPipelineModalOpen,
+    setPipelineRunError,
+  ]);
+
   const openPipelineModal = useCallback((): void => {
+    if (isPinnedRevision) return;
     setPipelineRunError(null);
     setPipelineModalOpen(true);
-  }, [setPipelineModalOpen, setPipelineRunError]);
+  }, [isPinnedRevision, setPipelineModalOpen, setPipelineRunError]);
 
   const closePipelineModal = useCallback((): void => {
     if (pipelineRunning) {

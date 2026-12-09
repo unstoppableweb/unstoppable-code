@@ -52,6 +52,10 @@ export function TeamDangerZone({
       setDeleting(true);
       setError(null);
       await deleteOrganization(client, detail.id);
+      // Closed here, not by leaving the page: desktop keeps a page it
+      // leaves mounted, so its dialog would stay on "Deleting…".
+      setConfirmingDelete(false);
+      setDeleting(false);
       onDeleted();
     } catch (err) {
       setError(

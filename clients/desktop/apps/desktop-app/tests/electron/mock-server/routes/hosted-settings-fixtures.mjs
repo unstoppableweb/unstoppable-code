@@ -339,6 +339,7 @@ export function bootstrapPayload(state, organizationId) {
         Boolean(state.slack) ||
         Boolean(state.webhook),
       delegationEnabled: state.delegationEnabled === true,
+      providerApiKeys: state.providerKeysEnabled === true,
       freeAccess: true,
     },
     organizations: state.orgOrder.map((id) => {
@@ -899,6 +900,7 @@ const ACCOUNT_PAGES = new Set([
   'plugins',
   'mcp',
   'delegation',
+  'cloud-chats',
   'security',
   'ai-gateway',
   'billing',
@@ -982,6 +984,7 @@ export const HOSTED_SETTINGS_PAGE_DATA_ROUTES = Object.freeze([
   { scope: 'account', page: 'plugins' },
   { scope: 'account', page: 'mcp' },
   { scope: 'account', page: 'delegation' },
+  { scope: 'account', page: 'cloud-chats' },
   { scope: 'account', page: 'security' },
   { scope: 'account', page: 'billing' },
   { scope: 'account', page: 'billing', invoiceId: HOSTED_SETTINGS_INVOICE_ID },
@@ -1096,6 +1099,34 @@ function accountPageData(state, kind, route) {
     case 'account.delegation':
       if (state.delegationEnabled !== true) return null;
       return { data: {} };
+    // Cloud chats: the API keys section shows with `providerKeysEnabled`
+    // (no key saved at first), Delegation with `delegationEnabled`; with
+    // neither, the page is not found.
+    case 'account.cloud-chats':
+      if (
+        state.delegationEnabled !== true &&
+        state.providerKeysEnabled !== true
+      )
+        return null;
+      return {
+        data: {
+          providerKeys:
+            state.providerKeysEnabled === true
+              ? {
+                  keys: ['anthropic', 'openai'].map((provider) => ({
+                    provider,
+                    status: 'none',
+                    keyHint: null,
+                    modelCount: 0,
+                    modelsListed: false,
+                    savedAt: null,
+                    revision: 0,
+                  })),
+                }
+              : null,
+          delegation: state.delegationEnabled === true,
+        },
+      };
     case 'account.integrations':
       // The web page guard 404s while the server's Integrations flag is off.
       // CAN-7606: GitHub is on unless the flag is off; Slack follows the

@@ -1,6 +1,6 @@
 'use client';
 
-import { Button, CostBreakdownEntry } from '@canopy/ui-shared/components';
+import { ListRow, ListRowStatic } from '@canopy/ui-shared/components';
 import { useStore } from 'zustand';
 import type { CostClient, CostNavigator } from '@canopy/app-core';
 import type { PipelineRunCostStore } from '@canopy/app-state/cost';
@@ -12,7 +12,7 @@ import type {
   PipelineRunCostView as PipelineRunCostViewValue,
   PipelineRunStepCost,
 } from '@canopy/protocol/cost-view';
-import type { JSX } from 'react';
+import type { JSX, ReactNode } from 'react';
 import {
   CostFreshness,
   CostLegend,
@@ -78,6 +78,60 @@ function stepMetadata(step: PipelineRunStepCost): string {
   return parts.join(' · ');
 }
 
+/**
+ * A cost row with its bar: the label over its details and the bar, the
+ * amount at the end. A `ListRow` when the host can open what it costs, a
+ * `ListRowStatic` otherwise, so both read as the same row.
+ */
+function CostBarRow({
+  label,
+  metadata,
+  extra,
+  amount,
+  bar,
+  onOpen,
+  ariaLabel,
+  testId,
+}: {
+  readonly label: string;
+  readonly metadata: string;
+  readonly extra?: ReactNode;
+  readonly amount: string;
+  readonly bar: ReactNode;
+  readonly onOpen?: () => void;
+  readonly ariaLabel?: string;
+  readonly testId: string;
+}): JSX.Element {
+  const description = (
+    <span className="flex flex-col gap-1.5">
+      <span className="truncate tabular-nums fg-tertiary">{metadata}</span>
+      {extra}
+      {bar}
+    </span>
+  );
+  const trailing = <span className="fg-secondary">{amount}</span>;
+  return onOpen !== undefined ? (
+    <ListRow
+      type="button"
+      data-testid={testId}
+      aria-label={ariaLabel}
+      onClick={onOpen}
+      description={description}
+      trailing={trailing}
+    >
+      {label}
+    </ListRow>
+  ) : (
+    <ListRowStatic
+      data-testid={testId}
+      description={description}
+      trailing={trailing}
+    >
+      {label}
+    </ListRowStatic>
+  );
+}
+
 function StepCostRow({
   step,
   maxTotal,
@@ -98,31 +152,21 @@ function StepCostRow({
   const open = (): void => {
     navigator.openPipelineJob?.(scope, step.executionId, step.jobId);
   };
-  const content = (
-    <>
-      <span className="flex w-full min-w-0 items-baseline gap-3">
-        <span className="flex min-w-0 flex-1 flex-col">
-          <span className="truncate fg-primary">{step.label}</span>
-          <span className="truncate tabular-nums fg-tertiary">{metadata}</span>
-          {proxyAccounts.length > 0 ? (
-            <span className="flex min-w-0 fg-secondary">
-              <ProxyAccountNames
-                accounts={proxyAccounts}
-                testId={`pipeline-run-cost-step-${step.jobId}-account`}
-              />
-            </span>
-          ) : null}
-        </span>
-        <span className="ml-auto shrink-0 tabular-nums fg-secondary">
-          {amount}
-        </span>
+  const extra =
+    proxyAccounts.length > 0 ? (
+      <span className="flex min-w-0 fg-secondary">
+        <ProxyAccountNames
+          accounts={proxyAccounts}
+          testId={`pipeline-run-cost-step-${step.jobId}-account`}
+        />
       </span>
-      <CostSplitBar
-        segments={segments}
-        label={`${step.label} cost`}
-        scale={costBarScale(total, maxTotal)}
-      />
-    </>
+    ) : undefined;
+  const bar = (
+    <CostSplitBar
+      segments={segments}
+      label={`${step.label} cost`}
+      scale={costBarScale(total, maxTotal)}
+    />
   );
   // Account names stay out of the accessible name: session replay records
   // attributes, and the visible names are blocked from it.
@@ -136,23 +180,17 @@ function StepCostRow({
     .filter(Boolean)
     .join(', ');
 
-  return navigator.openPipelineJob !== undefined ? (
-    <Button
-      type="button"
-      data-testid={`pipeline-run-cost-step-${step.jobId}`}
-      aria-label={ariaLabel}
-      onClick={open}
-      variant="cost-row-stack"
-    >
-      {content}
-    </Button>
-  ) : (
-    <CostBreakdownEntry
-      layout="stack"
+  return (
+    <CostBarRow
+      label={step.label}
+      metadata={metadata}
+      extra={extra}
+      amount={amount}
+      bar={bar}
+      onOpen={navigator.openPipelineJob !== undefined ? open : undefined}
+      ariaLabel={ariaLabel}
       testId={`pipeline-run-cost-step-${step.jobId}`}
-    >
-      {content}
-    </CostBreakdownEntry>
+    />
   );
 }
 
@@ -183,25 +221,19 @@ function AdvisorCostRow({
     },
   ];
   return (
-    <div
-      data-testid="pipeline-run-cost-advisor"
-      className="flex w-full flex-col gap-1.5 px-2 py-2 text-xs"
-    >
-      <span className="flex min-w-0 items-baseline gap-3">
-        <span className="flex min-w-0 flex-1 flex-col">
-          <span className="truncate fg-primary">Workflow Advisor</span>
-          <span className="truncate tabular-nums fg-tertiary">{details}</span>
-        </span>
-        <span className="ml-auto shrink-0 tabular-nums fg-secondary">
-          {amount}
-        </span>
-      </span>
-      <CostSplitBar
-        segments={segments}
-        label="Workflow Advisor cost"
-        scale={costBarScale(advisor.usd, maxTotal)}
-      />
-    </div>
+    <CostBarRow
+      label="Workflow Advisor"
+      metadata={details}
+      amount={amount}
+      bar={
+        <CostSplitBar
+          segments={segments}
+          label="Workflow Advisor cost"
+          scale={costBarScale(advisor.usd, maxTotal)}
+        />
+      }
+      testId="pipeline-run-cost-advisor"
+    />
   );
 }
 
@@ -225,52 +257,34 @@ function ChildRunCostRow({
     currency,
   );
   const metadata = plural(child.agentStepCount, 'agent step', 'agent steps');
-  const content = (
-    <>
-      <span className="flex w-full min-w-0 items-baseline gap-3">
-        <span className="flex min-w-0 flex-1 flex-col">
-          <span className="truncate fg-primary">{child.pipelineName}</span>
-          <span className="truncate tabular-nums fg-tertiary">{metadata}</span>
-        </span>
-        <span className="ml-auto shrink-0 tabular-nums fg-secondary">
-          {amount}
-        </span>
-      </span>
-      <CostSplitBar
-        segments={[
-          {
-            key: 'pipeline',
-            label: 'Workflow steps',
-            value: child.usd,
-            color: COST_SOURCE_COLORS.pipeline,
-          },
-        ]}
-        label={`${child.pipelineName} cost`}
-        scale={costBarScale(child.usd, maxTotal)}
-      />
-    </>
+  const bar = (
+    <CostSplitBar
+      segments={[
+        {
+          key: 'pipeline',
+          label: 'Workflow steps',
+          value: child.usd,
+          color: COST_SOURCE_COLORS.pipeline,
+        },
+      ]}
+      label={`${child.pipelineName} cost`}
+      scale={costBarScale(child.usd, maxTotal)}
+    />
   );
   const open = (): void => {
     navigator.openPipelineRun?.(scope, child.executionId);
   };
 
-  return navigator.openPipelineRun !== undefined ? (
-    <Button
-      type="button"
-      data-testid={`pipeline-run-cost-child-${child.executionId}`}
-      aria-label={`${child.pipelineName}, ${metadata}, ${amount}`}
-      onClick={open}
-      variant="cost-row-stack"
-    >
-      {content}
-    </Button>
-  ) : (
-    <CostBreakdownEntry
-      layout="stack"
+  return (
+    <CostBarRow
+      label={child.pipelineName}
+      metadata={metadata}
+      amount={amount}
+      bar={bar}
+      onOpen={navigator.openPipelineRun !== undefined ? open : undefined}
+      ariaLabel={`${child.pipelineName}, ${metadata}, ${amount}`}
       testId={`pipeline-run-cost-child-${child.executionId}`}
-    >
-      {content}
-    </CostBreakdownEntry>
+    />
   );
 }
 

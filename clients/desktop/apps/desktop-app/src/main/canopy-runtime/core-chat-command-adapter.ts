@@ -47,6 +47,7 @@ import {
 } from '@canopy/core-runtime';
 import { validateChatCommandRequest } from '../ipc/chat-state';
 import { validateId } from '../lib/validation';
+import { assertNewChatIdsWithinCap } from '../lib/new-id-cap';
 import { listFileTreeRoots } from '../services/files-service';
 import type { DesktopCanopyDispatcher } from './desktop-runtime';
 import type { DesktopInstructionDefinitions } from './desktop-instruction-definitions';
@@ -559,6 +560,7 @@ async function dispatchAdmittedChatCommand(
   options: DispatchChatCommandOptions,
   releaseAdmission: () => void,
 ): Promise<ChatCommandResult> {
+  assertNewChatIdsWithinCap(request.command);
   const commandPort = (): Promise<ChatCommandResult> => {
     const result = options.executionOptions
       ? options.port.command(request, options.executionOptions)
@@ -916,6 +918,7 @@ export function createCoreChatCommandAdapter(
         'Chat command ID and idempotency key must match.',
       );
     }
+    assertNewChatIdsWithinCap(params.action);
     const release = fingerprints.claim(
       { projectId: params.projectId, worktreeId: params.worktreeId },
       params.commandId,

@@ -140,7 +140,9 @@ const TURN_LAUNCH_PROVIDERS: Readonly<Record<TurnLaunchProvider, true>> = {
   antigravity: true,
 };
 
-function isProvider(value: string): value is TurnLaunchProvider {
+export function isTurnLaunchProvider(
+  value: string,
+): value is TurnLaunchProvider {
   return Object.keys(TURN_LAUNCH_PROVIDERS).includes(value);
 }
 
@@ -346,7 +348,7 @@ export function resolveTurnLaunch(
   if (rules === null)
     return { ok: false, reason: 'the approval admission is unknown' };
   const providerType = params.providerId;
-  if (!isProvider(providerType))
+  if (!isTurnLaunchProvider(providerType))
     return { ok: false, reason: 'the provider is not a known provider' };
   const options: PortableTurnSessionOptions = {
     cwd,

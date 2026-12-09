@@ -102,7 +102,7 @@ import { useModelCatalogStore } from '@/stores/modelCatalogStore';
 import { useObservabilityStore } from '@/stores/observabilityStore';
 
 /** What a row says while the person finishes a sign-in in the browser. */
-const IN_BROWSER = 'Finish logging in in your browser';
+const IN_BROWSER = 'Finish logging in from your browser';
 
 /**
  * The list's marks, one ink each, sized so six different brands sit at one

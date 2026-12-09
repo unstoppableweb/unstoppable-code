@@ -8,7 +8,8 @@ import type { AccountOrganizationSettingsClient } from '../settings/settings-cli
  * A person's own Anthropic (Claude) and OpenAI (ChatGPT) API keys for cloud
  * chats: `core.integration.providerKey.{list,set,clear}` (CAN-7502). Present
  * only on hosts that report `capabilities.providerApiKeys`; desktop leaves it
- * absent, which reads as `capability_unavailable`. Keys are write-only: no
+ * absent (its Settings saves keys through the settings client instead),
+ * which reads as `capability_unavailable`. Keys are write-only: no
  * method returns one, only its status and last four characters.
  *
  * Failures reject with the host's own error, carrying the operation's typed

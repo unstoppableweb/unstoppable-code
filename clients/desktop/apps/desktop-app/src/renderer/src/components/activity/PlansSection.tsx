@@ -1,5 +1,6 @@
 import { ControlButton } from '@canopy/ui-shared/components';
 import { ActivityPlanCard } from '@canopy/ui-shared/components';
+import { implementPlanActionLabel } from '@canopy/ui-shared/lib';
 import {
   useCallback,
   useEffect,
@@ -252,6 +253,7 @@ function PlanCard({
               openTarget ? (): void => openNoteTarget(openTarget) : undefined
             }
             onExplore={onExplore}
+            implementLabel={implementPlanActionLabel(plan.latestRevisionNumber)}
             onImplement={onChatFollowUp}
             onPipeline={onPipelineFollowUp}
             onShare={shareEntryVisible ? onShare : undefined}

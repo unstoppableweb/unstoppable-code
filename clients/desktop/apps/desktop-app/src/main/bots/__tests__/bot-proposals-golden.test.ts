@@ -179,7 +179,7 @@ import type * as BotHome from '../bot-home';
 import type * as BotSettings from '../bot-settings';
 import type * as Visibility from '../visibility';
 import type { ChatTabPluginSelections } from '@canopy/protocol/plugins/selections';
-import { BotHomeUnavailableError } from '../bot-home';
+import { BotHomeUnavailableError, customBotLifecycleProbe } from '../bot-home';
 import type * as DiscoveryErrors from '../../project-discovery/errors';
 import { resetResolvedCanopyDataDirForTests } from '@canopy/desktop-shared/canopy-paths';
 import { getCustomBotSettingsFilePath } from '../../lib/paths';
@@ -2687,11 +2687,13 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
     revision: 1,
     deletedAt: null,
   };
+  // Rule N (c): the account every review below is under.
+  const ACCOUNT_ID = 'u1';
   const credential: CanopyCloudCredentialContext = {
     baseUrl: 'https://cloud.test',
     apiKey: 'key-u1',
     account: {
-      id: 'u1',
+      id: ACCOUNT_ID,
       name: 'Ada',
       email: 'ada@example.test',
       role: 'ADMIN',
@@ -2701,7 +2703,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
     new CanopyCloudClientError('http-error', 'Bot not found', 404);
 
   type ShareHandlers = ReturnType<typeof createBotShareHandlers>;
-  type HookStep = 'build' | 'credential' | 'save';
+  type HookStep = 'build' | 'credential' | 'save' | 'settings';
   interface Reviewed {
     readonly contentHash: string;
     readonly updatedAt: string;
@@ -2760,6 +2762,15 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
      * (`save`).
      */
     readonly during: (step: HookStep, run: () => void | Promise<void>) => void;
+    /** Signs in as another account (rule N c), or out with null. */
+    readonly signIn: (next: CanopyCloudCredentialContext | null) => void;
+    /** Replaces this computer's share record, as another window would. */
+    readonly replaceRecord: (next: BotShareRecord | null) => void;
+    /**
+     * Makes the Bot's instructions longer than the shared format allows, so
+     * the real builder refuses every preview.
+     */
+    readonly oversize: () => void;
   }
 
   function share(
@@ -2784,9 +2795,11 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       error: Error;
       during: 'every_read' | 'build';
     } | null = null;
+    let oversized = false;
     const failingSaves = new Set<number>();
     let saves = 0;
     let enabled = true;
+    let signedInAs: CanopyCloudCredentialContext | null = credential;
     const hooks = new Map<HookStep, () => void | Promise<void>>();
     const runHook = async (step: HookStep): Promise<void> => {
       const run = hooks.get(step);
@@ -2846,6 +2859,18 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       isEnabled: () => (realBot === undefined ? enabled : gate.enabled),
       build: async (botId, include) => {
         await runHook('build');
+        if (oversized)
+          return buildSharedBotDocument(botId, include, {
+            readBot: () => Promise.resolve(sharedBot),
+            readInstructions: () => Promise.resolve('x'.repeat(200_001)),
+            readPluginSelections: () =>
+              Promise.resolve({
+                collectionIds: [],
+                skillRefs: [],
+                pluginRefs: [],
+                mcpServerRefs: [],
+              }),
+          });
         if (settingsError === null) return { document, excluded: [] };
         const { error } = settingsError;
         return buildSharedBotDocument(botId, include, {
@@ -2854,12 +2879,16 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
           readPluginSelections: () => Promise.reject(error),
         });
       },
-      readSettings: (botId) =>
-        realBot !== undefined
-          ? readBotSettings(botId)
-          : settingsError?.during === 'every_read'
-            ? Promise.reject(settingsError.error)
-            : Promise.resolve(settings),
+      readSettings: async (botId) => {
+        if (realBot !== undefined) return readBotSettings(botId);
+        await runHook('settings');
+        if (settingsError?.during === 'every_read') throw settingsError.error;
+        return settings;
+      },
+      lifecycleProbe: () =>
+        realBot === undefined
+          ? Promise.resolve(() => null)
+          : customBotLifecycleProbe(),
       readShareForCleanup: (botId) =>
         realShareReader || realBot !== undefined
           ? readBotShareForCleanup(botId)
@@ -2892,7 +2921,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       },
       resolveCredential: async () => {
         await runHook('credential');
-        return credential;
+        return signedInAs;
       },
       client,
       webUrl: (path) => `https://cloud.test${path}`,
@@ -2925,6 +2954,15 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       during: (step, run): void => {
         hooks.set(step, run);
       },
+      signIn: (next): void => {
+        signedInAs = next;
+      },
+      replaceRecord: (next): void => {
+        settings = { ...settings, share: next };
+      },
+      oversize: (): void => {
+        oversized = true;
+      },
     };
   }
 
@@ -2947,6 +2985,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
     audience: 'team',
     teamId: 'team-1',
     include: { plugins: true, routines: false },
+    expectedAccountId: ACCOUNT_ID,
   } as const;
   const lostReply = (): CanopyCloudClientError =>
     new CanopyCloudClientError('network-error', 'socket hang up');
@@ -3039,6 +3078,78 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
     };
   }
   describe('rule V: a change made elsewhere is refused, nothing written', () => {
+    it('rule U′: an update never creates. Publish update for a share stopped elsewhere, one with no reviewed copy, or an unfinished create is refused: no create, fence or link call', async () => {
+      const update = {
+        botId: SHARE_BOT,
+        expectedAccountId: ACCOUNT_ID,
+        audience: 'public',
+        include: { plugins: true, routines: false },
+        update: true,
+      } as const;
+      const reviewedCopy = {
+        expectedSharedBotId: SHARED_ID,
+        expectedContentHash: 'h1',
+        expectedUpdatedAt: T1,
+        expectedPublicShareId: 'ext-1',
+      };
+      // Another window stopped the share: its record is gone. The dialog's
+      // check had failed, so it names no share; or it names the stopped one.
+      const f = share();
+      const preview = await f.preview();
+      for (const named of [{}, reviewedCopy]) {
+        const response = refusal(
+          await f.handlers.publish(event, {
+            ...update,
+            ...named,
+            previewContentHash: preview,
+          }),
+        );
+        expect(response.reason).toBe('changed_elsewhere');
+      }
+      expect(f.client.create).not.toHaveBeenCalled();
+      expect(f.client.publishPublic).not.toHaveBeenCalled();
+      expect(f.writes).toEqual([]);
+      expect(f.settings().share ?? null).toBeNull();
+      // A share whose create didn't finish is not a share to update: no
+      // fence and no new create.
+      const pending = record({
+        pendingCreate: {
+          key: 'k1',
+          body: { bot: document, shareScope: 'private' },
+        },
+      });
+      // The same Bot's preview: a share read now would fence that create.
+      const g = share({ stored: pending });
+      const refused = refusal(
+        await g.handlers.publish(event, {
+          ...update,
+          expectedSharedBotId: SHARED_ID,
+          previewContentHash: preview,
+        }),
+      );
+      expect(refused.reason).toBe('changed_elsewhere');
+      expect(g.client.create).not.toHaveBeenCalled();
+      expect(g.client.publishPublic).not.toHaveBeenCalled();
+      expect(g.writes).toEqual([]);
+      expect(g.settings().share).toEqual(pending);
+      // Control: the same update of the live share it reviewed updates it
+      // and keeps its link.
+      const h = share({ stored: record({ externalId: 'ext-1' }) });
+      h.reads.push(row({ publicShare: link }));
+      h.client.update.mockResolvedValueOnce(
+        row({ updatedAt: T2, publicShare: link }),
+      );
+      const hPreview = await h.preview();
+      const kept = await h.handlers.publish(event, {
+        ...update,
+        ...reviewedCopy,
+        previewContentHash: hPreview,
+      });
+      expect(kept.ok).toBe(true);
+      expect(h.client.create).not.toHaveBeenCalled();
+      expect(h.client.update).toHaveBeenCalledTimes(1);
+    });
+
     it('refuses the first public link when the cloud copy changed after it was saved', async () => {
       const f = share();
       const preview = await f.preview();
@@ -3047,6 +3158,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       const response = refusal(
         await f.handlers.publish(event, {
           botId: SHARE_BOT,
+          expectedAccountId: ACCOUNT_ID,
           audience: 'public',
           include: { plugins: true, routines: false },
           previewContentHash: preview,
@@ -3075,6 +3187,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       const response = refusal(
         await f.handlers.publish(event, {
           botId: SHARE_BOT,
+          expectedAccountId: ACCOUNT_ID,
           audience: 'public',
           include: { plugins: true, routines: false },
           previewContentHash: preview,
@@ -3095,6 +3208,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       const response = refusal(
         await f.handlers.publish(event, {
           botId: SHARE_BOT,
+          expectedAccountId: ACCOUNT_ID,
           retryPublicLink: true,
           expectedSharedBotId: SHARED_ID,
           expectedContentHash: 'h1',
@@ -3122,6 +3236,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       const shared = refusal(
         await f.handlers.publish(event, {
           botId: SHARE_BOT,
+          expectedAccountId: ACCOUNT_ID,
           audience: 'public',
           include: { plugins: true, routines: false },
           ...reviewedWithLink,
@@ -3132,6 +3247,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       const retried = refusal(
         await f.handlers.publish(event, {
           botId: SHARE_BOT,
+          expectedAccountId: ACCOUNT_ID,
           retryPublicLink: true,
           ...reviewedWithLink,
         }),
@@ -3150,6 +3266,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       );
       const kept = await g.handlers.publish(event, {
         botId: SHARE_BOT,
+        expectedAccountId: ACCOUNT_ID,
         audience: 'public',
         include: { plugins: true, routines: false },
         ...reviewedWithLink,
@@ -3173,6 +3290,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       const stale = refusal(
         await f.handlers.publish(event, {
           botId: SHARE_BOT,
+          expectedAccountId: ACCOUNT_ID,
           retryPublicLink: true,
           expectedSharedBotId: SHARED_ID,
           expectedContentHash: 'h1',
@@ -3187,6 +3305,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       // one, and the record takes the link's new revision.
       const current = await f.handlers.publish(event, {
         botId: SHARE_BOT,
+        expectedAccountId: ACCOUNT_ID,
         retryPublicLink: true,
         expectedSharedBotId: SHARED_ID,
         expectedContentHash: 'h2',
@@ -3226,6 +3345,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
         const response = refusal(
           await f.handlers.publish(event, {
             botId: SHARE_BOT,
+            expectedAccountId: ACCOUNT_ID,
             audience: 'public',
             include: { plugins: true, routines: false },
             previewContentHash: preview,
@@ -3257,6 +3377,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       f.reads.push(row({ updatedAt: T2 }));
       const response = await f.handlers.publish(event, {
         botId: SHARE_BOT,
+        expectedAccountId: ACCOUNT_ID,
         retryPublicLink: true,
         expectedSharedBotId: SHARED_ID,
         expectedContentHash: 'h1',
@@ -3278,6 +3399,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       const refused = refusal(
         await g.handlers.publish(event, {
           botId: SHARE_BOT,
+          expectedAccountId: ACCOUNT_ID,
           retryPublicLink: true,
           expectedSharedBotId: SHARED_ID,
           expectedContentHash: 'h1',
@@ -3302,6 +3424,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       );
       const first = await f.handlers.publish(event, {
         botId: SHARE_BOT,
+        expectedAccountId: ACCOUNT_ID,
         retryPublicLink: true,
         expectedSharedBotId: SHARED_ID,
         expectedContentHash: 'h1',
@@ -3319,6 +3442,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       );
       const second = await f.handlers.publish(event, {
         botId: SHARE_BOT,
+        expectedAccountId: ACCOUNT_ID,
         retryPublicLink: true,
         expectedSharedBotId: SHARED_ID,
         expectedContentHash: 'h1',
@@ -3379,6 +3503,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
         const updated = refusal(
           await f.handlers.publish(event, {
             botId: SHARE_BOT,
+            expectedAccountId: ACCOUNT_ID,
             audience: 'public',
             include: { plugins: true, routines: false },
             expectedSharedBotId: SHARED_ID,
@@ -3404,6 +3529,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
         const retried = refusal(
           await g.handlers.publish(event, {
             botId: SHARE_BOT,
+            expectedAccountId: ACCOUNT_ID,
             retryPublicLink: true,
             expectedSharedBotId: SHARED_ID,
             expectedContentHash: 'h1',
@@ -3433,6 +3559,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       const response = refusal(
         await f.handlers.publish(event, {
           botId: SHARE_BOT,
+          expectedAccountId: ACCOUNT_ID,
           audience: 'team',
           teamId: '22222222-2222-4222-8222-222222222222',
           include: { plugins: true, routines: false },
@@ -3457,6 +3584,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       const response = refusal(
         await f.handlers.publish(event, {
           botId: SHARE_BOT,
+          expectedAccountId: ACCOUNT_ID,
           audience: 'public',
           include: { plugins: true, routines: false },
           previewContentHash: preview,
@@ -3483,6 +3611,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       const response = refusal(
         await f.handlers.publish(event, {
           botId: SHARE_BOT,
+          expectedAccountId: ACCOUNT_ID,
           audience: 'team',
           teamId: '22222222-2222-4222-8222-222222222222',
           include: { plugins: true, routines: false },
@@ -3517,6 +3646,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       const response = refusal(
         await f.handlers.publish(event, {
           botId: SHARE_BOT,
+          expectedAccountId: ACCOUNT_ID,
           audience: 'public',
           include: { plugins: true, routines: false },
           expectedSharedBotId: SHARED_ID,
@@ -3545,6 +3675,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       const moved = refusal(
         await f.handlers.publish(event, {
           botId: SHARE_BOT,
+          expectedAccountId: ACCOUNT_ID,
           audience: 'team',
           teamId: '22222222-2222-4222-8222-222222222222',
           include: { plugins: true, routines: false },
@@ -3612,6 +3743,51 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       expect(f.settings().share).toBeNull();
     });
 
+    it('refuses another account’s Stop as other_account; Forget clears only the record', async () => {
+      const f = share({ stored: record({ accountId: 'u2' }) });
+      const stopped = await f.handlers.stop(event, {
+        botId: SHARE_BOT,
+        expectedSharedBotId: SHARED_ID,
+      });
+      expect(stopReason(stopped)).toBe('other_account');
+      expect(f.writes).toEqual([]);
+      expect(f.settings().share?.accountId).toBe('u2');
+      // Delete anyway: the record goes, the other account's share is untouched.
+      expect(
+        await f.handlers.stop(event, {
+          botId: SHARE_BOT,
+          expectedSharedBotId: SHARED_ID,
+          forget: true,
+        }),
+      ).toEqual({ ok: true });
+      expect(f.writes).toEqual([]);
+      expect(f.settings().share).toBeNull();
+    });
+
+    it('reads another account’s share as other_account, not a load failure: its message, the record’s known link, no cloud read', async () => {
+      const f = share({
+        stored: record({ accountId: 'u2', externalId: 'ext-1' }),
+      });
+      const state = await f.handlers.getState(event, { botId: SHARE_BOT });
+      expect(state.remote).toEqual({
+        status: 'other_account',
+        message:
+          'This Bot was shared from another account. Log in to that account to change or stop its sharing.',
+      });
+      expect(state.share?.link).toBe(
+        `https://cloud.test${botSharePath(SHARED_ID)}`,
+      );
+      expect(f.client.get).not.toHaveBeenCalled();
+      expect(f.writes).toEqual([]);
+      // Without a confirmed link, none is shown.
+      const unlinked = share({ stored: record({ accountId: 'u2' }) });
+      const read = await unlinked.handlers.getState(event, {
+        botId: SHARE_BOT,
+      });
+      expect(read.remote.status).toBe('other_account');
+      expect(read.share?.link).toBeNull();
+    });
+
     it('reads a damaged publisher account as a malformed record: Stop refuses with no cloud call, and other saves keep it', async () => {
       for (const accountId of [42, '', 'x'.repeat(513)]) {
         const raw = JSON.stringify({
@@ -3665,6 +3841,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
         const shared = refusal(
           await f.handlers.publish(event, {
             botId: SHARE_BOT,
+            expectedAccountId: ACCOUNT_ID,
             audience: 'public',
             include: { plugins: true, routines: false },
             previewContentHash: preview,
@@ -3674,6 +3851,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
         const retried = refusal(
           await f.handlers.publish(event, {
             botId: SHARE_BOT,
+            expectedAccountId: ACCOUNT_ID,
             retryPublicLink: true,
             expectedSharedBotId: SHARED_ID,
             expectedContentHash: 'h1',
@@ -3696,6 +3874,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       ): Promise<BotSharePublishResponse> =>
         f.handlers.publish(event, {
           botId: SHARE_BOT,
+          expectedAccountId: ACCOUNT_ID,
           audience: 'public',
           include: { plugins: true, routines: false },
           previewContentHash: preview,
@@ -3703,6 +3882,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       const retryLink = (f: ShareHarness): Promise<BotSharePublishResponse> =>
         f.handlers.publish(event, {
           botId: SHARE_BOT,
+          expectedAccountId: ACCOUNT_ID,
           retryPublicLink: true,
           expectedSharedBotId: SHARED_ID,
           expectedContentHash: 'h1',
@@ -3756,6 +3936,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
           const shared = refusal(
             await f.handlers.publish(event, {
               botId: SHARE_BOT,
+              expectedAccountId: ACCOUNT_ID,
               audience: 'public',
               include: { plugins: true, routines: false },
               previewContentHash: preview,
@@ -3808,6 +3989,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       f.failSave(3);
       const published = await f.handlers.publish(event, {
         botId: SHARE_BOT,
+        expectedAccountId: ACCOUNT_ID,
         audience: 'public',
         include: { plugins: true, routines: false },
         previewContentHash: preview,
@@ -3844,6 +4026,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       const response = refusal(
         await f.handlers.publish(event, {
           botId: SHARE_BOT,
+          expectedAccountId: ACCOUNT_ID,
           audience: 'public',
           include: { plugins: true, routines: false },
           previewContentHash: preview,
@@ -3874,6 +4057,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       const response = refusal(
         await f.handlers.publish(event, {
           botId: SHARE_BOT,
+          expectedAccountId: ACCOUNT_ID,
           audience: 'public',
           include: { plugins: true, routines: false },
           previewContentHash: preview,
@@ -3890,6 +4074,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       const retry = (f: ShareHarness): Promise<BotSharePublishResponse> =>
         f.handlers.publish(event, {
           botId: SHARE_BOT,
+          expectedAccountId: ACCOUNT_ID,
           retryPublicLink: true,
           expectedSharedBotId: SHARED_ID,
           expectedContentHash: 'h1',
@@ -4027,6 +4212,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       const moveToTeam = async (): Promise<BotSharePublishResponse> =>
         f.handlers.publish(event, {
           botId: SHARE_BOT,
+          expectedAccountId: ACCOUNT_ID,
           audience: 'team',
           teamId: '22222222-2222-4222-8222-222222222222',
           include: { plugins: true, routines: false },
@@ -4067,6 +4253,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       const moved = refusal(
         await f.handlers.publish(event, {
           botId: SHARE_BOT,
+          expectedAccountId: ACCOUNT_ID,
           audience: 'team',
           teamId: '22222222-2222-4222-8222-222222222222',
           include: { plugins: true, routines: false },
@@ -4151,6 +4338,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       const preview = await f.preview();
       const created = await f.handlers.publish(event, {
         botId: SHARE_BOT,
+        expectedAccountId: ACCOUNT_ID,
         audience: 'team',
         teamId: TEAM,
         include: { plugins: true, routines: false },
@@ -4186,6 +4374,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
         refusal(
           await f.handlers.publish(event, {
             botId: SHARE_BOT,
+            expectedAccountId: ACCOUNT_ID,
             audience: 'public',
             include: { plugins: true, routines: false },
             ...reviewedA,
@@ -4197,6 +4386,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
         refusal(
           await f.handlers.publish(event, {
             botId: SHARE_BOT,
+            expectedAccountId: ACCOUNT_ID,
             retryPublicLink: true,
             ...reviewedA,
           }),
@@ -4229,6 +4419,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       const response = refusal(
         await f.handlers.publish(event, {
           botId: SHARE_BOT,
+          expectedAccountId: ACCOUNT_ID,
           retryPublicLink: true,
           ...reviewedA,
         }),
@@ -4249,6 +4440,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
         refusal(
           await c.handlers.publish(event, {
             botId: SHARE_BOT,
+            expectedAccountId: ACCOUNT_ID,
             audience: 'team',
             teamId: TEAM,
             include: { plugins: true, routines: false },
@@ -4269,6 +4461,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
         refusal(
           await u.handlers.publish(event, {
             botId: SHARE_BOT,
+            expectedAccountId: ACCOUNT_ID,
             audience: 'team',
             teamId: TEAM,
             include: { plugins: true, routines: false },
@@ -4304,6 +4497,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       );
       const retry = q.handlers.publish(event, {
         botId: SHARE_BOT,
+        expectedAccountId: ACCOUNT_ID,
         retryPublicLink: true,
         ...reviewedA,
       });
@@ -4321,6 +4515,243 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       expect(q.client.publishPublic).not.toHaveBeenCalled();
       expect(q.writes).toEqual([]);
       expect(q.settings().share).toEqual(record());
+    });
+
+    it('a stale Delete anyway after the record was replaced forgets nothing: changed_elsewhere, and the new share stays recorded', async () => {
+      const f = share({ stored: record({ audience: 'team' }) });
+      // Stop of A gets a 404: the confirm offers Forget for A.
+      f.client.remove.mockRejectedValueOnce(notFound());
+      expect(
+        stopReason(
+          await f.handlers.stop(event, {
+            botId: SHARE_BOT,
+            expectedSharedBotId: SHARED_ID,
+          }),
+        ),
+      ).toBe('unconfirmed');
+      // While the offer is open, A is cleared and the Bot shared again as B.
+      f.replaceRecord(record({ sharedBotId: SHARED_B, audience: 'public' }));
+      // Delete anyway names A.
+      expect(
+        stopReason(
+          await f.handlers.stop(event, {
+            botId: SHARE_BOT,
+            expectedSharedBotId: SHARED_ID,
+            forget: true,
+          }),
+        ),
+      ).toBe('changed_elsewhere');
+      expect(f.settings().share?.sharedBotId).toBe(SHARED_B);
+      expect(f.writes).toEqual([]);
+    });
+
+    it('rule N (c): a share reviewed under one account is never written under another: changed_elsewhere, and nothing is sent', async () => {
+      const other: CanopyCloudCredentialContext = {
+        ...credential,
+        apiKey: 'key-u2',
+        account: {
+          id: 'u2',
+          name: 'Bo',
+          email: 'bo@example.test',
+          role: 'ADMIN',
+        },
+      };
+      // Reviewed under u1, confirmed after switching to u2.
+      const f = share();
+      const preview = await f.preview();
+      f.signIn(other);
+      expect(
+        refusal(
+          await f.handlers.publish(event, {
+            botId: SHARE_BOT,
+            expectedAccountId: ACCOUNT_ID,
+            audience: 'public',
+            include: { plugins: true, routines: false },
+            previewContentHash: preview,
+          }),
+        ).reason,
+      ).toBe('changed_elsewhere');
+      // Switched while the copy is built: the create is never sent.
+      const b = share();
+      const buildPreview = await b.preview();
+      b.during('build', () => b.signIn(other));
+      expect(
+        refusal(
+          await b.handlers.publish(event, {
+            botId: SHARE_BOT,
+            expectedAccountId: ACCOUNT_ID,
+            audience: 'public',
+            include: { plugins: true, routines: false },
+            previewContentHash: buildPreview,
+          }),
+        ).reason,
+      ).toBe('changed_elsewhere');
+      // Signed out during the reread before a link retry: no link.
+      const r = share({ stored: record() });
+      r.client.get.mockImplementationOnce(() => {
+        r.signIn(null);
+        return Promise.resolve(row());
+      });
+      expect(
+        refusal(
+          await r.handlers.publish(event, {
+            botId: SHARE_BOT,
+            expectedAccountId: ACCOUNT_ID,
+            retryPublicLink: true,
+            ...reviewedA,
+          }),
+        ).reason,
+      ).toBe('changed_elsewhere');
+      for (const h of [f, b, r]) {
+        expect(h.writes).toEqual([]);
+        expect(h.client.create).not.toHaveBeenCalled();
+        expect(h.client.publishPublic).not.toHaveBeenCalled();
+      }
+      expect(f.settings().share).toBeNull();
+      expect(b.settings().share).toBeNull();
+      expect(r.settings().share).toEqual(record());
+    });
+
+    it('rule N′: the account switches while the last settings read is awaited: changed_elsewhere, and no create, update or link is sent', async () => {
+      const other: CanopyCloudCredentialContext = {
+        ...credential,
+        apiKey: 'key-u2',
+        account: {
+          id: 'u2',
+          name: 'Bo',
+          email: 'bo@example.test',
+          role: 'ADMIN',
+        },
+      };
+      // A first share: the switch lands during the settings read of the
+      // check made after the pending create is saved, immediately before
+      // the create.
+      const c = share();
+      const preview = await c.preview();
+      c.during('save', () => c.during('settings', () => c.signIn(other)));
+      expect(
+        refusal(
+          await c.handlers.publish(event, {
+            botId: SHARE_BOT,
+            expectedAccountId: ACCOUNT_ID,
+            audience: 'public',
+            include: { plugins: true, routines: false },
+            previewContentHash: preview,
+          }),
+        ).reason,
+      ).toBe('changed_elsewhere');
+      // An update: the switch lands during the settings read after the
+      // reread.
+      const u = share({ stored: record() });
+      const updatePreview = await u.preview();
+      u.client.get.mockImplementationOnce(() => {
+        u.during('settings', () => u.signIn(other));
+        return Promise.resolve(row());
+      });
+      expect(
+        refusal(
+          await u.handlers.publish(event, {
+            botId: SHARE_BOT,
+            expectedAccountId: ACCOUNT_ID,
+            audience: 'public',
+            include: { plugins: true, routines: false },
+            ...reviewedA,
+            previewContentHash: updatePreview,
+          }),
+        ).reason,
+      ).toBe('changed_elsewhere');
+      // A link retry: the same, before the link is published.
+      const l = share({ stored: record() });
+      l.client.get.mockImplementationOnce(() => {
+        l.during('settings', () => l.signIn(other));
+        return Promise.resolve(row());
+      });
+      expect(
+        refusal(
+          await l.handlers.publish(event, {
+            botId: SHARE_BOT,
+            expectedAccountId: ACCOUNT_ID,
+            retryPublicLink: true,
+            ...reviewedA,
+          }),
+        ).reason,
+      ).toBe('changed_elsewhere');
+      for (const h of [c, u, l]) {
+        expect(h.writes).toEqual([]);
+        expect(h.client.create).not.toHaveBeenCalled();
+        expect(h.client.update).not.toHaveBeenCalled();
+        expect(h.client.publishPublic).not.toHaveBeenCalled();
+      }
+      // Nothing was sent, so nothing is recorded or left pending.
+      expect(c.settings().share).toBeNull();
+      expect(u.settings().share).toEqual(record());
+      expect(l.settings().share).toEqual(record());
+    });
+
+    it('rule N (a′): a Bot whose preview fails (instructions over the shared-format limit) still names its share from the record; Stop with that id removes it, so Delete goes on', async () => {
+      const f = share({ stored: record({ audience: 'team' }) });
+      f.oversize();
+      await expect(f.preview()).rejects.toThrow();
+      // The record-only read (the window's api.bots.shareGetRecord, on the
+      // get-state channel) builds nothing and asks no cloud.
+      expect(
+        await f.handlers.getRecord(event, {
+          botId: SHARE_BOT,
+          recordOnly: true,
+        }),
+      ).toEqual({ sharedBotId: SHARED_ID });
+      expect(f.client.get).not.toHaveBeenCalled();
+      expect(
+        stopReason(
+          await f.handlers.stop(event, {
+            botId: SHARE_BOT,
+            expectedSharedBotId: SHARED_ID,
+          }),
+        ),
+      ).toBe('ok');
+      expect(f.writes).toEqual(['remove']);
+      expect(f.settings().share).toBeNull();
+      // An unreadable record is a refusal, never "not shared": the gate
+      // offers Delete anyway.
+      f.setCleanupRead({ status: 'unreadable' });
+      await expect(
+        f.handlers.getRecord(event, { botId: SHARE_BOT, recordOnly: true }),
+      ).rejects.toThrow();
+    });
+
+    it('rule N (a″): a share published after Archive’s opening read is stopped at Confirm, which reads the record again', async () => {
+      const f = share();
+      const read = (): Promise<{ sharedBotId: string | null }> =>
+        f.handlers.getRecord(event, { botId: SHARE_BOT, recordOnly: true });
+      // The confirm opens: not shared.
+      expect(await read()).toEqual({ sharedBotId: null });
+      // Another window shares the Bot before Confirm.
+      const preview = await f.preview();
+      expect(
+        (
+          await f.handlers.publish(event, {
+            botId: SHARE_BOT,
+            audience: 'team',
+            teamId: TEAM,
+            include: { plugins: false, routines: false },
+            expectedAccountId: ACCOUNT_ID,
+            previewContentHash: preview,
+          })
+        ).ok,
+      ).toBe(true);
+      // Confirm (ticked by default) reads the record again and stops it.
+      const atConfirm = await read();
+      expect(atConfirm.sharedBotId).not.toBeNull();
+      expect(
+        stopReason(
+          await f.handlers.stop(event, {
+            botId: SHARE_BOT,
+            expectedSharedBotId: atConfirm.sharedBotId,
+          }),
+        ),
+      ).toBe('ok');
+      expect(f.writes).toEqual(['create', 'remove']);
+      expect(f.settings().share).toBeNull();
     });
 
     describe('the record of a cloud write that landed is saved even when Bots were turned off meanwhile (production settings writer and Labs gate)', () => {
@@ -4455,6 +4886,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
         });
         const response = await f.handlers.publish(event, {
           botId,
+          expectedAccountId: ACCOUNT_ID,
           audience: 'team',
           teamId: TEAM,
           include: { plugins: true, routines: false },
@@ -4469,6 +4901,103 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
         ).toBe(SHARED_ID);
       });
 
+      it('rule Z: an Archive that starts during the account lookup before a create, update or link: refused, and nothing is sent', async () => {
+        const archive = (botId: BotId) => async (): Promise<void> => {
+          await getBotRegistryStore().setArchiveState(
+            botId,
+            'active',
+            'archiving',
+          );
+        };
+        const archived = {
+          reason: 'failed',
+          message: 'This Bot is archived.',
+        };
+        // A first share: during the lookup in the check made after the
+        // pending create is saved, immediately before the create.
+        const createBot = await realBot('Rule Z create');
+        const c = share({ realBot: createBot });
+        const createPreview = (
+          await c.handlers.getState(event, { botId: createBot })
+        ).currentContentHash;
+        c.during('save', () => c.during('credential', archive(createBot)));
+        expect(
+          refusal(
+            await c.handlers.publish(event, {
+              botId: createBot,
+              expectedAccountId: ACCOUNT_ID,
+              audience: 'team',
+              teamId: TEAM,
+              include: { plugins: true, routines: false },
+              previewContentHash: createPreview,
+            }),
+          ),
+        ).toMatchObject(archived);
+        // An update: during the lookup after the cloud reread.
+        const updateBot = await realBot('Rule Z update');
+        await updateBotSettings(updateBot, {
+          share: record({ audience: 'team' }),
+        });
+        const u = share({ realBot: updateBot });
+        const updatePreview = (
+          await u.handlers.getState(event, { botId: updateBot })
+        ).currentContentHash;
+        u.client.get.mockImplementationOnce(() => {
+          u.during('credential', archive(updateBot));
+          return Promise.resolve(row({ shareScope: 'team' }));
+        });
+        expect(
+          refusal(
+            await u.handlers.publish(event, {
+              botId: updateBot,
+              expectedAccountId: ACCOUNT_ID,
+              audience: 'team',
+              teamId: TEAM,
+              include: { plugins: true, routines: false },
+              ...reviewedA,
+              previewContentHash: updatePreview,
+            }),
+          ),
+        ).toMatchObject(archived);
+        // A link retry: during the lookup before the link is published.
+        const linkBot = await realBot('Rule Z link');
+        await updateBotSettings(linkBot, { share: record() });
+        const l = share({ realBot: linkBot });
+        l.client.get.mockImplementationOnce(() => {
+          l.during('credential', archive(linkBot));
+          return Promise.resolve(row());
+        });
+        expect(
+          refusal(
+            await l.handlers.publish(event, {
+              botId: linkBot,
+              expectedAccountId: ACCOUNT_ID,
+              retryPublicLink: true,
+              ...reviewedA,
+            }),
+          ),
+        ).toMatchObject(archived);
+        for (const h of [c, u, l]) {
+          expect(h.writes).toEqual([]);
+          expect(h.client.create).not.toHaveBeenCalled();
+          expect(h.client.update).not.toHaveBeenCalled();
+          expect(h.client.publishPublic).not.toHaveBeenCalled();
+        }
+        // Nothing was sent: no share recorded, and the others unchanged.
+        expect(await readBotShareForCleanup(createBot)).toEqual({
+          status: 'read',
+          share: null,
+        });
+        expect(await readBotShareForCleanup(updateBot)).toEqual({
+          status: 'read',
+          share: record({ audience: 'team' }),
+        });
+        expect(await readBotShareForCleanup(linkBot)).toEqual({
+          status: 'read',
+          share: record(),
+        });
+      });
+
       describe('rule N matrix: every forward write, at each of its admission points, under each refusal (production settings reader and availability guard)', () => {
         type Refusal = 'identity' | 'labs_off' | 'archived';
         type Outcome = 'refused' | 'allowed';
@@ -4480,6 +5009,8 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
           expectedContentHash: 'h1',
           expectedUpdatedAt: T1,
           expectedPublicShareId: null,
+          // Rule N (c): the account the dialog reviewed under.
+          expectedAccountId: ACCOUNT_ID,
         };
         const refusedAs: Record<
           Refusal,
@@ -4520,6 +5051,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
           audience: 'team' as const,
           teamId: TEAM,
           include: { plugins: true, routines: false },
+          expectedAccountId: ACCOUNT_ID,
         };
         const rows: readonly MatrixRow[] = [
           {
@@ -4608,6 +5140,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
                 botId,
                 audience: 'public',
                 include: { plugins: true, routines: false },
+                expectedAccountId: ACCOUNT_ID,
                 previewContentHash,
               });
             },
@@ -4925,6 +5458,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
             botId: SHARE_BOT,
             retryPublicLink: true,
             expectedSharedBotId: SHARED_ID,
+            expectedAccountId: ACCOUNT_ID,
             expectedContentHash: 'h1',
             expectedUpdatedAt: T1,
             expectedPublicShareId: null,
@@ -4965,6 +5499,104 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       expect(cloud.live.size).toBe(0);
       expect(f.settings().share).toBeNull();
     });
+
+    it('rule N (a′) with rule Q′: the stop gate’s record-only read names a pending create’s share, and Stop with that name fences it', async () => {
+      const f = share();
+      const cloud = keyedCloud(f, ['lost']);
+      const id = await lostCreate(f, cloud);
+      // No resend, no preview, no cloud read: only the record.
+      expect(
+        await f.handlers.getRecord(event, {
+          botId: SHARE_BOT,
+          recordOnly: true,
+        }),
+      ).toEqual({ sharedBotId: id });
+      expect(f.writes).toEqual(['create']);
+      expect(f.client.get).not.toHaveBeenCalled();
+      expect(
+        stopReason(
+          await f.handlers.stop(event, {
+            botId: SHARE_BOT,
+            expectedSharedBotId: id,
+          }),
+        ),
+      ).toBe('ok');
+      expect(f.writes).toEqual(['create', 'fence']);
+      expect(cloud.live.size).toBe(0);
+      expect(f.settings().share).toBeNull();
+    });
+
+    it('rule N (c) with rule Q′: an account switch right before the create is sent clears the pending create, and nothing is sent', async () => {
+      const f = share();
+      const cloud = keyedCloud(f, []);
+      const preview = await f.preview();
+      const other: CanopyCloudCredentialContext = {
+        ...credential,
+        apiKey: 'key-u2',
+        account: {
+          id: 'u2',
+          name: 'Bo',
+          email: 'bo@example.test',
+          role: 'ADMIN',
+        },
+      };
+      // The operation's start and the first admission check read u1; the
+      // check after the pending create is saved reads u2.
+      f.during('credential', () =>
+        f.during('credential', () =>
+          f.during('credential', () => f.signIn(other)),
+        ),
+      );
+      expect(
+        refusal(
+          await f.handlers.publish(event, {
+            ...TEAM_SHARE,
+            previewContentHash: preview,
+          }),
+        ).reason,
+      ).toBe('changed_elsewhere');
+      expect(cloud.keys).toEqual([]);
+      expect(f.writes).toEqual([]);
+      // Nothing was sent, so nothing is left pending to fence.
+      expect(f.settings().share).toBeNull();
+    });
+
+    for (const forget of [false, true])
+      it(`rule N (c) with rule Q′: an account switch right before the fence of ${forget ? 'Forget' : 'Stop'} is changed_elsewhere; nothing is sent and the pending create stays`, async () => {
+        const f = share();
+        const cloud = keyedCloud(f, ['lost']);
+        const id = await lostCreate(f, cloud);
+        const pending = f.settings().share;
+        const other: CanopyCloudCredentialContext = {
+          ...credential,
+          apiKey: 'key-u2',
+          account: {
+            id: 'u2',
+            name: 'Bo',
+            email: 'bo@example.test',
+            role: 'ADMIN',
+          },
+        };
+        // The fence's account read is u1; the admission check right before
+        // the fence reads u2.
+        f.during('credential', () =>
+          f.during('credential', () => f.signIn(other)),
+        );
+        expect(
+          await f.handlers.stop(event, {
+            botId: SHARE_BOT,
+            expectedSharedBotId: id,
+            ...(forget ? { forget: true as const } : {}),
+          }),
+        ).toEqual({
+          ok: false,
+          reason: 'changed_elsewhere',
+          message: 'Changed elsewhere. Review again.',
+        });
+        expect(f.writes).toEqual(['create']);
+        expect(f.client.fence).not.toHaveBeenCalled();
+        expect(f.settings().share).toEqual(pending);
+      });
 
     it('a definite 4xx on create: the pending create is cleared', async () => {
       const f = share();

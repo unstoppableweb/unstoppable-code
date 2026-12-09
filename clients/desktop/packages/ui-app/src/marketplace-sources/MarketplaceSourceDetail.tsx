@@ -556,7 +556,7 @@ function MarketplaceSourceDetailBody({
                         href={sourceUrl}
                         target="_blank"
                         rel="noopener noreferrer"
-                        variant="inherited-hover"
+                        variant="quiet"
                       >
                         {source.sourceLabel}
                       </TextLink>

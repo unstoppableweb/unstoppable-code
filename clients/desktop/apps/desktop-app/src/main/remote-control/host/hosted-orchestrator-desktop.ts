@@ -5,6 +5,9 @@ import {
   APP_ADVISOR_BOT_ID,
   APP_ADVISOR_PROJECT_ID,
   BOT_PRIMARY_SCOPE_ID,
+  isBotId,
+  projectIdForBotId,
+  type BotId,
 } from '@canopy/protocol/chat-targets';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import {
@@ -19,6 +22,7 @@ import {
   SLACK_THREAD_PRIMARY_UNAVAILABLE_REFUSAL,
   SLACK_THREAD_REMOVED_REFUSAL,
   SLACK_THREAD_TOO_LONG_REFUSAL,
+  type HostedSlackTurnAgent,
   type HostedSlackTurnStatus,
   type HostedSlackTurnWatchers,
 } from '@canopy/protocol/remote-control/channels';
@@ -51,6 +55,7 @@ import { allowsAutomaticCall } from '../../local-only/policy';
 import type {
   HostedChatAttribution,
   HostedOrchestratorDeps,
+  HostedSlackAgent,
   HostedSlackRequestsState,
   HostedSlackTabOutcome,
 } from './hosted-chat-dispatch';
@@ -73,6 +78,11 @@ import {
  * or off, and a tab stays open after its turn, so the person finds each
  * answer in its channel's entry. Only Slack threads an earlier build pinned
  * beside the Primary (CAN-9023) stay there.
+ *
+ * A Slack message routed to one of the owner's custom Bots (CAN-9804) lands
+ * in that Bot's own Slack conversations entry, in its home, kept the same
+ * way: each agent is a {@link ConversationsHome}, and every step here takes
+ * the home rather than assuming the Orchestrator.
  */
 
 /**
@@ -200,9 +210,51 @@ interface SlackRecord extends ChannelConversations {
  */
 const LATER_RECORD_VERSION = 1;
 
+/**
+ * Slack's conversations with the owner's custom Bots (CAN-9804), kept in
+ * `messaging-conversations.json` under `slackAgents`: an additive key at
+ * {@link LATER_RECORD_VERSION} that every desktop since CAN-9039 writes back
+ * as read, and that no desktop before it opens. The Orchestrator's own Slack
+ * conversations stay in `slack-conversations.json`, as they shipped.
+ */
+interface SlackAgentsRecord {
+  /** Each custom Bot's Slack conversations entry and the chats sent to it. */
+  readonly bots: readonly BotConversations[];
+  /**
+   * The agent each Slack chat's owner messages go to now, oldest first: the
+   * Orchestrator or a custom Bot. A chat with no row stays with the
+   * Orchestrator when its record holds the chat.
+   */
+  readonly threads: readonly SlackThreadAgent[];
+  /**
+   * Chats whose messages went to the Orchestrator without a routing decision
+   * while Bots were on (an ambient message, or a helper that couldn't score),
+   * oldest first. Their Orchestrator record doesn't make them routed there:
+   * the next owner message is routed as a new conversation.
+   */
+  readonly unrouted: readonly string[];
+}
+
+interface BotConversations extends ChannelConversations {
+  readonly botId: BotId;
+}
+
+interface SlackThreadAgent {
+  readonly chatId: string;
+  readonly botId: BotId;
+}
+
+const EMPTY_SLACK_AGENTS: SlackAgentsRecord = {
+  bots: [],
+  threads: [],
+  unrouted: [],
+};
+
 /** `messaging-conversations.json` at {@link LATER_RECORD_VERSION}. */
 interface LaterRecord {
   readonly channels: Partial<Record<LaterChannel, ChannelConversations>>;
+  /** Slack's conversations with the owner's custom Bots (CAN-9804). */
+  readonly slackAgents: SlackAgentsRecord;
   /** Channels this desktop doesn't know, written back as read. */
   readonly otherChannels: Readonly<Record<string, unknown>>;
   /** Every other top-level key, written back as read. */
@@ -233,6 +285,7 @@ const EMPTY_SLACK_RECORD: SlackRecord = { ...EMPTY_CHANNEL, rest: {} };
 
 const EMPTY_LATER_RECORD: LaterRecord = {
   channels: {},
+  slackAgents: EMPTY_SLACK_AGENTS,
   otherChannels: {},
   rest: {},
 };
@@ -293,6 +346,40 @@ function ownFields(next: ChannelConversations): ChannelConversations {
   };
 }
 
+/**
+ * The Bots' part of the later channels' record: rows that don't read as a
+ * custom Bot's are dropped, and anything else reads as empty.
+ */
+function parseSlackAgents(value: unknown): SlackAgentsRecord {
+  if (!isRecord(value)) return EMPTY_SLACK_AGENTS;
+  const bots = Array.isArray(value.bots)
+    ? value.bots.flatMap((part): BotConversations[] =>
+        isRecord(part) &&
+        typeof part.botId === 'string' &&
+        isBotId(part.botId) &&
+        part.botId !== APP_ADVISOR_BOT_ID
+          ? [{ ...parseChannel(part), botId: part.botId }]
+          : [],
+      )
+    : [];
+  const threads = Array.isArray(value.threads)
+    ? value.threads.flatMap((row): SlackThreadAgent[] =>
+        isRecord(row) &&
+        typeof row.chatId === 'string' &&
+        typeof row.botId === 'string' &&
+        isBotId(row.botId)
+          ? [{ chatId: row.chatId, botId: row.botId }]
+          : [],
+      )
+    : [];
+  const unrouted = Array.isArray(value.unrouted)
+    ? value.unrouted.filter(
+        (chatId): chatId is string => typeof chatId === 'string',
+      )
+    : [];
+  return { bots, threads, unrouted };
+}
+
 /** Slack's record, or null when the file holds something else. */
 function parseSlackRecord(value: unknown): SlackRecord | null {
   if (!isRecord(value) || value.version !== 1) return null;
@@ -325,11 +412,12 @@ function parseLaterRecord(
   }
   return {
     channels,
+    slackAgents: parseSlackAgents(value.slackAgents),
     // Built as own keys, so even a `__proto__` key is written back as read.
     otherChannels: Object.fromEntries(
       parts.filter(([key]) => !isLaterChannel(key)),
     ),
-    rest: otherKeys(value, ['version', 'channels']),
+    rest: otherKeys(value, ['version', 'channels', 'slackAgents']),
   };
 }
 
@@ -512,6 +600,20 @@ async function writeLaterRecord(record: LaterRecord): Promise<void> {
       ...record.rest,
       version: LATER_RECORD_VERSION,
       channels: { ...record.otherChannels, ...record.channels },
+      ...(record.slackAgents.bots.length === 0 &&
+      record.slackAgents.threads.length === 0 &&
+      record.slackAgents.unrouted.length === 0
+        ? {}
+        : {
+            slackAgents: {
+              bots: record.slackAgents.bots.map((part) => ({
+                botId: part.botId,
+                ...ownFields(part),
+              })),
+              threads: record.slackAgents.threads,
+              unrouted: record.slackAgents.unrouted,
+            },
+          }),
     },
     'app_advisor_messaging_conversations',
   );
@@ -545,15 +647,90 @@ async function lockedPart(channel: MessagingChannelId): Promise<LockedPart> {
   };
 }
 
+/** A custom Bot's Slack part, read under the record lock; only inside `serialized`. */
+async function lockedBotPart(botId: BotId): Promise<LockedPart> {
+  const record = await readLaterRecord();
+  const agents = record.slackAgents;
+  return {
+    own: agents.bots.find((part) => part.botId === botId) ?? EMPTY_CHANNEL,
+    write: (next) =>
+      writeLaterRecord({
+        ...record,
+        slackAgents: {
+          ...agents,
+          bots: [
+            ...agents.bots.filter((part) => part.botId !== botId),
+            { ...ownFields(next), botId },
+          ],
+        },
+      }),
+  };
+}
+
+/** The Bots' Slack record for reads: empty when the file can't serve it. */
+async function readSlackAgentsForReads(): Promise<SlackAgentsRecord> {
+  const record = await peekLaterRecord().catch((): null => null);
+  return record !== null && 'slackAgents' in record
+    ? record.slackAgents
+    : EMPTY_SLACK_AGENTS;
+}
+
 /**
- * The Orchestrator's Primary while its scope takes new tabs (Bots on and a
- * Primary named), else null. Loaded on use: the Bot registry is not this
- * module's dependency at startup.
+ * Where one channel's conversations live (CAN-9804): the Orchestrator's
+ * entry for every channel, or, for Slack only, a custom Bot's own Slack
+ * conversations entry in its home. Each home keeps its own entry, chats and
+ * tabs; the routing picks the home before a message's tab is readied.
  */
-async function readOpenPrimaryChatId(): Promise<string | null> {
+interface ConversationsHome {
+  readonly projectId: string;
+  readonly botId: BotId;
+  /** The home's part, read without changing anything. */
+  read(): Promise<ChannelConversations>;
+  /** The home's part under the record lock; runs only inside `serialized`. */
+  lock(): Promise<LockedPart>;
+}
+
+function orchestratorHome(channel: MessagingChannelId): ConversationsHome {
+  return {
+    projectId: APP_ADVISOR_PROJECT_ID,
+    botId: APP_ADVISOR_BOT_ID,
+    read: () => readChannelForReads(channel),
+    lock: () => lockedPart(channel),
+  };
+}
+
+function botSlackHome(botId: BotId): ConversationsHome {
+  return {
+    projectId: projectIdForBotId(botId),
+    botId,
+    read: async () =>
+      (await readSlackAgentsForReads()).bots.find(
+        (part) => part.botId === botId,
+      ) ?? EMPTY_CHANNEL,
+    lock: () => lockedBotPart(botId),
+  };
+}
+
+/** The home a Slack message routed to `agent` lands in; the Orchestrator's without one. */
+function slackHomeFor(agent: HostedSlackAgent | undefined): ConversationsHome {
+  return agent === undefined || !isBotId(agent.botId)
+    ? orchestratorHome('slack')
+    : agent.botId === APP_ADVISOR_BOT_ID
+      ? orchestratorHome('slack')
+      : botSlackHome(agent.botId);
+}
+
+/**
+ * A Bot's Primary while its scope takes new tabs (Bots on and a Primary
+ * named), else null: the Orchestrator's by default. Loaded on use: the Bot
+ * registry is not this module's dependency at startup.
+ */
+async function readOpenPrimaryChatId(
+  botId: BotId = APP_ADVISOR_BOT_ID,
+): Promise<string | null> {
   const { readPersonSendPrimaryChatId } =
     await import('../../bots/bot-chat-scope');
-  return readPersonSendPrimaryChatId(APP_ADVISOR_BOT_ID);
+  return readPersonSendPrimaryChatId(botId);
 }
 
 let entryQueue: Promise<unknown> = Promise.resolve();
@@ -598,13 +775,26 @@ export function resolveConversationsEntry(
   );
 }
 
+/**
+ * A custom Bot's Slack conversations entry in its own home (CAN-9804),
+ * created or recreated like the Orchestrator's, titled the same.
+ */
+export function resolveBotSlackConversationsEntry(
+  botId: BotId,
+): Promise<string> {
+  return serialized(async () =>
+    resolveEntry(await lockedBotPart(botId), 'slack', projectIdForBotId(botId)),
+  );
+}
+
 /** Resolve an entry while holding the record lock. */
 async function resolveEntry(
   part: LockedPart,
   channel: MessagingChannelId,
+  projectId: string = APP_ADVISOR_PROJECT_ID,
 ): Promise<string> {
   const own = part.own;
-  const live = await listWorkEntryIds(APP_ADVISOR_PROJECT_ID);
+  const live = await listWorkEntryIds(projectId);
   if (own.entryId !== null && live.includes(own.entryId)) return own.entryId;
   // A crash between the create and the write below leaves a live entry
   // known only by pendingEntryId. If the person deletes it before the next
@@ -613,7 +803,7 @@ async function resolveEntry(
   const entryId = own.pendingEntryId ?? randomUUID();
   if (own.pendingEntryId === undefined)
     await part.write({ ...own, pendingEntryId: entryId });
-  await createWorkEntry(APP_ADVISOR_PROJECT_ID, {
+  await createWorkEntry(projectId, {
     id: entryId,
     title: MESSAGING_CHANNELS[channel].conversationsTitle,
   });
@@ -650,14 +840,14 @@ export function resolveSlackConversationsEntry(): Promise<string> {
   return resolveConversationsEntry('slack');
 }
 
-/** Records that `channel` sends `chatId`'s messages to `entryId`. */
+/** Records that a home's channel sends `chatId`'s messages to `entryId`. */
 function recordConversationChat(
-  channel: MessagingChannelId,
+  home: ConversationsHome,
   entryId: string,
   chatId: string,
 ): Promise<void> {
   return serialized(async () => {
-    const part = await lockedPart(channel);
+    const part = await home.lock();
     const own = part.own;
     const last = own.chats.find((chat) => chat.chatId === chatId);
     if (last?.entryId === entryId) return;
@@ -705,12 +895,141 @@ export async function isConversationsChat(
   return (await listWorkEntryIds(APP_ADVISOR_PROJECT_ID)).includes(entryId);
 }
 
-/** Whether a Slack session may read `chatId` in `entryId` (CAN-7604). */
-export function isSlackConversationsChat(
+/**
+ * Whether `chatId` in `projectId`'s `entryId` is a Slack conversations chat
+ * (CAN-7604): one in the Orchestrator's, or one a Slack message was routed
+ * to in a custom Bot's own Slack conversations entry (CAN-9804), still live.
+ */
+export async function isSlackConversationsChat(
+  projectId: string,
   entryId: string,
   chatId: string,
 ): Promise<boolean> {
-  return isConversationsChat('slack', entryId, chatId);
+  if (projectId === APP_ADVISOR_PROJECT_ID)
+    return isConversationsChat('slack', entryId, chatId);
+  const part = (await readSlackAgentsForReads()).bots.find(
+    (each) => projectIdForBotId(each.botId) === projectId,
+  );
+  if (part === undefined || !holdsChat(part, entryId, chatId)) return false;
+  return (await listWorkEntryIds(projectId)).includes(entryId);
+}
+
+/** Whether a part names `entryId` and has sent `chatId` there or to an earlier entry. */
+function holdsChat(
+  part: ChannelConversations,
+  entryId: string,
+  chatId: string,
+): boolean {
+  return (
+    (part.entryId === entryId || part.entryIds.includes(entryId)) &&
+    part.chats.some((chat) => chat.chatId === chatId)
+  );
+}
+
+/**
+ * The project a Slack session's transcript read of `chatId` in `entryId` is
+ * served from, or null when it may not read it (CAN-9804). The session names
+ * the Orchestrator's project for every Slack chat, as it always has; a chat
+ * routed to a custom Bot is read from that Bot's home, whose entry IDs are
+ * this computer's own and never shared with another home.
+ */
+export async function slackChatReadProject(
+  entryId: string,
+  chatId: string,
+): Promise<string | null> {
+  if (await isConversationsChat('slack', entryId, chatId))
+    return APP_ADVISOR_PROJECT_ID;
+  const part = (await readSlackAgentsForReads()).bots.find((each) =>
+    holdsChat(each, entryId, chatId),
+  );
+  if (part === undefined) return null;
+  const projectId = projectIdForBotId(part.botId);
+  return (await listWorkEntryIds(projectId)).includes(entryId)
+    ? projectId
+    : null;
+}
+
+/**
+ * The agent a Slack chat's owner messages go to now (CAN-9804): its routed
+ * agent, else the Orchestrator when its record holds the chat (a thread from
+ * before Bot routing), else null for a new conversation.
+ */
+export async function readSlackThreadAgent(
+  chatId: string,
+): Promise<BotId | null> {
+  const agents = await readSlackAgentsForReads();
+  const routed = agents.threads.find((row) => row.chatId === chatId);
+  if (routed !== undefined) return routed.botId;
+  if (agents.unrouted.includes(chatId)) return null;
+  const orchestrator = await readChannelForReads('slack');
+  return orchestrator.chats.some((chat) => chat.chatId === chatId)
+    ? APP_ADVISOR_BOT_ID
+    : null;
+}
+
+/** Records the agent a Slack chat's owner messages go to now (CAN-9804). */
+export function recordSlackThreadAgent(
+  chatId: string,
+  botId: BotId,
+): Promise<void> {
+  return serialized(async () => {
+    const record = await readLaterRecord();
+    const agents = record.slackAgents;
+    if (
+      agents.threads.find((row) => row.chatId === chatId)?.botId === botId &&
+      !agents.unrouted.includes(chatId)
+    )
+      return;
+    const threads = [
+      ...agents.threads.filter((row) => row.chatId !== chatId),
+      { chatId, botId },
+    ];
+    await writeLaterRecord({
+      ...record,
+      slackAgents: {
+        ...agents,
+        threads: threads.slice(
+          Math.max(threads.length - MAX_RECORDED_CHATS, 0),
+        ),
+        unrouted: agents.unrouted.filter((each) => each !== chatId),
+      },
+    });
+  });
+}
+
+/**
+ * Notes that a Slack chat's message went to the Orchestrator without a
+ * routing decision (CAN-9804); see `SlackAgentsRecord.unrouted`. A chat that
+ * already has a routed agent keeps it.
+ */
+export async function markSlackChatUnrouted(chatId: string): Promise<void> {
+  // Most calls find the chat already marked; a peek keeps them off the
+  // record lock every channel's sends share. The lock re-checks.
+  const peek = await readSlackAgentsForReads();
+  if (
+    peek.unrouted.includes(chatId) ||
+    peek.threads.some((row) => row.chatId === chatId)
+  )
+    return;
+  return serialized(async () => {
+    const record = await readLaterRecord();
+    const agents = record.slackAgents;
+    if (
+      agents.unrouted.includes(chatId) ||
+      agents.threads.some((row) => row.chatId === chatId)
+    )
+      return;
+    const unrouted = [...agents.unrouted, chatId];
+    await writeLaterRecord({
+      ...record,
+      slackAgents: {
+        ...agents,
+        unrouted: unrouted.slice(
+          Math.max(unrouted.length - MAX_RECORDED_CHATS, 0),
+        ),
+      },
+    });
+  });
 }
 
 /**
@@ -722,7 +1041,13 @@ export async function conversationsChannelOf(
   chatId: string,
 ): Promise<MessagingChannelId | null> {
   if (entryId === BOT_PRIMARY_SCOPE_ID)
-    return (await isSlackConversationsChat(entryId, chatId)) ? 'slack' : null;
+    return (await isSlackConversationsChat(
+      APP_ADVISOR_PROJECT_ID,
+      entryId,
+      chatId,
+    ))
+      ? 'slack'
+      : null;
   const partOf = await readPartsForReads();
   const channel = MESSAGING_CHANNEL_IDS.find((candidate) => {
     const own = partOf(candidate);
@@ -887,6 +1212,12 @@ export interface HostedOrchestratorDesktopDeps {
    * it did (main's auto-archiver: `archiveIdleChat`). Without it, channel
    * tabs are never capped.
    */
+  /**
+   * Which agent answers a Slack message (CAN-9804): one of the owner's custom
+   * Bots, or null for the Orchestrator. Without it every Slack message goes
+   * to the Orchestrator.
+   */
+  readonly slackAgent?: HostedOrchestratorDeps['slackAgent'];
   readonly archiveIdleTab?: (
     target: {
       readonly projectId: string;
@@ -947,19 +1278,6 @@ const MAX_OPEN_CONVERSATION_TABS_UNREAD = 50;
 export function createHostedOrchestratorDesktop(
   deps: HostedOrchestratorDesktopDeps,
 ): HostedOrchestratorDeps {
-  const command = (
-    entryId: string,
-    commandId: string,
-    body: ChatCommand,
-  ): ChatCommandRequest => ({
-    schemaVersion: 1,
-    commandId,
-    projectId: APP_ADVISOR_PROJECT_ID,
-    worktreeId: entryId,
-    origin: 'portal',
-    command: body,
-  });
-
   /**
    * Whether this computer serves one channel (its flag, or for a channel
    * without one whether the hosted service is available here) and its
@@ -997,6 +1315,7 @@ export function createHostedOrchestratorDesktop(
    * overlap never archive past the cap. Best effort: the send already landed.
    */
   const trimConversationTabs = (
+    home: ConversationsHome,
     channel: MessagingChannelId,
     entryId: string,
     keepChatId: string,
@@ -1004,7 +1323,7 @@ export function createHostedOrchestratorDesktop(
     serializedForChat(`trim\u0000${channel}\u0000${entryId}`, async () => {
       const archiveIdleTab = deps.archiveIdleTab;
       if (archiveIdleTab === undefined) return;
-      const own = await readChannelForReads(channel);
+      const own = await home.read();
       const channelChats = new Set(
         own.chats
           .filter((chat) => chat.entryId === entryId)
@@ -1013,7 +1332,7 @@ export function createHostedOrchestratorDesktop(
       const held = new Set([keepChatId]);
       for (;;) {
         const state = await deps.chatPort().getState({
-          projectId: APP_ADVISOR_PROJECT_ID,
+          projectId: home.projectId,
           worktreeId: entryId,
         });
         const open = state.tabsFile.tabs.filter((tab) =>
@@ -1032,7 +1351,7 @@ export function createHostedOrchestratorDesktop(
         await serializedForChat(`${entryId}\u0000${next.id}`, () =>
           archiveIdleTab(
             {
-              projectId: APP_ADVISOR_PROJECT_ID,
+              projectId: home.projectId,
               worktreeId: entryId,
               chatId: next.id,
             },
@@ -1049,14 +1368,30 @@ export function createHostedOrchestratorDesktop(
       chatId,
       userMessageId,
       commandId,
+      agent,
     }: Parameters<HostedOrchestratorDeps['openSlackTab']>[0],
     attribution: HostedChatAttribution,
     send: () => Promise<ChatCommandResult>,
-  ): Promise<HostedSlackTabOutcome> =>
-    serializedForChat(
+  ): Promise<HostedSlackTabOutcome> => {
+    // Only Slack routes to a custom Bot's home (CAN-9804).
+    const home =
+      channel === 'slack' ? slackHomeFor(agent) : orchestratorHome(channel);
+    const command = (
+      scopeId: string,
+      id: string,
+      body: ChatCommand,
+    ): ChatCommandRequest => ({
+      schemaVersion: 1,
+      commandId: id,
+      projectId: home.projectId,
+      worktreeId: scopeId,
+      origin: 'portal',
+      command: body,
+    });
+    return serializedForChat(
       `${entryId}\u0000${chatId}`,
       async (): Promise<HostedSlackTabOutcome> => {
-        const primary = await readOpenPrimaryChatId().then(
+        const primary = await readOpenPrimaryChatId(home.botId).then(
           (primaryChatId): PrimaryRead => ({ kind: 'read', primaryChatId }),
           (error: unknown): PrimaryRead => {
             logMainProcessWarn(
@@ -1080,7 +1415,7 @@ export function createHostedOrchestratorDesktop(
         // Only a Slack thread an earlier build pinned beside the Primary
         // (CAN-9023) names its scope; it waits there while Bots are off.
         if (entryId === BOT_PRIMARY_SCOPE_ID) {
-          if (channel !== 'slack')
+          if (channel !== 'slack' || home.botId !== APP_ADVISOR_BOT_ID)
             return { status: 'refused', reason: SLACK_THREAD_REMOVED_REFUSAL };
           if (primary.kind === 'unreadable' || primary.primaryChatId === null)
             return {
@@ -1090,12 +1425,12 @@ export function createHostedOrchestratorDesktop(
         }
         const port = deps.chatPort();
         const target = {
-          projectId: APP_ADVISOR_PROJECT_ID,
+          projectId: home.projectId,
           worktreeId: entryId,
           chatId,
         };
         const state = await port.getState({
-          projectId: APP_ADVISOR_PROJECT_ID,
+          projectId: home.projectId,
           worktreeId: entryId,
         });
         const wasOpen = state.tabsFile.tabs.some((tab) => tab.id === chatId);
@@ -1129,15 +1464,15 @@ export function createHostedOrchestratorDesktop(
                 reason: restoreResult.reason ?? SLACK_THREAD_REMOVED_REFUSAL,
               };
           } else {
-            // The Orchestrator's own model, never the generic worktree default.
+            // The home agent's own model (the Orchestrator's, or a custom
+            // Bot's), never the generic worktree default.
             const { model } = await resolveBotChatStartSelection(
               await readPreferencesFile(),
-              APP_ADVISOR_PROJECT_ID,
+              home.projectId,
             );
-            const seed = await resolveRemoteCreateTabSeed(
-              APP_ADVISOR_PROJECT_ID,
-              { model },
-            );
+            const seed = await resolveRemoteCreateTabSeed(home.projectId, {
+              model,
+            });
             if ('noDispatchableModel' in seed)
               return {
                 status: 'refused',
@@ -1223,7 +1558,7 @@ export function createHostedOrchestratorDesktop(
             };
         }
         // Before the send, so a Slack session can read the chat it sends to.
-        await recordConversationChat(channel, entryId, chatId);
+        await recordConversationChat(home, entryId, chatId);
         // Still under this chat's lock: a second delivery of this message
         // waits here, then finds it queued or sent. The lock relies on the
         // send settling once the message is admitted, not when its turn ends.
@@ -1241,7 +1576,7 @@ export function createHostedOrchestratorDesktop(
       const key = `${channel}\u0000${entryId}\u0000${chatId}`;
       if (!trimAfter.delete(key)) return;
       // Outside this chat's lock, so two trims never wait on each other.
-      void trimConversationTabs(channel, entryId, chatId).catch(
+      void trimConversationTabs(home, channel, entryId, chatId).catch(
         (error: unknown) => {
           logMainProcessWarn('Channel conversation tabs could not be capped', {
             error: error instanceof Error ? error.name : 'unknown',
@@ -1249,12 +1584,21 @@ export function createHostedOrchestratorDesktop(
         },
       );
     });
+  };
 
   return {
     slackRequests: () => requests('slack'),
-    slackConversationsEntry: resolveSlackThreadScope,
+    // A message routed to a custom Bot lands in that Bot's own Slack
+    // conversations entry; every other one where it always has (CAN-9804).
+    slackConversationsEntry: (chatId, agent) => {
+      const home = slackHomeFor(agent);
+      return home.botId === APP_ADVISOR_BOT_ID
+        ? resolveSlackThreadScope(chatId)
+        : resolveBotSlackConversationsEntry(home.botId);
+    },
     openSlackTab: (target, attribution, send) =>
       openTab('slack', target, attribution, send),
+    ...(deps.slackAgent === undefined ? {} : { slackAgent: deps.slackAgent }),
     channels: {
       requests,
       conversationsEntry: resolveConversationsEntry,
@@ -1472,22 +1816,22 @@ export async function readChatTurnStatus(
 }
 
 /**
- * Where the turn a channel's message started stands, read from its tab in
- * that channel's conversations entry, or in an earlier one the person
- * deleted since (CAN-7604, generalized by CAN-9004). Only that channel's
- * session reads it. Watcher facts are reported for Slack only, which is the
- * one channel whose web side reads them so far.
+ * Where the turn a message started stands in one home's conversations: its
+ * tab in that home's conversations entry, or in an earlier one the person
+ * deleted since (CAN-7604, generalized by CAN-9004 and CAN-9804).
  */
-export async function readConversationTurnStatus(
+async function readHomeTurnStatus(
+  home: ConversationsHome,
   channel: MessagingChannelId,
   port: HostedOrchestratorChatReads,
   request: { readonly chatId: string; readonly userMessageId: string },
+  withWatchers: boolean,
 ): Promise<HostedSlackTurnStatus> {
-  const own = await readChannelForReads(channel);
+  const own = await home.read();
   // Only a chat the channel sent to has a turn to read.
   const chat = own.chats.find((each) => each.chatId === request.chatId);
   if (chat === undefined) return { state: 'not_found' };
-  const live = new Set(await listWorkEntryIds(APP_ADVISOR_PROJECT_ID));
+  const live = new Set(await listWorkEntryIds(home.projectId));
   // The entry the channel last sent this chat to first, so a poll usually
   // reads one entry; the others only when it doesn't hold the message.
   const entries =
@@ -1500,11 +1844,10 @@ export async function readConversationTurnStatus(
   // The newest entry holding the message answers. A tab without it (an
   // older entry the person restored can share the tab ID) doesn't end the
   // search; its not_found stands only if no entry holds the message.
-  const withWatchers = channel === 'slack' && slackThreadUpdatesWakeAllowed();
   let missing: HostedSlackTurnStatus | undefined;
   for (const entryId of entries) {
     const state = await port.getState({
-      projectId: APP_ADVISOR_PROJECT_ID,
+      projectId: home.projectId,
       worktreeId: entryId,
     });
     const status = await turnStatusIn(
@@ -1513,7 +1856,7 @@ export async function readConversationTurnStatus(
       entryId,
       request.chatId,
       request.userMessageId,
-      APP_ADVISOR_PROJECT_ID,
+      home.projectId,
       { withWatchers },
     );
     if (status === null) continue;
@@ -1524,12 +1867,106 @@ export async function readConversationTurnStatus(
 }
 
 /**
- * Where the turn a Slack message started stands (CAN-7604); see
- * {@link readConversationTurnStatus}.
+ * Where the turn a channel's message started stands, read from its tab in
+ * that channel's conversations entries (CAN-7604, generalized by CAN-9004).
+ * Only that channel's session reads it. Watcher facts are reported for Slack
+ * only, which is the one channel whose web side reads them so far.
  */
-export function readSlackTurnStatus(
+export function readConversationTurnStatus(
+  channel: MessagingChannelId,
   port: HostedOrchestratorChatReads,
   request: { readonly chatId: string; readonly userMessageId: string },
 ): Promise<HostedSlackTurnStatus> {
-  return readConversationTurnStatus('slack', port, request);
+  if (channel === 'slack') return readSlackTurnStatus(port, request);
+  return readHomeTurnStatus(
+    orchestratorHome(channel),
+    channel,
+    port,
+    request,
+    false,
+  );
+}
+
+/**
+ * Every home whose Slack conversations hold `chatId`, the agent it is routed
+ * to first (CAN-9804): a thread that moved keeps its earlier turns in the
+ * home it left.
+ */
+async function slackHomesHolding(
+  chatId: string,
+): Promise<readonly ConversationsHome[]> {
+  const agents = await readSlackAgentsForReads();
+  const routed = agents.threads.find((row) => row.chatId === chatId)?.botId;
+  const botIds: BotId[] = [
+    ...(routed === undefined ? [] : [routed]),
+    APP_ADVISOR_BOT_ID,
+    ...agents.bots
+      .filter((part) => part.chats.some((chat) => chat.chatId === chatId))
+      .map((part) => part.botId),
+  ];
+  return [...new Set(botIds)].map((botId) =>
+    botId === APP_ADVISOR_BOT_ID
+      ? orchestratorHome('slack')
+      : botSlackHome(botId),
+  );
+}
+
+/**
+ * The last name each custom Bot was read with, so a registry read that fails
+ * mid-turn keeps naming the Bot rather than flipping a reply's line back to
+ * the Orchestrator's. One short entry per Bot; a renamed Bot's next read
+ * replaces it.
+ */
+const lastBotNames = new Map<BotId, string>();
+
+/** A custom Bot's name, for a turn status; null when it was never read. */
+async function readBotName(botId: BotId): Promise<string | null> {
+  try {
+    const { getBotRegistryStore } = await import('../../bots/registry-store');
+    const store = getBotRegistryStore();
+    await store.loadForRead();
+    const name = store
+      .snapshot()
+      .find((record) => record.botId === botId)
+      ?.name.trim();
+    if (name === undefined || name === '') return null;
+    lastBotNames.set(botId, name);
+    return name;
+  } catch (error) {
+    logMainProcessWarn('Bot name unreadable for a Slack turn status', {
+      error: error instanceof Error ? error.name : 'unknown',
+    });
+    return lastBotNames.get(botId) ?? null;
+  }
+}
+
+/**
+ * Where the turn a Slack message started stands (CAN-7604), in whichever
+ * home's Slack conversations hold it: the Orchestrator's, or a custom Bot's,
+ * whose name it then carries for the reply's attribution line (CAN-9804).
+ */
+export async function readSlackTurnStatus(
+  port: HostedOrchestratorChatReads,
+  request: { readonly chatId: string; readonly userMessageId: string },
+): Promise<HostedSlackTurnStatus> {
+  const withWatchers = slackThreadUpdatesWakeAllowed();
+  let missing: HostedSlackTurnStatus | undefined;
+  for (const home of await slackHomesHolding(request.chatId)) {
+    const status = await readHomeTurnStatus(
+      home,
+      'slack',
+      port,
+      request,
+      withWatchers,
+    );
+    if (status.state !== 'not_found') {
+      if (home.botId === APP_ADVISOR_BOT_ID) return status;
+      const name = await readBotName(home.botId);
+      if (name === null) return status;
+      const agent: HostedSlackTurnAgent = { kind: 'bot', name };
+      return { ...status, agent };
+    }
+    if (status.worktreeId !== undefined) missing ??= status;
+  }
+  return missing ?? { state: 'not_found' };
 }

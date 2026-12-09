@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import {
+  CORE_CATALOG_SNAPSHOT_GET_PROVIDER_KEY_REVISION,
   CORE_CATALOG_SNAPSHOT_GET_SCHEMA_REVISION,
   CatalogSnapshotGetResultSchema,
 } from '@canopy/protocol/canopy-core';
@@ -18,14 +19,16 @@ import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type { ThinkingLevel } from '@canopy/protocol/thinking';
 import { webCoreLocalId } from '@/lib/chat-authority';
 import { isServedThinkingLevel } from './translate';
+import { webCoreAdvertises } from './web-core-description';
 
 /**
  * The models a web core workspace runs, from `core.catalog.snapshot.get`
  * (CAN-6175 R5). A cloud chat's model id is a Core model definition id the
  * desktop model registry does not know, so its label, thinking levels and
- * fast mode come from here. Read at revision 2 and projected as the web's
- * picker projects them, so the rows group by vendor and family and carry
- * the AI Credits source, the Legacy flag and the default (CAN-6753).
+ * fast mode come from here. Read at revision 2 (6 with the person's own-key
+ * models, where served) and projected as the web's picker projects them, so
+ * the rows group by vendor and family and carry the AI Credits source, the
+ * own-key sections, the Legacy flag and the default (CAN-6753).
  */
 export interface WebCoreModelCatalogState {
   /** Each workspace's models by id, keyed by the qualified workspace id. */
@@ -99,8 +102,15 @@ async function readCatalog(
     scope: { workspaceId },
     kinds: ['model'],
     includeUnavailable: false,
-    // Revision 2 answers the hosted catalog the web's picker reads.
-    revision: CORE_CATALOG_SNAPSHOT_GET_SCHEMA_REVISION,
+    // Revision 2 answers the hosted catalog the web's picker reads; revision
+    // 6, where the web core serves it, adds the person's own-key `byok/`
+    // models, which the shared picker lists under each key.
+    revision: webCoreAdvertises(
+      'core.catalog.snapshot.get',
+      CORE_CATALOG_SNAPSHOT_GET_PROVIDER_KEY_REVISION,
+    )
+      ? CORE_CATALOG_SNAPSHOT_GET_PROVIDER_KEY_REVISION
+      : CORE_CATALOG_SNAPSHOT_GET_SCHEMA_REVISION,
   });
   if (!reply.ok)
     throw new CatalogReadError(
@@ -235,6 +245,18 @@ export function reloadWebCoreModelCatalog(
   );
 }
 
+/** Reads each workspace again, as `reloadWebCoreModelCatalog` does. */
+function reloadWebCoreModelCatalogs(
+  projectIds: Iterable<string>,
+  invoker: () => CoreCoworkInvoker | null,
+): Promise<void> {
+  return Promise.all(
+    [...new Set(projectIds)].map((projectId) =>
+      reloadWebCoreModelCatalog(projectId, invoker),
+    ),
+  ).then(() => undefined);
+}
+
 /**
  * Reads again every workspace whose picker lists locked models, and every
  * workspace whose first read is still in flight, which may list some.
@@ -242,15 +264,30 @@ export function reloadWebCoreModelCatalog(
 export function reloadLockedWebCoreModelCatalogs(
   invoker: () => CoreCoworkInvoker | null,
 ): Promise<void> {
-  const projectIds = new Set([
-    ...Object.keys(useWebCoreModelCatalogStore.getState().lockedByProject),
-    ...reads.keys(),
-  ]);
-  return Promise.all(
-    [...projectIds].map((projectId) =>
-      reloadWebCoreModelCatalog(projectId, invoker),
-    ),
-  ).then(() => undefined);
+  return reloadWebCoreModelCatalogs(
+    [
+      ...Object.keys(useWebCoreModelCatalogStore.getState().lockedByProject),
+      ...reads.keys(),
+    ],
+    invoker,
+  );
+}
+
+/**
+ * Reads again every workspace whose models are listed or being read: the
+ * person's own API keys changed, or the connection now answers the revision
+ * that lists own-key models, so a read made before either is out of date.
+ */
+export function reloadAllWebCoreModelCatalogs(
+  invoker: () => CoreCoworkInvoker | null,
+): Promise<void> {
+  return reloadWebCoreModelCatalogs(
+    [
+      ...Object.keys(useWebCoreModelCatalogStore.getState().byProject),
+      ...reads.keys(),
+    ],
+    invoker,
+  );
 }
 
 /** Try again on a workspace whose catalog could not be read. */

@@ -1294,6 +1294,7 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     // CAN-9555: migrating a legacy Orchestrator task creates a Bot and
     // archives the task as this computer's person, as `botsCreate` does.
     botsMigrateLegacyTask: 'blocked',
+    botsLegacyTaskMigrationState: 'blocked',
     // CAN-7405: Bot settings edit, delete and read a custom Bot as this
     // computer's person, so only this computer's own windows reach them; main
     // refuses bridges too. The web shows Bot settings read-only.
@@ -1607,6 +1608,9 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     // Its channel-neutral twin (CAN-9004), the same way, to any messaging
     // channel's session.
     appAdvisorMessagingTurnStatus: 'tunnel',
+    // A Slack session's relevance check (CAN-9803), the same way: served by
+    // the host session itself, Slack sessions only.
+    appAdvisorSlackRelevance: 'tunnel',
     // The workflow webhook binding authority's calls, served by the host
     // session itself to a `webhook-workflow` session only, never through the
     // bridge window; every other controller is refused them.

@@ -346,7 +346,17 @@ export interface RemoteControlServiceDeps {
    */
   hostedOrchestratorReads?: {
     readsChat(entryId: string, chatId: string): Promise<boolean>;
+    /**
+     * The project a transcript read of this chat is served from, or null to
+     * refuse it (CAN-9804): a Slack chat routed to a custom Bot lives in that
+     * Bot's home. The host then admits the read with this one call instead
+     * of `readsChat`. Without it every read stays in the Orchestrator's
+     * project.
+     */
+    readProject?(entryId: string, chatId: string): Promise<string | null>;
     turnStatus(request: unknown): Promise<unknown>;
+    /** A Slack session's relevance check (CAN-9803). */
+    relevance?(request: unknown): Promise<unknown>;
   };
   /**
    * Every later messaging channel's Orchestrator reads (CAN-9004), the same
@@ -2228,7 +2238,9 @@ export class RemoteControlService {
   private hostedOrchestratorFor(client: HostedFirstPartyClient | undefined): {
     hostedOrchestrator?: {
       readsChat(entryId: string, chatId: string): Promise<boolean>;
+      readProject?(entryId: string, chatId: string): Promise<string | null>;
       turnStatus(request: unknown): Promise<unknown>;
+      relevance?(request: unknown): Promise<unknown>;
     };
   } {
     if (client === undefined || !isHostedMessagingFirstPartyClient(client))

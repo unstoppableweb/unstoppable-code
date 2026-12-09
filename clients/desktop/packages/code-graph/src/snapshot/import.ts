@@ -32,6 +32,13 @@ import { clearCodeGraphSummaryProjection } from '../summary-projection';
 import { rebuildSymbolFts } from '../store/fts';
 import type { CodeGraphStore } from '../store/graph-store';
 import { readBundledGrammarManifest } from './export';
+import { withImmediateTransactionAsync } from '../store/database';
+import {
+  scanSnapshotJsonFile,
+  SnapshotFileChangedError,
+  type SnapshotArrayKey,
+  type SnapshotJsonShape,
+} from './stream-json';
 
 /**
  * Thrown when a snapshot's `schemaVersion` does not match the version this
@@ -766,5 +773,388 @@ export async function importCodeGraphSnapshotFromFile(input: {
     repoId: input.repoId,
     rootPath: input.rootPath,
     envelope,
+  });
+}
+
+const SNAPSHOT_IMPORT_BATCH_ROWS = 1_000;
+
+interface SnapshotFileCounts {
+  files: number;
+  symbols: number;
+  edges: number;
+}
+
+// `parseCodeGraphSnapshotEnvelope`'s checks for one streamed document, kept
+// in its order: the top level and grammars, each array's first malformed
+// element, a duplicate file, the symbols' then the edges' references, then
+// generatedAt and the repository fields. Recording each first problem and
+// throwing them in that order gives the whole-document refusal for any
+// single fault, whatever order the document's keys come in.
+class SnapshotFileChecker {
+  public readonly counts: SnapshotFileCounts = {
+    files: 0,
+    symbols: 0,
+    edges: 0,
+  };
+  private readonly parseErrors = new Map<SnapshotArrayKey, unknown>();
+  private readonly knownRelativePaths = new Map<string, number>();
+  private duplicateFile: string | null = null;
+  private readonly allQualifiedNames = new Set<string>();
+  private seenQualifiedNames = new Set<string>();
+  private symbolProblem: string | null = null;
+  private edgeProblem: string | null = null;
+
+  public parse(key: SnapshotArrayKey, index: number, value: unknown): void {
+    this.counts[key] += 1;
+    if (this.parseErrors.has(key)) {
+      return;
+    }
+    try {
+      if (key === 'files') {
+        const { relativePath } = parseSnapshotFile(value, index);
+        if (this.knownRelativePaths.has(relativePath)) {
+          this.duplicateFile ??= relativePath;
+        } else {
+          this.knownRelativePaths.set(relativePath, index);
+        }
+      } else if (key === 'symbols') {
+        this.allQualifiedNames.add(
+          parseSnapshotSymbol(value, index).qualifiedName,
+        );
+      } else {
+        parseSnapshotEdge(value, index);
+      }
+    } catch (error) {
+      this.parseErrors.set(key, error);
+    }
+  }
+
+  /** Resets the reference checks before a second pass over the arrays. */
+  public restartReferences(): void {
+    this.seenQualifiedNames = new Set<string>();
+    this.symbolProblem = null;
+    this.edgeProblem = null;
+  }
+
+  public checkReferences(
+    key: SnapshotArrayKey,
+    index: number,
+    value: unknown,
+  ): void {
+    if (key === 'symbols' && this.symbolProblem === null) {
+      const symbol = parseSnapshotSymbol(value, index);
+      if (this.seenQualifiedNames.has(symbol.qualifiedName)) {
+        this.symbolProblem = `Snapshot import: duplicate symbols entry for "${symbol.qualifiedName}".`;
+      } else if (!this.knownRelativePaths.has(symbol.filePath)) {
+        this.symbolProblem =
+          `Snapshot import: symbol "${symbol.qualifiedName}" references a ` +
+          `file not present in the snapshot's files list: "${symbol.filePath}".`;
+      }
+      this.seenQualifiedNames.add(symbol.qualifiedName);
+    } else if (key === 'edges' && this.edgeProblem === null) {
+      const edge = parseSnapshotEdge(value, index);
+      if (!this.knownRelativePaths.has(edge.sourceFilePath)) {
+        this.edgeProblem =
+          `Snapshot import: an edge references a file not present in the ` +
+          `snapshot's files list: "${edge.sourceFilePath}".`;
+      } else if (
+        edge.sourceQualifiedName !== null &&
+        !this.allQualifiedNames.has(edge.sourceQualifiedName)
+      ) {
+        this.edgeProblem =
+          `Snapshot import: an edge references a source symbol not present in ` +
+          `the snapshot's symbols list: "${edge.sourceQualifiedName}".`;
+      } else if (
+        edge.targetQualifiedName !== null &&
+        !this.allQualifiedNames.has(edge.targetQualifiedName)
+      ) {
+        this.edgeProblem =
+          `Snapshot import: an edge references a target symbol not present in ` +
+          `the snapshot's symbols list: "${edge.targetQualifiedName}".`;
+      }
+    }
+  }
+
+  /** A file's position in the files array, which orders the import's writes. */
+  public fileIndex(relativePath: string): number {
+    return this.knownRelativePaths.get(relativePath) ?? -1;
+  }
+
+  public get parsed(): boolean {
+    return this.parseErrors.size === 0;
+  }
+
+  /** Throws the first problem `parseCodeGraphSnapshotEnvelope` would. */
+  public finish(skeleton: unknown): CodeGraphSnapshotEnvelope {
+    // The top-level checks, without the late generatedAt and repository
+    // field checks, which come after every element and reference check.
+    parseCodeGraphSnapshotEnvelope(withEarlyFieldsOnly(skeleton));
+    for (const key of ['files', 'symbols', 'edges'] as const) {
+      if (this.parseErrors.has(key)) {
+        throw this.parseErrors.get(key);
+      }
+    }
+    if (this.duplicateFile !== null) {
+      throw new Error(
+        `Snapshot import: duplicate files entry for "${this.duplicateFile}".`,
+      );
+    }
+    if (this.symbolProblem !== null) {
+      throw new Error(this.symbolProblem);
+    }
+    if (this.edgeProblem !== null) {
+      throw new Error(this.edgeProblem);
+    }
+    return parseCodeGraphSnapshotEnvelope(skeleton);
+  }
+}
+
+function withEarlyFieldsOnly(skeleton: unknown): unknown {
+  if (!isRecord(skeleton)) {
+    return skeleton;
+  }
+  return {
+    ...skeleton,
+    generatedAt: '',
+    repository: isRecord(skeleton.repository)
+      ? { ...skeleton.repository, repoId: '', gitHead: null }
+      : skeleton.repository,
+  };
+}
+
+// Pass 1 checks the file and later passes trust that check, so each must
+// read exactly the bytes pass 1 read.
+function requireSameFile(
+  checked: SnapshotJsonShape,
+  read: SnapshotJsonShape,
+): void {
+  if (read.digest !== checked.digest) {
+    throw new SnapshotFileChangedError();
+  }
+}
+
+function inCanonicalOrder(keyOrder: readonly string[]): boolean {
+  const files = keyOrder.indexOf('files');
+  const symbols = keyOrder.indexOf('symbols');
+  const edges = keyOrder.indexOf('edges');
+  return files < symbols && symbols < edges;
+}
+
+/**
+ * `importCodeGraphSnapshotFromFile` for a snapshot of any size: the same
+ * checks, refusals and result, reading the file in passes instead of parsing
+ * it whole. The first pass checks it (a second checks references when its
+ * arrays aren't in files, symbols, edges order); nothing is written unless
+ * it passes. Then, in one write transaction, a claim pass over the edges
+ * picks the winner of each set of colliding edges, and the apply pass
+ * writes files, then symbols and edges in batches, then the derived clear,
+ * metadata and full-text rebuild that `applyCodeGraphSnapshot` ends with.
+ *
+ * That tail comes from calling `applyCodeGraphSnapshot` with an empty
+ * envelope inside this transaction, so this import depends on two of its
+ * properties: with no files, symbols or edges it writes nothing but the
+ * repository row and the tail, and its `withImmediateTransaction` joins a
+ * transaction already open on the connection instead of starting one. A
+ * change to either breaks this import; the snapshot golden's graph
+ * comparison against the whole-document import is the guard.
+ */
+export async function importCodeGraphSnapshotStream(input: {
+  store: CodeGraphStore;
+  db: CodeGraphDatabase;
+  repoId: string;
+  rootPath: string;
+  inPath: string;
+}): Promise<CodeGraphSnapshotImportResult> {
+  const checker = new SnapshotFileChecker();
+  const shape = await scanSnapshotJsonFile({
+    path: input.inPath,
+    arrays: ['files', 'symbols', 'edges'],
+    onElement: (key, index, value) => {
+      checker.parse(key, index, value);
+      if (checker.parsed) {
+        checker.checkReferences(key, index, value);
+      }
+    },
+  });
+  const canonical = inCanonicalOrder(shape.keyOrder);
+  if (!canonical && checker.parsed) {
+    checker.restartReferences();
+    for (const key of ['symbols', 'edges'] as const) {
+      requireSameFile(
+        shape,
+        await scanSnapshotJsonFile({
+          path: input.inPath,
+          arrays: [key],
+          onElement: (elementKey, index, value) =>
+            checker.checkReferences(elementKey, index, value),
+        }),
+      );
+    }
+  }
+  const head = checker.finish(shape.skeleton);
+  const { counts } = checker;
+
+  return withImmediateTransactionAsync(input.db, async () => {
+    input.store.upsertRepository({
+      repoId: input.repoId,
+      rootPath: input.rootPath,
+      gitHead: head.repository.gitHead,
+    });
+    input.db.exec(
+      'CREATE TEMP TABLE IF NOT EXISTS snapshot_import_edge_claims (id TEXT PRIMARY KEY, file_index INTEGER NOT NULL, edge_index INTEGER NOT NULL) WITHOUT ROWID; DELETE FROM temp.snapshot_import_edge_claims;',
+    );
+    try {
+      // The whole-document import keeps the first of colliding edges in
+      // files-array order, then edge order. Edges stream in edge order, so a
+      // claim pass first records each id's winner by (file, edge) position,
+      // and the apply pass writes only the winners.
+      const claimEdgeId = input.db.prepare(
+        `INSERT INTO temp.snapshot_import_edge_claims (id, file_index, edge_index) VALUES (?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET file_index = excluded.file_index, edge_index = excluded.edge_index
+         WHERE excluded.file_index < file_index
+           OR (excluded.file_index = file_index AND excluded.edge_index < edge_index)`,
+      );
+      const winsEdgeId = input.db.prepare(
+        'SELECT 1 FROM temp.snapshot_import_edge_claims WHERE id = ? AND file_index = ? AND edge_index = ?',
+      );
+      requireSameFile(
+        shape,
+        await scanSnapshotJsonFile({
+          path: input.inPath,
+          arrays: ['edges'],
+          onElement: (_key, index, value) => {
+            const snapshotEdge = parseSnapshotEdge(value, index);
+            claimEdgeId.run(
+              toEdgeRecord({ edge: snapshotEdge, repoId: input.repoId }).id,
+              checker.fileIndex(snapshotEdge.sourceFilePath),
+              index,
+            );
+          },
+        }),
+      );
+      let symbolBatch: CodeGraphSymbolRecord[] = [];
+      let edgeBatch: CodeGraphEdgeRecord[] = [];
+      let edgesInserted = 0;
+      let edgesDropped = 0;
+      // The whole-document import applies files in their array order, so its
+      // first collision warnings are those of the earliest files; edges here
+      // arrive in edge order instead, so keep the earliest by file, then by
+      // edge, to report the same ones.
+      const collisions: Array<{
+        fileIndex: number;
+        edgeIndex: number;
+        message: string;
+      }> = [];
+      const flush = (): void => {
+        input.store.insertSymbols(symbolBatch);
+        input.store.insertEdges(edgeBatch);
+        symbolBatch = [];
+        edgeBatch = [];
+      };
+      const apply = (
+        key: SnapshotArrayKey,
+        index: number,
+        value: unknown,
+      ): void => {
+        if (key === 'files') {
+          input.store.replaceFileFacts({
+            file: toFileRecord({
+              file: parseSnapshotFile(value, index),
+              repoId: input.repoId,
+              rootPath: input.rootPath,
+            }),
+            symbols: [],
+            edges: [],
+          });
+          return;
+        }
+        if (key === 'symbols') {
+          symbolBatch.push(
+            toSymbolRecord({
+              symbol: parseSnapshotSymbol(value, index),
+              repoId: input.repoId,
+            }),
+          );
+        } else {
+          const snapshotEdge = parseSnapshotEdge(value, index);
+          const record = toEdgeRecord({
+            edge: snapshotEdge,
+            repoId: input.repoId,
+          });
+          const fileIndex = checker.fileIndex(snapshotEdge.sourceFilePath);
+          if (winsEdgeId.get(record.id, fileIndex, index) === undefined) {
+            edgesDropped += 1;
+            collisions.push({
+              fileIndex,
+              edgeIndex: index,
+              message:
+                `Dropped duplicate reconstructed edge in "${snapshotEdge.sourceFilePath}": ` +
+                `${snapshotEdge.kind}` +
+                `${snapshotEdge.line === null ? '' : ` at line ${snapshotEdge.line}`}` +
+                `${snapshotEdge.targetRef === null ? '' : ` (targetRef "${snapshotEdge.targetRef}")`}` +
+                ' collides with an already-imported edge.',
+            });
+            collisions.sort(
+              (a, b) => a.fileIndex - b.fileIndex || a.edgeIndex - b.edgeIndex,
+            );
+            collisions.length = Math.min(
+              collisions.length,
+              SNAPSHOT_IMPORT_MAX_COLLISION_WARNINGS,
+            );
+          } else {
+            edgesInserted += 1;
+            edgeBatch.push(record);
+          }
+        }
+        if (
+          symbolBatch.length + edgeBatch.length >=
+          SNAPSHOT_IMPORT_BATCH_ROWS
+        ) {
+          flush();
+        }
+      };
+      const passes: SnapshotArrayKey[][] = canonical
+        ? [['files', 'symbols', 'edges']]
+        : [['files'], ['symbols'], ['edges']];
+      for (const arrays of passes) {
+        const applied = await scanSnapshotJsonFile({
+          path: input.inPath,
+          arrays,
+          onElement: apply,
+        });
+        // Rows this pass wrote from a changed file roll back with the throw.
+        requireSameFile(shape, applied);
+        flush();
+      }
+
+      // The tail every import ends with (grammar warnings, the derived
+      // clear, metadata and the full-text rebuild), from the one place that
+      // defines it, inside this same write transaction (see the doc comment
+      // for what this relies on).
+      const tail = await applyCodeGraphSnapshot({
+        store: input.store,
+        db: input.db,
+        repoId: input.repoId,
+        rootPath: input.rootPath,
+        envelope: { ...head, files: [], symbols: [], edges: [] },
+      });
+      const warnings = [
+        ...tail.warnings,
+        ...collisions.map((collision) => collision.message),
+      ];
+      if (edgesDropped > collisions.length) {
+        warnings.push(
+          `+${edgesDropped - collisions.length} more duplicate reconstructed edge(s) dropped.`,
+        );
+      }
+      return {
+        warnings,
+        filesImported: counts.files,
+        symbolsImported: counts.symbols,
+        edgesImported: edgesInserted,
+      };
+    } finally {
+      input.db.exec('DROP TABLE IF EXISTS temp.snapshot_import_edge_claims;');
+    }
   });
 }

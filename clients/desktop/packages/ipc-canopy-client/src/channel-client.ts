@@ -4,7 +4,10 @@ import type {
   REMOTE_IPC_CHANNELS,
   RemoteIpcChannel,
 } from '@canopy/protocol/remote-control/channels';
-import type { BrowserRemoteIpcTransport } from '@canopy/protocol/remote-control';
+import type {
+  BrowserRemoteIpcTransport,
+  InvokeDeadline,
+} from '@canopy/protocol/remote-control';
 
 /** Accepts a reply or push payload of the expected shape. */
 export type Decoder<T> = (value: unknown) => value is T;
@@ -63,6 +66,17 @@ export interface ChannelClient {
     args: readonly unknown[],
     installRefreshToken: string,
   ): Promise<unknown>;
+  /**
+   * Invoke and decode, giving up at `deadline.expiresAt`; `onSettled` runs
+   * once the call really ends. Present only where the transport has
+   * deadlines; without it, callers invoke as usual (CAN-9494 K15).
+   */
+  invokeWithDeadline?<T>(
+    channel: RemoteIpcChannel,
+    decode: Decoder<T>,
+    deadline: InvokeDeadline,
+    ...args: unknown[]
+  ): Promise<T>;
   /** Invoke for its effect; the reply is ignored. */
   invokeVoid(channel: RemoteIpcChannel, ...args: unknown[]): Promise<void>;
   /**
@@ -109,9 +123,18 @@ export function createChannelClient(
     channel: RemoteIpcChannel,
     args: readonly unknown[],
     installRefreshToken?: string,
+    deadline?: InvokeDeadline,
   ): Promise<unknown> => {
-    authorize(channel);
     try {
+      authorize(channel);
+    } catch (error) {
+      // Refused here: nothing was sent, so nothing is left to settle.
+      deadline?.onSettled?.();
+      throw error;
+    }
+    try {
+      if (deadline !== undefined && transport.invokeWithDeadline)
+        return await transport.invokeWithDeadline(channel, args, deadline);
       if (
         installRefreshToken !== undefined &&
         transport.invokeWithInstallRefreshToken !== undefined
@@ -136,6 +159,20 @@ export function createChannelClient(
       if (!decode(reply)) throw new RemoteIpcMalformedReplyError(channel);
       return reply;
     },
+    ...(transport.invokeWithDeadline === undefined
+      ? {}
+      : {
+          async invokeWithDeadline<T>(
+            channel: RemoteIpcChannel,
+            decode: Decoder<T>,
+            deadline: InvokeDeadline,
+            ...args: unknown[]
+          ): Promise<T> {
+            const reply = await call(channel, args, undefined, deadline);
+            if (!decode(reply)) throw new RemoteIpcMalformedReplyError(channel);
+            return reply;
+          },
+        }),
     invokeWithInstallRefreshToken: (channel, args, installRefreshToken) =>
       call(channel, args, installRefreshToken),
     async invokeVoid(

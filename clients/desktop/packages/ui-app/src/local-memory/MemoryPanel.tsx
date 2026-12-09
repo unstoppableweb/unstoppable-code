@@ -782,7 +782,7 @@ export function MemoryPanel({
         if (!linked && !web) return <span>{children}</span>;
         return (
           <TextLink
-            variant="inherited"
+            variant="inline"
             target={undefined}
             rel={linked ? undefined : 'noopener noreferrer'}
             href={href ?? ''}

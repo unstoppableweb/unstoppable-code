@@ -57,9 +57,18 @@ import {
 import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
-import type { BotSettingsFile, BotSettingsPatch } from '../bots/bot-settings';
+import {
+  BotSettingsUnreadableError,
+  type BotSettingsFile,
+  type BotSettingsPatch,
+} from '../bots/bot-settings';
 import { BOT_CREATE_MAX_INSTRUCTIONS_LENGTH } from './bot-create';
 import { registerIpcHandler } from './register';
+
+const SETTINGS_UNREADABLE = {
+  kind: 'refused',
+  reason: 'settings_unreadable',
+} as const satisfies BotSettingsSaveResponse;
 
 /**
  * The person at this computer, as for New Bot: the registry's validation,
@@ -374,6 +383,20 @@ export function createBotSettingsHandlers(
     };
   };
 
+  // CAN-9525: an unreadable settings file is a refusal Bot settings can
+  // name, not an unknown failure. Nothing was written.
+  const updateReadableSettings = async (
+    botId: BotId,
+    patch: BotSettingsPatch,
+  ): Promise<BotSettingsFile | null> => {
+    try {
+      return await dependencies.updateSettings(botId, patch);
+    } catch (error: unknown) {
+      if (error instanceof BotSettingsUnreadableError) return null;
+      throw error;
+    }
+  };
+
   const save: BotSettingsHandlers['save'] = async (event, request) => {
     admit(event);
     const parsed = saveRequestSchema.safeParse(request);
@@ -391,7 +414,7 @@ export function createBotSettingsHandlers(
           }),
         };
       case 'retention': {
-        const saved = await dependencies.updateSettings(botId, {
+        const saved = await updateReadableSettings(botId, {
           ...(next.archiveRetentionDays === undefined
             ? {}
             : { archiveRetentionDays: next.archiveRetentionDays }),
@@ -399,6 +422,7 @@ export function createBotSettingsHandlers(
             ? {}
             : { autoArchiveDays: next.autoArchiveDays }),
         });
+        if (saved === null) return SETTINGS_UNREADABLE;
         return {
           kind: 'retention',
           archiveRetentionDays: normalizeArchiveRetentionDays(
@@ -410,9 +434,10 @@ export function createBotSettingsHandlers(
       case 'plugins': {
         const pluginSelections: ChatTabPluginSelections =
           normalizePluginSelections(next.pluginSelections);
-        const saved = await dependencies.updateSettings(botId, {
+        const saved = await updateReadableSettings(botId, {
           pluginSelections,
         });
+        if (saved === null) return SETTINGS_UNREADABLE;
         return {
           kind: 'plugins',
           pluginSelections: saved.definition.pluginSelections,

@@ -134,7 +134,7 @@ function MissingGitView({
               e.preventDefault();
               openExternal(GIT_HOMEPAGE_URL);
             }}
-            variant="inherited-underlined"
+            variant="inline"
             data-testid="git-gate-git-link"
           >
             Git

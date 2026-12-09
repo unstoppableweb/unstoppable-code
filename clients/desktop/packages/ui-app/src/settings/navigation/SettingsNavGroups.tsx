@@ -9,6 +9,11 @@ import {
 import { AttentionDot } from '@canopy/ui-shared/components/settings/AttentionDot';
 import { SidebarPageNavGroup } from '../../sidebar';
 import type { SettingsLinkComponent } from '../host';
+import type { OrganizationSettingsNavModel } from '@canopy/protocol/settings';
+import {
+  canEditOrg,
+  visibleOrganizationSettingsSubtabs,
+} from '@canopy/protocol/settings/organization-permissions';
 import {
   organizationNavGroups,
   type SettingsNavGroup,
@@ -117,16 +122,51 @@ export interface SettingsNavGroupsProps {
   readonly testIdPrefix: string;
   /** The groups' rows are still loading: sample rows stand in for them. */
   readonly loading?: boolean;
+  /**
+   * The loading organization's stand-in, so the sample has about as many
+   * rows as the real ones and the rail below barely moves when they arrive.
+   */
+  readonly loadingOrganization?: Pick<
+    OrganizationSettingsNavModel,
+    'viewerRole' | 'isPersonal'
+  > | null;
 }
 
-/** Plain rows of an organization's shape, measured while its rows load. */
-const LOADING_SAMPLE_GROUPS = organizationNavGroups({
-  id: 'loading',
-  name: '',
-  visibleTabs: ['members', 'groups', 'projects', 'memory'],
-  disabledTabs: [],
-  billingNeedsAttention: false,
-});
+/**
+ * Sample rows for an organization whose rows are loading, shaped by the
+ * viewer's role as the server shapes the real ones (see
+ * `buildOrganizationSettingsNavModel`). Flags the rail can't see yet assume
+ * the common case: projects and memory on, transcripts and billing off.
+ */
+function loadingSampleGroups(
+  organization: SettingsNavGroupsProps['loadingOrganization'],
+): SettingsNavGroup[] {
+  const personal = organization?.isPersonal === true;
+  const viewerRole = organization?.viewerRole ?? 'MEMBER';
+  const admin = canEditOrg(viewerRole);
+  const settingsSubtabs = visibleOrganizationSettingsSubtabs({
+    viewerRole,
+    personal,
+    lapsed: false,
+    billingEnabled: false,
+    canViewUsageStats: admin,
+    externalAgentsPolicy: false,
+  });
+  const tabs: OrganizationSettingsNavModel['visibleTabs'] = personal
+    ? []
+    : admin
+      ? ['members', 'groups', 'projects', 'memory']
+      : ['members', 'groups', 'projects'];
+  return organizationNavGroups({
+    id: 'loading',
+    name: '',
+    // The Settings pages draw only under the Settings tab, as in the real rail.
+    visibleTabs: settingsSubtabs.length > 0 ? [...tabs, 'settings'] : tabs,
+    disabledTabs: [],
+    billingNeedsAttention: false,
+    settingsSubtabs,
+  });
+}
 
 /**
  * Hosted settings rail groups: the account's pages or an organization's
@@ -141,12 +181,13 @@ export function SettingsNavGroups({
   onNavigate,
   testIdPrefix,
   loading = false,
+  loadingOrganization = null,
 }: SettingsNavGroupsProps): JSX.Element {
   if (loading)
     return (
       <Skeleton loading label="Loading settings">
         <SettingsNavGroups
-          groups={LOADING_SAMPLE_GROUPS}
+          groups={loadingSampleGroups(loadingOrganization)}
           currentKey={null}
           LinkComponent={LinkComponent}
           testIdPrefix={`${testIdPrefix}loading-`}

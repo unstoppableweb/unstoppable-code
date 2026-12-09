@@ -20,9 +20,10 @@ export type TerminalOutputDemandTarget = object &
  * its own connection, so main relays it there: over the window's stream
  * cap, before its grant lands, after the window hands it back, or from an
  * older daemon that admits no windows. A window hands a terminal back, and
- * so ends its ask, when its last view of it unmounts. A page that reloads
- * cannot say so: its asks stay until the terminal ends or the window is
- * destroyed, as main read every terminal before.
+ * so ends its ask, when its last view of it unmounts. A window whose page
+ * reloads or whose renderer goes ends its asks in the step its admission
+ * resets it; a page main never admitted keeps them until the terminal ends
+ * or the window is destroyed.
  */
 export interface TerminalOutputDemand {
   wants(terminalId: string, readsDirectly: ReadsDirectly): boolean;
@@ -32,6 +33,8 @@ export interface TerminalOutputDemand {
   noteReleased(target: object, terminalId: string): void;
   /** The terminal ended. */
   forget(terminalId: string): void;
+  /** The window's page reloaded or its renderer went: its asks end. */
+  forgetTarget(target: object): void;
   /** Something a `wants` answer reads changed, for one terminal or all. */
   changed(terminalId?: string): void;
   onChange(listener: (terminalId?: string) => void): () => void;
@@ -78,6 +81,12 @@ export function createTerminalOutputDemand(port: {
         terminals.delete(terminalId);
         if (terminals.size === 0) asks.delete(target);
       }
+    },
+    forgetTarget(target) {
+      const terminals = asks.get(target);
+      if (!terminals) return;
+      asks.delete(target);
+      for (const terminalId of terminals) changed(terminalId);
     },
     changed,
     onChange(listener) {

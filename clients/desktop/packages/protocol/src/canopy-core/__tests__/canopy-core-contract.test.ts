@@ -120,6 +120,31 @@ import {
   CoreChatSnapshotGetResultSchema,
 } from '../core/chat/snapshot';
 import {
+  CORE_APPROVAL_INSTRUCTION_DEFINITIONS,
+  CORE_APPROVAL_REQUEST_EVENTS_GRANT_OFFER_REVISION,
+  CORE_APPROVAL_REQUEST_LIST_GRANT_OFFER_REVISION,
+  CORE_APPROVAL_REQUEST_RESPOND_GRANT_OFFER_REVISION,
+  CORE_APPROVAL_QUERY_DEFINITIONS,
+  CORE_APPROVAL_STREAM_DEFINITIONS,
+  CoreApprovalGrantOfferSchema,
+  CoreApprovalListedRequestSchema,
+  CoreApprovalNegotiatedListedRequestSchema,
+  CoreApprovalNegotiatedRequestEventsItemSchema,
+  CoreApprovalNegotiatedRequestSchema,
+  CoreApprovalRequestEventsParamsSchema,
+  CoreApprovalRequestListParamsSchema,
+  CoreApprovalRequestSchema,
+  CoreApprovalSecretInputSchema,
+  listedRequestsForEarlierReader,
+  refuseEarlierRespond,
+  requestEventForEarlierReader,
+} from '../core/approval/operations';
+import {
+  CORE_CLIENT_REQUEST_INSTRUCTION_DEFINITIONS,
+  CORE_CLIENT_REQUEST_KINDS,
+  CORE_CLIENT_REQUEST_STREAM_DEFINITIONS,
+} from '../core/client/requests';
+import {
   CoreChatQueueEntryCancelParamsSchema,
   CoreChatQueueEntryForceParamsSchema,
   CoreChatQueueEntryUpdateParamsSchema,
@@ -5134,5 +5159,590 @@ describe('CAN-6803 bounded Git fact contracts', () => {
         idempotency: 'inherent',
       });
     }
+  });
+});
+
+describe('approval answers grant only offered rules and secrets carry no value (CAN-9137)', () => {
+  const respond =
+    CORE_APPROVAL_INSTRUCTION_DEFINITIONS['core.approval.request.respond']
+      .params;
+  const answer = {
+    requestId: 'request-1',
+    policyRevision: 3,
+    decision: 'allow',
+    stopTurn: false,
+    message: null,
+    _meta: { idempotencyKey: 'key-1' },
+  };
+  const granting = (grantId: string | null, extra: object = {}): object => ({
+    ...answer,
+    revision: CORE_APPROVAL_REQUEST_RESPOND_GRANT_OFFER_REVISION,
+    createRule: null,
+    grantId,
+    ...extra,
+  });
+  const parses = (params: object): boolean => respond.safeParse(params).success;
+
+  it('keeps the existing answer and grants a rule only by offered ID at its revision', () => {
+    expect(parses({ ...answer, createRule: null })).toBe(true);
+    expect(parses({ ...answer, createRule: 'suggested' })).toBe(true);
+    expect(parses(granting('grant-1'))).toBe(true);
+    expect(parses(granting(null))).toBe(true);
+    // A caller never names a scope or target of its own.
+    expect(
+      parses(
+        granting('grant-1', {
+          scope: 'global',
+          target: { kind: 'tool', toolName: 'Bash' },
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      parses({
+        ...granting(null),
+        rule: { scope: 'session', target: { kind: 'tool', toolName: 'Bash' } },
+      }),
+    ).toBe(false);
+    // An ID outside its revision, or beside a suggested rule, is refused.
+    expect(parses({ ...answer, createRule: null, grantId: 'grant-1' })).toBe(
+      false,
+    );
+    expect(parses(granting('grant-1', { createRule: 'suggested' }))).toBe(
+      false,
+    );
+  });
+
+  it('negotiates one revision on list, events and respond for offers, secrets and no deadline', () => {
+    expect(
+      CoreApprovalRequestListParamsSchema.safeParse({
+        scope: { workspaceId: 'workspace-1' },
+        states: ['pending'],
+        cursor: null,
+        limit: 50,
+        revision: CORE_APPROVAL_REQUEST_LIST_GRANT_OFFER_REVISION,
+      }).success,
+    ).toBe(true);
+    const events = {
+      scope: { workspaceId: 'workspace-1' },
+      cursor: null,
+    };
+    expect(
+      CoreApprovalRequestEventsParamsSchema.safeParse({
+        ...events,
+        revision: CORE_APPROVAL_REQUEST_EVENTS_GRANT_OFFER_REVISION,
+      }).success,
+    ).toBe(true);
+    expect(
+      CoreApprovalRequestEventsParamsSchema.safeParse({
+        ...events,
+        revision: 3,
+      }).success,
+    ).toBe(false);
+    const listed = {
+      requestId: 'request-1',
+      sessionId: 'session-1',
+      chatId: 'chat-1',
+      turnId: null,
+      target: { kind: 'tool', toolName: 'Bash', providerId: null },
+      explanation: '',
+      policyRevision: 3,
+      state: 'pending',
+      requestedAt: '2026-12-07T10:00:00.000Z',
+      expiresAt: null,
+      subagentId: null,
+      suggestedRule: null,
+      presentation: {
+        toolCallId: null,
+        details: { kind: 'tool', toolName: 'Bash' },
+        explainable: true,
+        grantOffers: [
+          {
+            grantId: 'grant-1',
+            scope: 'session',
+            target: { kind: 'tool', toolName: 'Bash' },
+          },
+        ],
+        secretInput: {
+          kind: 'secret-input',
+          secrets: [{ name: 'OPENROUTER_API_KEY', label: 'API key' }],
+          reason: null,
+        },
+      },
+    };
+    expect(
+      CoreApprovalNegotiatedListedRequestSchema.safeParse(listed).success,
+    ).toBe(true);
+    // The operation's own schema, which earlier readers validate with, keeps a deadline.
+    expect(CoreApprovalListedRequestSchema.safeParse(listed).success).toBe(
+      false,
+    );
+  });
+
+  it('offers a rule target only as a path relative to a root, never a host path', () => {
+    const offer = (target: object): boolean =>
+      CoreApprovalGrantOfferSchema.safeParse({
+        grantId: 'grant-1',
+        scope: 'session',
+        target,
+      }).success;
+    expect(
+      offer({
+        kind: 'file-write',
+        rootId: 'root-1',
+        relativePattern: 'src/**',
+      }),
+    ).toBe(true);
+    expect(
+      offer({
+        kind: 'browser-upload',
+        origin: 'https://example.com',
+        location: { rootId: 'root-1', relativePattern: 'uploads/*.png' },
+      }),
+    ).toBe(true);
+    expect(
+      offer({ kind: 'browser-upload', origin: 'https://example.com' }),
+    ).toBe(true);
+    for (const relativePattern of [
+      '/ws/w1/repo-a/src/**',
+      '\\server\\share',
+      'C:\\repo\\src',
+      '../outside/**',
+      'src/../../etc',
+      '~/notes',
+      '~',
+      'a\u0001b',
+      'a\tb',
+      'a\u007fb',
+      // A line terminator must not hide a parent segment from the check.
+      'a\n/../../etc',
+      'a\r/../b',
+      'a\u2028/../b',
+      'a\u2029/../b',
+      'a\u2028b',
+    ]) {
+      expect(
+        offer({ kind: 'file-write', rootId: 'root-1', relativePattern }),
+      ).toBe(false);
+      expect(
+        offer({
+          kind: 'browser-upload',
+          origin: 'https://example.com',
+          location: { rootId: 'root-1', relativePattern },
+        }),
+      ).toBe(false);
+    }
+    // The host's own rule pattern never crosses as a raw path.
+    expect(offer({ kind: 'file-write', path: 'src/**' })).toBe(false);
+    expect(
+      offer({
+        kind: 'browser-upload',
+        origin: 'https://example.com',
+        path: 'uploads/*.png',
+      }),
+    ).toBe(false);
+  });
+
+  it('never carries a secret value, at runtime or in the published schema', () => {
+    const prompt = {
+      kind: 'secret-input',
+      secrets: [{ name: 'OPENROUTER_API_KEY', label: 'API key' }],
+      reason: 'Connect the gateway.',
+    };
+    expect(CoreApprovalSecretInputSchema.safeParse(prompt).success).toBe(true);
+    for (const key of ['value', 'secret', 'secretValue']) {
+      expect(
+        CoreApprovalSecretInputSchema.safeParse({ ...prompt, [key]: 'sk-1' })
+          .success,
+      ).toBe(false);
+      expect(
+        CoreApprovalSecretInputSchema.safeParse({
+          ...prompt,
+          secrets: [{ ...prompt.secrets[0], [key]: 'sk-1' }],
+        }).success,
+      ).toBe(false);
+    }
+    expect(parses({ ...answer, createRule: null, value: 'sk-1' })).toBe(false);
+    expect(parses(granting(null, { secret: 'sk-1' }))).toBe(false);
+
+    const published = z.toJSONSchema(CoreApprovalSecretInputSchema, {
+      io: 'input',
+      unrepresentable: 'any',
+    }) as {
+      properties: Record<string, { items?: { properties: object } }>;
+      additionalProperties: unknown;
+    };
+    expect(Object.keys(published.properties).sort()).toEqual([
+      'kind',
+      'reason',
+      'secrets',
+    ]);
+    expect(
+      Object.keys(published.properties.secrets.items?.properties ?? {}).sort(),
+    ).toEqual(['label', 'name']);
+    expect(published.additionalProperties).toBe(false);
+  });
+});
+
+describe('an earlier approval reader never sees a request with no deadline (CAN-9137)', () => {
+  const base = {
+    requestId: 'request-1',
+    sessionId: 'session-1',
+    chatId: 'chat-1',
+    turnId: null,
+    target: { kind: 'tool' as const, toolName: 'Bash', providerId: null },
+    explanation: '',
+    policyRevision: 3,
+    state: 'pending' as const,
+    requestedAt: '2026-12-07T10:00:00.000Z',
+    expiresAt: '2026-12-07T10:10:00.000Z' as string | null,
+    subagentId: null,
+    suggestedRule: null,
+  };
+  const open = { ...base, requestId: 'request-2', expiresAt: null };
+  const presentation = {
+    toolCallId: null,
+    details: { kind: 'tool' as const, toolName: 'Bash' },
+    explainable: true,
+  };
+  const listResult =
+    CORE_APPROVAL_QUERY_DEFINITIONS['core.approval.request.list'].result;
+  const streamItem =
+    CORE_APPROVAL_STREAM_DEFINITIONS['core.approval.request.events'].item;
+  const respond =
+    CORE_APPROVAL_INSTRUCTION_DEFINITIONS['core.approval.request.respond'];
+
+  it('keeps the shared request schema non-null and accepts null only at the negotiated revision', () => {
+    expect(CoreApprovalRequestSchema.safeParse(open).success).toBe(false);
+    expect(respond.result.safeParse(open).success).toBe(false);
+    expect(
+      streamItem.safeParse({
+        kind: 'request',
+        request: open,
+        occurredAt: base.requestedAt,
+      }).success,
+    ).toBe(false);
+    expect(CoreApprovalNegotiatedRequestSchema.safeParse(open).success).toBe(
+      true,
+    );
+    expect(
+      CoreApprovalNegotiatedRequestEventsItemSchema.safeParse({
+        kind: 'request',
+        request: open,
+        occurredAt: base.requestedAt,
+      }).success,
+    ).toBe(true);
+  });
+
+  it('skips a request with no deadline for a list reader at revisions 1 to 3', () => {
+    for (const listed of [
+      [base, open],
+      [
+        { ...base, presentation },
+        { ...open, presentation },
+      ],
+      [
+        { ...base, presentation: { ...presentation, deferredAt: null } },
+        { ...open, presentation: { ...presentation, deferredAt: null } },
+      ],
+    ]) {
+      const requests = listedRequestsForEarlierReader(listed);
+      expect(requests.map((request) => request.requestId)).toEqual([
+        'request-1',
+      ]);
+      expect(listResult.safeParse({ requests, nextCursor: null }).success).toBe(
+        true,
+      );
+    }
+  });
+
+  it('drops grant offers and a secret prompt for an earlier list reader', () => {
+    const [request] = listedRequestsForEarlierReader([
+      {
+        ...base,
+        presentation: {
+          ...presentation,
+          grantOffers: [
+            {
+              grantId: 'grant-1',
+              scope: 'session',
+              target: { kind: 'tool', toolName: 'Bash' },
+            },
+          ],
+          secretInput: {
+            kind: 'secret-input',
+            secrets: [{ name: 'API_KEY', label: 'API key' }],
+            reason: null,
+          },
+        },
+      },
+    ]);
+    expect(JSON.stringify(request)).toBe(
+      JSON.stringify({ ...base, presentation }),
+    );
+  });
+
+  it('skips a request with no deadline for an events reader without a revision', () => {
+    expect(
+      requestEventForEarlierReader({
+        kind: 'request',
+        request: open,
+        occurredAt: base.requestedAt,
+      }),
+    ).toBeNull();
+  });
+
+  it('refuses an answer below respond revision 2 to a request with no deadline', () => {
+    const params = {
+      requestId: open.requestId,
+      policyRevision: 3,
+      decision: 'allow' as const,
+      stopTurn: false,
+      message: null,
+      createRule: null,
+      _meta: { idempotencyKey: 'key-1' },
+    };
+    const refusal = refuseEarlierRespond(open, params);
+    expect(refusal).toMatchObject({ kind: 'failed_precondition' });
+    expect(respond.error.safeParse(refusal).success).toBe(true);
+    // At the negotiated revision, or with a deadline, the answer goes ahead.
+    expect(
+      refuseEarlierRespond(open, {
+        ...params,
+        revision: 2,
+        grantId: null,
+      }),
+    ).toBeNull();
+    expect(refuseEarlierRespond(base, params)).toBeNull();
+  });
+
+  it('passes a request with a deadline to every earlier reader byte for byte', () => {
+    for (const listed of [
+      base,
+      { ...base, presentation },
+      { ...base, presentation: { ...presentation, deferredAt: null } },
+    ])
+      expect(JSON.stringify(listedRequestsForEarlierReader([listed]))).toBe(
+        JSON.stringify([listed]),
+      );
+    const event = {
+      kind: 'request' as const,
+      request: base,
+      occurredAt: base.requestedAt,
+    };
+    expect(JSON.stringify(requestEventForEarlierReader(event))).toBe(
+      JSON.stringify(event),
+    );
+    for (const item of [
+      {
+        kind: 'resolved' as const,
+        requestId: 'request-1',
+        state: 'allowed' as const,
+        occurredAt: base.requestedAt,
+      },
+      {
+        kind: 'policy_invalidated' as const,
+        previousRevision: 2,
+        revision: 3,
+        occurredAt: base.requestedAt,
+      },
+    ])
+      expect(requestEventForEarlierReader(item)).toBe(item);
+  });
+});
+
+describe('core client requests are cataloged, not served (CAN-9137)', () => {
+  const respond =
+    CORE_CLIENT_REQUEST_INSTRUCTION_DEFINITIONS['core.client.request.respond'];
+  const requests =
+    CORE_CLIENT_REQUEST_STREAM_DEFINITIONS['core.client.requests'];
+  const events =
+    CORE_CLIENT_REQUEST_STREAM_DEFINITIONS['core.client.request.events'];
+  const at = '2026-12-05T10:00:00.000Z';
+
+  it('stays out of the dispatched registries until a core serves it', () => {
+    expect(Object.keys(CORE_CLIENT_REQUEST_INSTRUCTION_DEFINITIONS)).toEqual([
+      'core.client.request.respond',
+    ]);
+    expect(Object.keys(CORE_CLIENT_REQUEST_STREAM_DEFINITIONS)).toEqual([
+      'core.client.requests',
+      'core.client.request.events',
+    ]);
+    // Composing proves the names are disjoint from the dispatched registries.
+    expect(() =>
+      composeCanopyInstructionRegistries(
+        CANOPY_INSTRUCTION_DEFINITIONS,
+        CORE_CLIENT_REQUEST_INSTRUCTION_DEFINITIONS,
+      ),
+    ).not.toThrow();
+    expect(() =>
+      composeCanopyStreamRegistries(
+        CANOPY_STREAM_DEFINITIONS,
+        CORE_CLIENT_REQUEST_STREAM_DEFINITIONS,
+      ),
+    ).not.toThrow();
+    for (const definition of [respond, requests, events]) {
+      expect(definition.placement).toBe('core-only');
+      expect(definition.requiredGrants).toEqual(['core.client.respond']);
+    }
+    expect(respond.idempotency).toBe('keyed');
+    expect(requests.idempotency).toBe('inherent');
+    expect(events.idempotency).toBe('inherent');
+  });
+
+  it('takes one keyed answer per request and refuses any other shape', () => {
+    const answer = {
+      requestId: 'request-1',
+      outcome: { kind: 'declined', reason: 'user_declined' },
+      _meta: { idempotencyKey: 'key-1' },
+    };
+    const parses = (params: object): boolean =>
+      respond.params.safeParse(params).success;
+    expect(parses(answer)).toBe(true);
+    expect(parses({ ...answer, _meta: {} })).toBe(false);
+    expect(parses({ ...answer, leaseId: 'lease-1' })).toBe(false);
+    expect(
+      parses({
+        ...answer,
+        outcome: {
+          kind: 'completed',
+          resultSchemaId: 'schema-1',
+          result: { ok: true },
+        },
+      }),
+    ).toBe(true);
+    expect(
+      parses({
+        ...answer,
+        outcome: {
+          kind: 'failed',
+          errorKind: 'cancelled',
+          code: 'client.cancelled',
+          message: 'closed',
+        },
+      }),
+    ).toBe(true);
+    expect(
+      parses({ ...answer, outcome: { kind: 'declined', reason: 'timeout' } }),
+    ).toBe(false);
+    expect(
+      parses({ ...answer, outcome: { kind: 'approved', reason: 'ok' } }),
+    ).toBe(false);
+  });
+
+  it('closes each request kind and each event', () => {
+    const request = {
+      requestId: 'request-1',
+      leaseId: 'lease-1',
+      kind: 'presentation',
+      payload: {
+        kind: 'presentation',
+        request: 'show_files',
+        resourceRefs: [{ kind: 'artifact', id: 'artifact-1' }],
+        message: null,
+      },
+      createdAt: at,
+      deadlineAt: at,
+      cancellationToken: 'token-1',
+    };
+    const item = (value: object): boolean =>
+      requests.item.safeParse(value).success;
+    expect(item(request)).toBe(true);
+    expect(item({ ...request, extra: true })).toBe(false);
+    expect(
+      item({
+        ...request,
+        payload: {
+          ...request.payload,
+          resourceRefs: [{ kind: 'artifact', id: 'a', digest: 'not-hex' }],
+        },
+      }),
+    ).toBe(false);
+    expect(
+      item({
+        ...request,
+        kind: 'native_intent',
+        payload: {
+          kind: 'native_intent',
+          intent: 'reveal_file',
+          parameters: [{ name: 'path', value: 'notes.md' }],
+        },
+      }),
+    ).toBe(true);
+    expect(
+      item({
+        ...request,
+        kind: 'native_intent',
+        payload: { kind: 'native_intent', intent: 'run_shell', parameters: [] },
+      }),
+    ).toBe(false);
+
+    const cancelled = {
+      kind: 'cancelled',
+      requestId: 'request-1',
+      reason: 'lease_lost',
+      occurredAt: at,
+    };
+    expect(events.item.safeParse(cancelled).success).toBe(true);
+    expect(
+      events.item.safeParse({ ...cancelled, reason: 'expired' }).success,
+    ).toBe(false);
+    expect(
+      events.item.safeParse({
+        kind: 'completed',
+        requestId: 'request-1',
+        duplicate: false,
+        occurredAt: at,
+      }).success,
+    ).toBe(true);
+  });
+
+  it('pins each request kind to its own payload, in the published schema too', () => {
+    const base = {
+      requestId: 'request-1',
+      leaseId: 'lease-1',
+      createdAt: at,
+      deadlineAt: at,
+      cancellationToken: 'token-1',
+    };
+    const payloads = {
+      interface_tool: {
+        kind: 'interface_tool',
+        toolName: 'show_preview',
+        argumentsSchemaId: 'args-1',
+        resultSchemaId: 'result-1',
+        arguments: { path: 'notes.md' },
+      },
+      native_intent: {
+        kind: 'native_intent',
+        intent: 'reveal_file',
+        parameters: [{ name: 'path', value: 'notes.md' }],
+      },
+      presentation: {
+        kind: 'presentation',
+        request: 'focus_chat',
+        resourceRefs: [],
+        message: null,
+      },
+    } as const;
+    for (const kind of CORE_CLIENT_REQUEST_KINDS)
+      expect(
+        requests.item.safeParse({ ...base, kind, payload: payloads[kind] })
+          .success,
+      ).toBe(true);
+    expect(
+      requests.item.safeParse({
+        ...base,
+        kind: 'presentation',
+        payload: payloads.native_intent,
+      }).success,
+    ).toBe(false);
+
+    const published = z.toJSONSchema(requests.item, {
+      io: 'output',
+      unrepresentable: 'any',
+    }) as { oneOf?: { properties: { kind: { const?: string } } }[] };
+    expect(
+      published.oneOf?.map((variant) => variant.properties.kind.const),
+    ).toEqual([...CORE_CLIENT_REQUEST_KINDS]);
   });
 });

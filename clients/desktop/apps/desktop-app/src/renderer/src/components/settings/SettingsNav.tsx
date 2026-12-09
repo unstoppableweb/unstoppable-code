@@ -21,6 +21,7 @@ import {
   Bell2Icon,
   BranchIcon,
   BrightnessAutoIcon,
+  Cloud,
   CreditCard,
   ChatIcon,
   ClaudeIcon,
@@ -63,11 +64,7 @@ import type {
   RailHostedIcon,
   RailHostedPage,
 } from './hosted/rail-hosted-pages';
-import {
-  AI_CREDITS_LABEL,
-  Divider,
-  SearchField,
-} from '@canopy/ui-shared/components';
+import { AI_CREDITS_LABEL, SearchField } from '@canopy/ui-shared/components';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { SETTINGS_SEARCH_ENTRIES, settingsSectionAlias } from './catalog';
 import { offeredSearchEntries } from './catalog/search-facts';
@@ -130,7 +127,7 @@ export interface HostedSearchTab extends SettingsSearchTab {
 /**
  * Draws the rail's groups for your own account, given its hosted rows, the
  * host's organization rows for a search to list, and the organization
- * section to place right after You.
+ * section to place above You.
  */
 export type PersonalRailRenderer = (
   hostedRow: HostedRailRowRenderer,
@@ -502,6 +499,8 @@ type RailEntry =
       readonly kind: 'local';
       readonly section: SettingsSection;
       readonly label?: string;
+      /** Search lists rows flat, without their group: a fuller name there. */
+      readonly searchLabel?: string;
     }
   | {
       readonly id: string;
@@ -521,91 +520,64 @@ interface RailGroup {
 }
 
 /**
- * The rail: your account's pages under You, then the organization the host
- * draws, then this computer's settings in App, Agents and Tools (Settings
- * IA, 2026-11-30). Sections left out of the rail stay
- * addressable (deep links, App Advisor, the palette) and their rows live on
- * the tab `SETTINGS_SECTION_RAIL_TAB` names.
+ * The rail: the organization the host draws, then groups by task: You,
+ * Agents, Tools, App, and System last for the pages people rarely open.
+ * Groups mix hosted and local rows (Connections sits with Tools). Sections
+ * left out of the rail stay addressable (deep links, App Advisor, the
+ * palette) and their rows live on the tab `SETTINGS_SECTION_RAIL_TAB` names.
  */
-const YOU_RAIL_GROUP: RailGroup = {
-  id: 'account',
-  label: 'You',
-  entries: [
-    {
-      id: 'account',
-      kind: 'hosted',
-      page: 'account',
-      label: 'Account',
-      icon: User,
-    },
-    {
-      id: 'public-profile',
-      kind: 'hosted',
-      page: 'profile',
-      label: 'Public profile',
-      icon: Globe,
-    },
-    {
-      id: 'notifications',
-      kind: 'hosted',
-      page: 'notifications',
-      label: 'Notifications',
-      icon: Bell2Icon,
-      fallback: 'notifications',
-    },
-    {
-      id: 'connections',
-      kind: 'hosted',
-      page: 'integrations',
-      label: 'Connections',
-      icon: Link,
-    },
-    {
-      id: 'billing',
-      kind: 'hosted',
-      page: 'billing',
-      // Drawn in the single-scope rail, and in the combined rail while
-      // Personal isn't known; otherwise the combined rail lists AI Credits
-      // under Personal, as organizations name their pools. It went by
-      // Billing, so search still finds it by that name.
-      label: AI_CREDITS_LABEL,
-      keywords: 'billing payment methods invoices',
-      icon: CreditCard,
-    },
-  ],
-};
-
-/** This computer's settings, after the organization under a labelled rule. */
-const LOCAL_RAIL_GROUPS: readonly RailGroup[] = [
+const RAIL_GROUPS: readonly RailGroup[] = [
   {
-    id: 'personal',
-    label: 'App',
+    id: 'account',
+    label: 'You',
     entries: [
       {
-        id: 'appearance',
-        kind: 'local',
-        section: 'display',
-        label: 'Appearance',
+        id: 'account',
+        kind: 'hosted',
+        page: 'account',
+        label: 'Account',
+        icon: User,
       },
       {
-        id: 'shortcuts',
-        kind: 'local',
-        section: 'shortcuts',
-        label: 'Shortcuts',
+        id: 'public-profile',
+        kind: 'hosted',
+        page: 'profile',
+        label: 'Profile',
+        keywords: 'public profile',
+        icon: Globe,
       },
-      { id: 'voice', kind: 'local', section: 'voice', label: 'Voice' },
-      { id: 'privacy', kind: 'local', section: 'privacy' },
-      { id: 'remote', kind: 'local', section: 'remote-access' },
       {
-        id: 'advanced',
-        kind: 'local',
-        section: 'performance',
-        label: 'Advanced',
+        id: 'notifications',
+        kind: 'hosted',
+        page: 'notifications',
+        label: 'Notifications',
+        icon: Bell2Icon,
+        fallback: 'notifications',
       },
-      { id: 'labs', kind: 'local', section: 'experiments' },
-      // The `legal` section is the About page: the version, updates and the
-      // legal notices. The key stays for deep links.
-      { id: 'about', kind: 'local', section: 'legal' },
+      {
+        // Your own API keys and delegation limits for cloud chats, shown while
+        // the account offers either. This computer's Providers and delegation
+        // settings stay under Agents.
+        id: 'cloud-chats',
+        kind: 'hosted',
+        page: 'cloud-chats',
+        label: 'Cloud chats',
+        keywords:
+          'model providers api keys claude chatgpt anthropic openai delegation delegates helper agents',
+        icon: Cloud,
+      },
+      {
+        id: 'billing',
+        kind: 'hosted',
+        page: 'billing',
+        // Drawn in the single-scope rail, and in the combined rail while
+        // Personal isn't known; otherwise the combined rail lists AI Credits
+        // under Personal, as organizations name their pools. It went by
+        // Billing, so search still finds it by that name.
+        label: AI_CREDITS_LABEL,
+        keywords: 'billing payment methods invoices',
+        icon: CreditCard,
+      },
     ],
   },
   {
@@ -631,14 +603,27 @@ const LOCAL_RAIL_GROUPS: readonly RailGroup[] = [
         section: 'instructions',
         label: 'Personalization',
       },
-      // "Local" tells it apart from the organization's Memory row.
-      { id: 'memory', kind: 'local', section: 'memory', label: 'Local memory' },
+      // The organization's Memory sits under its picker, so no "Local" here.
+      {
+        id: 'memory',
+        kind: 'local',
+        section: 'memory',
+        label: 'Memory',
+        searchLabel: 'Local memory',
+      },
     ],
   },
   {
     id: 'integrations',
     label: 'Tools',
     entries: [
+      {
+        id: 'connections',
+        kind: 'hosted',
+        page: 'integrations',
+        label: 'Connections',
+        icon: Link,
+      },
       { id: 'git', kind: 'local', section: 'git' },
       { id: 'terminal', kind: 'local', section: 'terminal' },
       { id: 'files', kind: 'local', section: 'files' },
@@ -646,11 +631,43 @@ const LOCAL_RAIL_GROUPS: readonly RailGroup[] = [
       { id: 'code-graph', kind: 'local', section: 'code-graph' },
     ],
   },
-];
-
-const RAIL_GROUPS: readonly RailGroup[] = [
-  YOU_RAIL_GROUP,
-  ...LOCAL_RAIL_GROUPS,
+  {
+    id: 'personal',
+    label: 'App',
+    entries: [
+      {
+        id: 'appearance',
+        kind: 'local',
+        section: 'display',
+        label: 'Appearance',
+      },
+      {
+        id: 'shortcuts',
+        kind: 'local',
+        section: 'shortcuts',
+        label: 'Shortcuts',
+      },
+      { id: 'voice', kind: 'local', section: 'voice', label: 'Voice' },
+      { id: 'remote', kind: 'local', section: 'remote-access' },
+    ],
+  },
+  {
+    id: 'system',
+    label: 'System',
+    entries: [
+      { id: 'privacy', kind: 'local', section: 'privacy' },
+      {
+        id: 'advanced',
+        kind: 'local',
+        section: 'performance',
+        label: 'Advanced',
+      },
+      { id: 'labs', kind: 'local', section: 'experiments' },
+      // The `legal` section is the About page: the version, updates and the
+      // legal notices. The key stays for deep links.
+      { id: 'about', kind: 'local', section: 'legal' },
+    ],
+  },
 ];
 
 /**
@@ -870,7 +887,8 @@ export function SettingsNav({
         return [
           {
             id: entry.id,
-            label,
+            label:
+              entry.kind === 'local' ? (entry.searchLabel ?? label) : label,
             icon: item.icon,
             row: (
               <SidebarNavRow
@@ -916,41 +934,22 @@ export function SettingsNav({
         />
       );
     }
-    const [you, ...local] = RAIL_GROUPS.map((group, index) => {
-      const tabs = tabsByGroup[index] ?? [];
-      if (tabs.length === 0) return null;
-      return (
-        <SidebarPageNavGroup
-          key={group.id}
-          label={group.label}
-          testId={`settings-nav-group-${group.id}`}
-        >
-          {tabs.map((tab) => tab.row)}
-        </SidebarPageNavGroup>
-      );
-    });
-    // You and the organization first; this computer's groups below a
-    // labelled rule, so they read as one block without a second heading level.
-    // Signed out, nothing above is hosted, so the rule would divide nothing.
-    const accountShown =
-      organization !== null ||
-      (tabsByGroup[0] ?? []).some((tab) => tab.hosted === true);
     return (
       <>
-        {you}
         {organization}
-        {accountShown ? (
-          <div
-            className="flex items-center gap-2 px-2 pt-4"
-            data-testid="settings-nav-this-computer"
-          >
-            <span className="shrink-0 text-xs fg-tertiary">
-              Stored on this computer
-            </span>
-            <Divider className="flex-1" aria-hidden />
-          </div>
-        ) : null}
-        {local}
+        {RAIL_GROUPS.map((group, index) => {
+          const tabs = tabsByGroup[index] ?? [];
+          if (tabs.length === 0) return null;
+          return (
+            <SidebarPageNavGroup
+              key={group.id}
+              label={group.label}
+              testId={`settings-nav-group-${group.id}`}
+            >
+              {tabs.map((tab) => tab.row)}
+            </SidebarPageNavGroup>
+          );
+        })}
       </>
     );
   };

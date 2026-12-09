@@ -590,6 +590,9 @@ test.beforeAll(async ({ remoteControlServerManager }) => {
     // Sign-out lands on /login, which no other test here opens. Its cold
     // compile would otherwise run inside that test's 60 s navigation wait.
     { path: '/login', method: 'GET' },
+    // The chat-visuals test loads this route cold inside AgentVisualFrame's
+    // 9 s ready deadline. A retry starts a fresh server, so warm it here.
+    { path: '/api/v1/chat-visual-frame', method: 'GET' },
   ]);
 
   userA = await seedRemoteControlWebUser({ name: 'Direct web owner' });

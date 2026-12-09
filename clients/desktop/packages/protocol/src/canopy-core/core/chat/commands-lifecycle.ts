@@ -114,6 +114,11 @@ const createFileTab = z.strictObject({
   viewMode: fileViewMode.optional(),
   pinned: z.boolean().optional(),
 });
+/** The most tabs one chat update may reorder (CAN-9223). */
+export const CORE_CHAT_MAX_TABS = 1_000;
+/** The most pending system instructions one chat update may set (CAN-9223). */
+export const CORE_CHAT_MAX_PENDING_SYSTEM_INSTRUCTIONS = 256;
+
 const settingsPatch = z.strictObject({
   customTitle: z
     .string()
@@ -169,7 +174,11 @@ const settingsPatch = z.strictObject({
   trackedPlanReviewStatus: z.string().nullable().optional(),
   hasOutstandingProposal: z.boolean().optional(),
   latestRevisionNumber: revision.nullable().optional(),
-  pendingSystemInstructions: z.array(json).nullable().optional(),
+  pendingSystemInstructions: z
+    .array(json)
+    .max(CORE_CHAT_MAX_PENDING_SYSTEM_INSTRUCTIONS)
+    .nullable()
+    .optional(),
   agentArtifactCarryByTurn: json.nullable().optional(),
 });
 
@@ -184,7 +193,10 @@ const updateAction = z.discriminatedUnion('type', [
     userMessageId: TrackedPlanImplementationInputSchema.shape.userMessageId,
   }),
   z.strictObject({ type: z.literal('chat.activate_tab'), tabId: id }),
-  z.strictObject({ type: z.literal('chat.reorder_tabs'), tabIds: z.array(id) }),
+  z.strictObject({
+    type: z.literal('chat.reorder_tabs'),
+    tabIds: z.array(id).max(CORE_CHAT_MAX_TABS),
+  }),
   z.strictObject({
     type: z.literal('chat.patch_tab_settings'),
     tabId: id,

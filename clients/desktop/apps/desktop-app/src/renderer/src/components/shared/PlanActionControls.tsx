@@ -304,7 +304,10 @@ export function PlanActionControls({
             compact={compact}
             dataTestIdPrefix={dataTestIdPrefix}
           />
-          <Tooltip label="More actions">
+          {/* The retries' restriction (such as a pinned revision) is named
+              on the trigger itself: keyboard focus or hover opens its tooltip,
+              since a disabled menu item cannot explain itself. */}
+          <Tooltip label={executeTitle ?? 'More actions'}>
             <Button
               ref={triggerRef}
               size="compact"

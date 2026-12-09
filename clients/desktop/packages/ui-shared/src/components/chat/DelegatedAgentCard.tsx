@@ -308,7 +308,7 @@ export const DelegatedAgentCard = memo(function DelegatedAgentCard({
             ? selected
             : `${selected} · ${route?.harnessId ?? 'Preparing'}`
         }
-        description={description || 'Delegated task'}
+        description={description || 'Helper agent'}
         prompt={visibleDelegationPrompt(prompt)}
         result={snapshot.finalText}
         runInBackground={executionMode === 'background'}
@@ -317,8 +317,8 @@ export const DelegatedAgentCard = memo(function DelegatedAgentCard({
           snapshot.status === 'failed' ||
           snapshot.status === 'deadline_exceeded'
         }
-        expandLabel="Expand delegated task"
-        collapseLabel="Collapse delegated task"
+        expandLabel="Expand helper agent"
+        collapseLabel="Collapse helper agent"
         onExpandedChange={onExpandedChange}
         headerStatus={
           nested ? (

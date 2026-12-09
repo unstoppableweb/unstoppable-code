@@ -13,19 +13,28 @@ export function failedDiagnosticReplay(error) {
   });
 }
 
-export function diagnosticReplayError(diagnostics) {
-  if (!diagnostics) return 'unknown error';
+export function diagnosticReplayErrors(diagnostics) {
+  if (!diagnostics) return [{ error: 'unknown error' }];
+  const failures = [];
   if (diagnostics.replay?.status === 'error') {
-    return diagnostics.replay.error ?? 'unknown error';
+    failures.push({
+      stage: 'replay',
+      error: diagnostics.replay.error ?? 'unknown error',
+    });
   }
   if (diagnostics.status === 'error') {
-    return diagnostics.error ?? 'unknown error';
+    failures.push({
+      stage: 'capture',
+      error: diagnostics.error ?? 'unknown error',
+    });
   }
-  return undefined;
+  return failures;
 }
 
 /** Capture success and scenario outcome are independent; retain all available evidence. */
 export function diagnosticReplayOutcome(result) {
-  const { diagnostics, ...replay } = result;
-  return { ...(diagnostics ?? { status: 'not-started' }), replay };
+  const { diagnostics, reactRenderActions, ...replay } = result;
+  const outcome = { ...(diagnostics ?? { status: 'not-started' }), replay };
+  if (reactRenderActions) outcome.reactRenderActions = reactRenderActions;
+  return outcome;
 }

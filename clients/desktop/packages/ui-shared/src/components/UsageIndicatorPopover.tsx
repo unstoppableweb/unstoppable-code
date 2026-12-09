@@ -74,7 +74,7 @@ function ThresholdMeter({
 }
 
 function PopoverDivider(): JSX.Element {
-  // `border-*` color utilities are inert (CAN-2734); paint the hairline: one
+  // A painted hairline rather than a border: one
   // device pixel in the quietest line role, with 16px of room either side
   // (the section gap plus the inset). The bottom inset takes a second
   // hairline so the divider's box is whole CSS pixels: a half-pixel box

@@ -954,7 +954,6 @@ export function createAppAdvisorToolRuntime(
         threadId,
         body,
         resolve,
-        getWindow: () => surfaces.getMainWindow(),
       });
     },
 

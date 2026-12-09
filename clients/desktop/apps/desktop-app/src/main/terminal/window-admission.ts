@@ -102,6 +102,8 @@ export interface TerminalWindowAdmissionPort {
    * terminal's bytes for that window before the grant lands.
    */
   readonly granting?: (terminalId: string) => void;
+  /** A window's page reloaded or its renderer went, in the step its instance ends. */
+  readonly windowReset?: (contents: object) => void;
 }
 
 interface AdmittedWindow {
@@ -179,13 +181,15 @@ export interface TerminalWindowAdmission {
  */
 export function wireTerminalOutputDemand(
   admission: () => Pick<TerminalWindowAdmission, 'takesOver'>,
-  demand: Pick<TerminalOutputDemand, 'changed'>,
+  demand: Pick<TerminalOutputDemand, 'changed' | 'forgetTarget'>,
 ): {
   readonly granting: (terminalId: string) => void;
   readonly readsDirectly: (target: object, terminalId: string) => boolean;
+  readonly windowReset: (contents: object) => void;
 } {
   return {
     granting: (terminalId) => demand.changed(terminalId),
+    windowReset: (contents) => demand.forgetTarget(contents),
     readsDirectly: (target, terminalId) =>
       admission().takesOver(target, terminalId),
   };
@@ -288,6 +292,7 @@ export function createTerminalWindowAdmission(
     const reset = (): void => {
       const window = windows.get(contents);
       if (window) resetWindow(window);
+      port.windowReset?.(contents);
     };
     const destroyed = (): void => {
       const window = windows.get(contents);

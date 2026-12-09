@@ -25,7 +25,6 @@ import {
   getRawCursorModelId,
   isCursorModel,
 } from '@canopy/execution-engine/lib/cursor-models';
-import type { BrowserWindow } from 'electron';
 import type { AgentInterfacePort } from './agent-interface-port';
 import { createHash, randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
@@ -68,10 +67,7 @@ import type {
   AgentSessionSendOptions,
 } from './types';
 import { CursorEventBuffer } from './cursor-event-buffer';
-import {
-  createApprovalSession,
-  type ApprovalSessionHandle,
-} from '../approvals/approval-service';
+import { type ApprovalSessionHandle } from '../approvals/approval-service';
 import {
   runCursorTurn,
   type CursorTurnGates,
@@ -222,7 +218,6 @@ export class CursorProvider implements AgentProvider {
     interfacePort: AgentInterfacePort,
   ): AgentSession {
     assertAgentWorkerContext('CursorProvider.createSession');
-    const getWindow = (): BrowserWindow | null => interfacePort.legacyWindow();
     const key = buildSessionKey(opts.projectId, opts.worktreeId, opts.chatId);
     const lifecycleScope = {
       projectId: opts.projectId,
@@ -569,7 +564,7 @@ export class CursorProvider implements AgentProvider {
         await verifyCursorVersion(providerProcess, launch, env, abort.signal);
         abort.signal.throwIfAborted();
         let isContinuation = false;
-        const currentApproval = createApprovalSession({
+        const currentApproval = interfacePort.broker.createApprovalSession({
           isContinuation: () => isContinuation,
           sessionKey: key,
           getTurnUserMessageId: () => userMessageId,
@@ -580,7 +575,6 @@ export class CursorProvider implements AgentProvider {
           workspaceRoot: opts.cwd,
           mode: approvalMode,
           sessionRules,
-          getWindow,
           promptTimeoutMs: 60_000,
         });
         approval = currentApproval;

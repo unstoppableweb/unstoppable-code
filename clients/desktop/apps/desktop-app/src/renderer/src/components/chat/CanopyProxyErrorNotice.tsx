@@ -104,6 +104,10 @@ function noticeAction(code: CanopyProxyErrorCode): NoticeAction {
       return 'unlock';
     case 'proxy_internal_error':
       return 'copy-id';
+    case 'local_connection_interrupted':
+      // CAN-9084: trying again goes through the same proxy or security app
+      // and is cut the same way, so the notice offers only the copy.
+      return 'copy-id';
     case 'work_owner_not_member':
       // CAN-3462: trying again hits the same refusal, so the notice opens the
       // Organizations list, where the user can accept an invitation back.

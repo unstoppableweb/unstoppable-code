@@ -366,6 +366,28 @@ function isStrictTargetTagForCurrentFlavor(tag: string): boolean {
       : false;
 }
 
+/**
+ * The oldest release a targeted update may install, by flavor. CAN-4735:
+ * builds before v1.24.0 read version 2 annotation files as empty and replace
+ * them on their first write. internal-514 is the first internal build with
+ * v1.24.0's code.
+ */
+const TARGET_UPDATE_SUPPORT_FLOOR = {
+  internal: { tag: 'internal-514', label: 'internal-514' },
+  rc: { tag: 'v1.24.0-rc.1', label: '1.24.0' },
+} as const;
+
+/** The floor `tag` is below, or `null` when it is a supported target. */
+function supportFloorAbove(tag: string): string | null {
+  if (RELEASE_FLAVOR !== 'internal' && RELEASE_FLAVOR !== 'rc') return null;
+  const floor = TARGET_UPDATE_SUPPORT_FLOOR[RELEASE_FLAVOR];
+  // A tag that can't be compared is refused, not installed.
+  return (compareTargetVersions(tag, floor.tag) ?? -1) < 0 ? floor.label : null;
+}
+
+/** A target below the support floor; every platform shows its message. */
+class SupportFloorError extends Error {}
+
 function isReleaseForCurrentFlavor(release: GitHubReleaseApiInfo): boolean {
   if (release.draft === true || release.prerelease !== true) {
     return false;
@@ -675,7 +697,11 @@ class UnsupportedLinuxUpdateError extends Error {}
 
 function linuxFailureMessage(error: unknown): string {
   const copy = linuxUpdateCopy(BRAND, RELEASE_FLAVOR);
-  if (error instanceof UnsupportedLinuxUpdateError) return error.message;
+  if (
+    error instanceof UnsupportedLinuxUpdateError ||
+    error instanceof SupportFloorError
+  )
+    return error.message;
   if (
     error instanceof Error &&
     (error.message === PRIVATE_REPO_AUTH_ERROR ||
@@ -1170,25 +1196,48 @@ async function listTargetUpdateVersionsImpl(
       pagesRead < MAX_LINUX_RELEASE_PAGES)
   ) {
     pagesRead += 1;
-    const result = await fetchGitHubReleaseApi(
-      `/repos/unstoppabledomains/canopy/releases?per_page=100&page=${page}`,
-      'release-list',
-    );
+    let result: Awaited<ReturnType<typeof fetchGitHubReleaseApi>>;
+    try {
+      result = await fetchGitHubReleaseApi(
+        `/repos/unstoppabledomains/canopy/releases?per_page=100&page=${page}`,
+        'release-list',
+      );
+    } catch (error) {
+      // Keep what earlier pages found; the cursor retries the failed page.
+      if (items.length > 0) return { items, nextCursor: String(page) };
+      throw error;
+    }
     const releases = Array.isArray(result.body)
       ? result.body.filter(isGitHubReleaseApiInfo)
       : [];
+    let inFlavor = 0;
+    let belowFloor = 0;
     for (const release of releases) {
-      if (
-        isReleaseForCurrentFlavor(release) &&
-        releaseHasExpectedMetadataAsset(release, linuxArchitecture)
+      if (!isReleaseForCurrentFlavor(release)) continue;
+      inFlavor += 1;
+      const item = targetInfoFromRelease(release);
+      if (supportFloorAbove(item.tag) !== null) {
+        belowFloor += 1;
+      } else if (
+        releaseHasExpectedMetadataAsset(release, linuxArchitecture) &&
+        releaseMatchesQuery(item, query)
       ) {
-        const item = targetInfoFromRelease(release);
-        if (releaseMatchesQuery(item, query)) {
-          items.push(item);
-        }
+        items.push(item);
       }
     }
     nextCursor = result.nextCursor;
+    // Releases come newest first, so a page wholly below the floor ends this
+    // scan; the cursor still lets Load more pass an out-of-order old-line
+    // page. A page with none of this flavor's releases says nothing. A search
+    // that has found nothing keeps scanning within the loop's bounds, so a
+    // match past an old-line page doesn't come back as an empty result.
+    if (
+      inFlavor > 0 &&
+      belowFloor === inFlavor &&
+      (items.length > 0 || query === '')
+    ) {
+      break;
+    }
     page = nextCursor ? Number(nextCursor) : page + 1;
   }
 
@@ -1207,6 +1256,13 @@ async function getTargetReleaseInfo(
   const normalizedTag = tag.trim();
   if (!isStrictTargetTagForCurrentFlavor(normalizedTag)) {
     throw new Error(`Invalid targeted update tag: ${tag}`);
+  }
+  const floor = supportFloorAbove(normalizedTag);
+  if (floor !== null) {
+    // "File comments" is the UI's name for the annotations those builds overwrite.
+    throw new SupportFloorError(
+      `Couldn't switch to ${normalizedTag}. Versions before ${floor} can lose your file comments, so choose ${floor} or newer.`,
+    );
   }
 
   const result = await fetchGitHubReleaseApi(

@@ -10,7 +10,12 @@ import {
   type WorktreeGitReadyEvent,
   type WorktreeNeedsRepairEvent,
 } from '@canopy/desktop-shared/types';
+import type { WorktreeActionRuntime } from '../canopy-tools/worktree-actions';
 import { sendToAllWindows, sendToWindow } from '../lib/window-send';
+import {
+  windowAgentBrokerPort,
+  type AgentBrokerPort,
+} from './agent-broker-port';
 import type { DelegationLiveClass } from './delegation/live-frame-class';
 
 /**
@@ -105,9 +110,18 @@ export interface AgentInterfacePort {
   publishCreatedWorktreeGitFailed(event: WorktreeGitFailedEvent): void;
   publishCreatedWorktreeNeedsRepair(event: WorktreeNeedsRepairEvent): void;
   publishCreatedWorktree(workspaceId: string): void;
+  /** Approvals, questions and secret requests, which core brokers. */
+  readonly broker: AgentBrokerPort;
   /**
-   * The window, for the intents still to move onto this port: approvals
-   * (including a delegate's), questions and the other worktree actions.
+   * The runtime a session's worktree actions run with. The host fills in what
+   * the actions still need from it; the session passes only its own fields.
+   */
+  worktreeActionRuntime(
+    fields: Omit<WorktreeActionRuntime, 'getWindow' | 'interfacePort'>,
+  ): WorktreeActionRuntime;
+  /**
+   * The window, for the callers still to move onto this port: the tool
+   * router's interface requests.
    */
   legacyWindow(): BrowserWindow | null;
 }
@@ -182,6 +196,10 @@ export function windowAgentInterfacePort(
         )
       )
         sendToAllWindows(IPC_CHANNELS.workspaceWorktreesUpdated, update);
+    },
+    broker: windowAgentBrokerPort(getWindow),
+    worktreeActionRuntime(fields) {
+      return { ...fields, getWindow, interfacePort: this };
     },
     legacyWindow: getWindow,
   };

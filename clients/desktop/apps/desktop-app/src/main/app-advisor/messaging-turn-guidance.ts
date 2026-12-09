@@ -5,6 +5,7 @@ import {
   type MessagingChannelCapabilities,
   type MessagingChannelId,
 } from '@canopy/protocol/messaging-channels';
+import { APP_ADVISOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { conversationsChannelOf } from '../remote-control/host/hosted-orchestrator-desktop';
 import { messagingChannelEnabled } from '../remote-control/messaging-channel-enabled';
@@ -105,8 +106,12 @@ export interface MessagingTurnGuidanceDeps {
    * synchronous in-memory read.
    */
   flagEnabled(channel: MessagingChannelId): boolean;
-  /** Slack's own guidance, as it shipped. */
-  slack(worktreeId: string, chatId: string): Promise<string | null>;
+  /** Slack's own guidance, as it shipped, for the Orchestrator or a Bot. */
+  slack(
+    projectId: string,
+    worktreeId: string,
+    chatId: string,
+  ): Promise<string | null>;
 }
 
 const DEFAULT_DEPS: MessagingTurnGuidanceDeps = {
@@ -114,17 +119,20 @@ const DEFAULT_DEPS: MessagingTurnGuidanceDeps = {
   // The person's listening preference is deliberately not checked: a turn
   // queued just before they turn it off still gets the guidance.
   flagEnabled: messagingChannelEnabled,
-  slack: (worktreeId, chatId) => slackTurnGuidanceFor(worktreeId, chatId),
+  slack: (projectId, worktreeId, chatId) =>
+    slackTurnGuidanceFor(projectId, worktreeId, chatId),
 };
 
 /**
- * The guidance for an Orchestrator turn in a messaging channel's tab, or
- * null: Slack's own for a Slack tab (unchanged), the capability-built text
- * for any other channel's tab while this computer serves that channel. Fail-open: a
- * read failure logs a warning and leaves the guidance out, never failing the
- * turn.
+ * The guidance for a Bot turn in a messaging channel's tab, or null: Slack's
+ * own for a Slack tab (unchanged), in the Orchestrator's or a custom Bot's
+ * own Slack conversation (CAN-9804), the capability-built text for any other
+ * channel's tab in the Orchestrator while this computer serves that channel.
+ * Fail-open: a read failure logs a warning and leaves the guidance out,
+ * never failing the turn.
  */
 export async function messagingTurnGuidanceFor(
+  projectId: string,
   worktreeId: string,
   chatId: string,
   deps: MessagingTurnGuidanceDeps = DEFAULT_DEPS,
@@ -135,9 +143,13 @@ export async function messagingTurnGuidanceFor(
     // its flag first too).
     if (!MESSAGING_CHANNEL_IDS.some((each) => deps.flagEnabled(each)))
       return null;
+    // Only Slack reaches a custom Bot's home.
+    if (projectId !== APP_ADVISOR_PROJECT_ID)
+      return await deps.slack(projectId, worktreeId, chatId);
     const channel = await deps.channelOf(worktreeId, chatId);
     if (channel === null) return null;
-    if (channel === 'slack') return await deps.slack(worktreeId, chatId);
+    if (channel === 'slack')
+      return await deps.slack(projectId, worktreeId, chatId);
     if (!deps.flagEnabled(channel)) return null;
     return buildMessagingTurnGuidance(channel);
   } catch (error) {

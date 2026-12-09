@@ -43,7 +43,6 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import type { BrowserWindow } from 'electron';
 import type {
   AgentDelegationResult,
   AgentDelegationSpawnRequest,
@@ -117,10 +116,8 @@ import {
   peekProviderAccountIdentity,
 } from '../../auth/provider-auth-state';
 import { readClaudeOauthCredentialsResult } from '../../auth/claude-oauth-credentials';
-import {
-  createApprovalSession,
-  type ApprovalSessionHandle,
-} from '../../approvals/approval-service';
+import { type ApprovalSessionHandle } from '../../approvals/approval-service';
+import type { AgentInterfacePort } from '../agent-interface-port';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import {
   DELEGATION_FILE_HELPER_MISSING_MESSAGE,
@@ -568,7 +565,7 @@ export class DelegationRouteRuntime {
       owner: (
         parent: DelegationParentContext,
       ) => AgentSessionOptions | undefined;
-      getWindow: () => BrowserWindow | null;
+      interfaces: () => AgentInterfacePort;
       authGeneration: (
         provider:
           | 'claude'
@@ -1588,7 +1585,7 @@ export class DelegationRouteRuntime {
       owner.sessionApprovalRules ?? [],
       () => this.options.owner(parent)?.sessionApprovalRules,
       (sessionRules) =>
-        createApprovalSession({
+        this.options.interfaces().broker.createApprovalSession({
           sessionKey: `${parent.sessionKey}:delegated:${delegationId}`,
           projectId: parent.projectId,
           worktreeId: parent.worktreeId,
@@ -1608,7 +1605,6 @@ export class DelegationRouteRuntime {
           workspaceRoot: owner.cwd,
           mode: owner.approvalMode ?? 'auto',
           sessionRules,
-          getWindow: this.options.getWindow,
         }),
     );
     const cancel = (): void => approval.invalidatePending?.();
@@ -1896,7 +1892,7 @@ export class DelegationRouteRuntime {
         codeGraphAvailable:
           surfacePolicy.allowWorktree &&
           isCodeGraphAvailableForWorkspace(parent.projectId),
-        getWindow: this.options.getWindow,
+        interfaces: this.options.interfaces,
         // A WatchCommand probe is approved like the child's own commands.
         authorizeCommand: (command, callId, signal) =>
           signal?.aborted

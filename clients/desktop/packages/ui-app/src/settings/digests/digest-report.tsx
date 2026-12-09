@@ -75,7 +75,7 @@ const INTERACTIVE_MARKDOWN_COMPONENTS: MarkdownOverrides = {
   a({ children, href }: ComponentPropsWithoutRef<'a'>): JSX.Element {
     return typeof href === 'string' && GITHUB_PR_URL_PATTERN.test(href) ? (
       <TextLink
-        variant="inherited"
+        variant="inline"
         href={href}
         target="_blank"
         rel="noreferrer noopener"

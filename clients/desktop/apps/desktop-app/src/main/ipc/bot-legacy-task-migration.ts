@@ -9,13 +9,17 @@
  * - Bots off: nothing is read or written.
  * - The service serializes calls per task id and journals each step, so a
  *   second window's call waits for the first and a re-call after a lost
- *   reply resumes the same Bot, send and archive.
+ *   reply resumes the same Bot and archive.
+ * - Rule M (CAN-9556): a call is `start` (no journal, with the fields) or
+ *   `resume` (the journal's key only); the service refuses a call whose view
+ *   main no longer holds, under the task's queue.
  */
 import type { IpcMainInvokeEvent } from 'electron';
 import { z } from 'zod';
 import { isValidId } from '@canopy/core-runtime/node/identifiers';
 import type {
   LegacyTaskMigrationResponse,
+  LegacyTaskMigrationState,
   LegacyTaskMigrationStepName,
 } from '@canopy/desktop-shared/lib/bot-proposals';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
@@ -27,20 +31,35 @@ import type {
 import { BotCreateRequestSchema } from './bot-create';
 import { registerIpcHandler } from './register';
 
-/** The dialog's request; the service journals it on the first call. */
-const LegacyTaskMigrationRequestSchema = z.strictObject({
-  taskId: z.string().max(256).refine(isValidId),
-  handoffText: z.string().min(1).max(200_000),
-  bot: BotCreateRequestSchema.omit({ idempotencyKey: true }),
+const TaskIdSchema = z.string().max(256).refine(isValidId);
+const HandoffTextSchema = z.string().min(1).max(200_000);
+
+/** The dialog's request: a start the service journals, or a resume by key. */
+const LegacyTaskMigrationRequestSchema = z.discriminatedUnion('mode', [
+  z.strictObject({
+    taskId: TaskIdSchema,
+    mode: z.literal('start'),
+    handoffText: HandoffTextSchema,
+    bot: BotCreateRequestSchema.omit({ idempotencyKey: true }),
+  }),
+  z.strictObject({
+    taskId: TaskIdSchema,
+    mode: z.literal('resume'),
+    key: z.string().max(256),
+  }),
+]);
+
+/** The read of a task's journal (CAN-9556). */
+const LegacyTaskMigrationStateRequestSchema = z.strictObject({
+  taskId: TaskIdSchema,
 });
 
-/** The service's `commit` is where acceptance is confirmed and rebound. */
+/** The service's `commit` is where the archive is admitted and bound. */
 const STEP_NAMES: Record<LegacyTaskMigrationStep, LegacyTaskMigrationStepName> =
   {
     admission: 'admission',
     create: 'create',
     primary: 'primary',
-    send: 'send',
     commit: 'accept',
     archive: 'archive',
   };
@@ -52,6 +71,8 @@ export interface LegacyTaskMigrationHandlerDependencies {
   migrate: (
     request: LegacyTaskMigrationRequest,
   ) => Promise<LegacyTaskMigrationResult>;
+  /** Reads only: none, unreadable, or the journal's key, request and Bot. */
+  readJournal: (taskId: string) => Promise<LegacyTaskMigrationState>;
 }
 
 function toResponse(
@@ -86,6 +107,30 @@ export function createLegacyTaskMigrationHandler(
   };
 }
 
+/**
+ * Whether main holds a journal for the task, its key, the request it resumes
+ * with and its Bot once created, so the dialog resumes it by key into that
+ * Bot rather than starting a new one (CAN-9556 Rules 2 and M). Same sender
+ * and Labs gate as the migrate call; no effects.
+ */
+export function createLegacyTaskMigrationStateHandler(
+  dependencies: LegacyTaskMigrationHandlerDependencies,
+): (
+  event: IpcMainInvokeEvent,
+  request: unknown,
+) => Promise<LegacyTaskMigrationState> {
+  return async (event, request) => {
+    if (!dependencies.isTrustedSender(event))
+      throw new Error(
+        'Migrate moves a task only in this computer’s app window.',
+      );
+    const parsed = LegacyTaskMigrationStateRequestSchema.safeParse(request);
+    if (!parsed.success) throw new Error('Invalid migrate request.');
+    if (!dependencies.isEnabled()) return { state: 'none' };
+    return await dependencies.readJournal(parsed.data.taskId);
+  };
+}
+
 export function registerLegacyTaskMigrationHandler(
   dependencies: LegacyTaskMigrationHandlerDependencies,
 ): void {
@@ -93,5 +138,10 @@ export function registerLegacyTaskMigrationHandler(
   registerIpcHandler<[unknown], LegacyTaskMigrationResponse>(
     IPC_CHANNELS.botsMigrateLegacyTask,
     (event, request) => handler(event, request),
+  );
+  const state = createLegacyTaskMigrationStateHandler(dependencies);
+  registerIpcHandler<[unknown], LegacyTaskMigrationState>(
+    IPC_CHANNELS.botsLegacyTaskMigrationState,
+    (event, request) => state(event, request),
   );
 }

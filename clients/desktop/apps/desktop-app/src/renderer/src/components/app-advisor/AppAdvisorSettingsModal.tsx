@@ -40,7 +40,7 @@ import {
   defaultBotModelPatch,
   readDefaultBotModel,
 } from '@/components/settings/default-bot-model-selection';
-import { useDefaultBotModelNotice } from '@/components/settings/default-bot-model-notice';
+import { useDefaultBotModelRow } from '@/components/settings/default-bot-model-row';
 import { createOrchestratorSettingsDraftClient } from '@/client/orchestrator-settings-client';
 import {
   modelReplacedNoticeFacts,
@@ -138,11 +138,14 @@ export function AppAdvisorSettingsModal({
             thinkingLevel: prefs.appAdvisorThinkingLevel,
           }
         : null;
-  const defaultBotReplaced = useDefaultBotModelNotice(
-    defaultBotModel ? startModel?.model : undefined,
+  // New Bot chats on a stand-in for the saved model (no Codex sign-in for
+  // the shipped one) show the model they start on, not a warning.
+  const defaultBotRow = useDefaultBotModelRow(
+    defaultBotModel && startModel ? startModel : undefined,
   );
+  const shownModel = defaultBotRow?.shown ?? startModel;
   const modelReplaced = defaultBotModel
-    ? defaultBotReplaced
+    ? (defaultBotRow?.notice ?? null)
     : orchestratorReplaced;
   return (
     <OrchestratorSettingsModal
@@ -151,7 +154,7 @@ export function AppAdvisorSettingsModal({
       formLayout="stack"
       {...(workflowCount === undefined ? {} : { workflowCount })}
       defaults={
-        prefs && startModel ? (
+        prefs && shownModel ? (
           <Stack gap="section">
             {modelReplaced ? (
               <ModelReplacedNotice
@@ -167,8 +170,8 @@ export function AppAdvisorSettingsModal({
             <ModelThinkingPreferenceRow
               modelSelectRef={modelSelectRef}
               {...orchestratorStartModelRowCopy(defaultBotModel)}
-              model={startModel.model}
-              thinkingLevel={startModel.thinkingLevel}
+              model={shownModel.model}
+              thinkingLevel={shownModel.thinkingLevel}
               defaultThinkingLevel="high"
               includeOllama={true}
               includeCursor
@@ -182,10 +185,13 @@ export function AppAdvisorSettingsModal({
               }
               onThinkingChange={(thinkingLevel) =>
                 defaultBotModel
-                  ? // The level was chosen for the model shown: once another
-                    // window changed the model, nothing is saved.
+                  ? // Only the level is saved, against the saved model, even
+                    // while a stand-in shows; the seed clamps it to whichever
+                    // model a chat starts on. Once another window changed
+                    // the model, nothing is saved.
                     saveDefaultBotModel((stored) =>
-                      stored.model === startModel.model
+                      stored.model ===
+                      (defaultBotRow?.configuredModel ?? shownModel.model)
                         ? { ...stored, thinkingLevel }
                         : null,
                     )

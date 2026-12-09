@@ -43,7 +43,6 @@ import { getEnhancedEnv } from '../pipelines/config-paths';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { BrowserWindow } from 'electron';
 import type { AgentInterfacePort } from './agent-interface-port';
 import {
   getRawOpenCodeModelId,
@@ -70,10 +69,7 @@ import {
 } from '@canopy/desktop-shared/node/opencode/command-hooks';
 import { captureHomeCapabilities } from './delegation/capture-home-capabilities';
 import { resolveOpenCodeMcpCall } from '../opencode/mcp-servers';
-import {
-  createApprovalSession,
-  type ApprovalSessionHandle,
-} from '../approvals/approval-service';
+import { type ApprovalSessionHandle } from '../approvals/approval-service';
 import { assertOpenCodeConnectionGeneration } from '../opencode/connection';
 import { authorizeOpenCodeNativeTool } from '../opencode/tool-approval';
 import {
@@ -171,7 +167,6 @@ export class OpenCodeProvider implements AgentProvider {
     interfacePort: AgentInterfacePort,
   ): AgentSession {
     assertAgentWorkerContext('OpenCodeProvider.createSession');
-    const getWindow = (): BrowserWindow | null => interfacePort.legacyWindow();
     const key = buildSessionKey(opts.projectId, opts.worktreeId, opts.chatId);
     const lifecycleScope = {
       projectId: opts.projectId,
@@ -541,7 +536,7 @@ export class OpenCodeProvider implements AgentProvider {
             contextAppliedSessionId = sessionId;
           }
         }
-        const currentApproval = createApprovalSession({
+        const currentApproval = interfacePort.broker.createApprovalSession({
           sessionKey: key,
           getTurnUserMessageId: () => userMessageId,
           projectId: opts.projectId,
@@ -551,7 +546,6 @@ export class OpenCodeProvider implements AgentProvider {
           workspaceRoot: opts.cwd,
           mode: approvalMode,
           sessionRules: opts.sessionApprovalRules ?? [],
-          getWindow,
           promptTimeoutMs: 60_000,
         });
         approval = currentApproval;

@@ -234,14 +234,37 @@ export const ReviewGenerationResultSchema = z.strictObject({
 
 // --- Comment threads ----------------------------------------------------------
 
+/** The most comment threads or thread ids one request may carry (CAN-9223). */
+export const REVIEW_REQUEST_MAX_THREADS = 1_000;
+/** The most comments one thread in a request may carry (CAN-9223). */
+export const REVIEW_REQUEST_MAX_THREAD_COMMENTS = 500;
+
+/**
+ * A comment thread as a request carries it. The stored review and results
+ * keep the uncapped thread, so a review already on disk still reads.
+ */
+const ReviewCommentThreadInputSchema = ReviewCommentThreadSchema.extend({
+  comments: z
+    .array(ReviewCommentSchema)
+    .max(REVIEW_REQUEST_MAX_THREAD_COMMENTS),
+});
+
 export const ReviewCommentUpsertParamsSchema = z.strictObject({
   scope: ReviewScopeSchema,
   /** The caller's threads; each must be a whole, readable thread. */
-  commentThreads: z.array(ReviewCommentThreadSchema),
+  commentThreads: z
+    .array(ReviewCommentThreadInputSchema)
+    .max(REVIEW_REQUEST_MAX_THREADS),
   /** The thread IDs the caller last read; a stored thread outside them is kept. */
-  baseCommentThreadIds: z.array(z.string()).optional(),
+  baseCommentThreadIds: z
+    .array(z.string())
+    .max(REVIEW_REQUEST_MAX_THREADS)
+    .optional(),
   /** The threads the caller last read, for a field-level three-way merge. */
-  baseCommentThreads: z.array(ReviewCommentThreadSchema).optional(),
+  baseCommentThreads: z
+    .array(ReviewCommentThreadInputSchema)
+    .max(REVIEW_REQUEST_MAX_THREADS)
+    .optional(),
 });
 
 export const ReviewCommentReplyParamsSchema = z.strictObject({

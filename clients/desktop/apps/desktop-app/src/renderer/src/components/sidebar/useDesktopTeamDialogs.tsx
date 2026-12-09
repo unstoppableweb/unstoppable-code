@@ -37,7 +37,7 @@ export interface DesktopTeamDialogs {
 }
 
 /**
- * The context switcher's Invite your team dialogs on desktop (CAN-3706): in
+ * The context switcher's Invite teammates dialogs on desktop (CAN-3706): in
  * Personal it promotes Personal into a team, in an organization the viewer
  * owns or administers it invites people into it. A dialog is bound to the
  * account that opened it and the organization chosen then, so a later context

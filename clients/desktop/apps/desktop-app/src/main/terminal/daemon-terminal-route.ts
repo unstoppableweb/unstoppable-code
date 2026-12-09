@@ -529,6 +529,7 @@ export const terminalWindowAdmission = createTerminalWindowAdmission({
   createId: randomUUID,
   log: (message, details): void => logMainProcessWarn(message, details),
   granting: outputDemandWiring.granting,
+  windowReset: outputDemandWiring.windowReset,
 });
 
 /**

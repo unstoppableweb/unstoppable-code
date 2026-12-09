@@ -730,7 +730,7 @@ export function TeamFeedSection({
                     })}
                   >
                     <UserPlus size={14} />
-                    Invite people
+                    Invite teammates
                   </SettingsLink>
                 ) : undefined
               }

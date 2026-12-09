@@ -1,4 +1,4 @@
-import { Button, CostBreakdownEntry } from '@canopy/ui-shared/components';
+import { ListRow, ListRowStatic } from '@canopy/ui-shared/components';
 import { useId, type JSX } from 'react';
 import {
   costTokenCount,
@@ -96,41 +96,42 @@ export function AttributedCostRow({
   // A subagent's or delegation's name comes from the conversation. Session
   // replay masks it, and the row is named by its parts so the name is in no
   // recorded attribute.
-  const content = (
-    <>
-      <span className="flex min-w-0 flex-1 flex-col">
-        <span
-          id={labelId}
-          className={`${REPLAY_MASK_CLASS} truncate fg-primary`}
-        >
-          {item.label}
-        </span>
-        <span id={metadataId} className="truncate tabular-nums fg-tertiary">
-          {metadata}
-        </span>
-      </span>
-      <span
-        id={amountId}
-        className="ml-auto shrink-0 text-right tabular-nums fg-secondary"
-      >
-        {amount}
-      </span>
-    </>
+  const label = (
+    <span id={labelId} className={REPLAY_MASK_CLASS}>
+      {item.label}
+    </span>
+  );
+  const description = (
+    <span id={metadataId} className="tabular-nums fg-tertiary">
+      {metadata}
+    </span>
+  );
+  const trailing = (
+    <span id={amountId} className="fg-secondary">
+      {amount}
+    </span>
   );
   const labelledBy = `${labelId} ${metadataId} ${amountId}`;
   return onOpen ? (
-    <Button
+    <ListRow
       type="button"
       data-testid={testId}
       aria-labelledby={labelledBy}
       onClick={onOpen}
-      variant="cost-row-inline"
+      description={description}
+      trailing={trailing}
     >
-      {content}
-    </Button>
+      {label}
+    </ListRow>
   ) : (
-    <CostBreakdownEntry layout="inline" testId={testId} labelledBy={labelledBy}>
-      {content}
-    </CostBreakdownEntry>
+    <ListRowStatic
+      role="group"
+      data-testid={testId}
+      aria-labelledby={labelledBy}
+      description={description}
+      trailing={trailing}
+    >
+      {label}
+    </ListRowStatic>
   );
 }

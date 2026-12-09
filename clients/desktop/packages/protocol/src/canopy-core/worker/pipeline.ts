@@ -24,6 +24,7 @@ import {
   CanopyKeyedRetryDirectiveSchema,
   CanopyQueryRetryDirectiveSchema,
 } from '../errors';
+import { boundedRecord } from '../bounded-record';
 import { SIDEBAR_ITEM_GROUP_COLORS } from '../sidebar-values';
 import {
   PIPELINE_DEFINITION_SOURCES,
@@ -463,6 +464,8 @@ const statusReasonId = z
  * boundary only rules out unbounded payloads.
  */
 export const WORKER_PIPELINE_PAUSE_ANSWER_MAX_LENGTH = 1_000_000;
+/** The most answers one pause response may carry. */
+export const WORKER_PIPELINE_PAUSE_ANSWERS_MAX_ENTRIES = 256;
 
 /** An answer to one pending input request, the run's pending-input command. */
 export const WorkerPipelinePauseResponseSchema = z.strictObject({
@@ -470,20 +473,18 @@ export const WorkerPipelinePauseResponseSchema = z.strictObject({
   checkpointId: id.optional(),
   jobId: id,
   stepId: id,
-  answers: z
-    .record(
+  answers: boundedRecord(
+    z.record(
       z.string().min(1).max(256),
       z.union([
         z.string().max(WORKER_PIPELINE_PAUSE_ANSWER_MAX_LENGTH),
         z.number(),
         z.boolean(),
       ]),
-    )
-    .refine(
-      (answers) => Object.keys(answers).length <= 256,
-      'Too many answers.',
-    )
-    .optional(),
+    ),
+    WORKER_PIPELINE_PAUSE_ANSWERS_MAX_ENTRIES,
+    'Too many answers.',
+  ).optional(),
 });
 
 /** Who asked for a control; usage records keep the run's own source. */
@@ -1166,8 +1167,10 @@ const hostRequestId = z.string().min(1).max(3072);
  */
 const name = z.string().min(1).max(20_000);
 
-const hostOutputs = z
-  .record(
+/** The most outputs one host action may answer with. */
+export const WORKER_PIPELINE_HOST_OUTPUTS_MAX_ENTRIES = 64;
+const hostOutputs = boundedRecord(
+  z.record(
     z
       .string()
       .min(1)
@@ -1176,8 +1179,10 @@ const hostOutputs = z
         message: 'Host paths never cross this boundary.',
       }),
     z.string().max(20_000),
-  )
-  .refine((outputs) => Object.keys(outputs).length <= 64, 'Too many outputs.');
+  ),
+  WORKER_PIPELINE_HOST_OUTPUTS_MAX_ENTRIES,
+  'Too many outputs.',
+);
 
 export const WorkerPipelineHostActionRequestSchema = z.discriminatedUnion(
   'action',

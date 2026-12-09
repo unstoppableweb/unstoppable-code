@@ -7,6 +7,7 @@ import type {
 import { isRootUserTurnBoundary } from '@canopy/agent-transcript/lib/turn-boundary';
 import { computeUsageLimitResumePrompt } from '@canopy/execution-engine/lib/usage-limit-resume-prompt';
 import { getModelCatalogProviderLabel } from '@canopy/protocol/models';
+import { isSlackAmbientMessageId } from '@canopy/protocol/remote-control/channels';
 
 /** Resolve one exact interrupted turn for both dispatch provenance and succession. */
 export function buildTrustedAutoResume(
@@ -25,6 +26,12 @@ export function buildTrustedAutoResume(
     boundary?.id;
   if (anchor && boundary?.id !== anchor)
     throw new Error('A newer user turn superseded this interruption.');
+  // An ambient Slack turn (CAN-9801) is never resumed: a resume would run
+  // someone else's message as an unrestricted turn.
+  if (isSlackAmbientMessageId(anchor) || isSlackAmbientMessageId(boundary?.id))
+    throw new Error(
+      "A turn that answered someone else's Slack message isn't resumed.",
+    );
   if (
     boundary?.userMessageSource === 'auto_resume' &&
     !interruptedUserMessageId &&

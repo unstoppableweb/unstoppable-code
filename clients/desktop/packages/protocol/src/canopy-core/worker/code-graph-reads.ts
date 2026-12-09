@@ -11,6 +11,7 @@ import {
   CanopyKeyedRetryDirectiveSchema,
   CanopyQueryRetryDirectiveSchema,
 } from '../errors';
+import { utf8ByteLength } from '../utf8-length';
 import { WORKER_CODE_GRAPH_GRANTS } from './code-graph';
 
 /*
@@ -33,16 +34,54 @@ const id = z.string().min(1).max(512);
  */
 export const WorkerCodeGraphJsonValueSchema = z
   .unknown()
-  .refine(isGraphJsonValue, 'Expected JSON-safe data');
+  .refine((value) => isGraphJsonValue(value), 'Expected JSON-safe data');
 
-/** JSON-safe data of any size, checked without recursion. */
-function isGraphJsonValue(value: unknown): boolean {
+/**
+ * The most UTF-8 JSON bytes a snapshot import may carry: twice the largest
+ * snapshot that can cross today, agentic-core's 124.5 MiB (CAN-9223). A
+ * larger repository's snapshot is past V8's longest string and cannot be
+ * serialized at all.
+ */
+export const WORKER_CODE_GRAPH_SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024;
+
+/** Where a snapshot schema keeps its byte cap, for the rows that pin it. */
+export const CODE_GRAPH_SNAPSHOT_MAX_BYTES_MARKER = Symbol.for(
+  'canopy.codeGraphSnapshotMaxBytes',
+);
+
+/** A snapshot of at most `maxBytes` as UTF-8 JSON, checked as graph answers are. */
+export function codeGraphSnapshotJsonWithin(maxBytes: number): z.ZodUnknown {
+  const schema = z
+    .unknown()
+    .refine(
+      (value) => isGraphJsonValue(value, maxBytes),
+      'Expected JSON-safe data within the snapshot size limit',
+    );
+  Object.defineProperty(schema, CODE_GRAPH_SNAPSHOT_MAX_BYTES_MARKER, {
+    value: maxBytes,
+  });
+  return schema;
+}
+
+/** JSON-safe data, of at most `maxBytes` as UTF-8 JSON, checked without recursion. */
+function isGraphJsonValue(
+  value: unknown,
+  maxBytes = Number.POSITIVE_INFINITY,
+): boolean {
+  let serialized: string | undefined;
   try {
     // Throws on a cycle, which the walk below would never leave.
-    JSON.stringify(value);
+    serialized = JSON.stringify(value);
   } catch {
     return false;
   }
+  // UTF-8 never takes fewer bytes than UTF-16 code units.
+  if (
+    serialized !== undefined &&
+    (serialized.length > maxBytes ||
+      (Number.isFinite(maxBytes) && utf8ByteLength(serialized) > maxBytes))
+  )
+    return false;
   const pending: unknown[] = [value];
   while (pending.length > 0) {
     const next = pending.pop();
@@ -366,7 +405,7 @@ export const WorkerCodeGraphSnapshotExportResultSchema = z.strictObject({
 export const WorkerCodeGraphSnapshotImportParamsSchema = z.strictObject({
   scope: WorkerCodeGraphScopeSchema,
   repoId: id.optional(),
-  snapshot: WorkerCodeGraphJsonValueSchema,
+  snapshot: codeGraphSnapshotJsonWithin(WORKER_CODE_GRAPH_SNAPSHOT_MAX_BYTES),
 });
 
 export type WorkerCodeGraphSnapshotImportParams = z.output<

@@ -10,7 +10,11 @@ import {
 
 export interface SlackTurnGuidanceDeps {
   flagEnabled(): boolean;
-  isSlackChat(worktreeId: string, chatId: string): Promise<boolean>;
+  isSlackChat(
+    projectId: string,
+    worktreeId: string,
+    chatId: string,
+  ): Promise<boolean>;
   /**
    * The web has said it takes thread-update wakes (slack work tracking), so
    * the tracking guidance's status markers reach a worker that reads them.
@@ -31,20 +35,22 @@ const DEFAULT_DEPS: SlackTurnGuidanceDeps = {
 };
 
 /**
- * The Slack-turn guidance for an Orchestrator turn in a Slack tab (CAN-7608),
- * or null: the tracking text once the web has said it supports updates,
+ * The Slack-turn guidance for a turn in a Slack tab (CAN-7608): the
+ * Orchestrator's, or a custom Bot's own Slack conversation (CAN-9804), or
+ * null: the tracking text once the web has said it supports updates,
  * today's text otherwise. The tab check runs only with the flag on.
  * Fail-open: a read failure logs a warning and leaves the guidance out,
  * never failing the turn.
  */
 export async function slackTurnGuidanceFor(
+  projectId: string,
   worktreeId: string,
   chatId: string,
   deps: SlackTurnGuidanceDeps = DEFAULT_DEPS,
 ): Promise<string | null> {
   try {
     if (!deps.flagEnabled()) return null;
-    if (!(await deps.isSlackChat(worktreeId, chatId))) return null;
+    if (!(await deps.isSlackChat(projectId, worktreeId, chatId))) return null;
     return deps.threadUpdatesSupported()
       ? SLACK_TRACKING_TURN_GUIDANCE
       : SLACK_TURN_GUIDANCE;

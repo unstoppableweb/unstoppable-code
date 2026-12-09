@@ -636,6 +636,8 @@ export function OnboardingSpecimen(): JSX.Element {
                 adding={adding}
                 fresh={new Set(['long'])}
                 onToggle={noop}
+                allPicked={false}
+                onToggleAll={noop}
                 onRetry={noop}
                 onChooseFolder={noop}
               />

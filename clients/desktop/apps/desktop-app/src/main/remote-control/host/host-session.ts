@@ -220,8 +220,21 @@ export interface HostSessionOptions {
      * Entry: the channel's conversations entry, and a chat it sent to.
      */
     readsChat(entryId: string, chatId: string): Promise<boolean>;
+    /**
+     * The project a transcript read of this chat is served from, or null to
+     * refuse it (CAN-9804): a Slack chat routed to a custom Bot lives in that
+     * Bot's home, though the session names the Orchestrator's project. When
+     * present it admits the read on its own, in one call; without it,
+     * `readsChat` admits it and the read stays in the Orchestrator's project.
+     */
+    readProject?(entryId: string, chatId: string): Promise<string | null>;
     /** The turn status read, already admitted by the policy. */
     turnStatus(request: unknown): Promise<unknown>;
+    /**
+     * A Slack session's relevance check (CAN-9803), already admitted by the
+     * policy. Absent for every other channel's session, which is refused it.
+     */
+    relevance?(request: unknown): Promise<unknown>;
   };
   /**
    * The computer's workflow webhook binding authority, served on this
@@ -1111,8 +1124,10 @@ export class RemoteHostSession {
         return this.handleHello(params);
       case REMOTE_METHODS.invoke: {
         if (!this.compatible) throw this.mismatchError();
-        const { channel, args, surface, installRefreshToken, expiry } =
-          InvokeRequestParamsSchema.parse(params);
+        const invoked = InvokeRequestParamsSchema.parse(params);
+        const { channel, surface, installRefreshToken, expiry } = invoked;
+        // Reassigned only by an Orchestrator read routed to a Bot (CAN-9804).
+        let args = invoked.args;
         if (!this.allowsSurface(surface))
           throw new RemoteChannelUnavailableError(channel);
         const decision = this.invokeDecision(channel, args);
@@ -1137,6 +1152,15 @@ export class RemoteHostSession {
           if (!orchestrator) throw new RemoteChannelUnavailableError(channel);
           return orchestrator.turnStatus(args[0]);
         }
+        if (channel === IPC_CHANNELS.appAdvisorSlackRelevance) {
+          const orchestrator =
+            this.options.kind === 'hosted'
+              ? this.options.hostedOrchestrator
+              : undefined;
+          if (orchestrator?.relevance === undefined)
+            throw new RemoteChannelUnavailableError(channel);
+          return orchestrator.relevance(args[0]);
+        }
         if (this.servesWorkflowWebhook(channel)) {
           const serve =
             this.options.kind === 'hosted' &&
@@ -1146,8 +1170,10 @@ export class RemoteHostSession {
           if (!serve) throw new RemoteChannelUnavailableError(channel);
           return serve(channel, args[0]);
         }
-        if (await this.refusesOrchestratorRead(channel, args))
+        const orchestratorRead = await this.orchestratorReadArgs(channel, args);
+        if (orchestratorRead === null)
           throw new RemoteChannelUnavailableError(channel);
+        args = orchestratorRead;
         if (!this.exactWorktreeBaseBranch)
           assertLegacyWorktreeBaseRequest(channel, args[0]);
         // A paired task's pull request refresh queues this computer's poll
@@ -1856,22 +1882,37 @@ export class RemoteHostSession {
   /**
    * A Slack session reads only the transcripts of chats Slack sent to, in the
    * Slack conversations entries (CAN-7604); the policy already refused every
-   * other hosted session and every other Orchestrator channel.
+   * other hosted session and every other Orchestrator channel. Null refuses
+   * the read; otherwise the arguments it goes on with: a Slack chat routed
+   * to a custom Bot (CAN-9804) is read in that Bot's project, the only field
+   * this changes. Any other call goes on as it came.
    */
-  private async refusesOrchestratorRead(
+  private async orchestratorReadArgs(
     channel: string,
-    args: readonly unknown[],
-  ): Promise<boolean> {
-    if (!this.namesOrchestrator(channel, args)) return false;
+    args: unknown[],
+  ): Promise<unknown[] | null> {
+    if (!this.namesOrchestrator(channel, args)) return args;
     const orchestrator = this.options.hostedOrchestrator;
-    const entryId: unknown = Reflect.get(Object(args[0]), 'worktreeId');
-    const chatId: unknown = Reflect.get(Object(args[0]), 'chatId');
-    return (
+    const request: unknown = args[0];
+    const entryId: unknown = Reflect.get(Object(request), 'worktreeId');
+    const chatId: unknown = Reflect.get(Object(request), 'chatId');
+    if (
       orchestrator === undefined ||
       typeof entryId !== 'string' ||
-      typeof chatId !== 'string' ||
-      !(await orchestrator.readsChat(entryId, chatId))
-    );
+      typeof chatId !== 'string'
+    )
+      return null;
+    if (orchestrator.readProject === undefined)
+      return (await orchestrator.readsChat(entryId, chatId)) ? args : null;
+    const projectId = await orchestrator.readProject(entryId, chatId);
+    if (projectId === null) return null;
+    if (
+      projectId === APP_ADVISOR_PROJECT_ID ||
+      typeof request !== 'object' ||
+      request === null
+    )
+      return args;
+    return [{ ...request, projectId }, ...args.slice(1)];
   }
 
   private async dispatchHostedChat(
@@ -2019,6 +2060,7 @@ export class RemoteHostSession {
     // bridge, nor does a workflow webhook call, which is invoke-only.
     if (
       this.servesTurnStatus(channel) ||
+      channel === IPC_CHANNELS.appAdvisorSlackRelevance ||
       this.servesWorkflowWebhook(channel) ||
       this.namesOrchestrator(channel, args)
     )

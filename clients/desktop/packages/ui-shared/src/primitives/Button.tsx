@@ -254,12 +254,6 @@ interface LinkButtonProps
   railPlacement?: undefined;
 }
 
-type CostRowButtonVariant = 'cost-row-stack' | 'cost-row-inline';
-
-type CostRowButtonProps = Omit<LinkButtonProps, 'variant'> & {
-  variant: CostRowButtonVariant;
-};
-
 /**
  * `Button` with an `href`: navigation that looks like a button. It renders an
  * `<a>`, so middle-click, open in new tab and copy link keep working, and an
@@ -270,10 +264,7 @@ export type ButtonHrefProps = ButtonLinkProps & {
   ref?: Ref<HTMLAnchorElement>;
 };
 
-export type ButtonProps =
-  | CapsuleButtonProps
-  | LinkButtonProps
-  | CostRowButtonProps;
+export type ButtonProps = CapsuleButtonProps | LinkButtonProps;
 
 /** `Button` without an `href`: an action. */
 export type ButtonActionProps = ButtonProps & {
@@ -578,7 +569,7 @@ export function buttonClassName({
   stateFill = true,
   className = '',
 }: {
-  variant?: ButtonVariant | ButtonLinkVariant | CostRowButtonVariant;
+  variant?: ButtonVariant | ButtonLinkVariant;
   size?: ButtonSize;
   multiline?: boolean;
   iconOnly?: boolean;
@@ -593,11 +584,6 @@ export function buttonClassName({
   stateFill?: boolean;
   className?: string;
 } = {}): string {
-  if (variant === 'cost-row-stack' || variant === 'cost-row-inline') {
-    const layout =
-      variant === 'cost-row-stack' ? 'flex-col gap-1.5' : 'items-center gap-3';
-    return `flex w-full rounded-md px-2 py-2 text-left text-xs pointer-coarse:min-h-11 ${layout} focus-ring transition-colors hover:bg-subtle ${className}`;
-  }
   if (variant === 'link') {
     const touch =
       touchArea === 'expanded'
@@ -872,7 +858,7 @@ export function renderActionButton(
         touchArea,
         ...(stateFill === undefined ? {} : { stateFill }),
         className: fillRow
-          ? `${FILL_ROW_CLASS_NAME} ${shownVariant === 'link' || shownVariant === 'cost-row-stack' || shownVariant === 'cost-row-inline' ? '' : FILL_ROW_HOVER_CLASS_NAMES[shownVariant]} ${placementClassName}`
+          ? `${FILL_ROW_CLASS_NAME} ${shownVariant === 'link' ? '' : FILL_ROW_HOVER_CLASS_NAMES[shownVariant]} ${placementClassName}`
           : placementClassName,
       })}
       style={fillRow ? { ...FILL_ROW_STYLE, ...style } : style}

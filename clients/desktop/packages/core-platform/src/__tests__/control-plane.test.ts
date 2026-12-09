@@ -2497,6 +2497,102 @@ posix('one admitted control stream', () => {
   });
 });
 
+posix('window tickets at the control plane (CAN-7051)', () => {
+  const WINDOW = { windowInstanceId: 'window-1', issuerLeaseId: 'lease-1' };
+
+  function singleUseTickets(): {
+    readonly presented: unknown[];
+    redeem(ticket: unknown): typeof WINDOW | null;
+    onWindowEnded(): () => void;
+  } {
+    const issued = new Map([['ticket-1', WINDOW]]);
+    const presented: unknown[] = [];
+    return {
+      presented,
+      redeem: (ticket) => {
+        presented.push(ticket);
+        const ticketId: unknown =
+          typeof ticket === 'object' && ticket !== null
+            ? Reflect.get(ticket, 'ticketId')
+            : undefined;
+        if (typeof ticketId !== 'string') return null;
+        const window = issued.get(ticketId) ?? null;
+        issued.delete(ticketId);
+        return window;
+      },
+      onWindowEnded: () => () => undefined,
+    };
+  }
+
+  const withTicket = (
+    windowTicket: unknown,
+  ): Parameters<CanopyFramedConnection['send']>[0] => ({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'core.runtime.initialize',
+    params: {
+      client: {
+        name: 'window',
+        version: '0',
+        protocolVersions: [1],
+        capabilities: [],
+        windowTicket,
+      },
+    },
+  });
+
+  // The verifier stub is single-use; the daemon's own redeemer is pinned by
+  // terminal-conformance's 'a replayed, forged or expired ticket is refused
+  // and closes the connection, never admitting an ordinary caller'.
+  it('refuses unauthenticated whatever its verifier refuses, closes that connection, hands each presented ticket to the verifier once, and never runs a refused connection as a window', async () => {
+    const tickets = singleUseTickets();
+    const windows: unknown[] = [];
+    const daemon = await controlPlane({
+      windowTickets: tickets,
+      callerFor: ({ connectionId, window }) => {
+        windows.push(window);
+        return {
+          principalId: 'local-user',
+          clientInstanceId: connectionId,
+          authorityId: 'local',
+          interfaceKind: 'test',
+          grants: ['core.runtime.read'],
+        };
+      },
+    });
+
+    const admitted = await connect(daemon.path);
+    const ticket = { ticketId: 'ticket-1', secret: 'secret' };
+    expect((await call(admitted.client, withTicket(ticket))).error).toBe(
+      undefined,
+    );
+    expect(windows).toContainEqual(WINDOW);
+    expect(admitted.client.signal.aborted).toBe(false);
+
+    const refusedTickets: unknown[] = [
+      ticket,
+      { ticketId: 'ticket-2', secret: 'secret' },
+      'ticket-1',
+      42,
+      null,
+    ];
+    for (const presented of refusedTickets) {
+      const { client } = await connect(daemon.path);
+      const reply = await call(client, withTicket(presented));
+      expect(reply.error).toBeDefined();
+      expect(decodeCanopyError(reply.error).kind).toBe('unauthenticated');
+      await Promise.race([
+        closedWith(client),
+        new Promise((resolve) => setTimeout(resolve, 1_000)),
+      ]);
+      expect(client.signal.aborted).toBe(true);
+    }
+    expect(tickets.presented).toEqual([ticket, ...refusedTickets]);
+    // Only the admitted connection ever ran as a window.
+    expect(windows.filter((window) => window !== null)).toEqual([WINDOW]);
+  });
+});
+
 // A write-granted test kernel serves vault contracts over a real socket,
 // exercising `_meta` splitting and client error validation on the framed path.
 posix('vault contracts over the framed control plane', () => {

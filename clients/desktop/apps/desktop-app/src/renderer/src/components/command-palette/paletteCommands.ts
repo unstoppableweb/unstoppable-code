@@ -330,10 +330,12 @@ export function buildContextSwitchCommands(
 }
 
 /**
- * The selected context's organization pages inside Settings: Personal gets
- * its Timeline and Statistics; an organization gets its Timeline, Statistics
- * (owners and admins, as on the context switcher), Members and Settings. None
- * while hosted settings are unavailable or the context is not known yet.
+ * The selected context's pages, as on the context switcher: Personal gets
+ * its Timeline, Statistics and your own Digests; an organization gets its
+ * Timeline, Statistics (owners and admins), Digests, Members and Settings.
+ * Timeline, Statistics and Digests open in the main window, the rest in
+ * Settings. Digests follow `digestsEnabled`. None while hosted settings are
+ * unavailable or the context is not known yet.
  */
 export function buildOrganizationPageCommands(
   enabled: boolean,
@@ -342,12 +344,19 @@ export function buildOrganizationPageCommands(
     organizations,
   }: Pick<WorkspaceContextState, 'context' | 'organizations'>,
   personalOrganizationId: string | null,
+  digestsEnabled = false,
 ): PaletteCommand[] {
   if (!enabled) return [];
-  type OrganizationPage = 'feed' | 'statistics' | 'members' | 'settings';
+  type OrganizationPage =
+    | 'feed'
+    | 'statistics'
+    | 'digests'
+    | 'members'
+    | 'settings';
   const PAGE_LABELS: Record<OrganizationPage, string> = {
     feed: 'Timeline',
     statistics: 'Statistics',
+    digests: 'Digests',
     members: 'Members',
     settings: 'Settings',
   };
@@ -357,11 +366,15 @@ export function buildOrganizationPageCommands(
     page: OrganizationPage,
     namesOrganization: boolean,
   ): PaletteCommand => {
-    const route: SettingsRoute = {
-      scope: 'organization',
-      organizationId,
-      page,
-    };
+    // Personal's digests are your own, under your account.
+    const route: SettingsRoute =
+      page === 'digests' && !namesOrganization
+        ? { scope: 'account', page: 'digests' }
+        : {
+            scope: 'organization',
+            organizationId,
+            page,
+          };
     return {
       id: 'open-organization-page',
       commandKey: `open-organization-${page}-${organizationId}`,
@@ -388,16 +401,19 @@ export function buildOrganizationPageCommands(
     return [
       command(id, 'Personal', 'feed', false),
       command(id, 'Personal', 'statistics', false),
+      ...(digestsEnabled ? [command(id, 'Personal', 'digests', false)] : []),
     ];
   }
   const organization = organizations.find(
     (entry) => entry.id === context.organizationId,
   );
   if (!organization) return [];
-  const pages: OrganizationPage[] =
-    organization.role === 'OWNER' || organization.role === 'ADMIN'
-      ? ['feed', 'statistics', 'members', 'settings']
-      : ['feed', 'members', 'settings'];
+  const manages =
+    organization.role === 'OWNER' || organization.role === 'ADMIN';
+  const pages: OrganizationPage[] = ['feed'];
+  if (manages) pages.push('statistics');
+  if (digestsEnabled) pages.push('digests');
+  pages.push('members', 'settings');
   return pages.map((page) =>
     command(organization.id, organization.name, page, true),
   );

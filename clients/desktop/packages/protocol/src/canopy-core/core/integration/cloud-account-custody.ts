@@ -6,6 +6,7 @@ import {
   defineCanopyQueryRegistry,
 } from '../../definitions';
 import { canopyJsonValueSchemaWithin } from '../../errors';
+import { boundedRecord } from '../../bounded-record';
 import { inherentOperationErrorSchema } from '../shared';
 
 /**
@@ -55,12 +56,17 @@ export function cloudAccountEndpointAuthority(endpoint: {
   ]);
 }
 
+/** The most keys an account entry sent for custody may hold (CAN-9223). */
+export const CLOUD_ACCOUNT_ENTRY_MAX_ENTRIES = 1_000;
+
 /** A whole account entry, credential included: input only. */
-export const CloudAccountCustodyEntrySchema =
+export const CloudAccountCustodyEntrySchema = boundedRecord(
   CloudAccountEntryJsonSchema.refine(
     (entry) => typeof entry.apiKey === 'string' && entry.apiKey.length > 0,
     'An account entry carries its credential.',
-  ).meta({ writeOnly: true });
+  ).meta({ writeOnly: true }),
+  CLOUD_ACCOUNT_ENTRY_MAX_ENTRIES,
+);
 
 /** The entry without its credential. */
 export const CloudAccountRedactedEntrySchema =

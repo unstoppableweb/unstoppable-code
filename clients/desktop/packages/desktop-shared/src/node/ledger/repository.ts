@@ -2390,6 +2390,7 @@ export class LedgerRepository {
       case 'refuse':
         throw new LedgerStoreError('OPEN_CHILDREN', {
           openChildEntryIds: [...plan.openChildEntryIds],
+          ...(plan.limit === undefined ? {} : { limit: plan.limit }),
         });
       case 'plan':
         return plan;

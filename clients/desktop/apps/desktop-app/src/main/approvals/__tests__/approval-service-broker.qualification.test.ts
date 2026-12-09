@@ -26,6 +26,10 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { createWorkspaceClaudeMd } from '../../lib/workspace-claude-md';
 import {
+  AMBIENT_TURN_APPROVAL_DENIAL,
+  recordOrchestratorTurn,
+} from '../../app-advisor/ambient-turn-policy';
+import {
   createApprovalSession,
   type ApprovalSessionHandle,
   type ApprovalSessionContext,
@@ -208,6 +212,39 @@ describe('approval session over the core broker', () => {
         command: 'git push --force origin ' + branch,
       })),
     );
+  });
+
+  it("denies at once, never asking the owner, while the chat's turn answers someone else's Slack message (CAN-9801)", async () => {
+    const chat = {
+      projectId: 'project-1',
+      worktreeId: 'worktree-1',
+      chatId: 'chat-1',
+    };
+    // The provider's own turn ID is enough, before the dispatch records it.
+    const handle = openSession({
+      getTurnUserMessageId: (): string => 'ambient-turn-message',
+    });
+    await expect(handle.check(CHECK, DISPLAY)).resolves.toEqual({
+      decision: 'deny',
+      message: AMBIENT_TURN_APPROVAL_DENIAL,
+    });
+    handle.dispose();
+    // And the Orchestrator's record of the chat's turn, in every mode.
+    recordOrchestratorTurn(chat, 'ambient-turn-message');
+    const recorded = openSession();
+    await expect(recorded.check(CHECK, DISPLAY)).resolves.toEqual({
+      decision: 'deny',
+      message: AMBIENT_TURN_APPROVAL_DENIAL,
+    });
+    expect(mockRequestApprovalDecision).not.toHaveBeenCalled();
+    // The owner's own next turn asks as usual.
+    recordOrchestratorTurn(chat, 'owner-turn-message');
+    bridgeResolves({ kind: 'policy_denied' });
+    await expect(recorded.check(CHECK, DISPLAY)).resolves.toEqual({
+      decision: 'deny',
+      message: POLICY_DENIED_FALLBACK_MESSAGE,
+    });
+    expect(mockRequestApprovalDecision).toHaveBeenCalledTimes(1);
   });
 
   it('a broker policy denial denies the check without a user-denied message', async () => {
@@ -1378,6 +1415,33 @@ describe('protected storage: a session grant over the data folder does not cover
       'allow',
     );
   });
+
+  /** Folders named like a protected subtree, which its '**' entry must not reach. */
+  const chatStoreSiblings: StorageWrite[] = storageWrites({
+    'a sibling folder named like chat-storage-v2':
+      'workspaces/ws-1/chat-storage-v2-backup/wt-1/live-index.json',
+    'a sibling folder named like chat-approval-records':
+      'chat-approval-records-archive/project/wt-1.json',
+  });
+
+  it.each(chatStateWrites)('Auto asks before writing $name', (write) => {
+    expect(storageOutcome(write, 'auto')).toBe('prompt');
+  });
+
+  it('Auto still allows a file beside the chat stores and an unprotected file', () => {
+    expect(storageOutcome(chatStoreNeighbour, 'auto')).toBe('allow');
+    expect(storageOutcome(plainFile, 'auto')).toBe('allow');
+  });
+
+  it.each(chatStoreSiblings)('Auto still allows $name', (write) => {
+    expect(storageOutcome(write, 'auto')).toBe('allow');
+  });
+
+  it('Full Access allows every one of them', () => {
+    for (const write of [...chatStateWrites, chatStoreNeighbour]) {
+      expect(storageOutcome(write, 'full-access')).toBe('allow');
+    }
+  });
 });
 
 describe('protected storage: an Auto write grant over a whole workspace folder still asks (CAN-8301)', () => {
@@ -1407,6 +1471,82 @@ describe('protected storage: an Auto write grant over a whole workspace folder s
 
   it('Auto asks before a write grant over a whole workspace folder', () => {
     expect(grantOutcome(under('workspaces', 'ws-1'))).toBe('prompt');
+  });
+});
+
+describe('protected storage: agent protected paths cover the workspace’s own CLAUDE.md and AGENTS.md (CAN-4735)', () => {
+  useProtectedStorage();
+
+  const claudeMdWrites: StorageWrite[] = storageWrites({
+    'the workspace’s own CLAUDE.md': 'workspaces/ws-1/CLAUDE.md',
+    'the workspace’s own AGENTS.md': 'workspaces/ws-1/AGENTS.md',
+  });
+
+  const claudeMdNeighbours: StorageWrite[] = storageWrites({
+    'a CLAUDE.md in one of its worktrees':
+      'workspaces/ws-1/worktrees/wt-1/CLAUDE.md',
+    'a repository’s CLAUDE.md': 'repos/multi-one/CLAUDE.md',
+  });
+
+  it.each(claudeMdWrites)('Auto asks before writing $name', (write) => {
+    expect(storageOutcome(write, 'auto')).toBe('prompt');
+  });
+
+  it.each(claudeMdNeighbours)('Auto still allows $name', (write) => {
+    expect(storageOutcome(write, 'auto')).toBe('allow');
+  });
+
+  it('Full Access allows every one of them', () => {
+    for (const write of [...claudeMdWrites, ...claudeMdNeighbours]) {
+      expect(storageOutcome(write, 'full-access')).toBe('allow');
+    }
+  });
+
+  it('Auto asks before writing a CLAUDE.md that is a dangling link', async () => {
+    mkdirSync(under('workspaces', 'ws-4'), { recursive: true });
+    const claudeMd = under('workspaces', 'ws-4', 'CLAUDE.md');
+    symlinkSync(under('elsewhere', 'missing.md'), claudeMd);
+    const paths = await protectedSets('ws-4');
+    expect(outcomeWith(paths, claudeMd)).toBe('prompt');
+  });
+
+  it.each(claudeMdWrites)('Auto lets an agent read $name', async (write) => {
+    const paths = await protectedSets('ws-1');
+    expect(
+      outcomeWith(paths, write.path(), readCheck('Read', write.path())),
+    ).toBe('allow');
+  });
+
+  it('Auto still asks before a remembered command names the workspace’s own CLAUDE.md', async () => {
+    const paths = await protectedSets('ws-1');
+    const claudeMd = under('workspaces', 'ws-1', 'CLAUDE.md');
+    const command = `sed -i s/a/b/ ${claudeMd}`;
+    const run = (sets: ProtectedSets): string =>
+      evaluateApproval(
+        { kind: 'command', command, resolvedPaths: [claudeMd] },
+        {
+          mode: 'auto',
+          rules: {
+            session: [
+              {
+                id: 'allow-sed',
+                behavior: 'allow',
+                target: { kind: 'command', pattern: command },
+                createdAt: '2026-12-03T00:00:00.000Z',
+                origin: 'prompt',
+              },
+            ],
+            project: [],
+            global: [],
+          },
+          workspaceRoot: storageRoot,
+          protectedFileWritePaths: sets.write,
+          protectedFileWriteOnlyPaths: sets.writeOnly,
+        },
+      ).outcome;
+    // The remembered rule alone allows it; the protection makes it ask.
+    expect(run({ write: [], writeOnly: [] })).toBe('allow');
+    expect(run(paths)).toBe('prompt');
   });
 });
 
