@@ -64,18 +64,18 @@ void main() {
     test(
       'an unreadable roster from a newer desktop asks for an update',
       () async {
-        expect(await rosterError(32, broken), update);
+        expect(await rosterError(33, broken), update);
       },
     );
 
     test('an unreadable roster from a checked desktop says so', () async {
-      expect(await rosterError(31, broken), unreadable);
+      expect(await rosterError(32, broken), unreadable);
       expect(await rosterError(7, broken), unreadable);
     });
 
     test('a refusal from a newer desktop keeps its own message', () async {
       final error = await rosterError(
-        32,
+        33,
         (_) => throw const DesktopIpcRefusal(
           'Projects are unavailable.',
           code: 'projects_unavailable',

@@ -194,7 +194,7 @@ return speechModels(_that.field0);case _:
 
 class VoiceEventView_Ice extends VoiceEventView {
   const VoiceEventView_Ice({required this.callId, required final  List<IceCandidateView> candidates}): _candidates = candidates,super._();
-  
+
 
  final  String callId;
  final  List<IceCandidateView> _candidates;
@@ -268,7 +268,7 @@ as List<IceCandidateView>,
 
 class VoiceEventView_State extends VoiceEventView {
   const VoiceEventView_State({required this.callId, required this.state, this.reason}): super._();
-  
+
 
  final  String callId;
  final  String state;
@@ -338,7 +338,7 @@ as String?,
 
 class VoiceEventView_Caption extends VoiceEventView {
   const VoiceEventView_Caption({required this.callId, required this.assistant, required this.text, required this.isFinal}): super._();
-  
+
 
  final  String callId;
  final  bool assistant;
@@ -410,7 +410,7 @@ as bool,
 
 class VoiceEventView_Handoff extends VoiceEventView {
   const VoiceEventView_Handoff({required this.callId, required this.handoffId, required this.status, required this.title, this.request}): super._();
-  
+
 
  final  String callId;
  final  String handoffId;
@@ -484,7 +484,7 @@ as String?,
 
 class VoiceEventView_SpeechModels extends VoiceEventView {
   const VoiceEventView_SpeechModels(this.field0): super._();
-  
+
 
  final  SpeechModelsView field0;
 

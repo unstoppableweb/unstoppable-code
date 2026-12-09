@@ -13,7 +13,7 @@ pub const MIN_PROTOCOL: u64 = 7;
 /// `tests/desktop_worktree_rows_golden.rs` fails when the desktop's
 /// recorded contract moves past it: check the mobile-read channels, then
 /// raise it.
-pub const TESTED_PROTOCOL: u64 = 31;
+pub const TESTED_PROTOCOL: u64 = 32;
 /// `appVersion` in the session hello and the relay registration.
 pub const APP_VERSION: &str = "mobile-prototype";
 pub const ENDED: &str = "The connection to the computer ended.";
