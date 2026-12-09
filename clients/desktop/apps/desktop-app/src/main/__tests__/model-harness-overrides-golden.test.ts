@@ -5,6 +5,7 @@
 // is captured, and one fs seam fails reads or the corrupt-file set-aside on
 // demand, so the failures are deterministic and need no file permissions.
 import type * as FsPromises from 'node:fs/promises';
+import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { IPC_CHANNELS, initOllamaModels } from '@canopy/desktop-shared/types';
@@ -185,4 +186,133 @@ it('leaves a corrupt overrides file in place while it cannot be set aside', asyn
   await expect(readFile(join(root, copies[0] ?? ''), 'utf8')).resolves.toBe(
     CORRUPT_FILE,
   );
+});
+
+// CAN-9459: Copilot's connection reads no longer assert the retired Copilot
+// harness flag. The registered `copilot-connection:account`, `:models` and
+// `:usage` handlers run as production code, in an isolated registry with only
+// the Copilot connection service, the owning window lookup and the model
+// broadcasts replaced: each reaches its service read for the owning window,
+// and a sender with no window is still refused.
+describe('Copilot connection reads (CAN-9459)', () => {
+  const ACCOUNT = { host: 'github.com', login: 'person' };
+  const MODELS = [{ id: 'copilot-gpt', label: 'GPT' }];
+  const USAGE = { premiumRequests: { used: 3, limit: 300 } };
+
+  /** A renderer sender whose window exists unless `windowless`. */
+  function sender(windowless = false): {
+    readonly sender: EventEmitter & {
+      id: number;
+      mainFrame: object;
+      isDestroyed: () => boolean;
+      windowless: boolean;
+    };
+    readonly senderFrame: object;
+  } {
+    const mainFrame = {};
+    const contents = Object.assign(new EventEmitter(), {
+      id: 1,
+      mainFrame,
+      isDestroyed: (): boolean => false,
+      windowless,
+    });
+    return { sender: contents, senderFrame: mainFrame };
+  }
+
+  it('reads the account, models and usage with no harness flag gate', async () => {
+    const reads: string[] = [];
+    let published = 0;
+    async function exercise({
+      account,
+      models,
+      usage,
+    }: {
+      account: string;
+      models: string;
+      usage: string;
+    }): Promise<void> {
+      expect([account, models, usage]).toEqual([
+        IPC_CHANNELS.copilotConnectionAccount,
+        IPC_CHANNELS.copilotConnectionModels,
+        IPC_CHANNELS.copilotConnectionUsage,
+      ]);
+      const call = (channel: string, event: unknown): Promise<unknown> => {
+        // The file's IPC registration capture records these handlers too.
+        const handler = mockHandlers.get(channel);
+        if (!handler) throw new Error(`Missing ${channel} handler`);
+        return handler(event, undefined);
+      };
+
+      await expect(call(account, sender())).resolves.toEqual(ACCOUNT);
+      await expect(call(models, sender())).resolves.toEqual(MODELS);
+      await expect(call(usage, sender())).resolves.toEqual(USAGE);
+      expect(reads).toEqual(['account', 'models', 'usage']);
+      // A model list refreshes the model registry for every window.
+      expect(published).toBe(1);
+
+      // The owning-window check stays: a sender with no window reads nothing.
+      await expect(call(account, sender(true))).rejects.toThrow(
+        'Copilot setup window is unavailable.',
+      );
+      expect(reads).toEqual(['account', 'models', 'usage']);
+    }
+
+    try {
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock('electron', () => ({
+          BrowserWindow: {
+            fromWebContents: (contents: {
+              windowless?: boolean;
+            }): object | null => (contents.windowless === true ? null : {}),
+          },
+        }));
+        jest.doMock('../lib/web-contents-send', () => ({
+          sendToWebContents: (): boolean => true,
+        }));
+        jest.doMock('../models/model-registry', () => ({
+          broadcastModelRegistryUpdated: (): void => {
+            published += 1;
+          },
+        }));
+        jest.doMock('../remote-projection/agent-catalog-compatibility', () => ({
+          notifyModelCatalogChanged: (): Promise<void> => Promise.resolve(),
+        }));
+        jest.doMock('../copilot/connection', () => ({
+          COPILOT_SETUP_TIMEOUT_MS: 60_000,
+          readCopilotAccount: (): Promise<unknown> => {
+            reads.push('account');
+            return Promise.resolve(ACCOUNT);
+          },
+          listCopilotModels: (): Promise<unknown> => {
+            reads.push('models');
+            return Promise.resolve(MODELS);
+          },
+          readCopilotAccountUsage: (): Promise<unknown> => {
+            reads.push('usage');
+            return Promise.resolve(USAGE);
+          },
+        }));
+        const shared = await import('@canopy/desktop-shared/types');
+        const { registerCopilotConnectionHandlers } =
+          await import('../ipc/copilot-connection');
+        registerCopilotConnectionHandlers();
+        // The handlers load the service on each call, so they run while the
+        // replacements are in place.
+        await exercise({
+          account: shared.IPC_CHANNELS.copilotConnectionAccount,
+          models: shared.IPC_CHANNELS.copilotConnectionModels,
+          usage: shared.IPC_CHANNELS.copilotConnectionUsage,
+        });
+      });
+    } finally {
+      for (const name of [
+        'electron',
+        '../lib/web-contents-send',
+        '../models/model-registry',
+        '../remote-projection/agent-catalog-compatibility',
+        '../copilot/connection',
+      ])
+        jest.dontMock(name);
+    }
+  });
 });

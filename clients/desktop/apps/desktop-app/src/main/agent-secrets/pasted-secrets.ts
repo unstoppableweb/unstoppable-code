@@ -4,7 +4,6 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { settleAmbientSecretEnv } from './ambient-env';
 import { getChatSecretStore, type ChatSecretScope } from './chat-secret-store';
-import { isAgentSecretRequestsEnabled } from './feature-gate';
 
 /*
  * The composer paste guard's "Send as secret" (agent secret requests U6b,
@@ -17,8 +16,6 @@ import { isAgentSecretRequestsEnabled } from './feature-gate';
 export async function storePastedSecret(
   request: AgentSecretStorePastedRequest,
 ): Promise<AgentSecretsActionResponse> {
-  if (!isAgentSecretRequestsEnabled())
-    return { ok: false, error: 'Agent secrets are turned off.' };
   const scope: ChatSecretScope = {
     projectId: request.projectId,
     worktreeId: request.worktreeId,

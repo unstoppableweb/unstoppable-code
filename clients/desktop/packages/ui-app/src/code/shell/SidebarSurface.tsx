@@ -222,7 +222,6 @@ import type {
   WorkspaceBranchGrouping,
   WorkspaceContextMenuSlotContext,
   WorkspaceHeaderEmphasis,
-  WorkspaceSectionSlotContext,
   WorkspacesSidebarSectionsProps,
   WorktreeActionsSlot,
   WorktreeRowSlotContext,
@@ -1295,15 +1294,6 @@ export interface SidebarSurfaceProps {
     workspaceLocalId: string,
   ) => number | undefined;
   readonly renderArchivedSection?: WorkspacesSidebarSectionsProps['renderArchivedSection'];
-  /**
-   * Replaces a workspace header's leading icon, given the default icon as
-   * `fallback`: the first Bot pinned to a project shows its glyph instead
-   * (CAN-8938). Omitted, every header keeps its own icon.
-   */
-  readonly renderWorkspaceIcon?: (
-    workspaceLocalId: string,
-    fallback: ReactNode,
-  ) => ReactNode;
   readonly renderCoworkArchivedSection?: (workspaceId: string) => ReactNode;
   /**
    * Per workspace, `'more'` moves hidden worktrees out of the list and onto
@@ -3301,25 +3291,6 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
     }
     publishSidebarMoreWorkspaces(published);
   });
-  // A workspace header's leading glyph: the host's override (the first Bot
-  // pinned to the project, CAN-8938) over the default kind/avatar badge. The
-  // glyph is the whole icon, as on cowork rows: a tinted tile behind it would
-  // ring the 16px badge and avatar with project color.
-  const renderWorkspaceGlyph = ({
-    workspace,
-    testIdSuffix,
-  }: WorkspaceSectionSlotContext): ReactNode => {
-    const badge = (
-      <ProjectAvatarBadge
-        testIdSuffix={testIdSuffix}
-        kind={workspaceKind(workspace)}
-        temporary={workspace.temporary}
-        color={workspaceColor(workspace)}
-        avatarUrl={workspace.avatarUrl}
-      />
-    );
-    return props.renderWorkspaceIcon?.(workspace.localId, badge) ?? badge;
-  };
   const renderActions = ({
     workspace,
     worktree,
@@ -4306,17 +4277,22 @@ function SidebarSurfaceContent(props: SidebarSurfaceProps): JSX.Element {
         }
         onReorderWorkspace={readOnly ? undefined : props.onReorderWorkspaces}
         onReorderWorktree={readOnly ? undefined : props.onReorderWorktrees}
-        // One icon resolver for every header: the drag handle's content and
-        // the built-in badge of a header with no drag handle (hidden, shared
-        // or not sortable) both show the host's override (CAN-8938).
-        renderWorkspaceIcon={
-          props.renderWorkspaceIcon === undefined
-            ? undefined
-            : renderWorkspaceGlyph
-        }
-        renderWorkspaceDragHandleContent={(context) => {
-          const icon = renderWorkspaceGlyph(context);
-          const { testIdSuffix, collapsed } = context;
+        renderWorkspaceDragHandleContent={({
+          workspace,
+          testIdSuffix,
+          collapsed,
+        }) => {
+          // The glyph is the whole icon, as on cowork rows: a tinted tile
+          // behind it would ring the 16px badge and avatar with project color.
+          const icon = (
+            <ProjectAvatarBadge
+              testIdSuffix={testIdSuffix}
+              kind={workspaceKind(workspace)}
+              temporary={workspace.temporary}
+              color={workspaceColor(workspace)}
+              avatarUrl={workspace.avatarUrl}
+            />
+          );
           // The hover chevron is desktop's disclosure; other hosts keep the
           // header's trailing chevron beside the name.
           return props.workspaceNameTogglesCollapse === true ? (

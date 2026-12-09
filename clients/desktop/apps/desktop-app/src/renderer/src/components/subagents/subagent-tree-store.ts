@@ -38,9 +38,17 @@ import {
 } from './workflow-run-cache';
 import type { WorkflowRunCacheEntry } from './workflow-run-cache';
 import { workflowRunSubagentInput } from './workflow-run-inputs';
-import { collectWorkflowRunLocations } from './workflow-run-launches';
+import {
+  collectPairedWorkflowRunLocations,
+  collectWorkflowRunLocations,
+} from './workflow-run-launches';
 import type { WorkflowRunLocation } from './workflow-run-launches';
 import type { SubagentHostScope } from './subagent-scope';
+import {
+  useSubagentComposerStore,
+  useSubagentViewStateStore,
+} from '@canopy/ui-app/subagents';
+import { registerPairedTeardown } from '@/lib/paired-teardown';
 
 const EMPTY_LOADED_INPUTS: LoadedSubagentInputs = {
   managed: [],
@@ -76,6 +84,8 @@ interface MutableTreeRecord {
    */
   readonly cloud: boolean;
   readonly paired: boolean;
+  /** A paired root's computer serves its workflow runs (CAN-9433). */
+  pairedWorkflowRuns: boolean;
   readonly listeners: Set<() => void>;
   snapshot: SubagentTreeStoreSnapshot;
   /** A cloud root's delegates as the web core last read them. */
@@ -229,6 +239,7 @@ function ensureRecord(
     rootChatId,
     cloud: isWebCoreScope(scope.projectId),
     paired: isPairedComputerId(scope.projectId),
+    pairedWorkflowRuns: false,
     listeners: new Set(),
     snapshot: INERT_SNAPSHOT,
     liveSnapshots: NO_LIVE_SNAPSHOTS,
@@ -501,7 +512,8 @@ function syncWorkflowAcquisitions(record: MutableTreeRecord): void {
       record.workflowAcquisitions.delete(key);
     }
   });
-  if (record.consumers === 0 || record.paired) return;
+  if (record.consumers === 0 || (record.paired && !record.pairedWorkflowRuns))
+    return;
   nextLocations.forEach((location: WorkflowRunLocation, key: string): void => {
     if (record.workflowAcquisitions.has(key)) return;
     record.workflowAcquisitions.set(key, {
@@ -700,12 +712,17 @@ export function updateSubagentTreeRootChat(
     readonly title: string;
     readonly messages: readonly ChatMessage[] | null;
     readonly agentUsage?: Readonly<Record<string, AgentUsage>>;
+    /** A paired root's computer serves its workflow runs (CAN-9433). */
+    readonly pairedWorkflowRuns?: boolean;
   },
 ): void {
   const record = ensureRecord(scope, rootChatId);
   const nextMessages = input.rootChatOpen ? input.messages : null;
   const nextAgentUsage = input.rootChatOpen ? input.agentUsage : undefined;
-  const messageChanged = record.messages !== nextMessages;
+  const pairedRunsChanged =
+    record.pairedWorkflowRuns !== (input.pairedWorkflowRuns === true);
+  record.pairedWorkflowRuns = input.pairedWorkflowRuns === true;
+  const messageChanged = record.messages !== nextMessages || pairedRunsChanged;
   const agentUsageChanged = record.agentUsage !== nextAgentUsage;
   const rootChanged =
     record.rootChatOpen !== input.rootChatOpen ||
@@ -724,12 +741,20 @@ export function updateSubagentTreeRootChat(
       useActivityStore.getState().bgProcesses[worktreeKey] ?? [],
     );
     updateLoadedInputs(record);
-    // Workflow runs are pipelines on this computer; cloud and paired roots have none.
+    // A cloud root has no workflow runs; a paired root's are read by ids.
     updateWorkflowLocations(
       record,
-      nextMessages === null || record.cloud || record.paired
+      nextMessages === null ||
+        record.cloud ||
+        (record.paired && !record.pairedWorkflowRuns)
         ? []
-        : collectWorkflowRunLocations(nextMessages),
+        : record.paired
+          ? collectPairedWorkflowRunLocations(nextMessages, {
+              projectId: scope.projectId,
+              worktreeId: scope.worktreeId,
+              chatId: rootChatId,
+            })
+          : collectWorkflowRunLocations(nextMessages),
     );
   }
   if (rootChanged || messageChanged || agentUsageChanged) {
@@ -754,6 +779,32 @@ export function updateSubagentTreeLiveSnapshots(
   updateLoadedInputs(record);
   if (buildTree(record)) publish(record);
 }
+
+// A paired computer's trees, focus and unsent subagent drafts go with it on
+// sign-out, another account's sign-in or unpairing (CAN-9433).
+registerPairedTeardown('subagent trees and drafts', (drops): void => {
+  records.forEach((record, key): void => {
+    if (!drops(record.scope.projectId)) return;
+    if (record.activityTimer !== null) clearTimeout(record.activityTimer);
+    record.unsubscribeDelegationActivity?.();
+    record.unsubscribeBackgroundActivity?.();
+    unsubscribeWorkflowRuns(record);
+    records.delete(key);
+    record.listeners.forEach((listener: () => void): void => listener());
+  });
+  useSubagentViewStateStore.setState((state) => ({
+    scopes: Object.fromEntries(
+      Object.entries(state.scopes).filter(([key]) => !drops(key)),
+    ),
+  }));
+  useSubagentComposerStore.setState((state) => ({
+    drafts: Object.fromEntries(
+      Object.entries(state.drafts).filter(
+        ([key]) => !drops(decodeURIComponent(key.split(':')[1] ?? '')),
+      ),
+    ),
+  }));
+});
 
 export function getSubagentTreeSnapshot(
   scope: SubagentHostScope | null,

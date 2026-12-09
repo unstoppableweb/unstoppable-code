@@ -149,7 +149,6 @@ function hasUnmirroredUnread(
  * Tasks from its own workspace (CAN-8614).
  */
 export function useAppAdvisorSidebarEntries(
-  enabled: boolean,
   docked: boolean,
   botId: BotId = APP_ADVISOR_BOT_ID,
 ): readonly CoworkWorkEntryMeta[] {
@@ -181,11 +180,6 @@ export function useAppAdvisorSidebarEntries(
   );
 
   useEffect(() => {
-    // Only the Orchestrator page experiment lists them.
-    if (!enabled) {
-      setEntries([]);
-      return undefined;
-    }
     let cancelled = false;
     let loading = false;
     const load = (): void => {
@@ -213,7 +207,7 @@ export function useAppAdvisorSidebarEntries(
       cancelled = true;
       if (timer !== undefined) window.clearInterval(timer);
     };
-  }, [enabled, docked, chatsSignature, pollEntries, botId, listRevision]);
+  }, [docked, chatsSignature, pollEntries, botId, listRevision]);
 
   return entries;
 }

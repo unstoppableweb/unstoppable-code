@@ -430,6 +430,8 @@ async function detectInstalled(
       !sharedSkillReceiptsEnforced())
   )
     throw new InstalledStateUnverifiedError(SKILL_COPY_UNVERIFIED_MESSAGE);
+  // Added shared Bots are found by their provenance from CAN-9527.
+  if (snapshot.entity === 'bot') return null;
   if (snapshot.entity === 'automation') {
     const { activities } = await window.api.automations.list();
     const scoped = audience === 'TEAM' || audience === 'ORGANIZATION';
@@ -1272,6 +1274,11 @@ export function usePublicShareLanding(
       if (!snapshot || detecting || installInFlightRef.current) return null;
       const reviewGeneration = reviewGenerationRef.current;
       if (verificationError !== '' || needsRefresh) return null;
+      if (snapshot.entity === 'bot') {
+        // Adding a shared Bot lands with CAN-9527.
+        setInstallError("Shared Bots can't be added in this version yet.");
+        return null;
+      }
       if (snapshot.entity === 'automation') {
         // A rebind, not a write: the wizard owns workspace selection, branch
         // confirmation, and the capability-package review. INSTALLED is
@@ -1935,6 +1942,7 @@ export function usePublicShareLanding(
     (onNavigate?: () => void): void => {
       if (
         !snapshot ||
+        snapshot.entity === 'bot' ||
         !installed ||
         installInFlightRef.current ||
         installedRef.current !== installed

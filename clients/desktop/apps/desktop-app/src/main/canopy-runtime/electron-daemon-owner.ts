@@ -2,6 +2,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { app } from 'electron';
 import { CanopyClientError, type CanopyClient } from '@canopy/core-client';
 import { probeCanopyDaemon } from '@canopy/core-client/node';
+import type { OperationLedgerTransport } from '@canopy/core-runtime/node/operations';
 import {
   CORE_CONFIG_DOCUMENT_INSTRUCTION_DEFINITIONS,
   CORE_MUTATION_FENCE_INSTRUCTION_DEFINITIONS,
@@ -281,6 +282,15 @@ export function isDaemonPipelineOwnerPossible(): boolean {
  */
 export async function getDaemonPipelineOwnerClient(): Promise<ElectronDaemonOwnerClient> {
   return (await getDaemonOwnerSession()).client;
+}
+
+export async function replaceDaemonOwnerConnection(
+  stale: OperationLedgerTransport,
+  signal: AbortSignal,
+): Promise<void> {
+  if (signal.aborted) return;
+  const current = (await getDaemonOwnerSession()).client;
+  if (!signal.aborted && current === stale) await current.close();
 }
 
 /** The owner session itself, for observers of its lease (split-lock fences). */

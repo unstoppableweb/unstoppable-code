@@ -15,13 +15,10 @@ import {
 import { EMPTY_WORKFLOW_LIBRARY_FILTERS } from '@canopy/ui-app/workflows';
 import { useAutomationScope } from '@/hooks/useAutomationScope';
 import { useBotWorkflowCounts } from '@/hooks/useBotWorkflowCounts';
-import { dispatchAppAction } from '@/lib/app-actions/dispatcher';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useBotsListFocusStore } from '@/stores/botsListFocusStore';
-import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useWorkflowsViewStore } from '@/stores/workflowsViewStore';
-import { ORCHESTRATOR_PAGE_EXPERIMENT_ID } from '@/lib/orchestratorPageExperiment';
 import { PageContent } from '../shared/PageContent';
 import { PageTitlebar } from '../shared/PageTitlebar';
 
@@ -63,9 +60,6 @@ export function BotsPage(): JSX.Element {
     const bot = snapshot.bots.find((row) => row.botId === archiveBotId);
     if (bot !== undefined && canArchiveBot(bot)) request(bot);
   }, [archiveBotId, request, snapshot]);
-  const orchestratorPageEnabled = useLabsExperimentEnabled(
-    ORCHESTRATOR_PAGE_EXPERIMENT_ID,
-  );
   // BOTS-09: an active custom Bot opens its Primary chat in the one Bot
   // renderer; an archiving or archived one does not open.
   const canOpenBot = useCallback(
@@ -84,21 +78,12 @@ export function BotsPage(): JSX.Element {
     (botId: string): void => {
       if (botId !== APP_ADVISOR_BOT_ID) {
         if (canOpenBot(botId))
-          useAppAdvisorStore
-            .getState()
-            .openBot(botId, { docked: orchestratorPageEnabled });
+          useAppAdvisorStore.getState().openBot(botId, { docked: true });
         return;
       }
-      if (orchestratorPageEnabled)
-        useAppAdvisorStore.getState().openDocked({ botId: APP_ADVISOR_BOT_ID });
-      else
-        void dispatchAppAction({
-          requestId: `ui-app_advisor.open-${Date.now()}`,
-          source: 'ui',
-          action: { type: 'app_advisor.open' },
-        });
+      useAppAdvisorStore.getState().openDocked({ botId: APP_ADVISOR_BOT_ID });
     },
-    [orchestratorPageEnabled, canOpenBot],
+    [canOpenBot],
   );
   const workflowCounts = useBotWorkflowCounts();
   // BOTS-15: a Bot's count opens the Library on just that Bot's workflows,
@@ -115,9 +100,7 @@ export function BotsPage(): JSX.Element {
     snapshot,
     {
       onCreated: (bot) =>
-        useAppAdvisorStore
-          .getState()
-          .openBot(bot.botId, { docked: orchestratorPageEnabled }),
+        useAppAdvisorStore.getState().openBot(bot.botId, { docked: true }),
     },
   );
   return (

@@ -3,10 +3,6 @@ import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { assertNotLegacyPipelineEditorScope } from '../lib/legacy-pipeline-editor-scope';
 import { hasLiveClaudeTerminalTurn } from '../lib/terminal-driven-chat';
 import { turnAccountResolution } from '../agents/turn-account-resolution';
-import {
-  assertAntigravityHarnessEnabled,
-  isAntigravityHarnessEnabled,
-} from '../antigravity/feature-flag';
 import { prepareRootMigrationChatNotice } from '../lib/root-migration-chat-notice';
 import { agentProcessIdleTimeoutMinutes } from '@canopy/desktop-shared/lib/agent-idle-timeout';
 import { AgentModelSelectionError } from '@canopy/execution-engine/lib/agent-model-selection';
@@ -26,9 +22,7 @@ import { isOpenCodeRuntimeAvailable } from '../opencode/runtime-availability';
 import { assertOpenCodeSelectionAvailable } from '../opencode/selection';
 import { assertCopilotModelAvailable } from '../copilot/connection';
 import { isCopilotRuntimeAvailable } from '../copilot/runtime-availability';
-import { assertCopilotHarnessEnabled } from '../copilot/feature-flag';
 import { TurnAuthPreflightBlockedError } from '../lib/auth-preflight-error';
-import { assertCursorHarnessEnabled } from '../cursor/feature-flag';
 import { buildTrustedUserPromptEvent } from '../lib/chat-trusted-user-prompt';
 import { claudeContinuationSession } from '../lib/claude-fork-continuation';
 import {
@@ -2188,8 +2182,6 @@ async function changeChatModelLocked(
       req.projectId === PLAN_EXPLORE_CHAT_PROJECT_ID)
   )
     return false;
-  if (selectedHarness === 'antigravity' && !isAntigravityHarnessEnabled())
-    return false;
   if (selectedHarness === 'cursor' && !(await isCursorRuntimeAvailable())) {
     return false;
   }
@@ -3193,9 +3185,6 @@ export function registerChatHandlers(
         session: { projectId, worktreeId, chatId },
       });
     }
-    if (effectiveExecutionHarness === 'antigravity')
-      assertAntigravityHarnessEnabled();
-    if (effectiveExecutionHarness === 'cursor') assertCursorHarnessEnabled();
     if (
       effectiveExecutionHarness === 'cursor' &&
       projectId === CODE_REVIEW_CHAT_PROJECT_ID
@@ -3211,7 +3200,6 @@ export function registerChatHandlers(
     }
 
     if (effectiveExecutionHarness === 'copilot') {
-      assertCopilotHarnessEnabled();
       if (!(await isCopilotRuntimeAvailable()))
         throw new Error('Connect Copilot in Settings to send with Copilot.');
       if (!model && !liveAccountModel)

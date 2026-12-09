@@ -6,11 +6,9 @@ import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { IPC_REMOTE_DISPOSITIONS } from '@canopy/desktop-shared/remote-control/channel-dispositions';
 
 jest.mock('../feature-gate', () => ({
-  isAgentSecretRequestsEnabled: jest.fn(() => true),
   isRunWithSecretsSupported: jest.fn(() => true),
 }));
 
-import { isAgentSecretRequestsEnabled } from '../feature-gate';
 import {
   ChatSecretStore,
   chatSecretBindings,
@@ -65,7 +63,6 @@ beforeEach(() => {
   dir = mkdtempSync(
     join(process.env.TMPDIR ?? tmpdir(), 'agent-pasted-secret-'),
   );
-  jest.mocked(isAgentSecretRequestsEnabled).mockReturnValue(true);
   chats = new ChatSecretStore({
     filePath: (): string => join(dir, 'chat-secrets.json'),
     auditFilePath: (): string => join(dir, 'audit.jsonl'),
@@ -113,12 +110,7 @@ describe('the paste guard store', () => {
     expect(disk).not.toContain(Buffer.from(CANARY).toString('base64'));
   });
 
-  it('refuses while agent secret requests are off, and refuses bad values', async () => {
-    jest.mocked(isAgentSecretRequestsEnabled).mockReturnValue(false);
-    expect(
-      await storePastedSecret({ ...scope, name: 'X_KEY', value: CANARY }),
-    ).toEqual({ ok: false, error: 'Agent secrets are turned off.' });
-    jest.mocked(isAgentSecretRequestsEnabled).mockReturnValue(true);
+  it('refuses bad values', async () => {
     expect(
       await storePastedSecret({ ...scope, name: 'X_KEY', value: '   ' }),
     ).toEqual({ ok: false, error: "Couldn't keep the secret. Try again." });

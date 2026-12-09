@@ -28,7 +28,18 @@
  *    overwritten by an older create).
  */
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import {
+  appendFileSync,
+  mkdtempSync,
+  promises as fsPromises,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  type PathLike,
+} from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
@@ -529,11 +540,6 @@ jest.mock('../../lib/model-gateway-credential-store', () => ({
     Promise.resolve(false),
 }));
 
-let mockAccountProxyFlagEnabled = false;
-jest.mock('../../account-proxy/feature-flag', () => ({
-  isAccountProxyFlagEnabled: (): boolean => mockAccountProxyFlagEnabled,
-  isAccountProxyFlagSettled: (): boolean => true,
-}));
 const mockAccountProxyCredentials = jest.fn<
   Promise<{
     managementKey: string;
@@ -942,7 +948,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       .mockImplementation((provider) =>
         Promise.resolve(mockNativeAuth[provider] === true),
       );
-    mockAccountProxyFlagEnabled = false;
     mockAccountProxyCredentials.mockReset().mockResolvedValue(null);
     mockSaveAccountProxyCredentials.mockReset().mockResolvedValue(undefined);
     mockMarkAccountProxyKeyRejected.mockReset().mockResolvedValue(undefined);
@@ -3120,7 +3125,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
   it('refreshes a cold or stale proxy snapshot during one-window preflight without repairing keys or recovering preferences, and keeps local repair working', async () => {
     jest.useFakeTimers();
     jest.setSystemTime(1_700_100_000_000);
-    mockAccountProxyFlagEnabled = true;
     mockNativeAuth.claude = false;
     mockNativeAuth.codex = false;
 
@@ -3321,7 +3325,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
   it('records a 401 from the one-window preflight refresh to disk once and never sends the refused key again', async () => {
     jest.useFakeTimers();
     jest.setSystemTime(1_700_200_000_000);
-    mockAccountProxyFlagEnabled = true;
     mockNativeAuth.claude = false;
     mockNativeAuth.codex = false;
     mockCreditsContext.mockResolvedValue({
@@ -3394,7 +3397,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
   it('refreshes a cold or stale account-proxy snapshot for one-window and hosted bare inheriting Agent creates', async () => {
     jest.useFakeTimers();
     jest.setSystemTime(1_700_250_000_000);
-    mockAccountProxyFlagEnabled = true;
     mockNativeAuth.claude = false;
     mockNativeAuth.codex = false;
     mockCreditsContext.mockResolvedValue({
@@ -3953,7 +3955,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
   it('refreshes a stale proxy snapshot before choosing the lane, so a one-window create never silently bills AI Credits, and refuses while the proxy stays unconfirmed', async () => {
     jest.useFakeTimers();
     jest.setSystemTime(1_700_260_000_000);
-    mockAccountProxyFlagEnabled = true;
     mockNativeAuth.claude = false;
     mockNativeAuth.codex = false;
     // AI Credits are eligible, so a skipped proxy would bill paid credits.
@@ -4078,7 +4079,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
   it('chooses the lane from the same proxy read the AI Credits guard uses, so a snapshot expiring mid-preflight never saves AI Credits', async () => {
     jest.useFakeTimers();
     jest.setSystemTime(1_700_270_000_000);
-    mockAccountProxyFlagEnabled = true;
     mockNativeAuth.claude = false;
     mockNativeAuth.codex = false;
     mockCreditsContext.mockResolvedValue({
@@ -4167,7 +4167,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
   it("doesn't route a one-window create to a proxy with no usable account for that harness", async () => {
     jest.useFakeTimers();
     jest.setSystemTime(1_700_280_000_000);
-    mockAccountProxyFlagEnabled = true;
     mockNativeAuth.claude = false;
     mockNativeAuth.codex = false;
     mockCreditsContext.mockResolvedValue({
@@ -8281,6 +8280,8 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
     let replayDelayMs = 1;
     /** How long the daemon takes to apply a write, holding its queue. */
     const writeDelayMs = 0;
+    /** Holds the daemon's writes, and the calls queued behind them. */
+    let writeGate: Promise<void> | null = null;
     /** Writes the daemon reports as not applied, to be sent again. */
     let writeFailures = 0;
     /** Shells that end as an attachment replays them. */
@@ -8339,11 +8340,14 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
             }),
           );
         }
-        return new Promise((resolve) =>
-          setTimeout(
-            () => resolve({ acceptedBytes: 0, outputOffset: 0 }),
-            writeDelayMs,
-          ),
+        return (writeGate ?? Promise.resolve()).then(
+          () =>
+            new Promise((resolve) =>
+              setTimeout(
+                () => resolve({ acceptedBytes: 0, outputOffset: 0 }),
+                writeDelayMs,
+              ),
+            ),
         );
       },
       resize: (params, canSend) => {
@@ -8533,6 +8537,75 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
             data: 'ls\r',
           }),
         ).toBe(notFound);
+    });
+
+    // CAN-9478: a close is answered once it ran there. One its pairing
+    // outlived only in the queue was never sent, so the controller is told,
+    // and its tab comes back instead of hiding a shell that still runs.
+    it('answers a close once it ran, and refuses one dropped before it ran (CAN-9478)', async () => {
+      const shell = await daemonShell();
+      const target = { ...TASK, terminalId: shell.id };
+      let release = (): void => undefined;
+      writeGate = new Promise((resolve) => {
+        release = resolve;
+      });
+      try {
+        // A write the daemon holds, and the close queued behind it.
+        const written = outcome(IPC_CHANNELS.terminalTaskWrite, REMOTE, {
+          ...target,
+          data: 'make\r',
+        });
+        const closed = outcome(IPC_CHANNELS.terminalTaskKill, REMOTE, target);
+        await settle();
+        // The pairing ends before the close leaves the queue.
+        mockPaired.set(REMOTE.sender.id, false);
+        release();
+        expect(await written).toBe('answered');
+        expect(await closed).toBe(
+          'input.not_accepted: This computer is no longer paired.',
+        );
+        expect(log).not.toContain(`kill ${shell.id}`);
+      } finally {
+        writeGate = null;
+        mockPaired.set(REMOTE.sender.id, true);
+      }
+      // Paired again, the close runs there and is answered.
+      expect(await outcome(IPC_CHANNELS.terminalTaskKill, REMOTE, target)).toBe(
+        'answered',
+      );
+      expect(log).toContain(`kill ${shell.id}`);
+    });
+
+    // CAN-9478: a close still queued when its controller has stopped waiting
+    // (and given the terminal back) never runs.
+    it('never runs a close still queued past its controller deadline (CAN-9478)', async () => {
+      const shell = await daemonShell();
+      const target = { ...TASK, terminalId: shell.id };
+      let release = (): void => undefined;
+      writeGate = new Promise((resolve) => {
+        release = resolve;
+      });
+      const now = Date.now();
+      const clock = jest.spyOn(Date, 'now');
+      try {
+        const written = outcome(IPC_CHANNELS.terminalTaskWrite, REMOTE, {
+          ...target,
+          data: 'make\r',
+        });
+        const closed = outcome(IPC_CHANNELS.terminalTaskKill, REMOTE, target);
+        await settle();
+        // A minute later, past the controller's deadline, the queue moves.
+        clock.mockReturnValue(now + 60_000);
+        release();
+        expect(await written).toBe('answered');
+        expect(await closed).toBe(
+          "external.service_unavailable: Couldn't close this terminal.",
+        );
+        expect(log).not.toContain(`kill ${shell.id}`);
+      } finally {
+        clock.mockRestore();
+        writeGate = null;
+      }
     });
 
     // CAN-9224's daemon half: the daemon keeps no output past a shell's
@@ -9422,7 +9495,8 @@ describe("another computer's read of a chat's saved image (CAN-9186)", () => {
   }
 
   beforeEach(async () => {
-    const base = mkdtempSync(join(tmpdir(), 'can9186-images-'));
+    // Real path: the open compares against it (macOS's /var is a link).
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'can9186-images-')));
     home = join(base, 'codex');
     outside = join(base, 'outside');
     const root = join(home, 'generated_images');
@@ -9538,6 +9612,183 @@ describe("another computer's read of a chat's saved image (CAN-9186)", () => {
 
   it('answers null for an image over 5 MiB, never a truncated data URL', async () => {
     await expect(read('chat-1', 4)).resolves.toBeNull();
+  });
+
+  // Each read holds its slot while it is screened; the screen waits here.
+  // A case that fails early still lets its reads finish, so the host's
+  // slots are free for the next case.
+  const held: Array<Array<() => void>> = [];
+  afterEach(async () => {
+    for (const waiting of held.splice(0)) await releaseAll(waiting);
+  });
+  function holdScreens(): { waiting: Array<() => void>; most: () => number } {
+    let inFlight = 0;
+    let most = 0;
+    const waiting: Array<() => void> = [];
+    held.push(waiting);
+    jest
+      .spyOn(viewRedaction, 'secretSafeView')
+      .mockImplementation(async (view) => {
+        inFlight += 1;
+        most = Math.max(most, inFlight);
+        await new Promise<void>((resolve) => waiting.push(resolve));
+        inFlight -= 1;
+        return view;
+      });
+    return { waiting, most: () => most };
+  }
+  const settle = (): Promise<void> =>
+    new Promise((resolve) => setTimeout(resolve, 100));
+  const image = { dataUrl: `data:image/png;base64,${png.toString('base64')}` };
+  // Lets held reads finish as they reach the screen: until `reads` settle,
+  // or until nothing more arrives for a while.
+  async function releaseAll(
+    waiting: Array<() => void>,
+    reads: ReadonlyArray<Promise<unknown>> = [],
+  ): Promise<void> {
+    let settled = false;
+    void Promise.allSettled(reads).then(() => (settled = true));
+    for (let quiet = 0; quiet < 20 && !(settled && reads.length > 0); ) {
+      const next = waiting.splice(0);
+      for (const resolve of next) resolve();
+      quiet = next.length > 0 ? 0 : quiet + 1;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
+  it('reads at most four saved images at once, and the rest wait their turn (CAN-9519)', async () => {
+    const { waiting, most } = holdScreens();
+    const reads = Array.from({ length: 6 }, () => read('chat-1', 0));
+    await settle();
+    expect(waiting).toHaveLength(4);
+    await releaseAll(waiting, reads);
+    await expect(Promise.all(reads)).resolves.toEqual(
+      Array.from({ length: 6 }, () => image),
+    );
+    expect(most()).toBe(4);
+  });
+
+  it('answers busy for a read that waits past its turn, which never takes a slot later (CAN-9519, CAN-9639)', async () => {
+    const { waiting, most } = holdScreens();
+    // The wait's own timer fires on demand here; every other timer is real.
+    const realSetTimeout = setTimeout;
+    const giveUps: Array<() => void> = [];
+    jest
+      .spyOn(global, 'setTimeout')
+      .mockImplementation((fn: () => void, ms?: number) => {
+        if (ms !== 20_000) return realSetTimeout(fn, ms);
+        giveUps.push(fn);
+        return realSetTimeout(() => undefined, 0);
+      });
+    const reads = Array.from({ length: 5 }, () => read('chat-1', 0));
+    await settle();
+    expect(giveUps).toHaveLength(1);
+    giveUps[0]?.();
+    await expect(reads[4]).resolves.toEqual({ busy: true });
+    await releaseAll(waiting, reads.slice(0, 4));
+    await expect(Promise.all(reads.slice(0, 4))).resolves.toEqual(
+      Array.from({ length: 4 }, () => image),
+    );
+    expect(most()).toBe(4);
+  });
+
+  it('holds a read slot until its image file has closed (CAN-9519)', async () => {
+    // Each image file's close waits here; a read is in progress until then.
+    const open = fsPromises.open;
+    let openNow = 0;
+    let most = 0;
+    const closing: Array<() => void> = [];
+    jest.spyOn(fsPromises, 'open').mockImplementation(async (...args) => {
+      const handle = await open(...args);
+      if (!String(args[0]).endsWith('inside.png')) return handle;
+      openNow += 1;
+      most = Math.max(most, openNow);
+      const close = handle.close.bind(handle);
+      return Object.assign(handle, {
+        close: async () => {
+          await new Promise<void>((resolve) => closing.push(resolve));
+          await close();
+          openNow -= 1;
+        },
+      });
+    });
+    const reads = Array.from({ length: 8 }, () => read('chat-1', 0));
+    await settle();
+    expect(closing).toHaveLength(4);
+    let settled = false;
+    void Promise.allSettled(reads).then(() => (settled = true));
+    while (!settled) {
+      for (const resolve of closing.splice(0)) resolve();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await expect(Promise.all(reads)).resolves.toEqual(
+      Array.from({ length: 8 }, () => image),
+    );
+    expect(most).toBe(4);
+  });
+
+  it('answers busy at once for a read beyond four reading and 256 waiting (CAN-9519, CAN-9639)', async () => {
+    const { waiting } = holdScreens();
+    const reads = Array.from({ length: 261 }, () => read('chat-1', 0));
+    await settle();
+    await expect(
+      Promise.race([reads[260], settle().then(() => 'still waiting')]),
+    ).resolves.toEqual({ busy: true });
+    await releaseAll(waiting, reads.slice(0, 260));
+    await expect(Promise.all(reads.slice(0, 260))).resolves.toEqual(
+      Array.from({ length: 260 }, () => image),
+    );
+  }, 30_000);
+
+  it('answers null when a folder on the path becomes a link out between the root check and the open (CAN-9500)', async () => {
+    const root = join(home, 'generated_images');
+    await mkdir(join(root, 'sub'));
+    await mkdir(join(outside, 'sub'));
+    await writeFile(join(root, 'sub', 'swap.png'), png);
+    await writeFile(join(outside, 'sub', 'swap.png'), 'outside');
+    blocks.push({ type: 'image', path: join(root, 'sub', 'swap.png') });
+    // The root check sees the real folder; it is swapped right after.
+    // (fs.promises itself: a namespace import would be a copy.)
+    const realpath = fsPromises.realpath;
+    let swapped = false;
+    jest
+      .spyOn(fsPromises, 'realpath')
+      .mockImplementation(async (path: PathLike) => {
+        const resolved = await realpath(path);
+        if (!swapped && String(path).endsWith('swap.png')) {
+          swapped = true;
+          renameSync(join(root, 'sub'), join(root, 'sub-before'));
+          symlinkSync(join(outside, 'sub'), join(root, 'sub'));
+        }
+        return resolved;
+      });
+    await expect(read('chat-1', 6)).resolves.toBeNull();
+    expect(swapped).toBe(true);
+  });
+
+  it('answers null for an image that grows past 5 MiB after its size is read (CAN-9501)', async () => {
+    const path = join(home, 'generated_images', 'grow.png');
+    await writeFile(path, png);
+    blocks.push({ type: 'image', path });
+    // The file grows right after the opened file's size is read.
+    const open = fsPromises.open;
+    let grown = false;
+    jest.spyOn(fsPromises, 'open').mockImplementation(async (...args) => {
+      const handle = await open(...args);
+      const stat = handle.stat.bind(handle);
+      return Object.assign(handle, {
+        stat: async () => {
+          const before = await stat();
+          if (!grown && String(args[0]) === path) {
+            grown = true;
+            appendFileSync(path, Buffer.alloc(5 * 1024 * 1024));
+          }
+          return before;
+        },
+      });
+    });
+    await expect(read('chat-1', 6)).resolves.toBeNull();
+    expect(grown).toBe(true);
   });
 });
 

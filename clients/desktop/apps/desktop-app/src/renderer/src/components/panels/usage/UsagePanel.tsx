@@ -22,8 +22,6 @@
 import { isPairedComputerTask } from '@/lib/panels/paired-computer-support';
 import { memo, useEffect, useRef, useState, type JSX } from 'react';
 import type { AgentProviderType } from '@canopy/desktop-shared/types';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useObservabilityStore } from '@/stores/observabilityStore';
 import { useWorktreeChatRenderState } from '@/stores/chatStore';
 import { useScopeCapabilities } from '@/hooks/useScopeCapabilities';
@@ -250,35 +248,20 @@ export const UsagePanel = memo(function UsagePanel({
     },
   );
 
-  const cursorEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.key),
-  );
-  const copilotEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarness.key),
-  );
-  const opencodeEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopOpenCodeHarness.key),
-  );
-  const antigravityEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarness.key),
-  );
   const activeProvider =
     cloudActiveChat || pairedActiveChat
       ? null
       : resolveActiveProvider(variant, activeChatProvider);
   const showOpenCode =
-    opencodeEnabled &&
     usage.openCodeAccounts !== undefined &&
     (variant === 'all' || activeProvider === 'opencode');
   // Per-chat views follow account-usage providers, which exclude Antigravity.
   const showAntigravity =
-    antigravityEnabled &&
-    usage.antigravityAccount !== undefined &&
-    variant === 'all';
+    usage.antigravityAccount !== undefined && variant === 'all';
   const targetProvider = resolveTargetProvider(variant, activeProvider);
   const cards = filterVariantCards(
     targetProvider,
-    selectAccountProviderUsageSummaries(usage, cursorEnabled, copilotEnabled),
+    selectAccountProviderUsageSummaries(usage),
   );
 
   const padX = sizeMode === 'full' ? 'px-6' : 'px-3';

@@ -202,13 +202,11 @@ import {
   type UnifiedEntryHarnessInstallFailure,
   usePendingMcpDeleteCleanups,
 } from '@canopy/ui-shared/lib';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { CUSTOMIZE_LABEL } from '@canopy/protocol/ui-labels';
 import {
   parseInstalledStatusFilter,
   type InstalledStatusFilterValue,
 } from '@canopy/ui-shared/lib/installed-item-status';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useShareAction } from '@/hooks/useShareAction';
 import { useSidebarScopingContext } from '@/components/sidebar/useSidebarScopingContext';
 import { useMarketplaceOwnedShare } from '../plugins/useMarketplaceOwnedShare';
@@ -579,12 +577,6 @@ export function PluginsPage({
   const { filters: discoveryFilters, setFilters: setDiscoveryFilters } =
     useCustomizeDiscoveryFilters();
   const { active: sharedWithMeActive } = useCustomizeSharedWithMe();
-  // Shared agents list behind the Agents rollout flag, like the Agents page.
-  // Project templates get a tab once the desktop can list team and
-  // organization template shares.
-  const sharedCustomAgentsEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopySharedCustomAgents.key),
-  );
   // A saved tab, deep link or in-page jump to a tab New Customize removed
   // (Collections, Project templates, and Agents where agents are not listed)
   // lands on All, with Only collections or agents shown, before paint, so
@@ -594,8 +586,7 @@ export function PluginsPage({
       !discoveryEnabled ||
       kindFilter === null ||
       kindFilter === 'sources' ||
-      (isCustomizeDiscoveryTab(kindFilter) &&
-        (kindFilter !== 'agent' || sharedCustomAgentsEnabled))
+      isCustomizeDiscoveryTab(kindFilter)
     )
       return;
     const landing = customizeDiscoveryLanding(kindFilter);
@@ -603,12 +594,7 @@ export function PluginsPage({
     setDiscoveryFilters((current) =>
       customizeDiscoveryFiltersForLanding(current, landing),
     );
-  }, [
-    discoveryEnabled,
-    kindFilter,
-    setDiscoveryFilters,
-    sharedCustomAgentsEnabled,
-  ]);
+  }, [discoveryEnabled, kindFilter, setDiscoveryFilters]);
   const [pipelineFilterValues, setPipelineFilterValues] =
     useState<PipelineFilterValues>(
       savedPresentation?.browse.pipelineFilters ?? DEFAULT_PIPELINE_FILTERS,
@@ -649,12 +635,12 @@ export function PluginsPage({
   const typeTabs = useMemo(
     () =>
       discoveryEnabled
-        ? customizeDiscoveryTabs(sharedCustomAgentsEnabled)
+        ? customizeDiscoveryTabs(true)
         : marketplaceTypeTabs({
-            agents: sharedCustomAgentsEnabled,
+            agents: true,
             sources: marketplaceSourcesAvailable,
           }),
-    [discoveryEnabled, marketplaceSourcesAvailable, sharedCustomAgentsEnabled],
+    [discoveryEnabled, marketplaceSourcesAvailable],
   );
   // The Marketplaces tab (CAN-4262) is navigation state, not a catalog kind:
   // it swaps the catalog for the shared source list and loads nothing else.
@@ -740,22 +726,18 @@ export function PluginsPage({
     curatedAutomationsEnabled: kindFilter === null || kindFilter === 'workflow',
     ownedAutomationSharesEnabled:
       ownershipAvailable && (kindFilter === null || kindFilter === 'workflow'),
-    // Shared agents and plugin references load only where they list. Agents
-    // stay behind the Agents rollout flag.
-    sharedAgentsEnabled:
-      sharedCustomAgentsEnabled &&
-      (kindFilter === null || kindFilter === 'agent'),
+    // Shared agents and plugin references load only where they list.
+    sharedAgentsEnabled: kindFilter === null || kindFilter === 'agent',
     ownedAgentSharesEnabled:
       ownershipAvailable && (kindFilter === null || kindFilter === 'agent'),
     // Local agents also load for an open agent detail or a pending editor,
     // so a deep link resolves whichever tab was selected before.
     localAgentsEnabled:
-      sharedCustomAgentsEnabled &&
-      (kindFilter === null ||
-        kindFilter === 'agent' ||
-        selectedLocalAgentId !== null ||
-        pendingAgentEditId !== null ||
-        agentDialog !== null),
+      kindFilter === null ||
+      kindFilter === 'agent' ||
+      selectedLocalAgentId !== null ||
+      pendingAgentEditId !== null ||
+      agentDialog !== null,
     // Shared plugins also load for an open plugin detail, so an installed
     // plugin's Shared by you finds the owner's share under any type filter
     // (CAN-4842), and for MCP servers, whose Shared by me lists the plugin
@@ -1149,16 +1131,10 @@ export function PluginsPage({
         localAutomations: capabilityInventory.localAutomations,
         sharedAutomations: capabilityInventory.sharedAutomations,
         curatedAutomations: capabilityInventory.curatedAutomations.rows,
-        // Both agent lists follow the flag here too, so a list still in
-        // flight when agents switch off never reaches the page.
         // An owned share keeps its shared row, folded into its local copy, so
         // "Shared by me" and direct links still resolve it.
-        localAgents: sharedCustomAgentsEnabled
-          ? capabilityInventory.localAgents
-          : undefined,
-        sharedAgents: sharedCustomAgentsEnabled
-          ? capabilityInventory.sharedAgents
-          : undefined,
+        localAgents: capabilityInventory.localAgents,
+        sharedAgents: capabilityInventory.sharedAgents,
         sharedPlugins: capabilityInventory.sharedPlugins,
         sharedBlueprints: capabilityInventory.sharedBlueprints,
       }).map(skillUpdates.project),
@@ -1192,7 +1168,6 @@ export function PluginsPage({
       capabilityInventory.sharedBlueprints,
       capabilityInventory.viewerId,
       skillUpdates.project,
-      sharedCustomAgentsEnabled,
     ],
   );
   // New Customize (CAN-6817): offer to add existing installs to harnesses
@@ -1778,7 +1753,7 @@ export function PluginsPage({
         pipelineFilters,
         pipelineCategory: category,
         suggestedNames,
-        agentsAvailable: sharedCustomAgentsEnabled,
+        agentsAvailable: true,
         projectTemplatesAvailable: true,
         mcpSharedEntryIds,
         ...(discoveryEnabled ? { discoveryFilters } : {}),
@@ -1801,7 +1776,6 @@ export function PluginsPage({
       pipelineFilters,
       category,
       suggestedNames,
-      sharedCustomAgentsEnabled,
       mcpSharedEntryIds,
     ],
   );
@@ -2166,9 +2140,7 @@ export function PluginsPage({
           pendingPluginsNavigation.entryId.startsWith('agent:shared:')
         ) {
           // A local agent (CAN-4266) opens on the Agents tab with no stale
-          // search narrowing it. With agents switched off the request is
-          // dropped rather than replayed when they return.
-          if (!sharedCustomAgentsEnabled) break;
+          // search narrowing it.
           setQuery('');
           setCategory(null);
           setKindFilter('agent');
@@ -2268,7 +2240,6 @@ export function PluginsPage({
     consumePluginsNavigation,
     pendingPluginsNavigation,
     marketplaceSourcesAvailable,
-    sharedCustomAgentsEnabled,
   ]);
 
   // Discovery's `useSkillList()` is its own hook instance with its own cache,
@@ -2807,11 +2778,7 @@ export function PluginsPage({
     if (entry) return entry;
     // Dedupe affects browsing only. Direct shared-agent links still resolve
     // from the unfiltered shared inventory and retain their install review.
-    if (
-      !sharedCustomAgentsEnabled ||
-      !selectedEntryId?.startsWith('agent:shared:')
-    )
-      return null;
+    if (!selectedEntryId?.startsWith('agent:shared:')) return null;
     return (
       buildUnifiedPluginEntries({
         curatedPlugins: [],
@@ -2824,12 +2791,7 @@ export function PluginsPage({
         sharedAgents: capabilityInventory.sharedAgents,
       }).find((item) => item.id === selectedEntryId) ?? null
     );
-  }, [
-    entries,
-    selectedEntryId,
-    sharedCustomAgentsEnabled,
-    capabilityInventory.sharedAgents,
-  ]);
+  }, [entries, selectedEntryId, capabilityInventory.sharedAgents]);
   // Shared skills and collections are filtered server-side. Retain the last
   // resolved entry so a rename that stops matching the query does not close
   // its open detail page when the refreshed inventory omits that row.
@@ -2874,9 +2836,7 @@ export function PluginsPage({
       (selectedEntryId === null
         ? null
         : (pendingSharedAutomationEntry(selectedEntryId) ??
-          (sharedCustomAgentsEnabled
-            ? pendingLocalAgentEntry(selectedEntryId)
-            : null)));
+          pendingLocalAgentEntry(selectedEntryId)));
     if (!base) return null;
     return detailNameOverride &&
       detailNameOverride.id === base.id &&
@@ -2890,7 +2850,6 @@ export function PluginsPage({
     installedSkillDetailEntry,
     linkedSharedSkillEntry,
     selectedEntryId,
-    sharedCustomAgentsEnabled,
   ]);
   const selectedAccountRow = useMemo(
     () => (selectedEntry ? accountRowOf(selectedEntry, servers) : undefined),
@@ -3508,27 +3467,6 @@ export function PluginsPage({
     if (ownedShare.openKind !== null) ownedShare.close();
     if (selectedLocalAgentId !== null) closeEntryDetail();
   });
-  // Switching agents off live hides every agent surface: dialogs close, a
-  // pending editor is dropped, and an agent view returns to an allowed state.
-  // Turning them back on replays nothing.
-  const closeOwnedShare = ownedShare.close;
-  const ownedShareKind = ownedShare.openKind;
-  useEffect(() => {
-    if (sharedCustomAgentsEnabled) return;
-    setAgentDialog(null);
-    setPendingAgentEditId(null);
-    if (ownedShareKind === 'agent') closeOwnedShare();
-    if (kindFilter === 'agent') setKindFilter(null);
-    if (selectedEntry?.kind === 'agent') closeEntryDetail();
-  }, [
-    closeEntryDetail,
-    closeOwnedShare,
-    kindFilter,
-    ownedShareKind,
-    selectedEntry?.kind,
-    sharedCustomAgentsEnabled,
-  ]);
-
   // A Cloud sign-out or account switch invalidates shared rows outright; a
   // retained shared detail must not survive it the way it survives a
   // same-account filtered refresh (CAN-2779 review round 6). The latest
@@ -3828,7 +3766,6 @@ export function PluginsPage({
   // A failed local load is never shown as an empty inventory, and never
   // hides the shared agents that did load.
   const showLocalAgentsError =
-    sharedCustomAgentsEnabled &&
     localAgentsError !== null &&
     (kindFilter === null || kindFilter === 'agent');
   const inventoryError = [
@@ -4298,10 +4235,8 @@ export function PluginsPage({
                     onCreateCollection={
                       canCreateCollection ? openCollectionCreate : undefined
                     }
-                    onCreateAgent={
-                      sharedCustomAgentsEnabled
-                        ? (): void => openAgentDialog({ mode: 'create' })
-                        : undefined
+                    onCreateAgent={(): void =>
+                      openAgentDialog({ mode: 'create' })
                     }
                   />
                 }
@@ -4550,7 +4485,7 @@ export function PluginsPage({
                         pipelineFilters={pipelineFilters}
                         pipelineCategory={category}
                         suggestedNames={suggestedNames}
-                        agentsAvailable={sharedCustomAgentsEnabled}
+                        agentsAvailable
                         projectTemplatesAvailable
                         mcpSharedEntryIds={mcpSharedEntryIds}
                         McpServerLogoComponent={McpServerLogo}
@@ -4909,40 +4844,37 @@ export function PluginsPage({
           />
         )}
 
-      {sharedCustomAgentsEnabled &&
-        (agentDialog?.mode === 'create' ||
-          (agentDialog?.mode === 'edit' && agentDialogTarget)) && (
-          <AgentModelModal
-            agent={agentDialog.mode === 'edit' ? agentDialogTarget : null}
-            existingAgents={localAgentDefinitions}
-            onClose={() => setAgentDialog(null)}
-            onSave={handleSaveAgent}
-          />
-        )}
-      {sharedCustomAgentsEnabled &&
-        agentDialog?.mode === 'delete' &&
-        agentDialogTarget && (
-          <DeleteConfirmModal
-            title="Delete model preset"
-            message={<DeleteAgentMessage modelId={agentDialogTarget.id} />}
-            confirmLabel="Delete model preset"
-            pending={agentDeletePending}
-            {...(agentDeleteRecorded
-              ? {
-                  errorMessage: agentDeleteError,
-                  errorRecordingDisabled: true as const,
-                }
-              : {
-                  errorMessage: agentDeleteError,
-                  errorSource: 'plugins-agent-delete',
-                })}
-            onCancel={() => {
-              if (agentDeletePending) return;
-              setAgentDialog(null);
-            }}
-            onConfirm={() => handleConfirmDeleteAgent(agentDialogTarget.id)}
-          />
-        )}
+      {(agentDialog?.mode === 'create' ||
+        (agentDialog?.mode === 'edit' && agentDialogTarget)) && (
+        <AgentModelModal
+          agent={agentDialog.mode === 'edit' ? agentDialogTarget : null}
+          existingAgents={localAgentDefinitions}
+          onClose={() => setAgentDialog(null)}
+          onSave={handleSaveAgent}
+        />
+      )}
+      {agentDialog?.mode === 'delete' && agentDialogTarget && (
+        <DeleteConfirmModal
+          title="Delete model preset"
+          message={<DeleteAgentMessage modelId={agentDialogTarget.id} />}
+          confirmLabel="Delete model preset"
+          pending={agentDeletePending}
+          {...(agentDeleteRecorded
+            ? {
+                errorMessage: agentDeleteError,
+                errorRecordingDisabled: true as const,
+              }
+            : {
+                errorMessage: agentDeleteError,
+                errorSource: 'plugins-agent-delete',
+              })}
+          onCancel={() => {
+            if (agentDeletePending) return;
+            setAgentDialog(null);
+          }}
+          onConfirm={() => handleConfirmDeleteAgent(agentDialogTarget.id)}
+        />
+      )}
       {ownedShare.shareModal}
       {pluginShareTarget && (
         <SharePluginModal

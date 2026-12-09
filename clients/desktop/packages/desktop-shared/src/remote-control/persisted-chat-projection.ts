@@ -28,6 +28,7 @@ import type {
 } from '@canopy/protocol/remote-control/shell';
 import {
   REMOTE_CONTROL_CHAT_UNBOUNDED_LIMITS,
+  appendContinuedParts,
   isRecord,
   persistedParts as persistedPartsCore,
   delegationRootMessages,
@@ -293,7 +294,8 @@ function mergeSuffixedPersistedMessages(
     const match = /^(.+):\d+$/.exec(message.messageId);
     const base = match ? byId.get(match[1]) : undefined;
     if (base !== undefined && base.role === message.role) {
-      const parts = [...(base.parts ?? []), ...(message.parts ?? [])];
+      // A tool row after a text row keeps its place after the text.
+      const parts = appendContinuedParts(base, message.parts ?? []);
       const text = [base.text, message.text].filter(Boolean).join('\n\n');
       // Timestamps merge only across values that EXIST. Consumers resolve a
       // message's display time as `updatedAtMs ?? createdAtMs`, and `0` is not

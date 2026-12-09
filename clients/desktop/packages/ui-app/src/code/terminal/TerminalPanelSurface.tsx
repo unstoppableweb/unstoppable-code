@@ -868,7 +868,8 @@ export const TerminalPanelSurface = memo(function TerminalPanelSurface({
               className="flex min-h-0 flex-1 items-center justify-center text-xs fg-secondary"
               aria-live="polite"
             >
-              Loading terminal…
+              {/* One flex item, so a reason's text and name keep their spaces. */}
+              <span>{readOnlyReason ?? 'Loading terminal…'}</span>
             </div>
           )
         ) : ownsRecoveryUi ? null : (

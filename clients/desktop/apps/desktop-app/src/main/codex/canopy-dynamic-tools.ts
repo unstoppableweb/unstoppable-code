@@ -189,8 +189,8 @@ export function buildCanopyDynamicToolSpecs(options: {
   includeLedger?: boolean;
   /**
    * Adds RequestSecrets, RunWithSecrets (not on Windows yet) and
-   * WriteSecretsFile in `'worktree'` and `'cowork'` modes, for an interactive root chat started with `canopy-shared-agent-secret-requests`
-   * on. Every call re-checks the flag. Defaults to false.
+   * WriteSecretsFile in `'worktree'` and `'cowork'` modes, for an
+   * interactive root chat. Defaults to false.
    */
   includeSecretRequests?: boolean;
   includeChatVisuals: boolean;

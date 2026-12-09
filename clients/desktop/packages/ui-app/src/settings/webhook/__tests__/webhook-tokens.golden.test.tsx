@@ -46,6 +46,13 @@ import {
 import { MessagingAppsSettings } from '../../messaging/MessagingAppsSettings';
 import { WebhooksSection } from '../WebhooksSection';
 import { WorkflowWebhooks } from '../WorkflowWebhooks';
+import type { BackgroundTask } from '@canopy/protocol/background-tasks';
+import { BackgroundTaskDetailModal } from '../../../code/activity/BackgroundTaskDetailModal';
+import type {
+  BackgroundTaskDetail,
+  BackgroundTaskFullOutput,
+  BackgroundTaskHostActions,
+} from '../../../code/activity/background-tasks-section';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }
@@ -1173,5 +1180,79 @@ describe('this computer is set up first, the same way for every channel (CAN-900
       true,
     );
     expect(writes).toEqual([]);
+  });
+});
+
+// The shared background output dialog (CAN-8752 part 2b). It lives in this
+// file because this is @canopy/ui-app's DOM golden; it pins how the dialog
+// treats a host's output read, which a paired desktop window makes on
+// another computer.
+describe('the background output dialog drops output its host withholds (CAN-8752)', () => {
+  const task: BackgroundTask = {
+    id: 'row-1',
+    kind: 'bash',
+    status: 'running',
+    title: 'Start the dev server',
+    ownerToolUseId: 'toolu_1',
+    parentTaskId: null,
+    startedAt: NOW,
+    settledAt: null,
+    updatedAt: NOW,
+    lastDescription: null,
+    summary: null,
+    outputLines: [],
+    canStop: false,
+  };
+  const modal = (actions: BackgroundTaskHostActions): JSX.Element => (
+    <BackgroundTaskDetailModal
+      task={task}
+      actions={actions}
+      onClose={() => undefined}
+    />
+  );
+  const shown = (): string => document.body.textContent ?? '';
+
+  it('clears output it already showed once a re-read finds the host withholds it, as for a forgotten chat', async () => {
+    let detail: BackgroundTaskDetail = {
+      outputSource: 'row-1',
+      outputGeneration: 'first',
+    };
+    const replies: BackgroundTaskFullOutput[] = [
+      { lines: ['deploy token [secret:API_TOKEN]'], truncated: false },
+      { lines: [], truncated: false, unavailable: true },
+    ];
+    const actions = (): BackgroundTaskHostActions => ({
+      getDetail: () => detail,
+      readFullOutput: () => {
+        const reply = replies.shift();
+        return reply
+          ? Promise.resolve(reply)
+          : Promise.reject(new Error('no reply'));
+      },
+    });
+    await render(modal(actions()), (children) => <>{children}</>);
+    expect(shown()).toContain('deploy token [secret:API_TOKEN]');
+    detail = { ...detail, outputGeneration: 'second' };
+    await render(modal(actions()), (children) => <>{children}</>);
+    expect(shown()).not.toContain('deploy token');
+    expect(shown()).toContain('No output available');
+    expect(shown()).not.toContain('Showing captured output only');
+  });
+
+  it('stops loading when the output source goes before its first read answers, as when its computer drops off', async () => {
+    let detail: BackgroundTaskDetail = {
+      outputSource: 'row-1',
+      outputGeneration: 'first',
+    };
+    const actions = (): BackgroundTaskHostActions => ({
+      getDetail: () => detail,
+      readFullOutput: () => new Promise<BackgroundTaskFullOutput>(() => {}),
+    });
+    await render(modal(actions()), (children) => <>{children}</>);
+    expect(shown()).toContain('Loading output');
+    detail = { outputGeneration: 'first' };
+    await render(modal(actions()), (children) => <>{children}</>);
+    expect(shown()).not.toContain('Loading output');
+    expect(shown()).toContain('No output available');
   });
 });

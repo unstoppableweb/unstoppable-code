@@ -1,15 +1,14 @@
 import type { OrgProjectSummary } from '@canopy/protocol/org-projects';
 import type { OrgProjectsStoreState } from '@canopy/app-state';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type {
   SidebarItem,
   WorkspaceContext,
   WorkspaceOwnerBinding,
 } from '@canopy/desktop-shared/types';
 import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
+import { organizationProjectsAvailable } from '@/hooks/useCanopyOrgProjectsEnabled';
 
 /**
  * A Personal → Existing folder pick that exactly matches a local checkout an
@@ -87,11 +86,7 @@ export async function resolveOrgFolderConflict(
   const { organizationId, projectId } = conflict.owner;
   try {
     if (!current()) return { status: 'superseded' };
-    if (
-      !useFeatureFlagsStore
-        .getState()
-        .isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key)
-    )
+    if (!organizationProjectsAvailable())
       return {
         status: 'denied',
         reason: 'feature-disabled',
@@ -107,11 +102,7 @@ export async function resolveOrgFolderConflict(
         .state.organizations.find((item) => item.id === organizationId)?.name ??
       null;
     const accessFailure = (): OrgFolderConflictResolution | null => {
-      if (
-        !useFeatureFlagsStore
-          .getState()
-          .isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key)
-      )
+      if (!organizationProjectsAvailable())
         return {
           status: 'denied',
           reason: 'feature-disabled',

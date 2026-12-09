@@ -166,12 +166,10 @@ import { WorkspacePlanDetectionSection } from './WorkspacePlanDetectionSection';
 import { CodeGraphSummaryPanel } from './CodeGraphSummaryPanel';
 import { GraphIcon } from '@canopy/ui-shared/icons';
 import { useNavigationStore } from '@/stores/navigationStore';
-import { useCodeGraphExperimentEnabled } from '@/hooks/useCodeGraphExperimentEnabled';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { WorkspaceReadinessRecommendations } from './WorkspaceReadinessRecommendations';
 import { resolveWorkspaceReadinessWorktreeId } from '@/lib/workspaceReadinessLauncher';
 import { worktreeNameForId } from '@/lib/worktreeNameForId';
-import { useCanopyDesktopStartPageEnabled } from '@/hooks/useCanopyDesktopStartPageEnabled';
 import { CodeStartPageSettings } from '../settings/start-page/CodeStartPageSettings';
 import type { StartPageSettingsIntent } from '@/stores/navigationStore';
 
@@ -490,21 +488,14 @@ export function WorkspaceSettingsModal({
         }
       : null,
   );
-  const codeGraphExperimentEnabled = useCodeGraphExperimentEnabled();
-  const startPageEnabled = useCanopyDesktopStartPageEnabled();
 
-  // Insert the flag-gated Code Graph tab before Danger without mutating the
-  // shared base tab list. The tab-list filter must not reset unrelated active
-  // tabs when the flag snapshot updates — only a runtime flag-off while the
-  // Code Graph tab itself is active moves the user back to General (below).
+  // Insert the Code Graph tab before Danger without mutating the shared base
+  // tab list.
   const showsSharedSetup = useShowsProjectSharedSetup(workspace.owner);
   const visibleTabs = useMemo(() => {
     const enabledTabs = tabs.filter(
-      (tab) =>
-        (tab.id !== 'start-page' || startPageEnabled) &&
-        (tab.id !== 'shared-setup' || showsSharedSetup),
+      (tab) => tab.id !== 'shared-setup' || showsSharedSetup,
     );
-    if (!codeGraphExperimentEnabled) return enabledTabs;
     const codeGraphTab: (typeof tabs)[number] = {
       id: 'code-graph',
       label: 'Code Graph',
@@ -519,18 +510,7 @@ export function WorkspaceSettingsModal({
       codeGraphTab,
       ...enabledTabs.slice(dangerIndex),
     ];
-  }, [codeGraphExperimentEnabled, showsSharedSetup, startPageEnabled]);
-
-  useEffect(() => {
-    if (!codeGraphExperimentEnabled && activeTab === 'code-graph') {
-      setActiveTab('details');
-    }
-  }, [codeGraphExperimentEnabled, activeTab]);
-
-  useEffect(() => {
-    if (!startPageEnabled && activeTab === 'start-page')
-      setActiveTab('details');
-  }, [activeTab, startPageEnabled]);
+  }, [showsSharedSetup]);
 
   useEffect(() => {
     if (!showsSharedSetup && activeTab === 'shared-setup')
@@ -4430,7 +4410,7 @@ export function WorkspaceSettingsModal({
           />
         )}
 
-        {activeTab === 'start-page' && startPageEnabled && (
+        {activeTab === 'start-page' && (
           <CodeStartPageSettings
             project={workspace}
             initialWorktreeId={driftWorktreeId}
@@ -4439,7 +4419,7 @@ export function WorkspaceSettingsModal({
           />
         )}
 
-        {activeTab === 'code-graph' && codeGraphExperimentEnabled && (
+        {activeTab === 'code-graph' && (
           <CodeGraphSummaryPanel
             advisorContext={{
               scope: 'workspace-shadow',

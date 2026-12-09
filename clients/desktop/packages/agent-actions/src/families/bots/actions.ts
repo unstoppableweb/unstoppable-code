@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  BOT_INSTRUCTIONS_MAX_LENGTH,
   BOT_PLACEMENT_MAX_PINS,
   BotDescriptionSchema,
   BotGlyphSchema,
@@ -138,11 +139,7 @@ const proposalProjectIdsSchema = z
   .max(BOT_PLACEMENT_MAX_PINS)
   .refine(uniqueValues, 'Project IDs must be unique');
 
-/**
- * Longest Bot instructions, in characters: the Bot settings editor's and the
- * New Bot dialog's limit (CAN-7410), so a chat change can't save more.
- */
-export const BOT_INSTRUCTIONS_MAX_LENGTH = 200_000;
+export { BOT_INSTRUCTIONS_MAX_LENGTH };
 
 const instructionsTextSchema = z
   .string()

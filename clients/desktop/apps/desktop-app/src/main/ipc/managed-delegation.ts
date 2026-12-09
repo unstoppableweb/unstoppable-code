@@ -29,6 +29,7 @@ import { managedDelegationLifetimeStatus } from '../agents/delegation/lifetime-s
 import { remoteBridgeIsOneWindow } from '../remote-control/host/bridge-window';
 import { getWorkspaceType } from '../lib/workspace-registry';
 import { isWorktreeObservationTarget } from '../lib/worktree-read-availability';
+import type { TranscriptTarget } from '@canopy/protocol/canopy-core';
 
 /**
  * Managed delegation is not a migrated `core.*` slice, so its user stop
@@ -157,6 +158,8 @@ function listChatDelegationActivity(): ChatDelegationActivity[] {
 export async function pairedDelegationReadAllowed(
   sender: { id: number },
   target: { projectId: string; worktreeId: string; chatId: string },
+  /** A child page read's target: it must be a registered stream (CAN-9561). */
+  stream?: TranscriptTarget | null,
 ): Promise<boolean> {
   if (!remoteBridgeIsOneWindow(sender)) return true;
   // Only a code task this computer has: chat state sets up storage for a
@@ -169,12 +172,22 @@ export async function pairedDelegationReadAllowed(
     return false;
   const { getChatStateService } =
     await import('../services/chat-state-service');
-  const { tabs } = await getChatStateService().getCompatibilityTabs(
-    { projectId: target.projectId, worktreeId: target.worktreeId },
+  const chatState = getChatStateService();
+  const scope = { projectId: target.projectId, worktreeId: target.worktreeId };
+  const { tabs } = await chatState.getCompatibilityTabs(
+    scope,
     // The live tab list only: no chat's transcript page is read for it.
     { chatIds: [] },
   );
-  return tabs.some((tab) => tab.id === target.chatId);
+  if (!tabs.some((tab) => tab.id === target.chatId)) return false;
+  // A generation without a registered stream would fall to the legacy
+  // reader's whole-parent scan under the scope's queue (CAN-9561).
+  if (stream === undefined) return true;
+  return (
+    stream?.kind === 'delegation' &&
+    stream.chatId === target.chatId &&
+    (await chatState.hasRegisteredChildStream(scope, stream))
+  );
 }
 
 let unsubscribeActivity: (() => void) | null = null;

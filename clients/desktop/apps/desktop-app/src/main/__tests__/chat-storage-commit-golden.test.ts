@@ -51,6 +51,14 @@ import {
   installChatStorageDirectorySync,
 } from '@canopy/core-runtime/node/chat/storage/directory-sync';
 import { resetChatStorageDirectorySyncForTests } from '@canopy/core-runtime/node/chat/storage/directory-sync-testing';
+import type {
+  ArchivedChatEntry,
+  ArchivedChatSummary,
+  ArchivedChatsFile,
+} from '@canopy/agent-transcript/chat-state/types';
+import type { WorkspacePort } from '@canopy/core-runtime/node/chat/host/workspace';
+import * as chatArchives from '../lib/chat-archives';
+import { workspacePort } from '../lib/chat-host-ports/workspace';
 
 const FIXTURE = join(__dirname, 'fixtures', 'chat-storage-commit-golden.json');
 const RECORD = process.env.RECORD_CHAT_STORAGE_GOLDEN === '1';
@@ -751,4 +759,245 @@ describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
       expect(left).toEqual([]);
     });
   });
+});
+
+describe('CAN-9199: workspace host port (chat archives)', () => {
+  const HOST_WORKSPACE = join(
+    __dirname,
+    '..',
+    '..',
+    '..',
+    '..',
+    '..',
+    'packages/core-runtime/src/node/chat/host/workspace',
+  );
+
+  interface WorkspacePortModule {
+    installWorkspacePort: (port: WorkspacePort) => void;
+    toArchivedChatSummary: WorkspacePort['toArchivedChatSummary'];
+    readChatArchivesFileForIndex: WorkspacePort['readChatArchivesFileForIndex'];
+    WorkspacePortUnavailableError: new () => Error;
+    WorkspacePortConflictError: new () => Error;
+  }
+
+  interface WorkspacePortTestingModule {
+    resetWorkspacePortForTests: () => void;
+  }
+
+  // The port module is not a package path, so it loads from its file, as the
+  // installed port does through the package index.
+  async function portModules(): Promise<{
+    port: WorkspacePortModule;
+    reset: () => void;
+  }> {
+    const port = (await import(
+      join(HOST_WORKSPACE, 'port')
+    )) as WorkspacePortModule;
+    const testing = (await import(
+      join(HOST_WORKSPACE, 'port-testing')
+    )) as WorkspacePortTestingModule;
+    return { port, reset: testing.resetWorkspacePortForTests };
+  }
+
+  const entry = {
+    tab: { id: 'chat' },
+    archivedAt: '2026-12-07T00:00:00.000Z',
+    turnCount: 1,
+  } as unknown as ArchivedChatEntry;
+  const summary: ArchivedChatSummary = {
+    chatId: 'chat',
+    title: 'Chat',
+    turnCount: 1,
+    archivedAt: '2026-12-07T00:00:00.000Z',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    restorable: true,
+    unread: false,
+  };
+  const archives: ArchivedChatsFile = { version: 1, archived: [] };
+
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    const { port, reset } = await portModules();
+    reset();
+    port.installWorkspacePort(workspacePort);
+  });
+
+  it('forwards each read to the desktop module, looked up on every call', async () => {
+    const { port } = await portModules();
+    const summarize = jest
+      .spyOn(chatArchives, 'toArchivedChatSummary')
+      .mockReturnValue(summary);
+    const read = jest
+      .spyOn(chatArchives, 'readChatArchivesFileForIndex')
+      .mockResolvedValue(archives);
+    expect(port.toArchivedChatSummary(entry, 7)).toBe(summary);
+    await expect(
+      port.readChatArchivesFileForIndex('project', 'worktree'),
+    ).resolves.toBe(archives);
+    expect(summarize).toHaveBeenCalledWith(entry, 7);
+    expect(read).toHaveBeenCalledWith('project', 'worktree');
+  });
+
+  it('refuses every read with a typed error while no workspace port is installed', async () => {
+    const { port, reset } = await portModules();
+    reset();
+    expect(() => port.toArchivedChatSummary(entry, 7)).toThrow(
+      port.WorkspacePortUnavailableError,
+    );
+    await expect(
+      port.readChatArchivesFileForIndex('project', 'worktree'),
+    ).rejects.toBeInstanceOf(port.WorkspacePortUnavailableError);
+  });
+
+  it('installs once: the same port again is a no-op, a different one throws', async () => {
+    const { port, reset } = await portModules();
+    reset();
+    port.installWorkspacePort(workspacePort);
+    expect(() => port.installWorkspacePort(workspacePort)).not.toThrow();
+    expect(() => port.installWorkspacePort({ ...workspacePort })).toThrow(
+      port.WorkspacePortConflictError,
+    );
+    const summarize = jest
+      .spyOn(chatArchives, 'toArchivedChatSummary')
+      .mockReturnValue(summary);
+    expect(port.toArchivedChatSummary(entry, 7)).toBe(summary);
+    expect(summarize).toHaveBeenCalledTimes(1);
+  });
+
+  it('exports only the installer from the package path', async () => {
+    const index = await import('@canopy/core-runtime/node/chat/host/workspace');
+    expect(Object.keys(index).sort()).toEqual(['installWorkspacePort']);
+  });
+
+  const REPO_ROOT = join(__dirname, '..', '..', '..', '..', '..');
+  const SCAN_SKIPPED_DIRECTORIES = new Set([
+    'node_modules',
+    '__tests__',
+    '__scratch__',
+    'out',
+    'dist',
+    '.next',
+    'generated',
+  ]);
+  const SCAN_TIMEOUT_MS = 60_000;
+  const SCAN_READ_CONCURRENCY = 16;
+  const IMPORT_SPECIFIER = /\b(?:from|import)\s*\(?\s*['"]([^'"\n]+)['"]/g;
+  const CORE_RUNTIME_SPEC = '@canopy/core-runtime/';
+  const CORE_RUNTIME_SRC = join(REPO_ROOT, 'packages/core-runtime/src');
+  // A consumer moved behind the port joins this list in the commit that makes
+  // its old-path module import the workspace installer first.
+  const INSTALL_FIRST_CONSUMERS: string[] = [];
+
+  async function productionSources(directory: string): Promise<string[]> {
+    const found: string[] = [];
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) {
+        if (
+          !SCAN_SKIPPED_DIRECTORIES.has(entry.name) &&
+          !entry.name.startsWith('.')
+        )
+          found.push(...(await productionSources(path)));
+      } else if (
+        entry.isFile() &&
+        /\.tsx?$/.test(entry.name) &&
+        !/\.(d|test)\.tsx?$/.test(entry.name)
+      )
+        found.push(path);
+    }
+    return found;
+  }
+
+  interface ModuleImports {
+    path: string;
+    targets: string[];
+  }
+
+  let productionImportsOnce: Promise<ModuleImports[]> | undefined;
+
+  // Import targets of every production module, without extension: relative
+  // specifiers, and core-runtime subpaths resolved to their sources as the
+  // tsconfig paths map them.
+  function productionImports(): Promise<ModuleImports[]> {
+    productionImportsOnce ??= (async (): Promise<ModuleImports[]> => {
+      const paths = [
+        ...(await productionSources(join(REPO_ROOT, 'apps'))),
+        ...(await productionSources(join(REPO_ROOT, 'packages'))),
+      ];
+      const found: ModuleImports[] = [];
+      for (
+        let start = 0;
+        start < paths.length;
+        start += SCAN_READ_CONCURRENCY
+      ) {
+        const chunk = paths.slice(start, start + SCAN_READ_CONCURRENCY);
+        found.push(
+          ...(await Promise.all(
+            chunk.map(async (path): Promise<ModuleImports> => {
+              const text = await readFile(path, 'utf8');
+              const targets: string[] = [];
+              for (const match of text.matchAll(IMPORT_SPECIFIER)) {
+                const specifier = match[1];
+                if (specifier?.startsWith('.'))
+                  targets.push(
+                    join(dirname(path), specifier).replace(/\.(tsx?|js)$/, ''),
+                  );
+                else if (specifier?.startsWith(CORE_RUNTIME_SPEC))
+                  targets.push(
+                    join(
+                      CORE_RUNTIME_SRC,
+                      specifier.slice(CORE_RUNTIME_SPEC.length),
+                    ).replace(/\.(tsx?|js)$/, ''),
+                  );
+              }
+              return { path, targets };
+            }),
+          )),
+        );
+      }
+      return found;
+    })();
+    return productionImportsOnce;
+  }
+
+  it(
+    'no production module imports the port reset, or the port state outside the port',
+    async () => {
+      const reset = join(HOST_WORKSPACE, 'port-testing');
+      const state = join(HOST_WORKSPACE, 'port-state');
+      const stateOwners = new Set([
+        join(HOST_WORKSPACE, 'port.ts'),
+        join(HOST_WORKSPACE, 'port-testing.ts'),
+      ]);
+      const offenders: string[] = [];
+      for (const { path, targets } of await productionImports()) {
+        if (
+          targets.includes(reset) ||
+          (targets.includes(state) && !stateOwners.has(path))
+        )
+          offenders.push(relative(REPO_ROOT, path).split(sep).join('/'));
+      }
+      expect(offenders).toEqual([]);
+    },
+    SCAN_TIMEOUT_MS,
+  );
+
+  it(
+    'no production module reaches the workspace port around its installer',
+    async () => {
+      const guarded = new Set([
+        join(HOST_WORKSPACE, 'port'),
+        join(HOST_WORKSPACE, 'chat-archives'),
+      ]);
+      const offenders: string[] = [];
+      for (const { path, targets } of await productionImports()) {
+        if (dirname(path) === HOST_WORKSPACE) continue;
+        if (!targets.some((target) => guarded.has(target))) continue;
+        const rel = relative(REPO_ROOT, path).split(sep).join('/');
+        if (!INSTALL_FIRST_CONSUMERS.includes(rel)) offenders.push(rel);
+      }
+      expect(offenders).toEqual([]);
+    },
+    SCAN_TIMEOUT_MS,
+  );
 });

@@ -165,13 +165,23 @@ export async function readCapabilityInventory(
         const { listPipelines } = await import('../pipelines/pipeline-service');
         const { assertStoredPipelineContext } =
           await import('../pipelines/pipeline-install-context');
+        const { createPipelineContextTargetResolver } =
+          await import('../pipelines/resource-lanes');
         const result = listPipelines();
         if (!result.success || !result.data)
           throw new Error('Pipeline inventory unavailable');
         const items: CapabilityCandidate[] = [];
+        // Every workflow is checked against the same project: read its
+        // target once for the listing.
+        const resolveTarget = createPipelineContextTargetResolver();
         for (const p of result.data.slice(0, MAX_ITEMS)) {
           try {
-            await assertStoredPipelineContext(p.id, scope?.projectId);
+            await assertStoredPipelineContext(
+              p.id,
+              scope?.projectId,
+              undefined,
+              resolveTarget,
+            );
           } catch {
             continue;
           }

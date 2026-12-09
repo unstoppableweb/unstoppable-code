@@ -794,6 +794,36 @@ export const createMessagingSlice: StateCreator<
         }
       }
     }
+    // A tab that holds no model would send none, and the harness captured
+    // below would then be a guess the host's routing need not share: an
+    // Orchestrator tab guessed Claude while its Default Bot model ran on
+    // Codex, and the host refused the send. Stamp the default it will run
+    // first, so the request names the model its harness comes from. A
+    // provider alone is no model, and a harness the person chose is no guess.
+    // Read the tab afresh: the Advisor block above may have stamped it. When
+    // the sync leaves it model-less (a scope whose own backend routes it,
+    // defaults that never loaded), the send goes on as before.
+    const unstampedTab = eagerTab
+      ? get().worktreeChats[eagerKey]?.tabs.find(
+          (entry) => entry.id === eagerTab?.id,
+        )
+      : undefined;
+    if (
+      unstampedTab &&
+      unstampedTab.kind !== 'file' &&
+      !unstampedTab.readOnly &&
+      unstampedTab.model === undefined &&
+      unstampedTab.executionHarnessExplicitlyChosen !== true &&
+      unstampedTab.status === 'idle' &&
+      unstampedTab.queuedMessages.length === 0 &&
+      !chatTabHasConversationContent(unstampedTab)
+    ) {
+      await get().syncActiveEmptyTabToDefaults({
+        projectId: sel.projectId,
+        worktreeId: sel.worktreeId,
+        chatId: unstampedTab.id,
+      });
+    }
 
     if (rejectIfObsolete()) return;
     if (eagerTab?.pendingInitialCreation) {

@@ -1,10 +1,14 @@
+import { useLayoutEffect, useRef, type RefObject } from 'react';
 import {
   type AgentUsageOverview,
+  type ResumeUsageLimitedChatsRequest,
+  type ResumeUsageLimitedChatsResponse,
   type UsageLimitedChatTarget,
   type UsageLimitResumeInterruption,
 } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
+  USAGE_LIMIT_RESUME_COPY,
   usageLimitNoticeChatKind,
   usageLimitNoticeSendsToContinue,
 } from '@canopy/ui-shared/components';
@@ -162,14 +166,106 @@ export function sameUsageLimitResumeInterruption(
  * read leaves out a chat whose turn is running, so finding nothing while the
  * chat runs means busy, not replaced or unreadable. Otherwise the read must
  * still find the interruption the notice showed.
+ *
+ * A Resume that queues behind a running turn (`queuesBehindTurn`: an
+ * Orchestrator or Bot chat outside the terminal interface, CAN-8555) is not
+ * stopped by the running turn: it goes on with the interruption the notice
+ * showed, which main checks again before it starts or queues the send. Only
+ * a notice that showed none (its record not read yet) stays busy, since main
+ * resumes these chats only by their interruption.
+ *
+ * The click sends only the interruption of the notice it pressed (`notice`):
+ * the same provider and interrupted turn. A replacement interruption, read
+ * while the earlier one's notice still shows, is stale until its own notice
+ * shows, even once an earlier click's read made it the shown one.
  */
 export function usageLimitResumeReadReply(
   shown: UsageLimitResumeInterruption | undefined,
   read: UsageLimitResumeInterruption | undefined,
   chatRunning: boolean,
+  queuesBehindTurn: boolean,
+  notice: UsageLimitNoticeIdentity | undefined,
 ): 'busy' | 'stale' | 'current' {
-  if (read === undefined && chatRunning) return 'busy';
-  return isShownUsageLimitResumeInterruption(shown, read) ? 'current' : 'stale';
+  if (
+    read === undefined &&
+    chatRunning &&
+    (!queuesBehindTurn || shown === undefined)
+  )
+    return 'busy';
+  // What the click would send: the read's interruption, or the shown one
+  // where a running turn hides the record and the click queues behind it.
+  const sent = read ?? (chatRunning ? shown : undefined);
+  return isShownUsageLimitResumeInterruption(shown, sent) &&
+    (sent === undefined || isNoticeInterruption(notice, sent))
+    ? 'current'
+    : 'stale';
+}
+
+/**
+ * Whether an interruption is the one a notice shows: the same provider and
+ * interrupted turn (main stamps both from the turn's user message). A notice
+ * saved before main stamped its turn names none, so only its provider is
+ * compared, as before.
+ */
+function isNoticeInterruption(
+  notice: UsageLimitNoticeIdentity | undefined,
+  interruption: UsageLimitResumeInterruption,
+): boolean {
+  return (
+    notice !== undefined &&
+    notice.provider === interruption.provider &&
+    (notice.interruptedTurnId === undefined ||
+      notice.interruptedTurnId === interruption.userMessageId)
+  );
+}
+
+/**
+ * Whether a Resume click queues behind a running turn rather than waiting
+ * for the chat to be idle (CAN-8555): an Orchestrator or Bot chat whose
+ * notice offers the send (outside the terminal interface). Worktree chats
+ * keep CAN-8413's busy reply.
+ */
+export function usageLimitResumeQueuesBehindTurn(
+  target: Pick<UsageLimitedChatTarget, 'projectId'>,
+  offer: Pick<UsageLimitNoticeOffer, 'resume' | 'needsSend'> | null,
+): boolean {
+  return (
+    isBotProjectId(target.projectId) &&
+    offer?.resume === true &&
+    !offer.needsSend
+  );
+}
+
+/**
+ * Whether the notice keeps the interruption its last read showed instead of
+ * reading again (CAN-8555). While an Orchestrator or Bot chat's turn runs,
+ * main's read leaves its record out, yet its Resume still sends, queued
+ * behind the turn. So the notice keeps what its read showed for this same
+ * chat, provider and notice; main checks it again at the send. A changed
+ * notice, chat or provider, or an idle chat, reads again.
+ */
+export function keepsShownUsageLimitInterruption(input: {
+  readonly queuesBehindTurn: boolean;
+  readonly turnIdle: boolean;
+  readonly chatKey: string;
+  readonly provider: string;
+  readonly notice: UsageLimitNoticeIdentity | undefined;
+  readonly lastRead: {
+    readonly chatKey: string;
+    readonly provider: string;
+    readonly notice: UsageLimitNoticeIdentity | undefined;
+  } | null;
+}): boolean {
+  const { lastRead } = input;
+  return (
+    input.queuesBehindTurn &&
+    !input.turnIdle &&
+    lastRead !== null &&
+    input.notice !== undefined &&
+    lastRead.chatKey === input.chatKey &&
+    lastRead.provider === input.provider &&
+    isSameUsageLimitNotice(input.notice, lastRead.notice)
+  );
 }
 
 /**
@@ -203,11 +299,13 @@ export type UsageLimitResumeClickReply =
  * develop's behavior: `explain` is unreadable, every other plan resumes or
  * schedules.
  *
- * An Orchestrator or Bot chat has no usage resume yet (CAN-8555 resumes it at
- * once, CAN-8505 after the reset), so the click sends and schedules nothing
- * and its reply states only what the app confirmed:
- * - `reset_passed` ("has reset") only after a fresh read shows usage clear
- *   (`resume`);
+ * An Orchestrator or Bot chat resumes only at once (CAN-8555; CAN-8505 adds
+ * the resume after the reset). A `resume` plan, a fresh read showing usage
+ * clear, goes on to the send, which starts now or queues behind a running
+ * turn (see {@link sendUsageLimitResume}). Any other plan sends and schedules
+ * nothing, and its reply states only what the app confirmed:
+ * - `reset_passed` ("has reset") for `resume` in a terminal-interface chat,
+ *   which takes its prompt in the terminal, so main refuses its resume;
  * - `reset_ahead` ("resets at <time>") only for a known reset still after
  *   `now`: the read's reset for `schedule`, otherwise the notice's reset;
  * - `reset_unconfirmed` for everything else: a failed read or refresh, a
@@ -218,16 +316,72 @@ export function usageLimitResumeClickReply(
   plan: UsageLimitResumePlan,
   bannerResetAt: number | undefined,
   now: number,
+  resumeNeedsSend = false,
 ): UsageLimitResumeClickReply | undefined {
   if (!isBotProjectId(target.projectId)) {
     return plan.kind === 'explain' ? { kind: 'unreadable' } : undefined;
   }
-  if (plan.kind === 'resume') return { kind: 'reset_passed' };
+  if (plan.kind === 'resume')
+    return resumeNeedsSend ? { kind: 'reset_passed' } : undefined;
   const resetAt =
     plan.kind === 'schedule' ? Date.parse(plan.runAt) : bannerResetAt;
   return resetAt !== undefined && Number.isFinite(resetAt) && resetAt > now
     ? { kind: 'reset_ahead', resetAt }
     : { kind: 'reset_unconfirmed' };
+}
+
+/** What a Resume click's send ended with, and what the composer says. */
+export type UsageLimitResumeSent =
+  | { readonly kind: 'accepted' }
+  | { readonly kind: 'stale' }
+  | {
+      readonly kind: 'refused';
+      readonly reply:
+        | { readonly kind: 'status'; readonly text: string }
+        | { readonly kind: 'error'; readonly text: string };
+    };
+
+/**
+ * The send of a Resume click whose fresh read shows usage clear (CAN-8555).
+ * It is an ordinary send through main's trusted resume, in worktree,
+ * Orchestrator and Bot chats alike, for every harness outside the terminal
+ * interface: main starts the turn now, or queues it behind a running one, and
+ * replies `resumedCount: 1`. The click then clears only the notice it
+ * pressed, so a newer interruption's notice stays. Any other reply sent
+ * nothing, and the record and notice stay. `refused` comes back only while
+ * the click is still current, with the composer's reply: an Orchestrator or
+ * Bot chat keeps the notice's guidance (usage read clear, so a message
+ * continues the chat), and a worktree chat keeps develop's failure. Main
+ * refuses these chats while their resume isn't available: a terminal-backed
+ * chat, a Bot turned off or archived, a replaced interruption, or a main
+ * process that doesn't resume them yet. Otherwise the click is `stale` and
+ * says nothing.
+ */
+export async function sendUsageLimitResume(input: {
+  readonly target: UsageLimitedChatTarget;
+  /** The interruption the click pressed, which main checks again. */
+  readonly interruption: UsageLimitResumeInterruption;
+  readonly resume: (
+    request: ResumeUsageLimitedChatsRequest,
+  ) => Promise<Pick<ResumeUsageLimitedChatsResponse, 'resumedCount'>>;
+  readonly clearPressedNotice: () => void;
+  readonly stillCurrent: () => boolean;
+}): Promise<UsageLimitResumeSent> {
+  const response = await input.resume({
+    targets: [input.target],
+    requireClearUsageFor: input.interruption,
+  });
+  if (response.resumedCount === 1) {
+    input.clearPressedNotice();
+    return { kind: 'accepted' };
+  }
+  if (!input.stillCurrent()) return { kind: 'stale' };
+  return {
+    kind: 'refused',
+    reply: isBotProjectId(input.target.projectId)
+      ? { kind: 'status', text: USAGE_LIMIT_RESUME_COPY.resetPassed }
+      : { kind: 'error', text: USAGE_LIMIT_RESUME_COPY.resumeFailed },
+  };
 }
 
 /** A usage-limit notice by its interruption: provider and interrupted turn. */
@@ -304,10 +458,10 @@ export function usageLimitNoticeEnds(
  * its copy (CAN-8555):
  * - `resume`: the notice shows Resume, per the composer's scheduled-send
  *   gate, which hides it in the Claude Code interface.
- * - `needsSend`: an Orchestrator or Bot chat whose resume main refuses,
- *   because its provider gives no start receipt (Codex, or a terminal-backed
- *   Claude Code interface). Its Resume only says what the app confirmed and
- *   asks for a message.
+ * - `needsSend`: an Orchestrator or Bot chat in the terminal interface, which
+ *   takes its prompt in the terminal, so main refuses its resume. Its Resume
+ *   only says what the app confirmed and asks for a message. Every other
+ *   harness, Codex included, resumes through main.
  * - `sendToContinue`: the notice itself says to send a message to continue,
  *   from the shared decision (`usageLimitNoticeSendsToContinue`): an
  *   Orchestrator or Bot chat whose notice shows no Resume, in a tab that can
@@ -317,7 +471,6 @@ export function usageLimitNoticeEnds(
  */
 export function usageLimitNoticeResume(input: {
   readonly target: Pick<UsageLimitedChatTarget, 'projectId' | 'worktreeId'>;
-  readonly provider: string;
   readonly terminalBacked: boolean;
   readonly scheduledSends: boolean;
   /** The tab is read-only, so its composer can't send. */
@@ -331,12 +484,74 @@ export function usageLimitNoticeResume(input: {
   const resume = input.scheduledSends;
   return {
     resume,
-    needsSend:
-      kind === 'agent' && (input.provider === 'codex' || input.terminalBacked),
+    needsSend: kind === 'agent' && input.terminalBacked,
     sendToContinue: usageLimitNoticeSendsToContinue({
       target,
       resume,
       canSend: !input.readOnly,
     }),
   };
+}
+
+/** What the notice offered, from {@link usageLimitNoticeResume}. */
+export type UsageLimitNoticeOffer = ReturnType<typeof usageLimitNoticeResume>;
+
+/**
+ * What a Resume click decided when it was pressed (CAN-8555 I3): the notice
+ * it acted on, the offer that notice showed, and the composer mount that
+ * showed it. The offer depends on the chat's interface mode and provider,
+ * so either can change while the click awaits, and the composer can unmount
+ * meanwhile (for example when the chat switches to the Claude Code
+ * terminal), leaving its refs at their last values.
+ */
+export interface UsageLimitClickDecision {
+  readonly notice: UsageLimitNoticeIdentity | undefined;
+  readonly offer: UsageLimitNoticeOffer | null;
+  /** The live composer mount's token; `null` once that composer unmounted. */
+  readonly mount: object | null;
+}
+
+/**
+ * Whether a Resume click may still act after an await (CAN-8555 I3): it
+ * pressed a notice, the composer it was pressed in is still mounted, and the
+ * chat still shows that notice with the same offer. Otherwise the click does
+ * nothing, and the notice stays as the current decision renders it, so a
+ * click that offered only guidance, or whose composer is gone, never sends a
+ * resume or sets a status.
+ */
+export function isSameUsageLimitClickDecision(
+  current: UsageLimitClickDecision,
+  clicked: UsageLimitClickDecision,
+): boolean {
+  if (clicked.notice === undefined) return false;
+  if (clicked.mount === null || current.mount !== clicked.mount) return false;
+  if (!isSameUsageLimitNotice(current.notice, clicked.notice)) return false;
+  const now = current.offer;
+  const then = clicked.offer;
+  if (now === null || then === null) return now === then;
+  return (
+    now.resume === then.resume &&
+    now.needsSend === then.needsSend &&
+    now.sendToContinue === then.sendToContinue
+  );
+}
+
+/**
+ * A token per composer mount for {@link UsageLimitClickDecision.mount},
+ * `null` once that composer unmounts (CAN-8555 I3). The composer's other
+ * refs keep their last values after an unmount, so a Resume click captures
+ * this token when pressed and acts only while it is still the live one. A
+ * layout effect clears it in the commit that removes the composer: React
+ * removes it from the DOM before passive cleanups run, and a read the click
+ * awaits can resolve in between.
+ */
+export function useUsageLimitClickMount(): RefObject<object | null> {
+  const mount = useRef<object | null>(null);
+  useLayoutEffect(() => {
+    mount.current = {};
+    return (): void => {
+      mount.current = null;
+    };
+  }, []);
+  return mount;
 }

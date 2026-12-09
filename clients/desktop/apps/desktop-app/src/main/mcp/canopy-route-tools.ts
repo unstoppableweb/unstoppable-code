@@ -12,10 +12,7 @@ import {
   SEARCH_BOT_CHAT_MEMORY_DESCRIPTION,
   SEARCH_MEMORY_JSON_SCHEMA,
 } from '@canopy/agent-actions';
-import {
-  isAgentSecretRequestsEnabled,
-  isRunWithSecretsSupported,
-} from '../agent-secrets/feature-gate';
+import { isRunWithSecretsSupported } from '../agent-secrets/feature-gate';
 import {
   SHOW_CAPABILITIES_DESCRIPTION,
   showCapabilitiesJsonSchema,
@@ -917,13 +914,12 @@ export function getCanopyRouteTools(
       )
         return false;
       const canonicalKey = getCanonicalCanopyToolKey(tool.name);
-      // Only a root local chat that offers secret requests, while the flag
-      // is on; RunWithSecrets not on Windows yet (isRunWithSecretsSupported).
+      // Only a root local chat that offers secret requests; RunWithSecrets
+      // not on Windows yet (isRunWithSecretsSupported).
       if (
         canonicalKey !== null &&
         isAgentSecretInjectedToolKey(canonicalKey) &&
         (route.secretRequests !== true ||
-          !isAgentSecretRequestsEnabled() ||
           (canonicalKey === 'run_with_secrets' && !isRunWithSecretsSupported()))
       )
         return false;

@@ -1,15 +1,24 @@
 import { useEffect, type JSX } from 'react';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
-import { WorkflowRunView } from '@/components/activity/WorkflowRunView';
+import {
+  PairedWorkflowRunView,
+  WorkflowRunView,
+} from '@/components/activity/WorkflowRunView';
+import { CHAT_MARKDOWN_OPTIONS } from '@/components/chat/ChatBlockRenderer';
 import { DialogModal } from '@/components/shared/DialogModal';
 import { useWorkflowRun } from '@/hooks/useWorkflowRun';
+import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
+import { isTerminalStatus } from '@/components/activity/utils';
 import { reportBackgroundProcessSelection } from '@/lib/current-ui-state/backgroundProcessesUiState';
 import { useActivityStore } from '@/stores/activityStore';
 import { subagentScopeKey, type SubagentHostScope } from './subagent-scope';
 
 export interface WorkflowRunDialogTarget {
   readonly runId: string;
-  readonly transcriptDir: string;
+  /** This computer's run dir; a paired chat's receipt names none. */
+  readonly transcriptDir?: string;
+  /** The root chat that launched the run. */
+  readonly chatId: string;
   readonly title: string;
   /** The run's background task, when its launch receipt named one. */
   readonly taskId?: string;
@@ -32,12 +41,25 @@ export function WorkflowRunDialog({
   onClose,
 }: WorkflowRunDialogProps): JSX.Element {
   const paired = isPairedComputerId(scope.projectId);
+  const taskId = target?.taskId;
+  const chatId = target?.chatId;
+  // A paired run whose task, in its own chat, has ended stops polling there.
+  const processEnded = useActivityStore((state): boolean => {
+    const process = paired
+      ? state.bgProcesses[subagentScopeKey(scope)]?.find(
+          (candidate) =>
+            taskId !== undefined &&
+            candidate.taskId === taskId &&
+            candidate.chatId === chatId,
+        )
+      : undefined;
+    return process !== undefined && isTerminalStatus(process.status);
+  });
   const workflow = useWorkflowRun(
     paired ? undefined : target?.transcriptDir,
     paired ? undefined : target?.runId,
     false,
   );
-  const taskId = target?.taskId;
 
   useEffect(() => {
     if (!taskId) return undefined;
@@ -59,16 +81,28 @@ export function WorkflowRunDialog({
   return (
     <DialogModal
       onClose={onClose}
-      title={target.title}
+      title={<span className={POSTHOG_REPLAY_MASK_CLASS}>{target.title}</span>}
       maxWidth="3xl"
       dataTestId="subagent-workflow-dialog"
     >
       <div className="flex min-h-0 flex-1 flex-col overflow-auto">
-        <WorkflowRunView
-          run={workflow.run}
-          transcriptDir={paired ? undefined : target.transcriptDir}
-          loading={workflow.loading}
-        />
+        {paired ? (
+          // Read on its computer by the root chat's ids (CAN-9433).
+          <PairedWorkflowRunView
+            projectId={scope.projectId}
+            worktreeId={scope.worktreeId}
+            chatId={target.chatId}
+            runId={target.runId}
+            processStatusTerminal={processEnded}
+            markdownOptions={CHAT_MARKDOWN_OPTIONS}
+          />
+        ) : (
+          <WorkflowRunView
+            run={workflow.run}
+            transcriptDir={target.transcriptDir}
+            loading={workflow.loading}
+          />
+        )}
       </div>
     </DialogModal>
   );

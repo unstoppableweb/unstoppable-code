@@ -1,7 +1,5 @@
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type { SharedImportPort } from '@canopy/desktop-shared/lib/shared-import/port';
 import { installSkillsThroughCore } from '../canopy-runtime/skill-catalog-dispatch';
-import { getFeatureFlagService } from '../feature-flags';
 import {
   addMarketplaceForCaller,
   installBuiltInPluginForCaller,
@@ -17,6 +15,7 @@ import {
   writeRawSkillForCaller,
 } from '../skills/skill-handlers';
 import { readRawSkill } from '../skills/skill-service';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 /**
  * A shared import in Electron main (CAN-6003): the owners the window's skill
@@ -55,9 +54,6 @@ export function mainSharedImportPort(options: {
         }),
       installBuiltInPlugin: (request) => installBuiltInPluginForCaller(request),
     },
-    receiptsEnforced: () =>
-      getFeatureFlagService().isEnabled(
-        CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-      ),
+    receiptsEnforced: () => organizationProjectsAvailable(),
   };
 }

@@ -1,8 +1,7 @@
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { useState, useEffect, useCallback } from 'react';
 import type { CollectionIndexEntry } from '@canopy/desktop-shared/types/collections';
+import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
 
 interface UseCollectionListReturn {
   collections: CollectionIndexEntry[];
@@ -17,9 +16,7 @@ interface UseCollectionListReturn {
  * shape. Replaces the historical `useBundleList` hook.
  */
 export function useCollectionList(): UseCollectionListReturn {
-  const contextEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key),
-  );
+  const contextEnabled = useCanopyOrgProjectsEnabled();
   const contextGeneration = useWorkspaceContextStore((state) =>
     contextEnabled ? state.appliedGeneration : 0,
   );

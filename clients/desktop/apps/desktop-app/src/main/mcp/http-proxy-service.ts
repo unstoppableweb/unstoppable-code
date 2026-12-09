@@ -1114,6 +1114,20 @@ export class McpHttpProxyService {
       (appAdvisorAction?.type === 'shared_run.comment.create' ||
         appAdvisorAction?.type === 'shared_run.comment.reply' ||
         appAdvisorAction?.type === 'shared_run.comment.update');
+    // An auto-delete arm or disarm commits nothing once its client gives up
+    // (CAN-9654), even while its turn runs: the close aborts the call, and
+    // the arm checks that signal before it removes or writes.
+    const appAdvisorKey =
+      route.assistantMode === 'app-advisor'
+        ? getClaudeTerminalAppAdvisorToolKey(params?.name)
+        : undefined;
+    const isAutoDeleteArmCall =
+      !uiServer &&
+      (appAdvisorKey === 'set_project_work_entry_auto_delete' ||
+        appAdvisorKey === 'set_work_entry_auto_delete' ||
+        (route.assistantMode !== 'app-advisor' &&
+          route.assistantMode !== 'pipeline-editor' &&
+          secretUseKey === 'set_work_entry_auto_delete'));
     if (
       isToolCall &&
       (uiServer ||
@@ -1132,9 +1146,10 @@ export class McpHttpProxyService {
       return;
     }
 
-    const clientGone = isSharedRunCommentWrite
-      ? new AbortController()
-      : undefined;
+    const clientGone =
+      isSharedRunCommentWrite || isAutoDeleteArmCall
+        ? new AbortController()
+        : undefined;
     // 'close' also follows a normal finish; only a client that left aborts.
     const onClientGone = (): void => {
       if (!res.writableFinished) clientGone?.abort();

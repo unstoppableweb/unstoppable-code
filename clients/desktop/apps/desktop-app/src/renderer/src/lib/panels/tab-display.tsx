@@ -670,8 +670,16 @@ export function isPanelTabTitlePrivate(
   terminalNames = useTerminalStore.getState().terminalCustomNames,
 ): boolean {
   // A plan tab is named after the plan's title, which is document content,
-  // as its card masks it (CAN-7777).
-  if (tab.kind === 'plan' || tab.kind === 'plan-diagram') return true;
+  // as its card masks it (CAN-7777); a chat after its user-authored title,
+  // as its label masks it, and a subagent chat after its task's title
+  // (CAN-9507).
+  if (
+    tab.kind === 'plan' ||
+    tab.kind === 'plan-diagram' ||
+    tab.kind === 'chat' ||
+    tab.kind === 'subagent-chat'
+  )
+    return true;
   return terminalCustomName(tab, terminalNames) !== undefined;
 }
 
@@ -979,8 +987,13 @@ export function renderPanelTabLabel(tab: PanelTabModel): ReactNode {
       />
     );
   }
-  // A plan's title is document content (CAN-7777).
-  if (tab.kind === 'plan' || tab.kind === 'plan-diagram') {
+  // A plan's title is document content (CAN-7777); a subagent chat's is its
+  // task's title (CAN-9507).
+  if (
+    tab.kind === 'plan' ||
+    tab.kind === 'plan-diagram' ||
+    tab.kind === 'subagent-chat'
+  ) {
     return (
       <span className={POSTHOG_REPLAY_MASK_CLASS}>
         {panelTabDisplayTitle(tab)}

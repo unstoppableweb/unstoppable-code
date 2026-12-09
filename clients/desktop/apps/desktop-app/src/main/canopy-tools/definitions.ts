@@ -1,6 +1,6 @@
 import type {
   WorkEntryAutoDeleteTeardown,
-  WorkEntryAutoDeleteUnmergedBranch,
+  WorkEntryAutoDeleteBranchOption,
 } from '@canopy/protocol';
 import { sharingOpenDialogSchema } from '@canopy/desktop-shared/lib/sharing-action-schema';
 import { SHARED_ARTIFACT_SITE_GUIDANCE } from '@canopy/protocol/shared-artifacts';
@@ -213,7 +213,7 @@ export const SET_AUTO_ARCHIVE_DESCRIPTION =
   'Archive this chat (only this chat) when the active agent turn fully completes. An active watcher that notifies this chat keeps it open; the turn its message starts clears auto-archive. Set enabled to true to enable chat auto-archive, or false to keep this chat open. Other chats and future sessions are unaffected. Use SetWorkEntryAutoDelete to remove the whole worktree or work entry instead.';
 
 export const SET_WORK_ENTRY_AUTO_DELETE_DESCRIPTION =
-  'Arm removal of this chat’s own worktree, Cowork work entry, or Orchestrator work entry once fully idle: no agents, workflows, or background work are active. Only the owning root chat can call this tool; delegates cannot. Set enabled to true to arm or replace an existing arm. Set enabled to false alone to turn it off. By default, Delete keeps a restorable archive for the retention window; archive: true keeps an archive until the user deletes it. Worktrees only: teardown defaults to error (a teardown failure stops removal); force removes without teardown if teardown fails. Worktrees only: unmergedLocalBranchDelete defaults to ask; error stops removal for an unmerged local branch, force deletes it. This branch option applies only when the Git setting “Delete fully merged branches on archive” is on. Both worktree-only options are rejected for Cowork and Orchestrator work entries. A recurring scheduled automation targeting this item makes the call fail. Failures turn auto-delete off and are reported back to this chat as a message. The result states the mode and what the item is waiting for.';
+  'Arm removal of this chat’s own worktree, Cowork work entry, or Orchestrator work entry once fully idle: no agents, workflows, or background work are active. Only the owning root chat can call this tool; delegates cannot. Set enabled to true to arm or replace an existing arm. Set enabled to false alone to turn it off. By default, Delete keeps a restorable archive for the retention window; archive: true keeps an archive until the user deletes it. Worktrees only: teardown defaults to error (a teardown failure stops removal); force removes without teardown if teardown fails. Worktrees only: unmergedLocalBranchDelete defaults to ask, which waits for the user to answer in the sidebar; error stops removal for an unmerged local branch, force deletes it, keep removes the worktree and keeps the branch. This branch option applies only when the Git setting “Delete fully merged branches on archive” is on. Both worktree-only options are rejected for Cowork and Orchestrator work entries. A recurring scheduled automation targeting this item makes the call fail. Failures turn auto-delete off and are reported back to this chat as a message. The result states the mode and what the item is waiting for.';
 
 export const SET_BASE_BRANCH_DESCRIPTION =
   "Set the base branch for this chat's current worktree. The project and worktree are captured server-side and cannot be overridden. Provide repoId only for a multi-repository project. The operation reuses the visible base-branch UX, including branch availability checks, active-operation guards, pull-request alignment confirmation, stale-state protection, and canonical error reporting.";
@@ -1191,7 +1191,8 @@ const WORK_ENTRY_AUTO_DELETE_UNMERGED_BRANCHES = [
   'ask',
   'error',
   'force',
-] as const satisfies readonly WorkEntryAutoDeleteUnmergedBranch[];
+  'keep',
+] as const satisfies readonly WorkEntryAutoDeleteBranchOption[];
 const WORK_ENTRY_AUTO_DELETE_ENABLED_DESCRIPTION =
   'True arms or replaces removal of this chat’s own work entry when fully idle. False turns it off and accepts no other options.';
 const WORK_ENTRY_AUTO_DELETE_ARCHIVE_DESCRIPTION =
@@ -1199,7 +1200,7 @@ const WORK_ENTRY_AUTO_DELETE_ARCHIVE_DESCRIPTION =
 const WORK_ENTRY_AUTO_DELETE_TEARDOWN_DESCRIPTION =
   'Worktrees only. On teardown failure: error stops removal; force removes without teardown. Default error. Rejected for work entries.';
 const WORK_ENTRY_AUTO_DELETE_BRANCH_DESCRIPTION =
-  'Worktrees only, when Git settings → “Delete fully merged branches on archive” is on. For unmerged local branches: ask waits for the user, error stops removal, force deletes the branch. Default ask. Rejected for work entries.';
+  'Worktrees only, when Git settings → “Delete fully merged branches on archive” is on. For unmerged local branches: ask waits for the user, error stops removal, force deletes the branch, keep removes the worktree and keeps the local branch. Default ask. Rejected for work entries.';
 
 export const setWorkEntryAutoDeleteSchema = z
   .object({

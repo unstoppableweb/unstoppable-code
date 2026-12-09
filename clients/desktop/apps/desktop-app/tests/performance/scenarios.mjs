@@ -36,10 +36,7 @@ import { perfettoTraceEvents } from './perfetto-trace.mjs';
 import { settledW5Row, w5StoreScenarios } from './w5-store-scenario.mjs';
 import { attachmentsScenarios } from './attachments-scenario.mjs';
 import { workflowDesignerScenarios } from './workflow-designer-scenario.mjs';
-import {
-  TURN_CARDS_SHARING_SCENARIO,
-  turnCardsSharingScenarios,
-} from './turn-cards-sharing-scenario.mjs';
+import { turnCardsSharingScenarios } from './turn-cards-sharing-scenario.mjs';
 import {
   FALLBACK_BASELINE_READ_MS,
   padRetainedWorktreeRow,
@@ -20854,10 +20851,7 @@ export function scenarioClientFeatureFlags(name, env = process.env) {
   const flags =
     name === 'cloud-cowork-first-open'
       ? { ...ledger, 'canopy-desktop-cloud-chats': true }
-      : name === 'shared-artifact-publish' ||
-          name === TURN_CARDS_SHARING_SCENARIO
-        ? { ...ledger, 'canopy-shared-artifacts': true }
-        : ledger;
+      : ledger;
   return Object.keys(flags).length > 0 ? flags : null;
 }
 

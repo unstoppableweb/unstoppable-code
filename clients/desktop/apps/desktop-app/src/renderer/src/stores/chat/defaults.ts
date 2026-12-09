@@ -62,8 +62,6 @@ import {
 } from '@canopy/execution-engine/lib/codex-speed';
 import { isCoworkChatTarget } from '@/lib/cowork';
 import { codexSpeedFields, withoutCodexSpeed } from './codex-speed';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '../featureFlagsStore';
 import { getEffectiveClaudeChatInterfaceMode } from '@/lib/claude-tui-chats';
 import {
   getRendererModelGatewayEnforced,
@@ -126,12 +124,7 @@ export function configuredBotStartSelection(
 }
 
 function antigravityDefaultAvailable(): boolean {
-  return (
-    ANTIGRAVITY_MODELS.length > 0 &&
-    useFeatureFlagsStore
-      .getState()
-      .isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarness.key)
-  );
+  return ANTIGRAVITY_MODELS.length > 0;
 }
 
 export function antigravityDefaultScope(
@@ -158,10 +151,7 @@ export function canDiscoverAntigravityDefault(
 ): boolean {
   return (
     ANTIGRAVITY_DEFAULT_WRITE_APPROVAL_VERIFIED &&
-    antigravityDefaultScope(projectId, defaults) !== undefined &&
-    useFeatureFlagsStore
-      .getState()
-      .isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarness.key)
+    antigravityDefaultScope(projectId, defaults) !== undefined
   );
 }
 
@@ -985,13 +975,9 @@ export function resolveTabDefaults(
     resolvedLane,
     ollamaLaneAccess(preferredProvider === 'ollama', lane),
   );
-  const model =
-    !getRendererModelGatewayEnforced() &&
-    useFeatureFlagsStore
-      .getState()
-      .isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.key)
-      ? resolveDefaultChatModel(selected.model)
-      : selected.model;
+  const model = !getRendererModelGatewayEnforced()
+    ? resolveDefaultChatModel(selected.model)
+    : selected.model;
   const provider = getProviderForModel(model) ?? preferredProvider;
   return {
     model,

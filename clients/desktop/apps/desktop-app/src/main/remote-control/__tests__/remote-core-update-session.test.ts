@@ -1,18 +1,43 @@
 import {
   chmodSync,
+  mkdirSync,
   mkdtempSync,
+  renameSync,
   readFileSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import {
+  setImmediate as realImmediate,
+  setTimeout as realTimeout,
+  clearTimeout as clearRealTimeout,
+} from 'node:timers';
+import type * as Electron from 'electron';
+import type * as CurrentBrand from '@canopy/brand/current';
+import type * as CorePlatform from '@canopy/core-platform';
+import type * as LinuxUpdateCopy from '@canopy/desktop-shared/lib/linux-update-copy';
+import type * as AppIdentity from '../../lib/app-identity';
+import type * as Updater from '../../updater';
+import type * as InstalledPackage from '../../updater/linux-installed-package';
+import type * as InstalledNotification from '../../updater/installed-update-notification';
+import type * as UpdateHost from '../../updater/core-update-host';
 import { z } from 'zod';
+import { EventEmitter } from 'node:events';
+import type * as Fs from 'node:fs/promises';
+import type * as ChildProcess from 'node:child_process';
+import type * as UpdateIpc from '../../ipc/update';
+import type * as LinuxManualUpdate from '../../updater/linux-manual-update';
+import { encodeRemoteWindowArgument } from '@canopy/desktop-shared/remote-control/window-context';
 import type { DeviceKind } from '@canopy/protocol/device-relay';
 import { createCanopyDispatcher } from '@canopy/core-runtime';
 import {
   IPC_CHANNELS,
   type RemoteHostUpdateStatus,
+  type CanopyApi,
+  type UpdateState,
 } from '@canopy/desktop-shared/types';
 import {
   createCoreUpdateHandlers,
@@ -100,6 +125,7 @@ async function harness(
   wrapCore: (core: RemoteCoreAccess) => RemoteCoreAccess = (core) => core,
   minIntervalMs = 0,
   clock?: HostClocks,
+  updateHost?: CoreUpdateHost,
 ): Promise<Harness> {
   let snapshot: DesktopUpdateSnapshot = {
     phase: 'downloaded',
@@ -152,7 +178,7 @@ async function harness(
       instructions: UPDATE_INSTRUCTION_DEFINITIONS,
       streams: UPDATE_STREAM_DEFINITIONS,
     },
-    handlers: createCoreUpdateHandlers(host, {
+    handlers: createCoreUpdateHandlers(updateHost ?? host, {
       epoch: 'host-epoch',
       remote: {
         allowed: allowed ?? ((): boolean => allow.value),
@@ -1095,6 +1121,7 @@ const NEW_CONTROLLER = {
 };
 
 interface ControllerFixture {
+  deviceId: string;
   connection: RemoteHostConnection;
   /**
    * Holds the host through the main window's windowless connections with the
@@ -1149,6 +1176,7 @@ interface ControllerFixture {
 async function controllerFixture(
   options: {
     controller?: typeof HOST_VERSION;
+    invoke?: HostBridge['invoke'];
     hostPlatform?: 'darwin' | 'win32';
     serveCore?: boolean;
     minIntervalMs?: number;
@@ -1258,7 +1286,7 @@ async function controllerFixture(
   const bridge: HostBridge = {
     getChatInterest: () => undefined,
     window: null,
-    invoke: () => Promise.resolve(null),
+    invoke: options.invoke ?? (() => Promise.resolve(null)),
     post: () => undefined,
     onPush: () => () => undefined,
     onClosed: () => () => undefined,
@@ -1323,6 +1351,7 @@ async function controllerFixture(
     maxRetryDelayMs: 5,
   });
   return {
+    deviceId: studio.identity.deviceId,
     connection,
     holdWindowless: () => {
       const connections = new PairedComputerConnections({
@@ -2160,5 +2189,522 @@ describe("a paired window's call deadlines (CAN-8536)", () => {
     expect(codeOf(IPC_CHANNELS.chatGetState)).not.toBe(
       'external.remote_request_timed_out',
     );
+  });
+});
+
+describe('installed package updates visible to the host and paired computer (CAN-6999)', () => {
+  it.each([
+    {
+      outcome: 'notifies once',
+      focused: false,
+      preference: 'enabled',
+      notices: 1,
+    },
+    {
+      outcome: 'suppresses notifications when off',
+      focused: false,
+      preference: 'disabled',
+      notices: 0,
+    },
+    {
+      outcome: 'suppresses notifications when unreadable',
+      focused: false,
+      preference: 'unreadable',
+      notices: 0,
+    },
+    {
+      outcome: 'suppresses notifications while focused',
+      focused: true,
+      preference: 'enabled',
+      notices: 0,
+    },
+  ])(
+    '$outcome after the real package watcher publishes the installed update',
+    async ({ focused, preference, notices }) => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+      const root = mkdtempSync(join(tmpdir(), 'paired-installed-update-'));
+      const previousAppImage = process.env.APPIMAGE;
+      const previousAppDir = process.env.APPDIR;
+      const previousFlavor: unknown = Reflect.get(
+        globalThis,
+        '__CANOPY_RELEASE_FLAVOR__',
+      );
+      delete process.env.APPIMAGE;
+      delete process.env.APPDIR;
+
+      Reflect.set(globalThis, '__CANOPY_RELEASE_FLAVOR__', 'stable');
+      let updater: typeof Updater | undefined;
+      let host: CoreUpdateHost | undefined;
+      let session: Harness | undefined;
+      let observed: InstalledPackage.InstalledPackageReadResult | undefined;
+      let packageWatch: InstalledPackage.InstalledPackageWatch | undefined;
+      const show = jest.fn(() => ({ shown: true }));
+      const close = jest.fn();
+      let generation = 0;
+      const writeStatus = (version: string): void => {
+        const next = join(root, 'status-new');
+        writeFileSync(
+          next,
+          `Package: unstoppable-code-desktop\nStatus: install ok installed\nVersion: ${version}\n\n`,
+        );
+        const modified = new Date(1_800_000_000_000 + generation++ * 1000);
+        utimesSync(next, modified, modified);
+        renameSync(next, join(root, 'status'));
+      };
+      const drainUntil = async (predicate: () => boolean): Promise<void> => {
+        let expired = false;
+        const timeout = realTimeout(() => {
+          expired = true;
+        }, 2000);
+        try {
+          while (!predicate() && !expired) {
+            await new Promise<void>(realImmediate);
+            await jest.advanceTimersByTimeAsync(2000);
+          }
+        } finally {
+          clearRealTimeout(timeout);
+        }
+        expect(predicate()).toBe(true);
+        await Promise.resolve();
+      };
+      try {
+        const execPath = join(root, 'installed-app');
+        mkdirSync(join(root, 'info'));
+        writeFileSync(
+          join(root, 'info', 'unstoppable-code-desktop.list'),
+          `${execPath}\n`,
+        );
+        writeStatus('1.22.0');
+        jest.doMock('electron', () => {
+          const electron = jest.requireActual<typeof Electron>('electron');
+          return {
+            ...electron,
+            app: {
+              ...electron.app,
+              getVersion: (): string => '1.22.0',
+              isPackaged: true,
+            },
+          };
+        });
+        jest.doMock('@canopy/brand/current', () => {
+          const brand = jest.requireActual<typeof CurrentBrand>(
+            '@canopy/brand/current',
+          );
+          return {
+            ...brand,
+            BRAND: {
+              ...brand.BRAND,
+              id: 'unstoppable-code',
+              cliName: 'unstoppable-code',
+            },
+          };
+        });
+        jest.doMock('@canopy/core-platform', () => {
+          const platform = jest.requireActual<typeof CorePlatform>(
+            '@canopy/core-platform',
+          );
+          return {
+            ...platform,
+            hostPlatformOperatingSystem: (): ReturnType<
+              typeof CorePlatform.hostPlatformOperatingSystem
+            > => 'linux',
+          };
+        });
+        jest.doMock('../../agents/session-manager', () => ({
+          hasActiveChatWork: (): boolean => false,
+          subscribeChatSessionActivity: (): (() => void) => () => undefined,
+        }));
+        jest.doMock('../../lib/github-auth', () => ({
+          resolveGitHubToken: jest.fn(),
+        }));
+        jest.doMock('../../lib/preferences-store', () => ({
+          readPreferencesFile: (): Promise<{
+            automaticUpdateChecks: boolean;
+            autoDownloadUpdates: boolean;
+          }> =>
+            Promise.resolve({
+              automaticUpdateChecks: false,
+              autoDownloadUpdates: false,
+            }),
+        }));
+
+        jest.isolateModules(() => {
+          const { BRAND } = jest.requireMock<typeof CurrentBrand>(
+            '@canopy/brand/current',
+          );
+          const { getCanopyReleaseFlavor } = jest.requireActual<
+            typeof AppIdentity
+          >('../../lib/app-identity');
+          const { linuxUpdateCopy } = jest.requireActual<
+            typeof LinuxUpdateCopy
+          >('@canopy/desktop-shared/lib/linux-update-copy');
+          const { createInstalledUpdateNotifier } = jest.requireActual<
+            typeof InstalledNotification
+          >('../../updater/installed-update-notification');
+          const notifier = createInstalledUpdateNotifier({
+            isAppFocused: () => focused,
+            isRelaunchReady: () =>
+              updater?.isInstalledUpdateRelaunchReady() === true,
+            readOsNotificationsEnabled: (): Promise<boolean> =>
+              preference === 'unreadable'
+                ? Promise.reject(new Error('preference authority unreadable'))
+                : Promise.resolve(preference === 'enabled'),
+            show,
+            close,
+            log: () => undefined,
+            copy: linuxUpdateCopy(BRAND, getCanopyReleaseFlavor()).installed,
+          });
+          const backend = jest.requireActual<typeof InstalledPackage>(
+            '../../updater/linux-installed-package',
+          );
+          const watch = backend.watchInstalledPackage;
+          jest
+            .spyOn(backend, 'watchInstalledPackage')
+            .mockImplementation((options) => {
+              packageWatch = watch({
+                ...options,
+                onReadinessChange: (result) => {
+                  observed = result;
+                  options.onReadinessChange?.(result);
+                },
+              });
+              return packageWatch;
+            });
+          updater = jest.requireActual<typeof Updater>('../../updater');
+          updater.startUpdater(() => null, undefined, {
+            isWorkflowDirty: () => false,
+            linuxRoots: { dpkgDir: root, execPath },
+            installedUpdateNotifier: notifier,
+          });
+          host = jest
+            .requireActual<typeof UpdateHost>('../../updater/core-update-host')
+            .createDesktopCoreUpdateHost();
+        });
+        await drainUntil(() => observed === 'baseline');
+        if (!packageWatch || !host)
+          throw new Error('Installed update host did not start');
+        await packageWatch.readNow();
+        session = await harness(
+          undefined,
+          'desktop',
+          undefined,
+          0,
+          undefined,
+          host,
+        );
+        await session.controller.request(REMOTE_METHODS.hello, {
+          version: OLD_CONTROLLER,
+        });
+        await session.controller.request(REMOTE_METHODS.coreSubscribe, {
+          subscriptionKey: 'installed-update',
+          operation: 'core.update.events',
+          version: 1,
+          params: {},
+        });
+        writeStatus('1.23.0');
+        await jest.advanceTimersByTimeAsync(62_000);
+        await drainUntil(() => observed === 'installed-changed');
+        // Drain reads queued by both fs.watch and the stat poll before asserting readiness.
+        await packageWatch.readNow();
+        expect(updater?.isInstalledUpdateRelaunchReady()).toBe(true);
+        expect(updater?.getUpdateState()).toMatchObject({
+          phase: 'downloaded',
+          info: { version: '1.23.0', installedByPackageManager: true },
+        });
+        expect(
+          await call(session.controller, 'core.update.status.get', {}),
+        ).toMatchObject({
+          ok: true,
+          result: {
+            components: [{ component: 'desktop', availableVersion: '1.23.0' }],
+          },
+        });
+        await flushRelay();
+        expect(session.events.at(-1)).toMatchObject({
+          subscriptionKey: 'installed-update',
+          frame: {
+            kind: 'item',
+            item: { component: 'desktop', availableVersion: '1.23.0' },
+          },
+        });
+        expect(show).toHaveBeenCalledTimes(notices);
+        await jest.advanceTimersByTimeAsync(62_000);
+        await packageWatch.readNow();
+        expect(show).toHaveBeenCalledTimes(notices);
+        updater?.stopUpdater();
+        expect(close).toHaveBeenCalledTimes(notices);
+      } finally {
+        await session?.close();
+        updater?.stopUpdater();
+        await packageWatch?.readNow();
+        jest.restoreAllMocks();
+        jest.useRealTimers();
+        for (const name of [
+          'electron',
+          '@canopy/brand/current',
+          '@canopy/core-platform',
+          '../../agents/session-manager',
+          '../../lib/github-auth',
+          '../../lib/preferences-store',
+        ])
+          jest.dontMock(name);
+        if (previousFlavor === undefined)
+          Reflect.deleteProperty(globalThis, '__CANOPY_RELEASE_FLAVOR__');
+        else
+          Reflect.set(globalThis, '__CANOPY_RELEASE_FLAVOR__', previousFlavor);
+        if (previousAppImage === undefined) delete process.env.APPIMAGE;
+        else process.env.APPIMAGE = previousAppImage;
+        if (previousAppDir === undefined) delete process.env.APPDIR;
+        else process.env.APPDIR = previousAppDir;
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+});
+
+describe('local updater actions in a handshaken paired window', () => {
+  it('reads local package status and starts only the local Pamac while the paired route works', async () => {
+    const pairedRequests: string[] = [];
+    const fixture = await controllerFixture({
+      controller: HOST_VERSION,
+      invoke: (channel) => {
+        pairedRequests.push(channel);
+        return channel === IPC_CHANNELS.preferencesLoad
+          ? Promise.resolve({ theme: 'dark' })
+          : Promise.reject(new Error(`Unexpected paired request: ${channel}`));
+      },
+    });
+    const localRequests: string[] = [];
+    const handlers = new Map<
+      string,
+      (event: { sender: { id: number } }) => Promise<unknown>
+    >();
+    const exposed = new Map<string, unknown>();
+    const child = Object.assign(new EventEmitter(), { unref: jest.fn() });
+    const spawn = jest.fn(() => {
+      queueMicrotask(() => child.emit('spawn'));
+      return child;
+    });
+    const transport = {
+      invoke: (channel: string, ...args: unknown[]): Promise<unknown> => {
+        if (channel === '__ELECTRON_LOG__') return Promise.resolve();
+        if (channel === IPC_CHANNELS.remoteControlInvoke) {
+          const [remoteChannel, remoteArgs] = z
+            .tuple([z.string(), z.array(z.unknown())])
+            .parse(args);
+          return fixture.connection.invoke(remoteChannel, remoteArgs);
+        }
+        localRequests.push(channel);
+        const handler = handlers.get(channel);
+        return handler
+          ? handler({ sender: { id: 33 } })
+          : Promise.reject(new Error(`No local handler: ${channel}`));
+      },
+      send: (): void => undefined,
+      sendSync: (): unknown => undefined,
+      on: (): void => undefined,
+      once: (): void => undefined,
+      removeListener: (): void => undefined,
+      removeAllListeners: (): void => undefined,
+    };
+    const argv = process.argv;
+    const contextIsolated = Object.getOwnPropertyDescriptor(
+      process,
+      'contextIsolated',
+    );
+    const mockedModules = [
+      'electron',
+      '@electron-toolkit/preload',
+      '@canopy/brand/current',
+      '@canopy/core-platform',
+      'node:fs/promises',
+      'node:child_process',
+      '../../updater',
+      '../../updater/linux-manual-update',
+    ];
+    try {
+      fixture.connection.keepConnected();
+      await waitUntil(
+        () => fixture.connection.status === 'connected',
+        'paired handshake',
+      );
+      expect(fixture.sessions).toHaveLength(1);
+      expect(fixture.sessions[0]?.rpc.isClosed).toBe(false);
+      process.argv = [
+        ...argv,
+        encodeRemoteWindowArgument({
+          deviceId: fixture.deviceId,
+          name: 'Studio',
+          platform: 'darwin',
+        }),
+      ];
+      Object.defineProperty(process, 'contextIsolated', {
+        configurable: true,
+        value: true,
+      });
+      jest.isolateModules(() => {
+        jest.doMock('electron', () => {
+          const electron = jest.requireActual<typeof Electron>('electron');
+          return {
+            ...electron,
+            app: { ...electron.app, isPackaged: true },
+            ipcMain: {
+              ...electron.ipcMain,
+              removeHandler: (channel: string): void => {
+                handlers.delete(channel);
+              },
+              handle: (
+                channel: string,
+                handler: (event: {
+                  sender: { id: number };
+                }) => Promise<unknown>,
+              ): void => {
+                handlers.set(channel, handler);
+              },
+            },
+            ipcRenderer: transport,
+            contextBridge: {
+              exposeInMainWorld: (name: string, value: unknown): void => {
+                exposed.set(name, value);
+              },
+            },
+          };
+        });
+        jest.doMock('@electron-toolkit/preload', () => ({
+          electronAPI: { ipcRenderer: transport },
+        }));
+        jest.doMock('@canopy/brand/current', () => {
+          const brand = jest.requireActual<typeof CurrentBrand>(
+            '@canopy/brand/current',
+          );
+          return {
+            ...brand,
+            BRAND: {
+              ...brand.BRAND,
+              id: 'unstoppable-code',
+              cliName: 'unstoppable-code',
+            },
+          };
+        });
+        jest.doMock('@canopy/core-platform', () => ({
+          ...jest.requireActual<typeof CorePlatform>('@canopy/core-platform'),
+          hostPlatformOperatingSystem: (): 'linux' => 'linux',
+        }));
+        jest.doMock('node:fs/promises', () => {
+          const fs = jest.requireActual<typeof Fs>('node:fs/promises');
+          return {
+            ...fs,
+            stat: (
+              path: Parameters<typeof Fs.stat>[0],
+            ): Promise<{ isFile(): boolean }> =>
+              path === '/usr/bin/pamac-manager'
+                ? Promise.resolve({ isFile: (): boolean => true })
+                : fs.stat(path),
+            access: (
+              path: Parameters<typeof Fs.access>[0],
+              mode?: number,
+            ): Promise<void> =>
+              path === '/usr/bin/pamac-manager'
+                ? Promise.resolve()
+                : fs.access(path, mode),
+          };
+        });
+        jest.doMock('node:child_process', () => ({
+          ...jest.requireActual<typeof ChildProcess>('node:child_process'),
+          spawn,
+        }));
+        jest.doMock('../../updater', () => ({
+          getUpdateState: (): UpdateState => ({ phase: 'idle' }),
+          checkForVersion: jest.fn(),
+          listTargetUpdateVersions: jest.fn(),
+          reportRendererBusyState: jest.fn(),
+        }));
+        jest.doMock('../../updater/linux-manual-update', () => ({
+          ...jest.requireActual<typeof LinuxManualUpdate>(
+            '../../updater/linux-manual-update',
+          ),
+          probeLinuxInstallSource: (): ReturnType<
+            typeof LinuxManualUpdate.probeLinuxInstallSource
+          > =>
+            Promise.resolve({
+              kind: 'pacman',
+              packageName: 'unstoppable-code-desktop',
+              version: '1.2.5-1',
+              ownedPath: process.execPath,
+            }),
+          detectLinuxInstallSource: (): ReturnType<
+            typeof LinuxManualUpdate.detectLinuxInstallSource
+          > =>
+            Promise.resolve({
+              kind: 'pacman',
+              packageName: 'unstoppable-code-desktop',
+              version: '1.2.5-1',
+            }),
+        }));
+        const { registerUpdateHandlers } =
+          jest.requireActual<typeof UpdateIpc>('../../ipc/update');
+        registerUpdateHandlers(
+          {
+            query: () => Promise.reject(new Error('Unused local core query')),
+            instruction: () =>
+              Promise.reject(new Error('Unused local core instruction')),
+          },
+          () => ({
+            principalId: 'local-user',
+            clientInstanceId: 'local-window',
+            authorityId: 'local-desktop',
+            interfaceKind: 'desktop',
+            grants: [],
+          }),
+        );
+        jest.requireActual('../../../preload/index');
+      });
+      const api = z
+        .object({
+          loadPreferences: z.custom<CanopyApi['loadPreferences']>(
+            (value) => typeof value === 'function',
+          ),
+          update: z.object({
+            getLinuxPackageStatus: z.custom<
+              CanopyApi['update']['getLinuxPackageStatus']
+            >((value) => typeof value === 'function'),
+            openSystemUpdater: z.custom<
+              CanopyApi['update']['openSystemUpdater']
+            >((value) => typeof value === 'function'),
+          }),
+        })
+        .parse(exposed.get('api'));
+      expect(exposed.get('platform')).toBe('darwin');
+      await expect(api.loadPreferences()).resolves.toMatchObject({
+        theme: 'dark',
+      });
+      await expect(api.update.getLinuxPackageStatus()).resolves.toMatchObject({
+        state: 'pacman',
+        status: { manager: 'pacman', systemUpdater: 'pamac-manager' },
+      });
+      await expect(api.update.openSystemUpdater()).resolves.toEqual({
+        opened: true,
+      });
+      expect(localRequests).toEqual([
+        IPC_CHANNELS.updateGetLinuxPackageStatus,
+        IPC_CHANNELS.updateOpenSystemUpdater,
+      ]);
+      expect(pairedRequests).toEqual([IPC_CHANNELS.preferencesLoad]);
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(spawn).toHaveBeenCalledWith(
+        '/usr/bin/pamac-manager',
+        ['--updates'],
+        expect.objectContaining({ detached: true, stdio: 'ignore' }),
+      );
+      expect(child.unref).toHaveBeenCalledTimes(1);
+      expect(fixture.connection.status).toBe('connected');
+    } finally {
+      process.argv = argv;
+      if (contextIsolated)
+        Object.defineProperty(process, 'contextIsolated', contextIsolated);
+      else Reflect.deleteProperty(process, 'contextIsolated');
+      for (const module of mockedModules) jest.dontMock(module);
+      await fixture.close();
+    }
   });
 });

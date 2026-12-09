@@ -35,6 +35,7 @@ import type {
   TrackedPlanListWithSkippedResult,
   WorktreePrStatus,
   WorkflowRunState,
+  ActivityReadTaskOutputResponse,
   ActivityReadWorkflowAgentTranscriptResponse,
   WorktreeSummaryData,
   WorktreeSummaryGeneratingEvent,
@@ -45,6 +46,7 @@ import type {
   LiveBgTasksRead,
 } from '../../liveBackgroundTaskStore';
 import type { ChatInputDeliveryAction } from '@canopy/protocol/remote-control/shell';
+import { CHANNEL_UNAVAILABLE_CODE } from '@canopy/protocol/remote-control';
 import { pairedComputerAddress } from '@/stores/remoteControlStore';
 import { deliverPairedPlansPush } from './activity-seam';
 import type {
@@ -52,6 +54,7 @@ import type {
   PairedToolOutputSource,
   PairedVisualRead,
 } from './tool-output-seam';
+import { PAIRED_IMAGE_BUSY, type PairedImageSource } from './image-seam';
 import { isPairedSessionOver } from './connection-store';
 import {
   isCapabilityUnavailable,
@@ -108,6 +111,7 @@ import {
   pairedLiveChatState,
   pairedTrackedPlans,
   pairedWorkflowRun,
+  pairedTaskOutput,
   pairedWorkflowAgentTranscript,
   pairedWorktreeSummary,
 } from './activity-reads';
@@ -119,9 +123,15 @@ import {
   pairedReadFence,
   type PairedFenceToken,
 } from './account-generation';
-import type { ChatResolvePlanExitResult } from '@canopy/app-core';
+import type {
+  ChatResolvePlanExitResult,
+  TranscriptReadClient,
+} from '@canopy/app-core';
 import { resolveIpcOperationFailure } from '@/lib/ipc-operation-failure';
-import { createChatRecoveryHandlers } from '@canopy/ipc-canopy-client';
+import {
+  createChannelTranscriptReadClient,
+  createChatRecoveryHandlers,
+} from '@canopy/ipc-canopy-client';
 import {
   CoreChatVisualReadResultSchema,
   type ChatPlanReviewApproval,
@@ -287,12 +297,29 @@ export interface PairedComputerChatBackendCore {
     agentId: string,
   ) => Promise<ActivityReadWorkflowAgentTranscriptResponse>;
   /**
+   * A background task's output (CAN-8752), where that computer announces
+   * `backgroundOutput`: named by the chat's and the task's ids only,
+   * validated, or not found.
+   */
+  readonly readTaskOutput: (
+    target: PairedChatTarget,
+    taskId: string,
+  ) => Promise<ActivityReadTaskOutputResponse>;
+  /**
+   * Its delegated agents' child transcripts (CAN-9185), where that computer
+   * announces `delegationPages`: the bounded reads web Remote Control makes,
+   * sent with that computer's own ids.
+   */
+  readonly delegationPageReads: TranscriptReadClient;
+  /**
    * One page of a paired tool result's full output (CAN-9186), where that
    * computer announces `toolOutput`: named by ids and its reference only.
    */
   readonly readToolOutput: PairedToolOutputSource['read'];
   /** Stops a paired tool output read; a request already settled ignores it. */
   readonly cancelToolOutput: PairedToolOutputSource['cancel'];
+  /** A paired chat's saved image by ids, under `images` (CAN-9186). */
+  readonly readImageBlock: PairedImageSource;
   /**
    * One byte range of a paired tool result's visual (CAN-9383), where that
    * computer announces `chatVisuals`: named by ids and its reference only.
@@ -2307,6 +2334,110 @@ export function createPairedComputerChatBackendCore(
     });
   }
 
+  /** Refused here, so the read resolves unavailable rather than failed. */
+  function delegatePagesUnavailable(): Error & { readonly code: string } {
+    return Object.assign(
+      new Error("A paired computer delegate's transcript isn't available."),
+      { code: CHANNEL_UNAVAILABLE_CODE },
+    );
+  }
+
+  /**
+   * A delegate page read's request with that computer's own ids: its scope,
+   * chat and the delegation it names. An id of another computer, or an
+   * archived container, is never sent.
+   */
+  function pairedDelegationPageRequest(value: unknown): {
+    readonly deviceId: string;
+    readonly request: Record<string, unknown>;
+  } {
+    const read = isRecord(value) ? value : {};
+    const { target } = read;
+    if (
+      typeof read.projectId !== 'string' ||
+      typeof read.worktreeId !== 'string' ||
+      typeof read.chatId !== 'string' ||
+      read.archivedContainerId !== undefined ||
+      !isRecord(target) ||
+      typeof target.delegationId !== 'string' ||
+      target.chatId !== read.chatId
+    )
+      throw delegatePagesUnavailable();
+    const chat = parsePairedDeviceTarget({
+      projectId: read.projectId,
+      worktreeId: read.worktreeId,
+      chatId: read.chatId,
+    });
+    // A nested card names its delegate as that computer committed it.
+    const delegate = pairedComputerAddress(target.delegationId);
+    if (delegate !== null && delegate.deviceId !== chat.deviceId)
+      throw delegatePagesUnavailable();
+    return {
+      deviceId: chat.deviceId,
+      request: {
+        ...read,
+        projectId: chat.projectId,
+        worktreeId: chat.worktreeId,
+        chatId: chat.chatId,
+        target: {
+          ...target,
+          chatId: chat.chatId,
+          delegationId: delegate?.localId ?? target.delegationId,
+        },
+      },
+    };
+  }
+
+  const delegationPageReads = createChannelTranscriptReadClient(
+    {
+      invoke: async <T>(
+        channel: string,
+        decode: (value: unknown) => value is T,
+        ...args: unknown[]
+      ): Promise<T> => {
+        try {
+          const { deviceId, request } = pairedDelegationPageRequest(args[0]);
+          const readFence = pairedReadFence();
+          const deviceFence = pairedDeviceReadFence(deviceId);
+          return await withHeldDevice(
+            deviceId,
+            'delegationPages',
+            async (device) => {
+              let raw: unknown;
+              try {
+                raw = await device.api.invoke(deviceId, channel, [request]);
+              } catch (error) {
+                // Main refuses a read whose handshake ended without them,
+                // and that refusal's code doesn't cross IPC.
+                const { state } = device;
+                if (
+                  state?.status === 'connected' &&
+                  !state.capabilities.includes('delegationPages')
+                )
+                  throw delegatePagesUnavailable();
+                throw error;
+              }
+              if (
+                pairedReadFence() !== readFence ||
+                pairedDeviceReadFence(deviceId) !== deviceFence
+              )
+                throw delegatePagesUnavailable();
+              const reply = requireConfirmedAccount(raw);
+              if (!decode(reply)) throw new Error('Unexpected delegate page');
+              return reply;
+            },
+          );
+        } catch (error) {
+          // Not announced there, or the session ended: the card says so.
+          if (isRecord(error) && error.code === 'capability_unavailable')
+            throw delegatePagesUnavailable();
+          throw error;
+        }
+      },
+    },
+    () => ({ delegationBlockReads: true }),
+  );
+
   function readChatWorkflowAgentTranscript(
     target: PairedChatTarget,
     runId: string,
@@ -2342,6 +2473,35 @@ export function createPairedComputerChatBackendCore(
         return requireConfirmedAccount(pairedWorkflowAgentTranscript(raw));
       },
     );
+  }
+
+  function readTaskOutput(
+    target: PairedChatTarget,
+    taskId: string,
+  ): Promise<ActivityReadTaskOutputResponse> {
+    const chat = parsePairedDeviceTarget(target);
+    const readFence = pairedReadFence();
+    const deviceFence = pairedDeviceReadFence(chat.deviceId);
+    return withHeldDevice(chat.deviceId, 'backgroundOutput', async (device) => {
+      const raw = await device.api.invoke(
+        chat.deviceId,
+        IPC_CHANNELS.activityReadTaskOutput,
+        [
+          {
+            projectId: chat.projectId,
+            worktreeId: chat.worktreeId,
+            chatId: chat.chatId,
+            taskId,
+          },
+        ],
+      );
+      if (
+        pairedReadFence() !== readFence ||
+        pairedDeviceReadFence(chat.deviceId) !== deviceFence
+      )
+        throw pairedComputerUnavailable('Paired computer background output');
+      return requireConfirmedAccount(pairedTaskOutput(raw));
+    });
   }
 
   function readToolOutput(
@@ -2419,6 +2579,41 @@ export function createPairedComputerChatBackendCore(
       )
         throw pairedComputerUnavailable('Paired computer chat visual');
       return requireConfirmedAccount(reply.data);
+    });
+  }
+
+  function readImageBlock(
+    target: PairedChatTarget,
+    messageId: string,
+    blockOrdinal: number,
+  ): Promise<string | null | typeof PAIRED_IMAGE_BUSY> {
+    const chat = parsePairedDeviceTarget(target);
+    const readFence = pairedReadFence();
+    const deviceFence = pairedDeviceReadFence(chat.deviceId);
+    return withHeldDevice(chat.deviceId, 'images', async (device) => {
+      const raw: unknown = await device.api.invoke(
+        chat.deviceId,
+        IPC_CHANNELS.chatReadImageBlock,
+        [
+          {
+            projectId: chat.projectId,
+            worktreeId: chat.worktreeId,
+            chatId: chat.chatId,
+            messageId,
+            blockOrdinal,
+          },
+        ],
+      );
+      if (
+        pairedReadFence() !== readFence ||
+        pairedDeviceReadFence(chat.deviceId) !== deviceFence
+      )
+        throw pairedComputerUnavailable('Paired computer image');
+      // The image block checks the data URL before it shows it.
+      if (isRecord(raw) && raw.busy === true) return PAIRED_IMAGE_BUSY;
+      return requireConfirmedAccount(
+        isRecord(raw) && typeof raw.dataUrl === 'string' ? raw.dataUrl : null,
+      );
     });
   }
 
@@ -3221,9 +3416,12 @@ export function createPairedComputerChatBackendCore(
     refreshWorktreeSummary,
     readChatWorkflowRun,
     readChatWorkflowAgentTranscript,
+    readTaskOutput,
+    delegationPageReads,
     readToolOutput,
     cancelToolOutput,
     readVisual,
+    readImageBlock,
     refreshPullRequest,
     onPrStatusPush: (cb) => addListener(prStatusPushListeners, cb),
     readTrackedPlans,

@@ -163,9 +163,9 @@ export function createBackgroundCapabilityResolver(
       AccountMcpConnection[] | ResourceContextDecision
     > => {
       // Defer cloud MCP inventory until a selection names an account server.
-      const { accountMcpConnectionsEnabled } =
+      const { accountMcpConnectionsAvailable } =
         await import('../mcp/account-catalog');
-      if (!accountMcpConnectionsEnabled()) return missing;
+      if (!accountMcpConnectionsAvailable()) return missing;
       const { listAccountMcpConnections } =
         await import('../canopy-cloud/mcp-connections');
       try {

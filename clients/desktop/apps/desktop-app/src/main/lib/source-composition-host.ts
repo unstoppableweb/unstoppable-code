@@ -48,7 +48,6 @@ import { getMainWindow } from './main-window-focus';
 import { OrgMultiRepoSyncRefusedError } from './org-member-multi-repo-sync';
 import { getOrgMemberMultiRepoSync } from './org-member-multi-repo-sync-deps';
 import { readAllSidebarItems } from './sidebar-items';
-import { isStartPageFeatureEnabled } from './start-page-feature-flag';
 import { w5DaemonReceiptCaller } from '@canopy/core-runtime/node/w5/workspace-metadata/receipt-caller';
 import type { W5WireCall } from './w5-boundary-operation';
 import { admitWorkspace } from './workspace-metadata-host';
@@ -331,14 +330,9 @@ function sourceChangesRevisions(input: SourceChangesInput): Array<{
   ];
 }
 
-/**
- * RR5 for a source change, for a new key only: a replay answers its saved
- * outcome even after the start page is turned off.
- */
+/** RR5 for a source change, for a new key only. */
 async function admitSourceChanges(input: SourceChangesInput): Promise<void> {
   await admitWorkspace(input.workspaceId, 'not-found');
-  if (input.startPage !== undefined && !isStartPageFeatureEnabled())
-    refuse('feature-unavailable', 'Start page is unavailable');
 }
 
 /** RR5 for a promotion: a temporary multi-repo project, by its index row. */

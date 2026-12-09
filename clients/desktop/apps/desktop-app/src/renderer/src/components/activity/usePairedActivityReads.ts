@@ -77,6 +77,21 @@ export function usePairedChatVisualReads(
   return usePairedComputerReads(projectId, 'chatVisuals');
 }
 
+/**
+ * Where a paired chat's background tasks' output is read from (CAN-8752):
+ * its computer serves it under `backgroundOutput`.
+ */
+export function usePairedBackgroundOutputReads(
+  projectId: string,
+): PairedActivityReads {
+  return usePairedComputerReads(projectId, 'backgroundOutput');
+}
+
+/** Where a paired chat's saved images are read from (CAN-9186). */
+export function usePairedImageReads(projectId: string): PairedActivityReads {
+  return usePairedComputerReads(projectId, 'images');
+}
+
 function usePairedComputerReads(
   projectId: string,
   capability: string,

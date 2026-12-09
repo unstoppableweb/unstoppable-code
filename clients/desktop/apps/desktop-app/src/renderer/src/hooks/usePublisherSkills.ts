@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { DesktopPublisherSkill } from '@canopy/desktop-shared/types/skills';
 import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/constants/canopy-cloud';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
+import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
 
 /** Page-scoped metadata read. Search filters these rows locally, without refetching. */
 export function usePublisherSkills(): {
@@ -16,9 +15,7 @@ export function usePublisherSkills(): {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const sequence = useRef(0);
-  const contextEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key),
-  );
+  const contextEnabled = useCanopyOrgProjectsEnabled();
   const contextGeneration = useWorkspaceContextStore((state) =>
     contextEnabled ? state.appliedGeneration : 0,
   );

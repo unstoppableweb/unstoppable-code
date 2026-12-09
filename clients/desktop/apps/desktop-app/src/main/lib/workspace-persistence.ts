@@ -123,13 +123,13 @@ import {
 import { logMainProcessWarn } from './main-process-logging';
 import { runW5PreEffectUnit } from './w5-pre-effect-retry';
 import { addOrganizationSourceHookBindings } from './source-hook-context-bindings';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { settleAll } from '@canopy/desktop-shared/node/lib/detached-work';
 import { notifyWorkspaceMemoryBindingChanged } from './workspace-memory-binding-events';
 import {
   inMcpRefRewritePhase,
   recordMcpRefRewriteFailure,
 } from '../mcp/server-ref-rewrite-outcome';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 /** Main's composition of the shared manifest normalizer (CAN-8809). */
 export const desktopWorkspaceConfigNormalizer = createWorkspaceConfigNormalizer(
@@ -901,13 +901,7 @@ export async function ensureOrganizationSourceHookBindings(args: {
     ) === args.local
   )
     return unchanged;
-  const { getFeatureFlagService } = await import('../feature-flags');
-  if (
-    !getFeatureFlagService().isEnabled(
-      CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-    )
-  )
-    return unchanged;
+  if (!organizationProjectsAvailable()) return unchanged;
   let result = unchanged;
   await serializeWorkspaceConfig(args.workspaceId, async (): Promise<void> => {
     const detail = await readWorkspaceConfigDetailed(args.workspaceId);

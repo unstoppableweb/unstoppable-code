@@ -23,11 +23,6 @@ export async function isCopilotRuntimeAvailable(options?: {
   allowPreferenceRecovery?: boolean;
 }): Promise<boolean> {
   try {
-    const { isCopilotHarnessEnabled } = await import('./feature-flag');
-    if (!isCopilotHarnessEnabled()) {
-      invalidateCopilotRuntimeAvailability();
-      return false;
-    }
     const { copilotConnectionStatus } = await import('./connection');
     const status = await copilotConnectionStatus(options);
     return (

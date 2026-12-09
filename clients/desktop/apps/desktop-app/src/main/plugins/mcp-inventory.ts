@@ -1,5 +1,5 @@
 import {
-  accountMcpConnectionsEnabled,
+  accountMcpConnectionsAvailable,
   loadAccountMcpRefConnections,
   normalizeAccountMcpSelections,
 } from '../mcp/account-catalog';
@@ -238,7 +238,7 @@ async function buildStandaloneEntry(
     }
   }
   if (!file) {
-    const connection = accountMcpConnectionsEnabled()
+    const connection = accountMcpConnectionsAvailable()
       ? accountMcpConnectionForRef(
           ref,
           (await accountConnections()) ?? [],
@@ -439,7 +439,7 @@ async function buildCuratedPluginEntry(args: {
   };
   const label = `${base.pluginName ?? ''}/${base.pluginServerName ?? base.serverName}`;
   if (
-    accountMcpConnectionsEnabled() &&
+    accountMcpConnectionsAvailable() &&
     !(await args.desktopOnlyKeys()).has(curatedKey)
   ) {
     // The same rule as the resolver: the lookup must succeed before a device
@@ -539,7 +539,7 @@ async function buildConnectorPluginEntry(args: {
   warnings: string[];
   accountConnections: () => Promise<AccountMcpConnection[] | null>;
 }): Promise<DetectedMcpServerInfo | null | undefined> {
-  if (!accountMcpConnectionsEnabled()) return undefined;
+  if (!accountMcpConnectionsAvailable()) return undefined;
   const directRefs = await cloudAccountMcpRefs(
     args.selections.mcpServerRefs ?? [],
   );
@@ -654,7 +654,7 @@ async function buildPluginEntry(
     );
     if (member?.kind === 'catalog-unavailable') {
       if (
-        accountMcpConnectionsEnabled() &&
+        accountMcpConnectionsAvailable() &&
         (await cloudAccountMcpRefs(selections.mcpServerRefs ?? [])).length > 0
       ) {
         warnings.push(

@@ -12,7 +12,6 @@ import type { ChatEditor } from '@canopy/ui-rich/types';
 import { editorDocumentGeneration } from '@canopy/ui-rich/editor';
 import type { AgentSecretsChatScope } from '@canopy/desktop-shared/types';
 import { AGENT_SECRET_VALUE_MAX_LENGTH } from '@canopy/protocol/agent-secrets';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import {
   findSecretSpans,
   type SecretSpan,
@@ -23,7 +22,6 @@ import {
   splitPastedSecret,
 } from '@canopy/ui-shared/components/chat/PastedSecretNotice';
 import { localChatBackend } from '@/stores/chat/backend';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { readRemoteControlContext } from '@/stores/remoteControlStore';
 
 /*
@@ -69,25 +67,10 @@ export interface PastedSecretGuard {
   readonly notice: JSX.Element | null;
 }
 
-const GUARD_FLAG = CLIENT_FEATURE_FLAGS.canopySharedAgentSecretRequests.key;
-
-/**
- * The guard's gate fails closed (CAN-4181 F5): on while the displayed value
- * or main's IPC copy is, so a fresh core false whose stream item lags never
- * lets a paste through unscanned.
- */
-export function pastedSecretGuardEnabled(
-  state: ReturnType<typeof useFeatureFlagsStore.getState>,
-): boolean {
-  return (
-    state.isEnabled(GUARD_FLAG) || state.ipcSnapshot.values[GUARD_FLAG] === true
-  );
-}
-
 /**
  * The paste guard for a local chat's composer. `scope` is undefined for
  * cloud chats (U5 keeps their secrets in the cloud) and while no chat is
- * open; the guard is then off, as it is while agent secret requests are.
+ * open; the guard is then off.
  */
 export function usePastedSecretGuard({
   editor,
@@ -101,7 +84,6 @@ export function usePastedSecretGuard({
   /** Called after text was inserted, to sync the composer's value. */
   readonly onInserted: () => void;
 }): PastedSecretGuard {
-  const enabled = useFeatureFlagsStore(pastedSecretGuardEnabled);
   const [held, setHeldState] = useState<HeldPaste | null>(null);
   // The paste held now, for replies that settle after it changed.
   const heldRef = useRef<HeldPaste | null>(null);
@@ -146,7 +128,7 @@ export function usePastedSecretGuard({
     (event: ClipboardEvent<HTMLDivElement>): boolean => {
       // A window showing another computer can't keep a value there: its
       // store channel never leaves this computer, so the guard stays off.
-      if (!enabled || readOnly || !scope) return false;
+      if (readOnly || !scope) return false;
       if (readRemoteControlContext().mode === 'remote') return false;
       const data = event.clipboardData;
       if (!data || Array.from(data.items).some((i) => i.kind === 'file'))
@@ -169,7 +151,7 @@ export function usePastedSecretGuard({
       });
       return true;
     },
-    [editor, enabled, readOnly, scope, setHeld],
+    [editor, readOnly, scope, setHeld],
   );
 
   const insert = useCallback(

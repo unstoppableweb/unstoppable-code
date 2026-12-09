@@ -74,7 +74,6 @@ import type { NavigationPage } from '@/stores/navigationStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { publishRecoveryShellSnapshot } from '@/stores/recoveryShellSnapshotStore';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
-import { ORCHESTRATOR_PAGE_EXPERIMENT_ID } from '@/lib/orchestratorPageExperiment';
 import {
   AppAdvisorSidebarEntries,
   useAppAdvisorActiveEntryId,
@@ -2829,23 +2828,15 @@ export function AppSidebar({
       />
     ) : null;
 
-  // Shared artifacts follows its page gate (`canopy-shared-artifacts`).
+  // Shared artifacts follows its page gate (the cloud account capability).
   const sharedArtifactsVisible = useIsPageAvailable('shared-artifacts');
 
   const appAdvisorDocked = useAppAdvisorStore(
     (s) => s.open && s.layout === 'docked',
   );
-  // The Orchestrator page experiment: the row then opens the Orchestrator as
-  // a page here and lists its chats under it; off, the row is unchanged.
-  const orchestratorPageEnabled = useLabsExperimentEnabled(
-    ORCHESTRATOR_PAGE_EXPERIMENT_ID,
-  );
   // The Orchestrator's chats list under its row like a project's; with
   // chats, its row collapses and expands them, as a project row does.
-  const appAdvisorEntries = useAppAdvisorSidebarEntries(
-    orchestratorPageEnabled,
-    appAdvisorDocked,
-  );
+  const appAdvisorEntries = useAppAdvisorSidebarEntries(appAdvisorDocked);
   const appAdvisorActiveEntryId = useAppAdvisorActiveEntryId();
   const appAdvisorCollapsed = useSidebarStore((s) => s.orchestratorCollapsed);
 
@@ -2863,7 +2854,6 @@ export function AppSidebar({
     appAdvisorOpen,
     appAdvisorThinking,
     appAdvisorUnread,
-    orchestratorPageEnabled,
     onOpenAppAdvisor: onAppAdvisorClick,
     onOpenBotsList: openBotsList,
   });
@@ -3001,26 +2991,6 @@ export function AppSidebar({
     const rowIcon = (
       <RunningGlyph running={appAdvisorThinking}>{def.icon}</RunningGlyph>
     );
-    if (!orchestratorPageEnabled) {
-      return (
-        <SidebarNavRow
-          key={def.key}
-          onClick={onAppAdvisorClick}
-          data-testid="sidebar-nav-app-advisor"
-          data-onboarding-anchor="sidebar-app-advisor"
-          aria-label={appAdvisorButtonLabel}
-          aria-pressed={appAdvisorOpen}
-          // The row background means "selected" across the sidebar, so a
-          // status inks the leading glyph instead of tinting the row.
-          selected={appAdvisorOpen}
-          status={appAdvisorStatus}
-          iconClassName="relative"
-          icon={rowIcon}
-        >
-          {def.label}
-        </SidebarNavRow>
-      );
-    }
     // On its page (docked in this window) the selected chat under the row
     // carries the selection, as a project's selected chat does; an empty new
     // chat (not listed yet) or a folded list leaves the row itself selected.

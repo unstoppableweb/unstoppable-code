@@ -24,6 +24,7 @@ import {
 import {
   getElectronDaemonConnections,
   getElectronDaemonFilesContext,
+  onElectronDaemonLeaseActive,
 } from '../canopy-runtime/electron-daemon-access';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
@@ -223,6 +224,9 @@ async function client(): Promise<ElectronDaemonClient> {
     owner.signal,
   );
   getDaemonCodeGraphQueue().observe(session);
+  // A reconnect or re-acquire turns the lease active after the drop, so the
+  // queue opens its stream again then, not at the next request (CAN-9281).
+  getDaemonCodeGraphQueue().followLeases(onElectronDaemonLeaseActive);
   installDaemonCodeGraphBuildStatusHost(
     desktopDaemonCodeGraphBuildStatusHost,
   ).observe(session);

@@ -1,6 +1,8 @@
 import type { ComponentsLabEntry } from './componentsLabCatalog';
 import {
   ChatEmptyStateSpecimen,
+  ChatTranscriptSkeletonSpecimen,
+  PanelTabLabelSkeletonSpecimen,
   SettingsLoadMoreRowSpecimen,
 } from './componentsLabPolishBatchSpecimens';
 
@@ -14,6 +16,25 @@ export const POLISH_BATCH_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     source: 'packages/ui-shared/src/components/chat/ChatEmptyState.tsx',
     prs: [],
     View: ChatEmptyStateSpecimen,
+  },
+  {
+    id: 'chat-transcript-skeleton',
+    name: 'Chat transcript skeleton',
+    group: 'Unified',
+    note: 'A chat whose transcript or whose worktree chat list has not arrived: the real message rows from samples inside the measured Skeleton. Mounted on the web; desktop reads its chats locally.',
+    source: 'packages/ui-app/src/code/ChatTranscriptSkeleton.tsx',
+    prs: [],
+    View: ChatTranscriptSkeletonSpecimen,
+  },
+  {
+    id: 'panel-tab-label-skeleton',
+    name: 'Panel tab label skeleton',
+    group: 'Unified',
+    note: "A panel tab whose chat isn't known yet: one measured bar in place of a stand-in title. Mounted on the web.",
+    source:
+      'packages/ui-shared/src/components/panels/PanelTabLabelSkeleton.tsx',
+    prs: [],
+    View: PanelTabLabelSkeletonSpecimen,
   },
   {
     id: 'settings-load-more-row',

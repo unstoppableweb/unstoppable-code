@@ -2,11 +2,10 @@ import {
   artifactInventoryScope,
   observeArtifactSkills,
 } from '@/stores/agentArtifactInventoryStore';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { useState, useEffect, useCallback } from 'react';
 import type { InstalledSkillInfo } from '@canopy/desktop-shared/types/skills';
+import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
 
 interface UseSkillListReturn {
   skills: InstalledSkillInfo[];
@@ -17,9 +16,7 @@ interface UseSkillListReturn {
 }
 
 export function useSkillList(): UseSkillListReturn {
-  const contextEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key),
-  );
+  const contextEnabled = useCanopyOrgProjectsEnabled();
   const contextGeneration = useWorkspaceContextStore((state) =>
     contextEnabled ? state.appliedGeneration : 0,
   );

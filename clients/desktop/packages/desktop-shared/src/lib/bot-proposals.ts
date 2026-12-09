@@ -164,6 +164,40 @@ export type BotCreateResponse =
   | { ok: false; reason: BotCreateFailureReason };
 
 /**
+ * Moves a legacy Orchestrator task into a new Bot (CAN-9530): creates the
+ * Bot, sends the handoff into its Primary, then archives the task. A re-call
+ * with the same `taskId` resumes; `bot` and `handoffText` are used on the
+ * first call only.
+ */
+export interface LegacyTaskMigrationRequest {
+  taskId: string;
+  handoffText: string;
+  bot: Omit<BotCreateRequest, 'idempotencyKey'>;
+}
+
+/** The step a migration reached; `accept` confirms the send before archive. */
+export type LegacyTaskMigrationStepName =
+  | 'admission'
+  | 'create'
+  | 'primary'
+  | 'send'
+  | 'accept'
+  | 'archive';
+
+export type LegacyTaskMigrationResponse =
+  | { status: 'done'; botId: BotRecord['botId'] }
+  /**
+   * At `admission`, `experiment_off` (Bots are off) or `invalid_request` (the
+   * request cannot be journaled). Other steps name the service's refusal as
+   * is: at `accept`, for example, `task_not_listed`, `not_accepted`,
+   * `bot_inactive`, `source_removed` or an admission refusal such as
+   * `task_busy`; at `archive`, `archive_failed`.
+   */
+  | { status: 'failed'; step: LegacyTaskMigrationStepName; reason: string }
+  /** The outcome is unknown: call again with the same `taskId`. */
+  | { status: 'pending'; step: LegacyTaskMigrationStepName };
+
+/**
  * The person's Bot settings Save for a custom Bot (CAN-7405, BOTS-26): only
  * the identity fields and pins that changed, at the revision the dialog
  * shows. Never the default Bot, whose name is fixed (D3).
@@ -279,6 +313,10 @@ export type BotSettingsSaveResponse =
 export interface BotsApi extends BotsEventsApi {
   /** Creates a Bot as this computer's person; never reachable remotely. */
   create(request: BotCreateRequest): Promise<BotCreateResponse>;
+  /** Moves a legacy Orchestrator task into a new Bot; never reachable remotely. */
+  migrateLegacyTask(
+    request: LegacyTaskMigrationRequest,
+  ): Promise<LegacyTaskMigrationResponse>;
   /** Edits a custom Bot as this computer's person; never reachable remotely. */
   edit(request: BotEditRequest): Promise<BotEditResponse>;
   /** Stops a custom Bot's activity, then deletes it; never reachable remotely. */

@@ -86,6 +86,7 @@ import {
   isTerminalChatEventData,
   readCodexRootThreadId,
 } from '../lib/chat-turn-audit';
+import { buildAppAdvisorUserPromptEvent } from '../lib/chat-trusted-user-prompt';
 import { describeChatEventData } from '../lib/chat-event-description';
 import { getResourceMonitorService } from '../resource-monitor';
 import { createAppAdvisorToolRuntime } from './runtime';
@@ -822,19 +823,15 @@ export async function dispatchAppAdvisorChatMessage(
         projectId: request.projectId,
         worktreeId: request.worktreeId,
         chatId: request.chatId,
-        data: {
-          type: 'canopy_user_prompt',
-          original_text: request.text,
-          canopy_turn_user_message_id: request.userMessageId,
-          provider: providerType,
-          canopy_persisted_messages: [
-            buildPersistedAppAdvisorUserMessage(
-              request,
-              promptTimestamp,
-              options.canCommit !== undefined,
-            ),
-          ],
-        },
+        data: buildAppAdvisorUserPromptEvent(
+          request,
+          providerType,
+          buildPersistedAppAdvisorUserMessage(
+            request,
+            promptTimestamp,
+            options.canCommit !== undefined,
+          ),
+        ),
         mutationId: `${request.chatId}:${request.userMessageId}:user-prompt`,
         providerType,
         turnUserMessageId: request.userMessageId,

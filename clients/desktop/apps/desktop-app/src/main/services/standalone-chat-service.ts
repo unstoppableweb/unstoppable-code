@@ -1,5 +1,4 @@
 import { turnAccountResolution } from '../agents/turn-account-resolution';
-import { assertAntigravityHarnessEnabled } from '../antigravity/feature-flag';
 import { assertAgentModelAdmission } from '../agents/agent-default-model';
 import { readCoworkFolderMissing } from '@canopy/protocol/canopy-core';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
@@ -1522,7 +1521,6 @@ export async function setStandaloneChatModel(
         `Cannot change a started standalone chat from the "${capturedHarness}" execution harness to "${targetHarness}".`,
       );
     }
-    if (targetHarness === 'antigravity') assertAntigravityHarnessEnabled();
     if (targetHarness === 'copilot' && !(await isCopilotRuntimeAvailable()))
       throw new Error('Connect Copilot in Settings.');
     if (targetHarness === 'cursor') await assertCursorRuntimeForCowork();
@@ -2202,7 +2200,6 @@ async function sendStandaloneChatMessageOnce(
                   : 'Choose a Cursor model to send with Cursor, or choose another model.',
           );
         }
-        if (accountHarness === 'antigravity') assertAntigravityHarnessEnabled();
         if (accountHarness === 'opencode')
           await assertOpenCodeSelectionAvailable({
             model: dispatchableModel,

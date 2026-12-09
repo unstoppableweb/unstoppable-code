@@ -74,6 +74,9 @@ import {
 import { registerProjectHandlers } from '../../ipc/projects';
 import { registerWorkspaceHandlers } from '../../ipc/workspaces';
 import { removeWorkspaceTarget } from '../auto-archive';
+import * as autoArchive from '../auto-archive';
+import * as autoArchiveBranches from '../auto-archive-branches';
+import * as windowSend from '../window-send';
 import { withWorkspaceTargetAutoArchiveLease } from '../workspace-target-exclusion';
 import * as browserLifecycle from '../../browser/browser-profile-lifecycle';
 import { BrowserRetirementTimeoutError } from '../browser-retirement-deadline';
@@ -114,6 +117,30 @@ import type { ArchiveWorktreeResponse } from '@canopy/desktop-shared/types';
 import type { DestructiveRecoveryRecord } from '../w5-destructive-recovery';
 import { getWorktreeItemStore } from '../worktree-item-store';
 import { getWorkspaceDir } from '../paths';
+import {
+  disarmWorkEntryAutoDeleteByUser,
+  listWorkEntryAutoDeleteSnapshots,
+  setWorkEntryAutoDeleteFromAgent,
+} from '../work-entry-auto-delete';
+import { readArms } from '../work-entry-auto-delete/store';
+import * as botEntryGuard from '../../bots/bot-entry-guard';
+import { getWorkspaceWorkEntryAutoDeleteFilePath } from '../paths';
+import { request } from 'node:http';
+import { createServer, type AddressInfo } from 'node:net';
+import {
+  McpHttpProxyService,
+  type CanopyWorktreeSessionRoute,
+} from '../../mcp/http-proxy-service';
+import { canopyRouteFixtures } from '../../mcp/__tests__/helpers/canopy-route-fixtures';
+
+async function freePort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address: AddressInfo | string | null = server.address();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  return typeof address === 'object' && address ? address.port : 0;
+}
+import { updatePreferencesFile } from '../preferences-store';
 
 const TEST_TIMEOUT_MS = 60_000;
 const PROJECT = 'single';
@@ -1258,6 +1285,635 @@ describe('CAN-4098 worktree discard and archive revision', () => {
           state: 'completed',
           cleanupRequired: true,
         });
+      },
+      TEST_TIMEOUT_MS,
+    );
+  });
+
+  // CAN-9079: the set_work_entry_auto_delete tool surface, as the
+  // Orchestrator's SetProjectWorkEntryAutoDelete calls it, on a target that is
+  // idle at the call removes it then, through the same attempt the scheduler
+  // makes, instead of leaving an arm that waits for activity.
+  describe('an agent arming an idle worktree (CAN-9079)', () => {
+    const arm = (
+      row: WorktreeData,
+      options: Partial<
+        Parameters<typeof setWorkEntryAutoDeleteFromAgent>[0]
+      > = {},
+    ): ReturnType<typeof setWorkEntryAutoDeleteFromAgent> =>
+      setWorkEntryAutoDeleteFromAgent({
+        workspaceId: PROJECT_ID,
+        targetId: row.uuid,
+        chatId: 'orchestrator-chat',
+        chatScope: { projectId: 'app-advisor', worktreeId: 'entry' },
+        enabled: true,
+        archive: true,
+        ...options,
+      });
+
+    it(
+      'removes it now through the shared removal and says so, leaving nothing armed',
+      async () => {
+        const row = await createWorktree('removal/idle');
+
+        expect(await arm(row)).toEqual({
+          ok: true,
+          message: expect.stringContaining('was archived now') as unknown,
+        });
+        expect(await exists(checkoutOf(row))).toBe(false);
+        expect(await archivedIds()).toEqual([row.uuid]);
+        expect(await readArms(PROJECT_ID)).toEqual([]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    // CAN-9569: the cases review f786cd1b found, and the races around them.
+    /** Busy reasons as the arm reads them; `busy()` decides per call. */
+    const busyWhen = (busy: () => boolean): void => {
+      const real = autoArchive.workspaceTargetBusyReasons;
+      spies.push(
+        jest
+          .spyOn(autoArchive, 'workspaceTargetBusyReasons')
+          .mockImplementation((...args) =>
+            busy() ? Promise.resolve(['watcher']) : real(...args),
+          ),
+      );
+    };
+    /** Runs `effect` when the idle attempt reads the branches, after the busy check. */
+    const onBranchRead = (effect: () => void): void => {
+      const real = autoArchiveBranches.readAutoArchiveBranches;
+      spies.push(
+        jest
+          .spyOn(autoArchiveBranches, 'readAutoArchiveBranches')
+          .mockImplementation((...args) => {
+            effect();
+            return real(...args);
+          }),
+      );
+    };
+
+    it(
+      'a call cancelled during or after the busy check removes nothing and stores no arm',
+      async () => {
+        const row = await createWorktree('removal/cancel');
+        const during = new AbortController();
+        busyWhen(() => {
+          during.abort();
+          return false;
+        });
+        await expect(arm(row, { signal: during.signal })).rejects.toMatchObject(
+          { name: 'AbortError' },
+        );
+        expect(await readArms(PROJECT_ID)).toEqual([]);
+        expect(await exists(checkoutOf(row))).toBe(true);
+        spies.pop()?.mockRestore();
+
+        const after = new AbortController();
+        onBranchRead(() => after.abort());
+        await expect(arm(row, { signal: after.signal })).rejects.toMatchObject({
+          name: 'AbortError',
+        });
+        expect(await readArms(PROJECT_ID)).toEqual([]);
+        expect(await exists(checkoutOf(row))).toBe(true);
+        expect(await archivedIds()).toEqual([]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    /**
+     * A busy arm stored by an earlier call, then a cancelled call on the idle
+     * target. `busy` and `onBusyRead` steer each busy read.
+     */
+    const cancelAfterEarlierArm = async (
+      branch: string,
+    ): Promise<{
+      row: WorktreeData;
+      state: { busy: boolean; onBusyRead: () => void };
+      earlier: Awaited<ReturnType<typeof readArms>>;
+      expectCancelled: (
+        controller: AbortController,
+        options?: NonNullable<Parameters<typeof arm>[1]>,
+      ) => Promise<void>;
+    }> => {
+      await updatePreferencesFile((prefs) => ({
+        ...prefs,
+        deleteBranchOnArchive: true,
+      }));
+      const row = await createWorktree(branch);
+      const state = { busy: true, onBusyRead: (): void => undefined };
+      busyWhen(() => {
+        state.onBusyRead();
+        return state.busy;
+      });
+      expect((await arm(row, { archive: false })).message).toContain(
+        'Waiting for:',
+      );
+      const earlier = await readArms(PROJECT_ID);
+      expect(earlier).toMatchObject([{ mode: 'delete', state: 'armed' }]);
+      state.busy = false;
+      const expectCancelled = async (
+        controller: AbortController,
+        options: NonNullable<Parameters<typeof arm>[1]> = {},
+      ): Promise<void> => {
+        await expect(
+          arm(row, { ...options, signal: controller.signal }),
+        ).rejects.toMatchObject({ name: 'AbortError' });
+        expect(await readArms(PROJECT_ID)).toEqual(earlier);
+        expect(await exists(checkoutOf(row))).toBe(true);
+        expect(await archivedIds()).toEqual([]);
+      };
+      return { row, state, earlier, expectCancelled };
+    };
+
+    it(
+      'a call cancelled before the busy read under the lease finds it busy, yet keeps the earlier arm',
+      async () => {
+        const { state, expectCancelled } = await cancelAfterEarlierArm(
+          'removal/cancel-lease',
+        );
+        const controller = new AbortController();
+        let reads = 0;
+        // The first read is the caller's; the second is under the lease.
+        state.onBusyRead = (): void => {
+          reads += 1;
+          if (reads < 2) return;
+          controller.abort();
+          state.busy = true;
+        };
+        await expectCancelled(controller);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'a call cancelled before the late re-check finds new work, yet keeps the earlier arm',
+      async () => {
+        const { state, expectCancelled } = await cancelAfterEarlierArm(
+          'removal/cancel-late',
+        );
+        const controller = new AbortController();
+        onBranchRead(() => {
+          controller.abort();
+          state.busy = true;
+        });
+        await expectCancelled(controller);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'a call cancelled before an unmerged branch question stores no question and keeps the earlier arm',
+      async () => {
+        const { row, expectCancelled } =
+          await cancelAfterEarlierArm('removal/cancel-ask');
+        git(checkoutOf(row), ['commit', '-q', '--allow-empty', '-m', 'wip']);
+        const controller = new AbortController();
+        onBranchRead(() => controller.abort());
+        await expectCancelled(controller);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'a call cancelled while the removing row is read removes nothing and keeps the earlier arm',
+      async () => {
+        const { state, expectCancelled } = await cancelAfterEarlierArm(
+          'removal/cancel-publish',
+        );
+        const controller = new AbortController();
+        let branchRead = false;
+        let lateReads = 0;
+        onBranchRead(() => {
+          branchRead = true;
+        });
+        // After the branch read: the late re-check, then the snapshot's read.
+        state.onBusyRead = (): void => {
+          if (!branchRead) return;
+          lateReads += 1;
+          if (lateReads === 2) controller.abort();
+        };
+        await expectCancelled(controller);
+        expect(lateReads).toBe(2);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'a cancelled call that turns it off keeps the earlier arm',
+      async () => {
+        const { row, earlier } =
+          await cancelAfterEarlierArm('removal/cancel-off');
+        const controller = new AbortController();
+        controller.abort();
+        await expect(
+          arm(row, {
+            enabled: false,
+            archive: undefined,
+            signal: controller.signal,
+          }),
+        ).rejects.toMatchObject({ name: 'AbortError' });
+        expect(await readArms(PROJECT_ID)).toEqual(earlier);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    // CAN-9654: a cancel that lands while the arms file is written, after
+    // its guard, commits nothing: the write checks right before its rename.
+    it(
+      'a call cancelled while the arms file is written stores no arm, and a cancelled disarm keeps the earlier one',
+      async () => {
+        const row = await createWorktree('removal/cancel-write');
+        busyWhen(() => true);
+        let cancelWrite: (() => void) | undefined;
+        const guard = botEntryGuard.guardBotStorage;
+        spies.push(
+          jest
+            .spyOn(botEntryGuard, 'guardBotStorage')
+            .mockImplementation(async (...args) => {
+              await guard(...args);
+              if (
+                args[1].includes(
+                  getWorkspaceWorkEntryAutoDeleteFilePath(PROJECT_ID),
+                )
+              )
+                cancelWrite?.();
+            }),
+        );
+
+        const armCall = new AbortController();
+        cancelWrite = (): void => armCall.abort();
+        await expect(
+          arm(row, { signal: armCall.signal }),
+        ).rejects.toMatchObject({ name: 'AbortError' });
+        expect(await readArms(PROJECT_ID)).toEqual([]);
+
+        cancelWrite = undefined;
+        expect((await arm(row)).message).toContain('Waiting for:');
+        const earlier = await readArms(PROJECT_ID);
+        expect(earlier).toMatchObject([{ mode: 'archive', state: 'armed' }]);
+
+        const disarmCall = new AbortController();
+        cancelWrite = (): void => disarmCall.abort();
+        await expect(
+          arm(row, {
+            enabled: false,
+            archive: undefined,
+            signal: disarmCall.signal,
+          }),
+        ).rejects.toMatchObject({ name: 'AbortError' });
+        expect(await readArms(PROJECT_ID)).toEqual(earlier);
+        expect(await exists(checkoutOf(row))).toBe(true);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    // CAN-9654: the lease recheck ends the attempt before removal starts, so
+    // the call clears the earlier arm; a cancel during that write clears none.
+    it(
+      'a call that ends before removal starts and is cancelled while it clears the earlier arm keeps it and publishes nothing',
+      async () => {
+        const { expectCancelled } = await cancelAfterEarlierArm(
+          'removal/cancel-ended',
+        );
+        spies.push(
+          jest
+            .spyOn(autoArchive, 'inspectAutoDeleteRecovery')
+            .mockResolvedValue({
+              obsolete: true,
+              recoveringQuarantine: false,
+              recovery: null,
+              generations: [],
+            }),
+        );
+        const controller = new AbortController();
+        const guard = botEntryGuard.guardBotStorage;
+        spies.push(
+          jest
+            .spyOn(botEntryGuard, 'guardBotStorage')
+            .mockImplementation(async (...args) => {
+              await guard(...args);
+              if (
+                args[1].includes(
+                  getWorkspaceWorkEntryAutoDeleteFilePath(PROJECT_ID),
+                )
+              )
+                controller.abort();
+            }),
+        );
+        const published: unknown[] = [];
+        spies.push(
+          jest
+            .spyOn(windowSend, 'sendToAllWindows')
+            .mockImplementation((channel, payload) => {
+              if (channel === IPC_CHANNELS.workEntryAutoDeleteChanged)
+                published.push(payload);
+            }),
+        );
+
+        await expectCancelled(controller);
+        expect(controller.signal.aborted).toBe(true);
+        expect(published).toEqual([]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    // CAN-9654: an Orchestrator whose MCP request drops, while its turn is
+    // still running, cancels the call; the idle target stays and is not armed.
+    it(
+      'an Orchestrator call whose HTTP request drops mid-call removes nothing and stores no arm',
+      async () => {
+        const row = await createWorktree('removal/http-drop');
+        let reached: () => void = () => undefined;
+        const atBusyRead = new Promise<void>((resolve) => {
+          reached = resolve;
+        });
+        let release: () => void = () => undefined;
+        const released = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const real = autoArchive.workspaceTargetBusyReasons;
+        spies.push(
+          jest
+            .spyOn(autoArchive, 'workspaceTargetBusyReasons')
+            .mockImplementation(async (...args) => {
+              reached();
+              await released;
+              return real(...args);
+            }),
+        );
+        const service = new McpHttpProxyService();
+        await service.ensureStarted(await freePort());
+        const turn = new AbortController();
+        try {
+          const base = canopyRouteFixtures().find(
+            (route) => route.sessionKey === 'k-advisor-claude',
+          );
+          if (!base) throw new Error('No Orchestrator route fixture.');
+          const route: CanopyWorktreeSessionRoute = {
+            ...base,
+            sessionKey: 'k-arm-drop',
+            projectId: 'app-advisor',
+            worktreeId: 'entry',
+            chatId: 'orchestrator-chat',
+            turnSignal: turn.signal,
+            appAdvisorRuntime: {
+              rememberInterfaceTools: (): void => undefined,
+              worktreeWatcherRuntime: {
+                projectId: 'app-advisor',
+                worktreeId: 'entry',
+                chatId: 'orchestrator-chat',
+              },
+            } as unknown as CanopyWorktreeSessionRoute['appAdvisorRuntime'],
+          };
+          await service.registerCanopyWorktreeSessionRoute(route);
+          const body = JSON.stringify({
+            jsonrpc: '2.0',
+            id: 7,
+            method: 'tools/call',
+            params: {
+              name: 'SetProjectWorkEntryAutoDelete',
+              arguments: {
+                projectId: PROJECT_ID,
+                worktreeId: row.uuid,
+                enabled: true,
+                archive: true,
+              },
+            },
+          });
+          const req = request(
+            service.getCanopyWorktreeMcpUrl(route.sessionKey),
+            {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                accept: 'application/json, text/event-stream',
+                authorization: `Bearer ${route.authToken}`,
+                'content-length': Buffer.byteLength(body),
+              },
+            },
+          );
+          req.on('error', () => undefined);
+          req.end(body);
+          await atBusyRead;
+          // The agent's client goes away while the call reads the target.
+          const closed = new Promise<void>((resolve) =>
+            req.on('close', resolve),
+          );
+          req.destroy();
+          await closed;
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          release();
+          // The arm writer runs the call to its end before this listing.
+          await listWorkEntryAutoDeleteSnapshots();
+          expect(turn.signal.aborted).toBe(false);
+          expect(await readArms(PROJECT_ID)).toEqual([]);
+          expect(await exists(checkoutOf(row))).toBe(true);
+          expect(await archivedIds()).toEqual([]);
+        } finally {
+          release();
+          await service.shutdown();
+        }
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'a target removed at once publishes a removing row, though nothing was armed, so the renderer leaves it',
+      async () => {
+        const row = await createWorktree('removal/deselect');
+        const published: unknown[] = [];
+        spies.push(
+          jest
+            .spyOn(windowSend, 'sendToAllWindows')
+            .mockImplementation((channel, payload) => {
+              if (channel === IPC_CHANNELS.workEntryAutoDeleteChanged)
+                published.push(payload);
+            }),
+        );
+
+        expect((await arm(row)).message).toContain('was archived now');
+        expect(published).toContainEqual({
+          workspaceId: PROJECT_ID,
+          targets: {
+            [row.uuid]: { mode: 'archive', state: 'armed', removing: true },
+          },
+          attention: expect.anything() as unknown,
+        });
+        expect(published.at(-1)).toMatchObject({ targets: {} });
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'a failed busy read stores the arm for the scheduler instead of failing the call; arming again removes it',
+      async () => {
+        const row = await createWorktree('removal/unread');
+        spies.push(
+          jest
+            .spyOn(autoArchive, 'workspaceTargetBusyReasons')
+            .mockRejectedValueOnce(new Error('busy state unreadable')),
+        );
+
+        const stored = await arm(row);
+        expect(stored.ok).toBe(true);
+        expect(stored.message).toContain('could not be read');
+        expect(await readArms(PROJECT_ID)).toMatchObject([
+          { targetId: row.uuid, state: 'armed', mode: 'archive' },
+        ]);
+        expect(await exists(checkoutOf(row))).toBe(true);
+
+        expect((await arm(row)).message).toContain('was archived now');
+        expect(await readArms(PROJECT_ID)).toEqual([]);
+        expect(await archivedIds()).toEqual([row.uuid]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'work that starts after the busy check keeps the target armed and removes nothing',
+      async () => {
+        const row = await createWorktree('removal/late');
+        let started = false;
+        busyWhen(() => started);
+        onBranchRead(() => {
+          started = true;
+        });
+
+        const result = await arm(row);
+        expect(result).toMatchObject({ ok: true });
+        expect(result.message).toContain('Waiting for:');
+        expect(await readArms(PROJECT_ID)).toMatchObject([
+          { targetId: row.uuid, state: 'armed' },
+        ]);
+        expect(await exists(checkoutOf(row))).toBe(true);
+        expect(await archivedIds()).toEqual([]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'two arms at once remove it once; a user turning it off meanwhile finds nothing armed',
+      async () => {
+        const row = await createWorktree('removal/twice');
+        const off = { workspaceId: PROJECT_ID, targetId: row.uuid };
+
+        const [first, second, disarmed] = await Promise.all([
+          arm(row),
+          arm(row),
+          disarmWorkEntryAutoDeleteByUser(off),
+        ]);
+        expect(first.message).toContain('was archived now');
+        expect(second.ok).toBe(false);
+        expect(disarmed).toBe(false);
+        expect(await archivedIds()).toEqual([row.uuid]);
+        expect(await readArms(PROJECT_ID)).toEqual([]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'a user turning a busy target off while it is armed leaves nothing armed or removed',
+      async () => {
+        const row = await createWorktree('removal/off');
+        busyWhen(() => true);
+
+        const [armed, disarmed] = await Promise.all([
+          arm(row),
+          disarmWorkEntryAutoDeleteByUser({
+            workspaceId: PROJECT_ID,
+            targetId: row.uuid,
+          }),
+        ]);
+        expect(armed.message).toContain('Waiting for: 1 watcher');
+        expect(disarmed).toBe(true);
+        expect(await readArms(PROJECT_ID)).toEqual([]);
+        expect(await exists(checkoutOf(row))).toBe(true);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'an unmerged branch waits for the user and the result names it; keep removes it and keeps the branch',
+      async () => {
+        await updatePreferencesFile((prefs) => ({
+          ...prefs,
+          deleteBranchOnArchive: true,
+        }));
+        const row = await createWorktree('removal/unmerged');
+        git(checkoutOf(row), ['commit', '-q', '--allow-empty', '-m', 'wip']);
+
+        const waiting = await arm(row);
+        expect(waiting.ok).toBe(true);
+        expect(waiting.message).toContain('waits for the user');
+        expect(waiting.message).toContain('“removal/unmerged”');
+        expect(await readArms(PROJECT_ID)).toMatchObject([
+          {
+            state: 'awaiting-branch-confirmation',
+            unmergedBranches: ['removal/unmerged'],
+          },
+        ]);
+        expect(await exists(checkoutOf(row))).toBe(true);
+
+        const kept = await arm(row, { unmergedLocalBranchDelete: 'keep' });
+        expect(kept.message).toContain('was archived now');
+        expect(await exists(checkoutOf(row))).toBe(false);
+        expect(git(repo, ['branch', '--list', 'removal/unmerged'])).not.toBe(
+          '',
+        );
+        expect(await readArms(PROJECT_ID)).toEqual([]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'unmergedLocalBranchDelete "error" on an unmerged branch is refused, stores no arm and keeps an earlier one unchanged',
+      async () => {
+        await updatePreferencesFile((prefs) => ({
+          ...prefs,
+          deleteBranchOnArchive: true,
+        }));
+        const row = await createWorktree('removal/refused');
+        git(checkoutOf(row), ['commit', '-q', '--allow-empty', '-m', 'wip']);
+        const refused = {
+          ok: false,
+          message: expect.stringContaining(
+            '“removal/refused” is not fully merged',
+          ) as unknown,
+        };
+
+        expect(await arm(row, { unmergedLocalBranchDelete: 'error' })).toEqual(
+          refused,
+        );
+        expect(await readArms(PROJECT_ID)).toEqual([]);
+
+        await arm(row);
+        const earlier = await readArms(PROJECT_ID);
+        expect(earlier).toMatchObject([
+          { state: 'awaiting-branch-confirmation' },
+        ]);
+        expect(await arm(row, { unmergedLocalBranchDelete: 'error' })).toEqual(
+          refused,
+        );
+        expect(await readArms(PROJECT_ID)).toEqual(earlier);
+        expect(await exists(checkoutOf(row))).toBe(true);
+        expect(await archivedIds()).toEqual([]);
+        expect(git(repo, ['branch', '--list', 'removal/refused'])).not.toBe('');
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'a malformed project ID is refused as an answer, not an internal error',
+      async () => {
+        const row = await createWorktree('removal/malformed');
+
+        expect(await arm(row, { workspaceId: 'app_advisor' })).toEqual({
+          ok: false,
+          message: expect.stringContaining(
+            'Auto-delete was not armed: projectId and worktreeId must be',
+          ) as unknown,
+        });
+        expect(await exists(checkoutOf(row))).toBe(true);
       },
       TEST_TIMEOUT_MS,
     );

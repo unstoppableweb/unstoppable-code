@@ -79,6 +79,12 @@ export class RemoteTerminalCallRefused extends Error {}
 
 /** A guarded write refused because its shell already holds this much queued. */
 export class RemoteTerminalBusy extends Error {}
+
+/**
+ * How a queued close ended (CAN-9478): it ran, or the shell was already gone;
+ * it never reached the shell; or it may have run before it failed.
+ */
+export type RemoteTerminalKillOutcome = 'closed' | 'not-sent' | 'unknown';
 const MAX_PENDING_WRITE_BYTES = 1024 * 1024;
 /** Calls a guarded caller may hold queued for one shell (CAN-9247). */
 const MAX_PENDING_GUARDED_CALLS = 64;
@@ -988,9 +994,13 @@ export class RemoteTerminals {
     terminalId: string,
     signal?: string | null,
     canCommit?: () => boolean,
+    onSettled?: (outcome: RemoteTerminalKillOutcome) => void,
   ): void {
     const mirror = this.mirrors.get(terminalId);
-    if (!mirror) return;
+    if (!mirror) {
+      onSettled?.(this.endedOutcome(terminalId));
+      return;
+    }
     this.holdGuarded(mirror, canCommit);
     // A close's reason marks how the shell ends only once the close may go:
     // a guarded one at send time, so a refused or still-queued one never does.
@@ -1039,7 +1049,16 @@ export class RemoteTerminals {
       },
       canCommit,
       canCommit && ((): void => unmark?.()),
+      onSettled,
     );
+  }
+
+  /**
+   * An ended terminal counts as closed unless the worker may still run it:
+   * a lost one whose release failed (CAN-9478).
+   */
+  private endedOutcome(terminalId: string): RemoteTerminalKillOutcome {
+    return this.unreleased.has(terminalId) ? 'unknown' : 'closed';
   }
 
   /** As in process, the exits report a worktree cleanup, not a signal. */
@@ -1216,6 +1235,7 @@ export class RemoteTerminals {
     onFailed?: () => void,
     canCommit?: () => boolean,
     onNotSent?: () => void,
+    onSettled?: (outcome: RemoteTerminalKillOutcome) => void,
   ): void {
     mirror.queue = mirror.queue.then(async () => {
       const delays = this.options.reattachDelaysMs ?? REATTACH_DELAYS_MS;
@@ -1224,6 +1244,7 @@ export class RemoteTerminals {
       const notSent = (): void => {
         onFailed?.();
         if (unsent) onNotSent?.();
+        onSettled?.(unsent ? 'not-sent' : 'unknown');
       };
       for (let attempt = 0; !mirror.done; attempt += 1) {
         // A caller whose authority ended while the call waited, or before a
@@ -1234,6 +1255,7 @@ export class RemoteTerminals {
         }
         try {
           await call();
+          onSettled?.('closed');
           return;
         } catch (error) {
           if (error instanceof RemoteTerminalCallRefused) {
@@ -1242,6 +1264,7 @@ export class RemoteTerminals {
           }
           if (isGone(error)) {
             this.finish(mirror, null, WORKER_TERMINAL_LOST_SIGNAL);
+            onSettled?.('closed');
             return;
           }
           // Only a call the client reports as not applied is sent again, in
@@ -1263,6 +1286,8 @@ export class RemoteTerminals {
           await new Promise((resolve) => setTimeout(resolve, delay));
         }
       }
+      // The shell ended while the call waited.
+      onSettled?.(this.endedOutcome(mirror.session.id));
     });
     // The guarded caller's place, held by `holdGuarded`, frees as it settles.
     if (canCommit)

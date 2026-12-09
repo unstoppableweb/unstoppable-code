@@ -7,7 +7,6 @@ import {
   useState,
 } from 'react';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { LoadingSpinner } from '@canopy/ui-shared/components';
 import { ErrorBanner } from '@canopy/ui-shared/components';
 import { toAppError, type AppErrorCode } from '@canopy/protocol/app-errors';
@@ -23,7 +22,7 @@ import { linuxUpdateCopy } from '@canopy/desktop-shared/lib/linux-update-copy';
 import { brand } from '@/lib/brand';
 import { useUpdateState } from '@/hooks/useUpdateState';
 import { formatVersionLabel } from '@/lib/version-label';
-import { pt } from '@/lib/platform-text';
+import { resolvePlatformText } from '@/lib/platform-text';
 import {
   beginLinuxUpdateAction,
   openLinuxUpdateTerminal,
@@ -80,8 +79,16 @@ export function UpdatePrompt(): JSX.Element {
     };
   }, [updateOffer]);
   const openSettings = useNavigationStore((s) => s.openSettings);
-  const manualLinux = window.platform === 'linux';
+  const manualLinux = window.localPlatform === 'linux';
   const linuxCopy = linuxUpdateCopy(brand, __CANOPY_RELEASE_FLAVOR__);
+  const packageManagerUpdate = manualLinux
+    ? state.info?.packageManagerUpdate
+    : undefined;
+  const archCopy = packageManagerUpdate ? linuxCopy.pacman : null;
+  const manager = archCopy ? 'pacman' : 'deb';
+  const hasSystemUpdater =
+    state.info?.systemUpdater ===
+    (archCopy ? 'pamac-manager' : 'update-manager');
   const installed =
     manualLinux && state.info?.installedByPackageManager === true;
   const [actionError, setActionError] = useState<{
@@ -116,7 +123,7 @@ export function UpdatePrompt(): JSX.Element {
     isCurrent: () => boolean,
   ): Promise<void> => {
     try {
-      const result = await openLinuxUpdateTerminal(isCurrent);
+      const result = await openLinuxUpdateTerminal(manager, isCurrent);
       if (result.reason === 'no-local-worktree' && isCurrent())
         openSettings('legal', { scrollTo: 'settings-linux-update-guidance' });
     } catch (error: unknown) {
@@ -163,6 +170,7 @@ export function UpdatePrompt(): JSX.Element {
       ) {
         setActionError({
           message:
+            archCopy?.pamacUnavailable ??
             "Couldn't open Software Updater. Use the terminal or copy the command.",
         });
         return;
@@ -182,39 +190,14 @@ export function UpdatePrompt(): JSX.Element {
 
   let view: PromptView | null = null;
 
-  const packageManagerUpdate = manualLinux
-    ? state.info?.packageManagerUpdate
-    : undefined;
-
-  const hasSystemUpdater = state.info?.systemUpdater === 'update-manager';
-
   if (state.phase === 'available') {
-    view = packageManagerUpdate
-      ? {
-          icon: <DownloadIcon size={16} aria-hidden="true" />,
-          iconTone: 'accent',
-          label: 'Update available',
-          ariaLabel: `Update available (${versionLabel}): open update instructions`,
-          title: (
-            <>
-              Version {versionLabel} is ready. {packageManagerUpdate.guidance}{' '}
-              <span className={POSTHOG_REPLAY_BLOCK_CLASS}>
-                {packageManagerUpdate.command}
-              </span>
-            </>
-          ),
-          onClick: (): void => {
-            openSettings('legal', {
-              scrollTo: 'settings-linux-update-guidance',
-            });
-          },
-        }
-      : manualLinux && state.info?.manualDownload && linuxCopy.apt
+    view =
+      archCopy || (manualLinux && state.info?.manualDownload && linuxCopy.apt)
         ? {
             icon: <DownloadIcon size={16} aria-hidden="true" />,
             iconTone: 'accent',
             label: 'Update available',
-            ariaLabel: `Update available (${versionLabel}): ${hasSystemUpdater ? linuxCopy.softwareUpdater : 'open in terminal'}`,
+            ariaLabel: `Update available (${versionLabel}): ${hasSystemUpdater ? (archCopy?.pamacAction ?? linuxCopy.softwareUpdater) : 'open in terminal'}`,
             title: `Version ${versionLabel} is available.`,
             onClick: (): void => {
               void openUpdateAction(hasSystemUpdater);
@@ -230,45 +213,58 @@ export function UpdatePrompt(): JSX.Element {
                 }
               : undefined,
           }
-        : manualLinux
+        : packageManagerUpdate
           ? {
               icon: <DownloadIcon size={16} aria-hidden="true" />,
               iconTone: 'accent',
-              label: linuxCopy.downloadLabel,
-              ariaLabel: `${linuxCopy.downloadLabel} (${versionLabel}): open the official download`,
-              title: state.info?.manualDownload
-                ? linuxCopy.downloadTooltip
-                : undefined,
-              onClick: state.info?.manualDownload
-                ? (): void => {
-                    const url = state.info?.manualDownload?.url;
-                    if (url)
-                      void window.api.browser
-                        .openExternal({ url })
-                        .catch(() => undefined);
-                  }
-                : undefined,
+              label: 'Update available',
+              ariaLabel: `Update available (${versionLabel}): open update instructions`,
+              title: `Version ${versionLabel} is available.`,
+              onClick: (): void => {
+                openSettings('legal', {
+                  scrollTo: 'settings-linux-update-guidance',
+                });
+              },
             }
-          : pendingAction
+          : manualLinux
             ? {
-                icon: spinner,
-                label: 'Starting download…',
-                ariaLabel: `Starting download of ${versionLabel}`,
-              }
-            : {
                 icon: <DownloadIcon size={16} aria-hidden="true" />,
                 iconTone: 'accent',
-                label: 'Update available',
-                ariaLabel: `Update available (${versionLabel}): start download`,
-                onClick: (): void => {
-                  setPendingAction('download');
-                  void window.api.update.downloadUpdate().catch(() => {
-                    // Failures surface through the updater state stream as an
-                    // error event, which re-renders this banner.
-                    setPendingAction(null);
-                  });
-                },
-              };
+                label: linuxCopy.downloadLabel,
+                ariaLabel: `${linuxCopy.downloadLabel} (${versionLabel}): open the official download`,
+                title: state.info?.manualDownload
+                  ? linuxCopy.downloadTooltip
+                  : undefined,
+                onClick: state.info?.manualDownload
+                  ? (): void => {
+                      const url = state.info?.manualDownload?.url;
+                      if (url)
+                        void window.api.browser
+                          .openExternal({ url })
+                          .catch(() => undefined);
+                    }
+                  : undefined,
+              }
+            : pendingAction
+              ? {
+                  icon: spinner,
+                  label: 'Starting download…',
+                  ariaLabel: `Starting download of ${versionLabel}`,
+                }
+              : {
+                  icon: <DownloadIcon size={16} aria-hidden="true" />,
+                  iconTone: 'accent',
+                  label: 'Update available',
+                  ariaLabel: `Update available (${versionLabel}): start download`,
+                  onClick: (): void => {
+                    setPendingAction('download');
+                    void window.api.update.downloadUpdate().catch(() => {
+                      // Failures surface through the updater state stream as an
+                      // error event, which re-renders this banner.
+                      setPendingAction(null);
+                    });
+                  },
+                };
   } else if (state.phase === 'downloading' && !manualLinux) {
     view = {
       icon: spinner,
@@ -287,7 +283,10 @@ export function UpdatePrompt(): JSX.Element {
     if (pendingAction) {
       view = {
         icon: spinner,
-        label: pt({ default: 'Restarting…', linux: 'Relaunching…' }),
+        label: resolvePlatformText(
+          { default: 'Restarting…', linux: 'Relaunching…' },
+          window.localPlatform,
+        ),
         ariaLabel: installed
           ? `Relaunching to finish ${versionLabel}`
           : `Restarting to install ${versionLabel}`,
@@ -321,10 +320,13 @@ export function UpdatePrompt(): JSX.Element {
       view = {
         icon: <RestartIcon size={16} aria-hidden="true" />,
         iconTone: 'accent',
-        label: pt({
-          default: 'Restart to update',
-          linux: linuxCopy.installed.label,
-        }),
+        label: resolvePlatformText(
+          {
+            default: 'Restart to update',
+            linux: linuxCopy.installed.label,
+          },
+          window.localPlatform,
+        ),
         ariaLabel: installed
           ? `Relaunch to finish (${versionLabel})`
           : `Update ready (${versionLabel}): restart to install`,
@@ -338,10 +340,13 @@ export function UpdatePrompt(): JSX.Element {
           ariaLabel: installed
             ? `Relaunch when idle (${versionLabel})`
             : `Install ${versionLabel} when all agents are idle`,
-          title: pt({
-            default: 'Install when idle',
-            linux: linuxCopy.installed.relaunchWhenIdle,
-          }),
+          title: resolvePlatformText(
+            {
+              default: 'Install when idle',
+              linux: linuxCopy.installed.relaunchWhenIdle,
+            },
+            window.localPlatform,
+          ),
           testId: 'update-prompt-schedule',
           onClick: (): void => {
             void window.api.update.scheduleUpdate().catch(showActionError);
@@ -359,11 +364,17 @@ export function UpdatePrompt(): JSX.Element {
       : {
           icon: <WarningIcon size={16} aria-hidden="true" />,
           iconTone: 'destructive',
-          label: pt({ default: 'Update failed', linux: 'Check Linux updates' }),
-          ariaLabel: pt({
-            default: 'Update failed: click to retry',
-            linux: 'Check Linux updates: click to retry',
-          }),
+          label: resolvePlatformText(
+            { default: 'Update failed', linux: 'Check Linux updates' },
+            window.localPlatform,
+          ),
+          ariaLabel: resolvePlatformText(
+            {
+              default: 'Update failed: click to retry',
+              linux: 'Check Linux updates: click to retry',
+            },
+            window.localPlatform,
+          ),
           title: state.message ?? 'The update could not be completed.',
           onClick: (): void => {
             setPendingAction('retry');

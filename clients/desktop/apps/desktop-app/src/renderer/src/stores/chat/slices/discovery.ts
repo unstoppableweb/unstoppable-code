@@ -404,11 +404,13 @@ export const createDiscoverySlice: StateCreator<
       (getProviderForModel(defaultModel) === 'antigravity' ||
         activeTab.providerType === 'antigravity');
     // An automatically seeded model may follow settled Gemini or Advisor
-    // availability while the user types.
+    // availability while the user types. A draft pins only a model the tab
+    // holds: one with none has nothing to keep and gets its default now.
     const advisorLane = isBotProjectId(sel.projectId)
       ? resolveLaneForTarget(sel.projectId, modelDefaults)
       : undefined;
     const draftPinsTab =
+      activeTab.model !== undefined &&
       get().composerTextPresent[activeTab.id] === true &&
       !antigravityTransition &&
       !(

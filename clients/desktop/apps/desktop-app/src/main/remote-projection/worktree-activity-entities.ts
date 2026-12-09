@@ -12,6 +12,7 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { worktreeScopedParentLocalId } from '@canopy/protocol/remote-control/shell';
 import { validateId } from '../lib/validation';
+import { meterRemoteRead } from '../lib/remote-read-meter';
 import { readWorktreeSummary } from '../lib/worktree-summary-persistence';
 import { isWorktreeSummaryGenerating } from '../lib/worktree-summary-scheduler';
 import {
@@ -196,11 +197,17 @@ export async function listWorktreeActivityEntities(input: {
   validateId(input.workspaceLocalId, 'projectId');
   validateId(input.worktreeLocalId, 'worktreeId');
   const sections = await Promise.all([
-    listPlanEntitiesForWorktree(input),
-    listScriptEntitiesForWorktree(input),
-    listHookEntitiesForWorktree(input),
-    listPipelineEntitiesForWorktree(input),
-    listSummaryEntitiesForWorktree(input),
+    meterRemoteRead('activity.plans', () => listPlanEntitiesForWorktree(input)),
+    meterRemoteRead('activity.scripts', () =>
+      listScriptEntitiesForWorktree(input),
+    ),
+    meterRemoteRead('activity.hooks', () => listHookEntitiesForWorktree(input)),
+    meterRemoteRead('activity.pipelines', () =>
+      listPipelineEntitiesForWorktree(input),
+    ),
+    meterRemoteRead('activity.summary', () =>
+      listSummaryEntitiesForWorktree(input),
+    ),
   ]);
   return sections.flat();
 }

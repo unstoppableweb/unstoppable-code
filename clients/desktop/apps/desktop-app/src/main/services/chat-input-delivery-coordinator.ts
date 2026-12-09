@@ -1619,6 +1619,8 @@ export class ChatInputDeliveryCoordinator {
     origin: 'desktop' | 'portal' = 'desktop',
     ordinaryFallback: 'restore' | 'requeue' = 'restore',
     pairing?: SteerPairing,
+    /** The host queue row this steer takes; its claim owns that copy. */
+    takenQueueId?: string,
   ): Promise<boolean> {
     return this.steerQueuedInternal(
       request,
@@ -1631,6 +1633,7 @@ export class ChatInputDeliveryCoordinator {
       false,
       undefined,
       pairing,
+      takenQueueId,
     );
   }
 
@@ -1645,6 +1648,7 @@ export class ChatInputDeliveryCoordinator {
     checkLiveEligibility: boolean,
     onWatcherHeld?: (held: ChatWatcherHeldOutcome) => void,
     pairing?: SteerPairing,
+    takenQueueId?: string,
   ): Promise<boolean> {
     const {
       commandAttempt = 0,
@@ -1848,6 +1852,7 @@ export class ChatInputDeliveryCoordinator {
                 rootUserMessageId:
                   current.runtimeByChatId[request.chatId]?.activeTurn
                     ?.userMessageId,
+                ...(takenQueueId ? { queueId: takenQueueId } : {}),
               },
             ],
           };
@@ -1859,9 +1864,14 @@ export class ChatInputDeliveryCoordinator {
                   ...(request.consolidatedWatcherUserMessageIds ?? []),
                 ])
               : undefined;
-          const queuedMessagesToRemove = new Set<string>();
+          // The claim owns the queue copy it took: it leaves the durable
+          // queue in this transaction (CAN-8967).
+          const queuedMessagesToRemove = new Set<string>(
+            takenQueueId ? [takenQueueId] : [],
+          );
           const queuedMessages = currentRuntime?.queuedMessages?.filter(
             (queuedMessage) => {
+              if (queuedMessage.id === takenQueueId) return false;
               const matchesClaimedDelivery =
                 deliveryIds !== undefined &&
                 requestContainsDeliveryId(queuedMessage.request, deliveryIds);

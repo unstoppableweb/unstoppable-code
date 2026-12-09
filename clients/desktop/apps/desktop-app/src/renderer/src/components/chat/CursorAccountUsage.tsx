@@ -1,17 +1,12 @@
 import { useEffect, useState, type JSX } from 'react';
 import { useShallow } from 'zustand/shallow';
 import { UsageIndicatorAccountSummary } from '@canopy/ui-shared/components';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useObservabilityStore } from '@/stores/observabilityStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useUsageRefreshOnOpen } from './usageRefreshOnOpen';
 
 /** Mounted only while the composer popup is open; reuses the live account store. */
 export function CursorAccountUsage(): JSX.Element | null {
-  const enabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.key),
-  );
   const provider = useObservabilityStore(
     useShallow((state) =>
       state.usage.providers.find((entry) => entry.provider === 'cursor'),
@@ -24,10 +19,9 @@ export function CursorAccountUsage(): JSX.Element | null {
   const openSettings = useNavigationStore((state) => state.openSettings);
   const [refreshFailed, setRefreshFailed] = useState(false);
   useEffect(() => {
-    if (enabled) void initialize();
-  }, [enabled, initialize]);
-  useUsageRefreshOnOpen('cursor', enabled);
-  if (!enabled) return null;
+    void initialize();
+  }, [initialize]);
+  useUsageRefreshOnOpen('cursor', true);
 
   const errorKind = provider?.errorInfo?.kind;
   const needsConnection =

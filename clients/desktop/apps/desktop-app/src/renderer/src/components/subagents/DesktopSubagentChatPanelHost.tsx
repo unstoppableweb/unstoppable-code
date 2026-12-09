@@ -8,7 +8,10 @@ import {
 } from 'react';
 import { useShallow } from 'zustand/shallow';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
-import { usePairedToolOutputReads } from '@/components/activity/usePairedActivityReads';
+import {
+  usePairedToolOutputReads,
+  usePairedWorkflowAgentTranscriptReads,
+} from '@/components/activity/usePairedActivityReads';
 import { pairedToolOutputReader } from '@/stores/chat/paired-computer/tool-output-seam';
 import type {
   SubagentKind,
@@ -21,6 +24,7 @@ import {
   type SubagentTranscriptRunSource,
 } from '@canopy/agent-transcript';
 import type {
+  ActivityReadWorkflowAgentTranscriptResponse,
   ChatToolOutputResponse,
   ManagedDelegationTreeEntry,
 } from '@canopy/desktop-shared/types';
@@ -96,6 +100,8 @@ import { useSubagentTranscriptPages } from './useSubagentTranscriptPages';
 import { useSubagentTree } from './useSubagentTree';
 import { useSubagentWorktreeSummary } from './useSubagentWorktreeSummary';
 import { findWorkflowRunLocation } from './workflow-run-launches';
+import { workflowRunCacheKey } from './workflow-run-cache';
+import { pairedWorkflowAgentTranscriptSource } from '@/stores/chat/paired-computer/workflow-run-seam';
 import { parseAgentTranscriptLines } from '@/lib/transcript-parser';
 import {
   buildWorkflowAgentTranscriptItems,
@@ -232,6 +238,9 @@ function DesktopSubagentChatContent({
   // A cloud scope's delegates don't run here: their pages come from the web
   // core and nothing reaches main with its ids (CAN-7133).
   const cloud = isWebCoreScope(scope.projectId);
+  // A paired chat's output, cost and root sends stay on its computer
+  // (CAN-9433).
+  const paired = isPairedComputerId(scope.projectId);
   const capabilities = useMemo(() => {
     const narrowed = subagentCapabilitiesForKind(baseCapabilities, node.kind);
     return subagentScopeShowsWorkspaceDetails(scope)
@@ -250,7 +259,7 @@ function DesktopSubagentChatContent({
     node,
     rootMessages,
     {
-      enabled: !cloud && node.kind !== 'workflow-agent',
+      enabled: !cloud && !paired && node.kind !== 'workflow-agent',
     },
   );
   // The delegate's lifecycle re-reads its open pages, as on its card; read
@@ -265,15 +274,45 @@ function DesktopSubagentChatContent({
   const cloudEpoch = cloudLive?.epochs.get(node.id) ?? 0;
   const workflowAgentIds =
     node.kind === 'workflow-agent' ? parseWorkflowAgentNodeId(node.id) : null;
+  // A paired root's run and agents are read on its computer by its ids
+  // (CAN-9433).
+  const pairedRoot = useMemo(
+    () =>
+      isPairedComputerId(scope.projectId)
+        ? {
+            projectId: scope.projectId,
+            worktreeId: scope.worktreeId,
+            chatId: rootChatId,
+          }
+        : undefined,
+    [rootChatId, scope.projectId, scope.worktreeId],
+  );
   const workflowRunLocation = workflowAgentIds
-    ? findWorkflowRunLocation(rootMessages, workflowAgentIds.runId)
+    ? findWorkflowRunLocation(rootMessages, workflowAgentIds.runId, pairedRoot)
     : undefined;
+  const pairedAgentsServed =
+    usePairedWorkflowAgentTranscriptReads(scope.projectId) === 'served';
+  const pairedAgentRead = useMemo(() => {
+    const chat = workflowRunLocation?.pairedChat;
+    const read = pairedWorkflowAgentTranscriptSource();
+    if (!chat || !workflowRunLocation || !pairedAgentsServed || !read)
+      return undefined;
+    const runId = workflowRunLocation.runId;
+    return {
+      key: workflowRunCacheKey(workflowRunLocation),
+      read: (
+        agentId: string,
+      ): Promise<ActivityReadWorkflowAgentTranscriptResponse> =>
+        read(chat, runId, agentId),
+    };
+  }, [pairedAgentsServed, workflowRunLocation]);
   const workflowLive =
     node.status === 'queued' ||
     node.status === 'starting' ||
     node.status === 'running';
   const workflowTranscript = useWorkflowAgentTranscript({
     transcriptDir: workflowRunLocation?.transcriptDir,
+    ...(pairedAgentRead ? { pairedRead: pairedAgentRead } : {}),
     agentId: workflowAgentIds?.agentId ?? '',
     live: workflowLive,
     enabled: node.kind === 'workflow-agent' && workflowAgentIds !== null,
@@ -404,16 +443,19 @@ function DesktopSubagentChatContent({
   );
   const onOpenWorkflow = useCallback(
     (runId: string): void => {
-      const location = findWorkflowRunLocation(rootMessages, runId);
+      const location = findWorkflowRunLocation(rootMessages, runId, pairedRoot);
       if (!location) return;
       setWorkflowTarget({
         runId,
-        transcriptDir: location.transcriptDir,
+        chatId: rootChatId,
+        ...(location.transcriptDir
+          ? { transcriptDir: location.transcriptDir }
+          : {}),
         title: node.workflow?.runName ?? location.name,
         ...(location.taskId ? { taskId: location.taskId } : {}),
       });
     },
-    [node.workflow?.runName, rootMessages],
+    [node.workflow?.runName, pairedRoot, rootChatId, rootMessages],
   );
   const onMessageSubagent = useCallback(
     (request: SubagentMessageRequest): Promise<SubagentMessageResult> =>
@@ -473,7 +515,7 @@ function DesktopSubagentChatContent({
               subagentId={node.id}
               capabilities={capabilities}
               costDetails={
-                node.kind === 'workflow-agent' ? undefined : (
+                node.kind === 'workflow-agent' || paired ? undefined : (
                   <SubagentCostSection
                     client={desktopCostClient}
                     navigator={DESKTOP_COST_NAVIGATOR}
@@ -545,7 +587,7 @@ function DesktopSubagentChatContent({
               onInterruptNative={
                 node.kind === 'claude-native' ? onInterruptNative : undefined
               }
-              onSendToRecipient={onSendToRecipient}
+              onSendToRecipient={paired ? undefined : onSendToRecipient}
             />
             <SubagentChangesDialog
               target={changesTarget}

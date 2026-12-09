@@ -28,6 +28,10 @@ import {
 } from '@canopy/desktop-shared/node/script-detection';
 import { isMissing } from '@canopy/desktop-shared/node/script-detection/source-reader';
 import {
+  meterRemoteRead,
+  recordRemoteReadBytes,
+} from '../lib/remote-read-meter';
+import {
   normalizeAccelerator,
   parseAccelerator,
   validateGlobalShortcut,
@@ -93,13 +97,18 @@ function isRow(value: unknown): value is Row {
   );
 }
 async function loadState(file: string): Promise<State> {
+  return meterRemoteRead('scriptActions.state', () => readState(file));
+}
+async function readState(file: string): Promise<State> {
   try {
     const handle = await open(file, 'r');
     let raw: string;
     try {
-      if ((await handle.stat()).size > 32 * 1024 * 1024)
+      const { size } = await handle.stat();
+      if (size > 32 * 1024 * 1024)
         throw new Error('State exceeds storage limit.');
       raw = await handle.readFile('utf8');
+      recordRemoteReadBytes('scriptActions.state', size);
     } finally {
       await handle.close();
     }

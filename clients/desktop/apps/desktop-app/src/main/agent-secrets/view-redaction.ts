@@ -136,11 +136,9 @@ export async function secretSafeView<View extends SecretView>(
   const detector = new SecretDetector(groups);
   switch (view.kind) {
     case 'text': {
-      // A cut text first loses any end that starts a value, while it is
-      // still the text as read: a redacted end can no longer be matched.
-      const text = detector.redact(
-        view.cut ? withoutCutValue(view.text, detector.forms) : view.text,
-      );
+      const text = view.cut
+        ? redactedCut(view.text, detector)
+        : detector.redact(view.text);
       return text === view.text ? view : { ...view, text };
     }
     case 'bytes':
@@ -263,8 +261,12 @@ export function patchSides(patch: string): { old: string; new: string } {
  */
 class SecretDetector {
   private readonly groups: Array<Record<string, string>> = [];
+  /** Built once: building one encodes every piece in every form. */
+  private readonly redactor: MergedSecretRedactor;
   /** Every encoded form of every piece, for bytes and cut ends. */
   readonly forms: readonly string[];
+  /** The length of the longest form. */
+  private readonly longestForm: number;
 
   constructor(groups: ReadonlyArray<Readonly<Record<string, string>>>) {
     for (const group of groups)
@@ -276,19 +278,195 @@ class SecretDetector {
       for (const piece of Object.values(group))
         for (const form of agentSecretValueForms(piece)) forms.add(form);
     this.forms = [...forms];
+    // A loop, not a spread: an inventory can have more forms than a call
+    // takes arguments.
+    this.longestForm = this.forms.reduce(
+      (longest, form) => Math.max(longest, form.length),
+      0,
+    );
+    this.redactor = new MergedSecretRedactor(this.groups);
   }
 
-  /** `text` with every piece replaced by `[secret:NAME]`. */
+  /**
+   * `text` with every piece replaced by `[secret:NAME]`. A Base64 run
+   * wrapped across lines that holds a value only once joined is hidden
+   * whole (CAN-9638): joining or splitting one in part has left parts of a
+   * value shown, so it fails closed instead.
+   */
   redact(text: string): string {
-    return new MergedSecretRedactor(this.groups).redact(text);
+    if (!this.holdsJoined(text)) return this.redactor.redact(text);
+    let [redacted, at] = ['', 0];
+    for (const [start, end, names] of this.hiddenRuns(text)) {
+      redacted += this.redactor.redact(text.slice(at, start)) + names;
+      at = Math.max(at, end);
+    }
+    return redacted + this.redactor.redact(text.slice(at));
   }
 
-  /** True when `text` holds any piece. */
+  /**
+   * The spans to hide, in order and apart: each run that holds a value only
+   * once joined, widened over every value crossing it, with the placeholders
+   * of the values found there.
+   */
+  private *hiddenRuns(text: string): Generator<[number, number, string]> {
+    let open: [number, number, string] | undefined;
+    for (const [start, end] of this.heldRuns(text)) {
+      const run = text.slice(start, end);
+      const joined = this.redactor.redact(joinWrapped(run));
+      if (shownLength(joined) >= shownLength(this.redactor.redact(run)))
+        continue;
+      const [from, right] = this.widened(text, start, end);
+      // From a JSON escape's backslash, not its letter or `\u` digits: a
+      // backslash left before the placeholder would break the JSON.
+      const escape = escapeStart(text, from);
+      const left = escape >= 0 ? escape : from;
+      const span = text.slice(left, right);
+      const names = placeholders(
+        this.redactor.redact(span) + this.redactor.redact(joinWrapped(span)),
+      );
+      if (open && left <= open[1])
+        open = [
+          Math.min(open[0], left),
+          Math.max(open[1], right),
+          placeholders(open[2] + names),
+        ];
+      else {
+        if (open) yield open;
+        open = [left, right, names];
+      }
+    }
+    if (open) yield open;
+  }
+
+  /**
+   * [start, end) widened over every value's occurrence that crosses either
+   * end, as printed or with its breaks removed, until none does, so that no
+   * value is left in part outside it.
+   */
+  widened(text: string, start: number, end: number): [number, number] {
+    for (let [from, to] = [-1, -1]; from !== start || to !== end; ) {
+      [from, to] = [start, end];
+      for (const edge of new Set([from, to]))
+        for (const [left, right] of this.occurrences(text, edge))
+          if (left < edge && right > edge)
+            [start, end] = [Math.min(start, left), Math.max(end, right)];
+    }
+    return [start, end];
+  }
+
+  /**
+   * Every value's occurrences that could cross `at`, as spans of `text`:
+   * as printed, and with the breaks removed. A value broken by an escaped
+   * CRLF at every character spans five times its length.
+   */
+  private *occurrences(text: string, at: number): Generator<[number, number]> {
+    const reach = 5 * this.longestForm;
+    const [near, far] = [
+      Math.max(0, at - reach),
+      Math.min(text.length, at + reach),
+    ];
+    // The window without its breaks, and each character's index in `text`.
+    const index: number[] = [];
+    const breaks = new RegExp(LINE_BREAK);
+    breaks.lastIndex = near;
+    for (let i = near; i < far; ) {
+      const match = breaks.exec(text);
+      const stop = Math.min(far, match?.index ?? far);
+      while (i < stop) index.push(i++);
+      if (!match || match.index >= far) break;
+      i = match.index + match[0].length;
+    }
+    const joined = index.map((i) => text[i] ?? '').join('');
+    const printed = text.slice(near, far);
+    for (const form of this.forms) {
+      for (
+        let i = printed.indexOf(form);
+        i >= 0;
+        i = printed.indexOf(form, i + 1)
+      )
+        yield [near + i, near + i + form.length];
+      for (
+        let i = joined.indexOf(form);
+        i >= 0;
+        i = joined.indexOf(form, i + 1)
+      )
+        yield [index[i] ?? 0, (index[i + form.length - 1] ?? 0) + 1];
+    }
+  }
+
+  /** True when `text` holds any piece, a wrapped Base64 run's included. */
   holds(text: string): boolean {
     if (!text) return false;
-    const redactor = new MergedSecretRedactor(this.groups);
-    redactor.redact(text);
-    return redactor.redactions > 0;
+    return (
+      this.holdsLine(text) ||
+      (this.holdsJoined(text) && !this.heldRuns(text).next().done)
+    );
+  }
+
+  /**
+   * Whether `text` joined across every break holds a piece, which each
+   * joined run is part of: a cheap first check, since most text has a run
+   * per line or nearly every line a break. The text is streamed through the
+   * redactor in bounded chunks, which holds back a match spanning two,
+   * rather than joined into one copy.
+   */
+  private holdsJoined(text: string): boolean {
+    const before = this.redactor.redactions;
+    const breaks = new RegExp(LINE_BREAK);
+    let chunk = '';
+    for (let from = 0; ; ) {
+      const match = breaks.exec(text);
+      chunk += text.slice(from, match ? match.index : text.length);
+      if (chunk.length >= 65_536 || !match) {
+        this.redactor.push(chunk);
+        chunk = '';
+      }
+      if (!match) break;
+      from = match.index + match[0].length;
+    }
+    this.redactor.flush();
+    return this.redactor.redactions > before;
+  }
+
+  /**
+   * The runs that hold a piece, checked in bounded batches as the scan
+   * finds them, so a line-dense text never lists all its runs at once.
+   */
+  private *heldRuns(text: string): Generator<[number, number]> {
+    let batch: Array<[number, number]> = [];
+    for (const run of wrappedRuns(text)) {
+      batch.push(run);
+      if (batch.length < 4_096) continue;
+      yield* this.halved(text, batch);
+      batch = [];
+    }
+    yield* this.halved(text, batch);
+  }
+
+  /** A batch's runs that hold a piece, found by halving: few hold one. */
+  private halved(
+    text: string,
+    runs: Array<[number, number]>,
+  ): Array<[number, number]> {
+    if (!this.holdsAnyRun(text, runs)) return [];
+    if (runs.length === 1) return runs;
+    const half = runs.length >> 1;
+    return [
+      ...this.halved(text, runs.slice(0, half)),
+      ...this.halved(text, runs.slice(half)),
+    ];
+  }
+
+  /** One pass over every run joined: most text has a run per line. */
+  private holdsAnyRun(text: string, runs: Array<[number, number]>): boolean {
+    const joined = runs.map(([start, end]) => text.slice(start, end));
+    return this.holdsLine(joinWrapped(joined.join('\0')));
+  }
+
+  private holdsLine(text: string): boolean {
+    const before = this.redactor.redactions;
+    this.redactor.redact(text);
+    return this.redactor.redactions > before;
   }
 
   /** True when raw bytes, base64 or a base64 data URL hold any piece. */
@@ -306,6 +484,118 @@ class SecretDetector {
       buffer.includes(Buffer.from(form, 'utf8')),
     );
   }
+}
+
+/** How much of a redacted text is shown: all but its breaks and placeholders. */
+const shownLength = (redacted: string): number =>
+  joinWrapped(redacted).replace(/\[secret:[A-Z_][A-Z0-9_]*\]/g, '').length;
+
+/** The distinct placeholders in a redacted text, in order, as one string. */
+const placeholders = (redacted: string): string =>
+  [...new Set(redacted.match(/\[secret:[A-Z_][A-Z0-9_]*\]/g) ?? [])].join('') ||
+  '[secret:SECRET]';
+
+/** A line break, or one escaped in a JSON string as a JSONL record has it. */
+const LINE_BREAK = /\r?\n|\\r\\n|\\n/g;
+const BASE64_CHAR = /^[A-Za-z0-9+/_-]$/;
+const joinWrapped = (run: string): string => run.replace(LINE_BREAK, '');
+
+/** Where the Base64 that ends `text` before `end` starts (`end` if none). */
+function base64TailStart(text: string, from: number, end: number): number {
+  let at = end;
+  while (at > from && end - at < 2 && text[at - 1] === '=') at--;
+  const padded = at;
+  while (at > from && BASE64_CHAR.test(text[at - 1] ?? '')) at--;
+  return at === padded ? end : at;
+}
+
+/**
+ * Where the JSON escape that `text[at]` is the letter or a `\u` digit of
+ * starts (its backslash, after an even run of others), or -1.
+ */
+function escapeStart(text: string, at: number): number {
+  for (let slash = at - 1; slash >= Math.max(0, at - 5); slash--) {
+    let run = 0;
+    while (text[slash - run] === '\\') run++;
+    if (run % 2 === 1 && at < slash + escapeLength(text, slash)) return slash;
+  }
+  return -1;
+}
+
+const escapeLength = (text: string, slash: number): number =>
+  text[slash + 1] === 'u' ? 6 : 2;
+
+/**
+ * Base64 runs that go on across line breaks (CAN-9638), such as `base64`
+ * output or a PEM body, as [start, end]: the Base64 end of one line, any
+ * whole Base64 lines, then the Base64 start of the next, so any wrap width
+ * and split point is covered. One streaming pass over the lines, keeping
+ * only the open run: a backtracking pattern is quadratic on a long unbroken
+ * run, and a list of every line is large for text of mostly breaks.
+ */
+function* wrappedRuns(text: string): Generator<[number, number]> {
+  const breaks = new RegExp(LINE_BREAK);
+  // The open run: where it starts (-1 for none), where its last whole
+  // line ends, and how many whole lines follow its first.
+  let [start, end, whole] = [-1, 0, 0];
+  for (let from = 0; ; ) {
+    const match = breaks.exec(text);
+    const to = match ? match.index : text.length;
+    const head = base64HeadEnd(text, from, to);
+    if (start >= 0 && to > from && head === to) [end, whole] = [to, whole + 1];
+    else {
+      if (start >= 0 && head > from) yield [start, head];
+      else if (whole > 0) yield [start, end];
+      const tail = base64TailStart(text, from, to);
+      [start, end, whole] = tail < to ? [tail, to, 0] : [-1, 0, 0];
+    }
+    if (!match) break;
+    from = match.index + match[0].length;
+  }
+  if (whole > 0) yield [start, end];
+}
+
+/** Where the Base64 that starts `text` at `from` ends, with its padding. */
+function base64HeadEnd(text: string, from: number, to: number): number {
+  let at = from;
+  while (at < to && BASE64_CHAR.test(text[at] ?? '')) at++;
+  for (let pad = 0; at > from && pad < 2 && text[at] === '='; pad++) at++;
+  return at;
+}
+
+/**
+ * A cut text, redacted, without any end that could start a value: the rest
+ * of the value lies past the cut. A single line's end goes while it is still
+ * the text as read; so does a wrapped Base64 run it ends in (CAN-9638), from
+ * the run's start and any value crossing that start, since part of a value
+ * left before it would show.
+ */
+function redactedCut(text: string, detector: SecretDetector): string {
+  const kept = withoutCutValue(text, detector.forms);
+  const start = cutRunStart(kept, detector.forms);
+  const [from] = detector.widened(kept, start, start);
+  return detector.redact(kept.slice(0, from));
+}
+
+/**
+ * Where the wrapped Base64 run that `text` ends in (or ends just after the
+ * break of) starts, when it could start a value, or `text.length`.
+ */
+function cutRunStart(text: string, forms: readonly string[]): number {
+  let end = text.length;
+  // Breaks, whole or cut inside (a lone CR, or a JSON escape's backslash).
+  for (;;) {
+    if ('\r\n\\'.includes(text[end - 1] ?? 'x')) end -= 1;
+    else if (text.endsWith('\\n', end) || text.endsWith('\\r', end)) end -= 2;
+    else break;
+  }
+  let last: [number, number] | undefined;
+  for (const run of wrappedRuns(text.slice(0, end))) last = run;
+  const start = last?.[1] === end ? last[0] : base64TailStart(text, 0, end);
+  const run = joinWrapped(text.slice(start, end));
+  return start < end && withoutCutValue(run, forms) !== run
+    ? start
+    : text.length;
 }
 
 function valuePieces(value: string): string[] {

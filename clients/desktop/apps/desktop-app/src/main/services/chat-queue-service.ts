@@ -540,6 +540,12 @@ interface ChatQueueEntry {
    * row is leaving, and is never kept (CAN-8526).
    */
   arrivingRowIds?: Set<string>;
+  /**
+   * A steered row between its splice and its claim. Every queue save keeps it
+   * where a refusal would put it back, so a restart before the claim recovers
+   * it; the claim's own write removes it (CAN-8967).
+   */
+  steerPreclaimRow?: { message: HostQueuedMessage; index: number };
   /** Chat identity for activity-driven phase refreshes; never a request payload. */
   readonly target: ChatQueueTarget;
   operationEpoch?: number;
@@ -1576,6 +1582,22 @@ async function defaultIsCanonicalTurnOpen(
     target.chatId,
     turnUserMessageId,
   );
+}
+
+/**
+ * The queue a durable write records: the live rows, plus a steer's unclaimed
+ * row at the index a refusal would put it back. Every rebuild of the durable
+ * queue from this service, a queue save or live reconciliation, reads it, so
+ * a restart before the claim recovers the row (CAN-8967).
+ */
+function durableQueue(entry: ChatQueueEntry): readonly HostQueuedMessage[] {
+  const held = entry.steerPreclaimRow;
+  if (!held || entry.queue.includes(held.message)) return entry.queue;
+  return [
+    ...entry.queue.slice(0, held.index),
+    held.message,
+    ...entry.queue.slice(held.index),
+  ];
 }
 
 function isEntryBeingDeleted(entry: ChatQueueEntry): boolean {
@@ -4994,7 +5016,7 @@ export class ChatQueueService {
     };
     const previousOrder = entry.queue.map((candidate) => candidate.id);
     if (!canCommit) reorder();
-    entry.recoveryInFlight = true;
+    const recoveryGuard = this.acquireRecoveryGuard(entry, 'chat_queue.move');
     entry.reorderInFlight = true;
     const wait = this.beginRecoveryWait(entry, 'chat_queue.move');
     try {
@@ -5034,7 +5056,7 @@ export class ChatQueueService {
       }
       throw error;
     } finally {
-      entry.recoveryInFlight = false;
+      this.releaseRecoveryGuard(entry, recoveryGuard);
       this.finishRecoveryWait(entry, wait);
       delete entry.reorderInFlight;
       // A new head changes what can steer and what drains next.
@@ -5245,7 +5267,7 @@ export class ChatQueueService {
     const heldAtStart = entry.backgroundWorkHold?.has(message.id) === true;
     const creditHoldAtStart = entry.creditHold;
     const epoch = entry.operationEpoch ?? 0;
-    entry.recoveryInFlight = true;
+    const recoveryGuard = this.acquireRecoveryGuard(entry, 'chat_queue.force');
     const wait = this.beginRecoveryWait(entry, 'chat_queue.force');
     try {
       if (isStaleEntry(message, guard)) return 'conflict';
@@ -5378,7 +5400,7 @@ export class ChatQueueService {
       // it (CAN-7877).
       const parkGenerationAtDispatch = entry.externalRetryParkGeneration;
       if (!canCommit) this.clearExternalRetryPark(entry, message.id);
-      entry.recoveryInFlight = false;
+      this.releaseRecoveryGuard(entry, recoveryGuard);
       this.finishRecoveryWait(entry, wait);
       // Only the dispatch's own restore means nothing was sent. A row put
       // back later (a credit refusal after handoff) was still applied.
@@ -5445,7 +5467,7 @@ export class ChatQueueService {
     } finally {
       if (releasesHold && entry.queue.includes(message))
         message.heldRemote = true;
-      entry.recoveryInFlight = false;
+      this.releaseRecoveryGuard(entry, recoveryGuard);
       this.finishRecoveryWait(entry, wait);
       if (this.getTurnPhase(target, entry) !== 'foreground')
         this.scheduleDrain(target, entry, 500);
@@ -5754,11 +5776,15 @@ export class ChatQueueService {
       return 'busy';
     if (isStaleEntry(message, guard)) return 'conflict';
     assertChatPairingAuthorized(canCommit);
-    entry.recoveryInFlight = true;
+    const recoveryGuard = this.acquireRecoveryGuard(
+      entry,
+      'chat_queue.steer_queued',
+    );
     const wait = this.beginRecoveryWait(entry, 'chat_queue.steer_queued');
     entry.queue.splice(current, 1);
     // Its durable copy remains until the claim's queue write commits, or
     // until a refused steer puts the row back.
+    entry.steerPreclaimRow = { message, index: current };
     (entry.reservedRowIds ??= new Set()).add(message.id);
     const releaseRow = (): void => {
       entry.reservedRowIds?.delete(message.id);
@@ -5796,10 +5822,11 @@ export class ChatQueueService {
         },
         () => {
           claimed = true;
+          delete entry.steerPreclaimRow;
           // Durable ownership has moved to input delivery. Release the queue
           // operation before provider submission so a proven rejection can
           // restore this same row as ordinary queued input.
-          entry.recoveryInFlight = false;
+          this.releaseRecoveryGuard(entry, recoveryGuard);
           this.finishRecoveryWait(entry, wait);
           this.broadcastBestEffort(target, entry, true, releaseRow);
         },
@@ -5808,6 +5835,8 @@ export class ChatQueueService {
         // The controller steering now and the sender that queued the row:
         // either one unpaired stops the steer (CAN-7947).
         { actor: canCommit, row: message.canCommit },
+        // The claim takes this queue copy; no later save brings it back.
+        message.id,
       );
       const provenance = message.request.agentSenderProvenance;
       if (
@@ -5821,6 +5850,7 @@ export class ChatQueueService {
       return 'applied';
     } catch (error) {
       if (!claimed) {
+        delete entry.steerPreclaimRow;
         if (entry.discardedForDeletion !== true)
           this.insertQueuedMessage(entry, message, current);
         const epochUnchanged = (entry.operationEpoch ?? 0) === operationEpoch;
@@ -5871,8 +5901,10 @@ export class ChatQueueService {
       }
       throw error;
     } finally {
+      if (entry.steerPreclaimRow?.message === message)
+        delete entry.steerPreclaimRow;
       if (!claimed) releaseRow();
-      entry.recoveryInFlight = false;
+      this.releaseRecoveryGuard(entry, recoveryGuard);
       this.finishRecoveryWait(entry, wait);
       this.broadcastBestEffort(target, entry, restoredDurably);
       if (!suppressDrain && this.getTurnPhase(target, entry) !== 'foreground')
@@ -5950,7 +5982,10 @@ export class ChatQueueService {
     }
     const [message] = entry.queue.splice(index, 1);
     if (!message) return;
-    entry.recoveryInFlight = true;
+    const recoveryGuard = this.acquireRecoveryGuard(
+      entry,
+      'chat_queue.consume_restored',
+    );
     const wait = this.beginRecoveryWait(entry, 'chat_queue.consume_restored');
     try {
       wait.phase('queue_persistence');
@@ -5970,7 +6005,7 @@ export class ChatQueueService {
       this.insertQueuedMessage(entry, message, index);
       throw error;
     } finally {
-      entry.recoveryInFlight = false;
+      this.releaseRecoveryGuard(entry, recoveryGuard);
       this.finishRecoveryWait(entry, wait);
       this.broadcastBestEffort(target, entry);
       this.schedulePendingGeneratedSteering(entry);
@@ -6027,7 +6062,10 @@ export class ChatQueueService {
       wait.finish('completed');
       return;
     }
-    entry.recoveryInFlight = true;
+    const recoveryGuard = this.acquireRecoveryGuard(
+      entry,
+      'chat_queue.restore_withdrawn',
+    );
     entry.recoveryWait = wait;
     wait.claim();
     const message: HostQueuedMessage = {
@@ -6112,7 +6150,7 @@ export class ChatQueueService {
       entry.queue = entry.queue.filter((r) => r !== message);
       throw error;
     } finally {
-      entry.recoveryInFlight = false;
+      this.releaseRecoveryGuard(entry, recoveryGuard);
       this.finishRecoveryWait(entry, wait);
       if (this.entries.get(chatQueueKey(request)) === entry) {
         this.broadcastBestEffort(request, entry, false);
@@ -6543,6 +6581,34 @@ export class ChatQueueService {
     return arriving;
   }
 
+  /**
+   * Per chat, the queue ids live reconciliation records, in order: the
+   * listed rows and a steer's unclaimed row (CAN-8967). Internal rows stay
+   * out, as in the displayed queue this replaces.
+   */
+  public reconciledQueueIds(
+    projectId: string,
+    worktreeId: string,
+  ): Map<string, string[]> {
+    const ids = new Map<string, string[]>();
+    for (const entry of this.entries.values()) {
+      if (
+        entry.target.projectId !== projectId ||
+        entry.target.worktreeId !== worktreeId
+      )
+        continue;
+      const queue = durableQueue(entry);
+      if (queue.length > 0)
+        ids.set(
+          entry.target.chatId,
+          queue
+            .filter((message) => !isInternalChatRequest(message.request))
+            .map((message) => message.id),
+        );
+    }
+    return ids;
+  }
+
   public worktreeIdsWithEntries(projectId: string): string[] {
     const ids = new Set<string>();
     this.entries.forEach((entry) => {
@@ -6713,6 +6779,58 @@ export class ChatQueueService {
       entry.queue.some(
         (message) => message.request.userMessageId === userMessageId,
       )
+    );
+  }
+
+  /**
+   * The user sends the chat queue has admitted (CAN-8555): every queued or
+   * held row and the running turn it dispatched, internal deliveries left
+   * out. A Stop that cancelled a send before its hand-off keeps the gate on
+   * that send's id; it is a Stop reservation, not an admitted send.
+   */
+  public admittedUserMessageIds(target: ChatQueueTarget): ReadonlySet<string> {
+    const entry = this.entries.get(chatQueueKey(target));
+    const admitted = new Set<string>();
+    if (!entry) return admitted;
+    if (
+      entry.activeTurnUserMessageId &&
+      entry.queueGateSource !== 'stop-preparation' &&
+      entry.reservation?.kind !== 'stop'
+    )
+      admitted.add(entry.activeTurnUserMessageId);
+    for (const message of entry.queue)
+      if (!isInternalChatRequest(message.request))
+        admitted.add(message.request.userMessageId);
+    return admitted;
+  }
+
+  /**
+   * `admittedUserMessageIds` once the chat's saved queue rows are restored,
+   * as after a restart (CAN-8555).
+   */
+  public async recoveredAdmittedUserMessageIds(
+    target: ChatQueueTarget,
+  ): Promise<ReadonlySet<string>> {
+    // Keep the reverse dependency lazy, like persistence reconciliation.
+    const { getChatStateService } = await import('./chat-state-service');
+    await getChatStateService().recoverHostRuntime(target);
+    return this.admittedUserMessageIds(target);
+  }
+
+  /**
+   * Whether the chat admitted this send (CAN-8555): the queue holds it
+   * (`admittedUserMessageIds`), or its transcript has the send's `:accepted`
+   * receipt.
+   */
+  public async hasAdmittedUserMessage(
+    target: ChatQueueTarget,
+    userMessageId: string,
+  ): Promise<boolean> {
+    if (this.admittedUserMessageIds(target).has(userMessageId)) return true;
+    const { getChatStateService } = await import('./chat-state-service');
+    return getChatStateService().hasMutation(
+      target,
+      `${target.chatId}:${userMessageId}:accepted`,
     );
   }
 
@@ -8749,6 +8867,29 @@ export class ChatQueueService {
     );
   }
 
+  /**
+   * Takes the queue's recovery guard for one operation. Only the returned
+   * owner releases it: an operation that let go early (Steer at its claim,
+   * Run now before its dispatch) cannot later free a guard a newer operation
+   * took meanwhile (CAN-8967).
+   */
+  private acquireRecoveryGuard(
+    entry: ChatQueueEntry,
+    operation: string,
+  ): symbol {
+    const owner = Symbol(operation);
+    entry.recoveryOwner = owner;
+    entry.recoveryInFlight = true;
+    return owner;
+  }
+
+  /** Releases the recovery guard only while `owner` still holds it. */
+  private releaseRecoveryGuard(entry: ChatQueueEntry, owner: symbol): void {
+    if (entry.recoveryOwner !== owner) return;
+    delete entry.recoveryOwner;
+    entry.recoveryInFlight = false;
+  }
+
   private releaseRecoveryReservation(
     entry: ChatQueueEntry,
     recoveryOwner: symbol,
@@ -9521,19 +9662,20 @@ export class ChatQueueService {
     );
   }
 
-  /** The durable queue snapshot: ids, rows and the in-flight row. */
+  /** The durable queue snapshot: ids, rows, a steer's unclaimed row and the in-flight row. */
   private persistSnapshot(
     target: ChatQueueTarget,
     entry: ChatQueueEntry,
     mutation: ChatQueuePersistenceMutation | undefined,
     write: ChatQueuePersistenceWrite,
   ): void | Promise<void> {
+    const queue = durableQueue(entry);
     return this.dependencies.persistRuntime(
       target,
-      entry.queue.map((message) => message.id),
+      queue.map((message) => message.id),
       entry.turnActive,
       mutation,
-      entry.queue.map(
+      queue.map(
         ({
           id,
           request,

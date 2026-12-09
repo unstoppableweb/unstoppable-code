@@ -55,7 +55,11 @@ import type {
 import { EventEmitter } from 'node:events';
 import type * as ElectronModule from 'electron';
 import type { CanopyClientStreamFrame } from '@canopy/core-client';
-import type { WorkerCodeGraphEventsItem } from '@canopy/protocol/canopy-core';
+import type {
+  WorkerCodeGraphBuildQueue,
+  WorkerCodeGraphBuildQueueEventsItem,
+  WorkerCodeGraphEventsItem,
+} from '@canopy/protocol/canopy-core';
 import {
   createCodeGraphBuildScheduler,
   type CodeGraphBuildHostProcess,
@@ -64,6 +68,26 @@ import {
 } from '@canopy/code-graph/host/build-scheduler';
 import type * as DaemonBuildStatusModule from '../code-graph/daemon-code-graph-build-status';
 import type * as DaemonBuildStatusHostModule from '../code-graph/daemon-code-graph-build-status-host';
+import type {
+  CanopyInstructionOptions,
+  CanopyQueryOptions,
+} from '@canopy/core-runtime';
+import {
+  WORKER_CODE_GRAPH_GRANTS,
+  type CanopyCallerDescriptor,
+  type WorkerCodeGraphBuildCancelParams,
+  type WorkerCodeGraphBuildCancelResult,
+  type WorkerCodeGraphBuildParams,
+  type WorkerCodeGraphBuildQueueGetParams,
+  type WorkerCodeGraphBuildQueueUpdateParams,
+  type WorkerCodeGraphBuildResult,
+} from '@canopy/protocol/canopy-core';
+import type { WorkerCodeGraphDispatcher } from '../canopy-runtime/worker-code-graph-adapter';
+import { createDaemonCodeGraphQueueSource } from '../canopy-runtime/daemon-code-graph-queue';
+import type {
+  DaemonCodeGraphQueueSession,
+  DaemonCodeGraphQueueSource,
+} from '../canopy-runtime/daemon-code-graph-queue';
 
 jest.setTimeout(120_000);
 
@@ -1232,5 +1256,546 @@ describe('CAN-9073: windows show the daemon code graph build status', () => {
         'observer a idle',
       ]);
     });
+  });
+});
+
+describe('CAN-9459: the generation queue handlers have no rollout gate', () => {
+  // The Code Graph rollout flag is retired (CAN-9459). Before, the queue read
+  // and the pushed snapshot answered an empty queue and a reorder refused
+  // "Code Graph controls are unavailable." whenever the flag evaluated off.
+  // Now `code-graph:get-generation-queue` reads `worker.codeGraph.buildQueue.get`
+  // and `code-graph:reorder-generation-queue` sends
+  // `worker.codeGraph.buildQueue.update`, always; request validation stays.
+  type QueueHandler = (event: unknown, ...args: unknown[]) => unknown;
+
+  const CALLER = {
+    principalId: 'principal-1',
+    clientInstanceId: 'client-1',
+    authorityId: 'authority-1',
+    interfaceKind: 'desktop',
+    grants: [],
+  } satisfies CanopyCallerDescriptor;
+
+  const QUEUE: WorkerCodeGraphBuildQueue = {
+    revision: 7,
+    items: [
+      {
+        queueItemId: 'item-running',
+        graphScope: 'worktree',
+        workspaceIds: ['workspace-1'],
+        worktreeId: 'worktree-1',
+        repositoryId: null,
+        workspaceLabel: 'Workspace',
+        label: 'Worktree one',
+        trigger: 'agent',
+        priority: 'agent',
+        state: 'running',
+        reorderable: false,
+        enqueuedAt: '2026-12-07T00:00:00.000Z',
+        startedAt: '2026-12-07T00:00:01.000Z',
+        timing: { queueWaitMs: 1000, runningMs: 500 },
+      },
+      {
+        queueItemId: 'item-queued',
+        graphScope: 'workspace_base',
+        workspaceIds: ['workspace-1'],
+        worktreeId: null,
+        repositoryId: 'repository-1',
+        workspaceLabel: null,
+        label: null,
+        trigger: 'first-build',
+        priority: 'first-build',
+        state: 'queued',
+        reorderable: true,
+        enqueuedAt: '2026-12-07T00:00:02.000Z',
+        startedAt: null,
+        timing: { queueWaitMs: 200, runningMs: null },
+      },
+    ],
+  };
+
+  /** The worker's queue reads and reorders, recorded; nothing else is served. */
+  class QueueDispatcher implements WorkerCodeGraphDispatcher {
+    readonly calls: Array<{
+      name: string;
+      params: unknown;
+      grants: readonly string[] | undefined;
+    }> = [];
+
+    query(
+      name: 'worker.codeGraph.buildQueue.get',
+      params: WorkerCodeGraphBuildQueueGetParams,
+      options: CanopyQueryOptions,
+    ): Promise<WorkerCodeGraphBuildQueue> {
+      this.calls.push({ name, params, grants: options.caller.grants });
+      return Promise.resolve(QUEUE);
+    }
+
+    instruction(
+      name: 'worker.codeGraph.buildQueue.update',
+      params: WorkerCodeGraphBuildQueueUpdateParams,
+      options: CanopyInstructionOptions,
+    ): Promise<WorkerCodeGraphBuildQueue>;
+    instruction(
+      name: 'worker.codeGraph.build.cancel',
+      params: WorkerCodeGraphBuildCancelParams,
+      options: CanopyInstructionOptions,
+    ): Promise<WorkerCodeGraphBuildCancelResult>;
+    instruction(
+      name: 'worker.codeGraph.build',
+      params: WorkerCodeGraphBuildParams,
+      options: CanopyInstructionOptions,
+    ): Promise<WorkerCodeGraphBuildResult>;
+    instruction(
+      name: string,
+      params: unknown,
+      options: CanopyInstructionOptions,
+    ): Promise<
+      | WorkerCodeGraphBuildQueue
+      | WorkerCodeGraphBuildCancelResult
+      | WorkerCodeGraphBuildResult
+    > {
+      this.calls.push({ name, params, grants: options.caller.grants });
+      if (name !== 'worker.codeGraph.buildQueue.update')
+        return Promise.reject(new Error(`unexpected ${name}`));
+      return Promise.resolve({ ...QUEUE, revision: 8 });
+    }
+  }
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('reads, reorders and pushes the queue as the worker answers it', async () => {
+    const handlers = new Map<string, QueueHandler>();
+    const sends: Array<{ channel: string; payload: unknown }> = [];
+    let pushQueue: ((queue: WorkerCodeGraphBuildQueue) => void) | null = null;
+    const dispatcher = new QueueDispatcher();
+    const { calls } = dispatcher;
+
+    let channels: { get: string; reorder: string; changed: string } | null =
+      null;
+    try {
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock('../ipc/register', () => ({
+          registerIpcHandler: (
+            channel: string,
+            handler: QueueHandler,
+          ): void => {
+            handlers.set(channel, handler);
+          },
+        }));
+        jest.doMock('../code-graph/merged-generation-queue', () => ({
+          getDesktopGenerationQueue: (): {
+            subscribe: (
+              listener: (queue: WorkerCodeGraphBuildQueue) => void,
+            ) => () => void;
+          } => ({
+            subscribe: (
+              listener: (queue: WorkerCodeGraphBuildQueue) => void,
+            ): (() => void) => {
+              pushQueue = listener;
+              return () => {
+                pushQueue = null;
+              };
+            },
+          }),
+        }));
+        jest.doMock('../lib/window-send', () => ({
+          sendToWindow: (
+            _window: unknown,
+            channel: string,
+            payload: unknown,
+          ): void => {
+            sends.push({ channel, payload });
+          },
+        }));
+        const electron: typeof ElectronModule = await import('electron');
+        jest
+          .spyOn(electron.BrowserWindow, 'getAllWindows')
+          .mockReturnValue([new electron.BrowserWindow()]);
+        const { IPC_CHANNELS } = await import('@canopy/desktop-shared/types');
+        const { registerCodeGraphHandlers } = await import('../ipc/code-graph');
+        registerCodeGraphHandlers({ dispatcher, resolveCaller: () => CALLER });
+        channels = {
+          get: IPC_CHANNELS.codeGraphGetGenerationQueue,
+          reorder: IPC_CHANNELS.codeGraphReorderGenerationQueue,
+          changed: IPC_CHANNELS.codeGraphGenerationQueueChanged,
+        };
+      });
+    } finally {
+      jest.dontMock('../ipc/register');
+      jest.dontMock('../code-graph/merged-generation-queue');
+      jest.dontMock('../lib/window-send');
+    }
+    if (channels === null) throw new Error('code graph handlers did not load');
+    const { get, reorder, changed } = channels;
+    const read = handlers.get(get);
+    const move = handlers.get(reorder);
+    if (!read || !move) throw new Error('queue handlers were not registered');
+
+    const snapshot = {
+      revision: 7,
+      entries: [
+        {
+          id: 'item-running',
+          scope: 'worktree',
+          workspaceIds: ['workspace-1'],
+          workspaceLabel: 'Workspace',
+          worktreeId: 'worktree-1',
+          label: 'Worktree one',
+          trigger: 'agent',
+          queuedAt: Date.parse('2026-12-07T00:00:00.000Z'),
+          startedAt: Date.parse('2026-12-07T00:00:01.000Z'),
+          status: 'running',
+          reorderable: false,
+        },
+        {
+          id: 'item-queued',
+          scope: 'workspace-shadow',
+          workspaceIds: ['workspace-1'],
+          repositoryId: 'repository-1',
+          trigger: 'first-build',
+          queuedAt: Date.parse('2026-12-07T00:00:02.000Z'),
+          startedAt: null,
+          status: 'queued',
+          reorderable: true,
+        },
+      ],
+    };
+    await expect(read({})).resolves.toEqual(snapshot);
+    await expect(
+      move({}, { revision: 7, orderedQueuedEntryIds: ['item-queued'] }),
+    ).resolves.toEqual({ ...snapshot, revision: 8 });
+    // A malformed reorder is still refused before the worker is asked.
+    await expect(move({}, { revision: 'seven' })).resolves.toEqual({
+      ok: false,
+      code: 'invalid-request',
+      message: 'The queue reorder request is invalid.',
+    });
+    expect(calls).toEqual([
+      {
+        name: 'worker.codeGraph.buildQueue.get',
+        params: {},
+        grants: [WORKER_CODE_GRAPH_GRANTS.read],
+      },
+      {
+        name: 'worker.codeGraph.buildQueue.update',
+        params: { expectedRevision: 7, orderedQueueItemIds: ['item-queued'] },
+        grants: [WORKER_CODE_GRAPH_GRANTS.write],
+      },
+    ]);
+
+    // The pushed snapshot carries the whole queue too.
+    if (pushQueue === null) throw new Error('queue broadcast not installed');
+    const push: (queue: WorkerCodeGraphBuildQueue) => void = pushQueue;
+    push(QUEUE);
+    expect(sends).toEqual([{ channel: changed, payload: snapshot }]);
+  });
+});
+
+describe('CAN-9281: the daemon generation queue follows its lease', () => {
+  // CAN-9281: the daemon's half of Electron main's merged generation queue
+  // opens its stream again once a lease is next active, whether the lease
+  // reconnected onto another connection or the daemon ended the stream on the
+  // same one. A refused stream stays refused, and nothing opens after close.
+  type QueueFrame = CanopyClientStreamFrame<
+    WorkerCodeGraphBuildQueueEventsItem,
+    unknown
+  >;
+  type QueueClient = DaemonCodeGraphQueueSession['client'];
+
+  /** A connection the source can open the queue stream on. */
+  interface QueueConnection {
+    readonly client: QueueClient;
+    /** How many times the source opened the stream on this connection. */
+    opened(): number;
+    /** The streams the source opened on this connection, in order. */
+    streams(): string[];
+    queue(revision: number): void;
+    /** The daemon ends the stream, as it does when the lease ends. */
+    end(): void;
+    /** Drops the connection, as a closed socket does. */
+    drop(): void;
+  }
+
+  /** A daemon session whose lease can drop and reconnect onto another connection. */
+  interface LeaseSession {
+    readonly session: DaemonCodeGraphQueueSession;
+    /** Drops the connection and leaves the lease reconnecting. */
+    dropAndReconnect(): void;
+    /** The lease adopts another connection and acquires on it. */
+    adopt(next: QueueConnection): void;
+    /** The acquire answered: the lease is active on the adopted connection. */
+    activate(): void;
+  }
+
+  const sources: DaemonCodeGraphQueueSource[] = [];
+
+  afterEach(() => {
+    for (const source of sources.splice(0)) source.close();
+  });
+
+  function newSource(): DaemonCodeGraphQueueSource {
+    const source = createDaemonCodeGraphQueueSource();
+    sources.push(source);
+    return source;
+  }
+
+  async function flushQueueTicks(): Promise<void> {
+    for (let i = 0; i < 5; i += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
+
+  const queueAt = (revision: number): WorkerCodeGraphBuildQueue => ({
+    revision,
+    items: [],
+  });
+
+  function queueConnection(
+    options: { refuse?: boolean; log?: string[] } = {},
+  ): QueueConnection {
+    const aborter = new AbortController();
+    let listener: ((frame: QueueFrame) => void) | null = null;
+    const streams: string[] = [];
+    let sequence = 0;
+    const cursor = (): { daemonEpoch: string; sequence: number } => ({
+      daemonEpoch: 'epoch',
+      sequence: (sequence += 1),
+    });
+    return {
+      client: {
+        signal: aborter.signal,
+        openStream: (name) => {
+          streams.push(name);
+          if (options.refuse === true)
+            return Promise.reject(new Error('Unknown stream'));
+          return Promise.resolve({
+            requestId: 'stream',
+            openResult: {
+              subscriptionId: 'subscription',
+              acceptedCursor: null,
+            },
+            frames: {
+              [Symbol.asyncIterator]: (): AsyncIterator<QueueFrame> => ({
+                next: () => Promise.resolve({ done: true, value: undefined }),
+              }),
+            },
+            onFrame: (next: (frame: QueueFrame) => void): (() => void) => {
+              listener = next;
+              return () => {
+                listener = null;
+              };
+            },
+            close: (): void => {
+              options.log?.push('stream closed');
+            },
+          });
+        },
+        instruction: (): Promise<never> =>
+          Promise.reject(new Error('Not used here.')),
+      },
+      opened: () => streams.length,
+      streams: () => [...streams],
+      queue: (revision): void => {
+        listener?.({
+          kind: 'item',
+          cursor: cursor(),
+          item: { queue: queueAt(revision) },
+        });
+      },
+      end: (): void => {
+        listener?.({
+          kind: 'end',
+          cursor: cursor(),
+          outcome: 'completed',
+          error: null,
+        });
+      },
+      drop: (): void => aborter.abort(),
+    };
+  }
+
+  function leaseSession(first: QueueConnection): LeaseSession {
+    let current = first;
+    const lease = { state: 'active' };
+    return {
+      session: {
+        lease,
+        get client() {
+          return current.client;
+        },
+      },
+      dropAndReconnect: (): void => {
+        lease.state = 'reconnecting';
+        current.drop();
+      },
+      adopt: (next): void => {
+        current = next;
+        lease.state = 'acquiring';
+      },
+      activate: (): void => {
+        lease.state = 'active';
+      },
+    };
+  }
+
+  /** Lease-active listeners, as Electron main's daemon access keeps them. */
+  function leaseActivations(log?: string[]): {
+    readonly listeners: Set<() => void>;
+    subscriptions(): number;
+    readonly subscribe: (listener: () => void) => () => void;
+    /** A lease is active again: every current listener runs. */
+    fire(): void;
+  } {
+    const listeners = new Set<() => void>();
+    let subscriptions = 0;
+    return {
+      listeners,
+      subscriptions: () => subscriptions,
+      subscribe: (listener) => {
+        subscriptions += 1;
+        listeners.add(listener);
+        return () => {
+          log?.push('unfollow');
+          listeners.delete(listener);
+        };
+      },
+      fire: (): void => {
+        for (const listener of Array.from(listeners)) listener();
+      },
+    };
+  }
+
+  it('opens on the adopted connection only once its lease is active, in reconnect order', async () => {
+    const source = newSource();
+    const first = queueConnection();
+    const lease = leaseSession(first);
+    source.observe(lease.session);
+    await flushQueueTicks();
+    first.queue(4);
+    expect(source.current()).toEqual(queueAt(4));
+
+    // A reach while the lease reconnects, then while it acquires on the
+    // adopted connection: neither opens anything.
+    lease.dropAndReconnect();
+    source.observe(lease.session);
+    await flushQueueTicks();
+    expect(source.current()).toBeNull();
+    const second = queueConnection();
+    lease.adopt(second);
+    source.observe(lease.session);
+    await flushQueueTicks();
+    expect(second.opened()).toBe(0);
+
+    lease.activate();
+    source.reattach();
+    await flushQueueTicks();
+    expect(first.opened()).toBe(1);
+    expect(second.streams()).toEqual(['worker.codeGraph.buildQueue.events']);
+    expect(source.client()).toBe(second.client);
+    // A restarted daemon's revisions start again.
+    second.queue(1);
+    expect(source.current()).toEqual(queueAt(1));
+  });
+
+  it('opens an ended stream again on the same connection once a lease is next active', async () => {
+    const source = newSource();
+    const daemon = queueConnection();
+    const lease = leaseSession(daemon);
+    source.observe(lease.session);
+    await flushQueueTicks();
+    daemon.queue(2);
+    daemon.end();
+    await flushQueueTicks();
+    expect(source.current()).toBeNull();
+    source.observe(lease.session);
+    await flushQueueTicks();
+    expect(daemon.opened()).toBe(1);
+
+    source.reattach();
+    await flushQueueTicks();
+    expect(daemon.opened()).toBe(2);
+    expect(source.client()).toBe(daemon.client);
+    daemon.queue(3);
+    expect(source.current()).toEqual(queueAt(3));
+  });
+
+  it('keeps a refused stream refused on that connection after a lease is next active', async () => {
+    const source = newSource();
+    const daemon = queueConnection({ refuse: true });
+    source.observe(leaseSession(daemon).session);
+    await flushQueueTicks();
+    source.reattach();
+    await flushQueueTicks();
+    expect(daemon.opened()).toBe(1);
+    expect(source.client()).toBeNull();
+    expect(source.current()).toBeNull();
+  });
+
+  it('opens nothing once closed', async () => {
+    const source = newSource();
+    const daemon = queueConnection();
+    const lease = leaseSession(daemon);
+    source.observe(lease.session);
+    await flushQueueTicks();
+    daemon.queue(1);
+    source.close();
+    const other = queueConnection();
+    source.reattach();
+    source.observe(lease.session);
+    source.observe(leaseSession(other).session);
+    await flushQueueTicks();
+    expect(daemon.opened()).toBe(1);
+    expect(other.opened()).toBe(0);
+    expect(source.client()).toBeNull();
+    expect(source.current()).toBeNull();
+  });
+
+  it('follows lease activations once, and an activation opens the stream again', async () => {
+    const source = newSource();
+    const leases = leaseActivations();
+    source.followLeases(leases.subscribe);
+    source.followLeases(leases.subscribe);
+    expect(leases.subscriptions()).toBe(1);
+    expect(leases.listeners.size).toBe(1);
+
+    // The daemon ends the stream as the lease ends, then the connection drops
+    // and the lease reconnects onto another one.
+    const first = queueConnection();
+    const lease = leaseSession(first);
+    source.observe(lease.session);
+    await flushQueueTicks();
+    first.end();
+    lease.dropAndReconnect();
+    const second = queueConnection();
+    lease.adopt(second);
+    await flushQueueTicks();
+    expect(second.opened()).toBe(0);
+
+    lease.activate();
+    leases.fire();
+    await flushQueueTicks();
+    expect(second.opened()).toBe(1);
+    expect(source.client()).toBe(second.client);
+  });
+
+  it('stops following lease activations before it closes, so a later activation opens nothing', async () => {
+    const source = newSource();
+    const log: string[] = [];
+    const leases = leaseActivations(log);
+    const daemon = queueConnection({ log });
+    source.followLeases(leases.subscribe);
+    source.observe(leaseSession(daemon).session);
+    await flushQueueTicks();
+
+    source.close();
+    expect(log).toContain('stream closed');
+    expect(log.indexOf('unfollow')).toBeLessThan(log.indexOf('stream closed'));
+    expect(leases.listeners.size).toBe(0);
+    leases.fire();
+    await flushQueueTicks();
+    expect(daemon.opened()).toBe(1);
   });
 });

@@ -42,8 +42,6 @@ import {
 } from '@canopy/desktop-shared/types';
 import { useCurrentUiStateStore } from '@/stores/currentUiStateStore';
 import { activeBotProjectId } from '@/lib/bots/active-bot';
-import { getLabsFeatureEnabled } from '@/stores/labsExperimentsStore';
-import { ORCHESTRATOR_PAGE_EXPERIMENT_ID } from '@/lib/orchestratorPageExperiment';
 import { useChatStore } from '@/stores/chatStore';
 import { configuredBotStartSelection } from '@/stores/chat/defaults';
 import { useNavigationStore } from '@/stores/navigationStore';
@@ -461,13 +459,9 @@ export const useAppAdvisorStore = create<AppAdvisorStore>((set, get) => ({
       .catch(() => undefined);
   },
   expandDialog: (): void => {
-    // The Orchestrator page experiment opens the page in the main window;
-    // otherwise the separate window, as before.
-    const layout = getLabsFeatureEnabled(ORCHESTRATOR_PAGE_EXPERIMENT_ID)
-      ? 'docked'
-      : 'full';
+    // Open full window opens the Orchestrator page in the main window.
     void window.api.appAdvisor
-      .openWindow({ layout, focus: true })
+      .openWindow({ layout: 'docked', focus: true })
       .then((state) => get().syncWindowState(state))
       .catch(() => undefined);
   },

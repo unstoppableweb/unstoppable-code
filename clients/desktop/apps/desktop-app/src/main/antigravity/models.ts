@@ -1,5 +1,3 @@
-import { getFeatureFlagService } from '../feature-flags';
-import { isAntigravityHarnessEnabled } from './feature-flag';
 import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -44,7 +42,6 @@ let checkedAt = 0;
 let generation = 0;
 /** Bumped by a turn that saw catalog drift; a running probe must not hide it. */
 let staleEpoch = 0;
-let observingRollout = false;
 /** One discovery, including its per-model probes, never outlives this. */
 const DISCOVERY_DEADLINE_MS = 60_000;
 const CATALOG_FRESHNESS_MS = 15_000;
@@ -53,26 +50,8 @@ function freshAvailability(): boolean | undefined {
   return Date.now() - checkedAt < CATALOG_FRESHNESS_MS ? available : undefined;
 }
 
-/** Fence probes across disable/re-enable without changing the saved connection. */
-function observeRollout(): void {
-  if (observingRollout) return;
-  observingRollout = true;
-  let enabled = isAntigravityHarnessEnabled();
-  getFeatureFlagService().onSnapshotChanged(() => {
-    const next = isAntigravityHarnessEnabled();
-    if (next === enabled) return;
-    enabled = next;
-    invalidateAntigravityModels();
-    // Hydrated Portal catalogs need an explicit push; renderer registry
-    // broadcasts alone do not refresh their chat-summary projections.
-    void import('../remote-projection/agent-catalog-compatibility')
-      .then(({ notifyModelCatalogChanged }) => notifyModelCatalogChanged())
-      .catch(() => undefined);
-  });
-}
-
 export function peekAntigravityAvailability(): boolean | undefined {
-  return isAntigravityHarnessEnabled() ? available : false;
+  return available;
 }
 
 let defaultDiscovery:
@@ -96,7 +75,6 @@ async function publishDiscovery(): Promise<void> {
 
 /** An explicitly saved Google default can start discovery on a cold catalog. */
 export function ensureAntigravityDefaultAvailability(): Promise<boolean> {
-  if (!isAntigravityHarnessEnabled()) return Promise.resolve(false);
   const startedGeneration = generation;
   if (defaultDiscovery?.generation === startedGeneration)
     return defaultDiscovery.promise;
@@ -150,7 +128,6 @@ export async function refreshAntigravityModels(options?: {
 export async function checkAntigravityModels({
   recheck = false,
 }: { recheck?: boolean } = {}): Promise<ModelDiscoveryResult> {
-  observeRollout();
   const mine = generation;
   const previousDiscovery = peekAntigravityDiscovery();
   const scanAtStart = latestScan;
@@ -357,13 +334,12 @@ function beginDiscovery(): void {
  * The Usage surfaces' explicit account read. The plan label is only kept in
  * memory and only discovery writes it, so after a restart nothing shows it
  * until something rediscovers. This runs that discovery once per launch or
- * invalidation (sign-in, disconnect and rollout clear the label). A read
+ * invalidation (sign-in and disconnect clear the label). A read
  * that failed is not retried here: the card points at Refresh models in
  * Settings for that, so a Usage visit never reopens Google repeatedly. It
  * never starts Google when no CLI is installed.
  */
 export async function refreshAntigravityAccount(): Promise<void> {
-  if (!isAntigravityHarnessEnabled()) return;
   if (peekAntigravityAccount() !== undefined) return;
   if (!(await antigravityRuntimeStatus()).installed) return;
   await ensureAntigravityDefaultAvailability();

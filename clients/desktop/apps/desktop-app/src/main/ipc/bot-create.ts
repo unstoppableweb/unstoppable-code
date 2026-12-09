@@ -58,7 +58,8 @@ const PERSON_CALLER: CanopyCallerDescriptor = {
   grants: [BOT_GRANTS.read, BOT_GRANTS.write],
 };
 
-const createRequestSchema = z.strictObject({
+/** The dialog's request, also journaled by a legacy task migration. */
+export const BotCreateRequestSchema = z.strictObject({
   idempotencyKey: z
     .string()
     .min(8)
@@ -70,6 +71,7 @@ const createRequestSchema = z.strictObject({
   pins: z.array(z.string().min(1).max(512)).max(BOT_PLACEMENT_MAX_PINS),
   instructions: z.string().max(BOT_CREATE_MAX_INSTRUCTIONS_LENGTH).optional(),
 });
+export type BotCreateFields = z.output<typeof BotCreateRequestSchema>;
 
 /** Registry refusals the dialog shows as they are. */
 const REGISTRY_REASONS: readonly BotCreateFailureReason[] = [
@@ -79,16 +81,20 @@ const REGISTRY_REASONS: readonly BotCreateFailureReason[] = [
   'experiment_off',
 ];
 
-export interface BotCreateHandlerDependencies {
-  /** True only for the live main frame of this computer's own app window. */
-  isTrustedSender: (event: IpcMainInvokeEvent) => boolean;
-  isEnabled: () => boolean;
+/** What creating a Bot as the person reads and writes. */
+export interface BotCreateDependencies {
   runtime: () => Pick<DesktopCanopyDispatcher, 'instruction'>;
   readInstructions: (botId: BotId) => Promise<AppAdvisorClaudeMdLoadResponse>;
   saveInstructions: (
     botId: BotId,
     request: AppAdvisorClaudeMdSaveRequest,
   ) => Promise<unknown>;
+}
+
+export interface BotCreateHandlerDependencies extends BotCreateDependencies {
+  /** True only for the live main frame of this computer's own app window. */
+  isTrustedSender: (event: IpcMainInvokeEvent) => boolean;
+  isEnabled: () => boolean;
 }
 
 /** A core refusal is definite; anything else may have written. */
@@ -106,57 +112,78 @@ function failureReason(error: unknown): BotCreateFailureReason {
   );
 }
 
+/**
+ * Creates the Bot as the person under `bots.new:<key>`, then saves its
+ * instructions once. A replay of the same request after an unknown outcome
+ * returns the Bot already created and saves what is still missing.
+ */
+export async function createBotAsPerson(
+  dependencies: BotCreateDependencies,
+  request: BotCreateFields,
+): Promise<BotCreateResponse> {
+  const { idempotencyKey, instructions, ...fields } = request;
+  const metadata = { idempotencyKey: `bots.new:${idempotencyKey}` };
+  let bot: BotRecord;
+  try {
+    ({ bot } = await dependencies.runtime().instruction(
+      'core.bots.create',
+      {
+        name: fields.name,
+        description: fields.description,
+        ...(fields.glyph === undefined ? {} : { glyph: fields.glyph }),
+        pins: fields.pins,
+        _meta: metadata,
+      },
+      { caller: PERSON_CALLER, metadata },
+    ));
+  } catch (error) {
+    return { ok: false, reason: failureReason(error) };
+  }
+  return {
+    ok: true,
+    bot,
+    instructionsSaved: await saveBotInstructionsAsPerson(
+      dependencies,
+      bot.botId,
+      instructions,
+    ),
+  };
+}
+
+/** Saves the person's text unless the home already holds it; false on failure. */
+export async function saveBotInstructionsAsPerson(
+  dependencies: Pick<
+    BotCreateDependencies,
+    'readInstructions' | 'saveInstructions'
+  >,
+  botId: BotId,
+  instructions: string | undefined,
+): Promise<boolean> {
+  if (instructions === undefined) return true;
+  try {
+    const current = await dependencies.readInstructions(botId);
+    if (current.content !== instructions)
+      await dependencies.saveInstructions(botId, {
+        content: instructions,
+        revision: current.revision,
+      });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function createBotCreateHandler(
   dependencies: BotCreateHandlerDependencies,
 ): (event: IpcMainInvokeEvent, request: unknown) => Promise<BotCreateResponse> {
-  /** Saves the person's text unless the home already holds it. */
-  async function saveInstructions(
-    botId: BotId,
-    content: string,
-  ): Promise<boolean> {
-    try {
-      const current = await dependencies.readInstructions(botId);
-      if (current.content === content) return true;
-      await dependencies.saveInstructions(botId, {
-        content,
-        revision: current.revision,
-      });
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
   return async (event, request) => {
     if (!dependencies.isTrustedSender(event))
       throw new Error('New Bot creates only in this computer’s app window.');
-    const parsed = createRequestSchema.safeParse(request);
+    const parsed = BotCreateRequestSchema.safeParse(request);
     if (!parsed.success) throw new Error('Invalid New Bot request.');
     if (!dependencies.isEnabled())
       return { ok: false, reason: 'experiment_off' };
-    const { idempotencyKey, instructions, ...fields } = parsed.data;
-    const metadata = { idempotencyKey: `bots.new:${idempotencyKey}` };
-    let bot: BotRecord;
-    try {
-      ({ bot } = await dependencies.runtime().instruction(
-        'core.bots.create',
-        {
-          name: fields.name,
-          description: fields.description,
-          ...(fields.glyph === undefined ? {} : { glyph: fields.glyph }),
-          pins: fields.pins,
-          _meta: metadata,
-        },
-        { caller: PERSON_CALLER, metadata },
-      ));
-    } catch (error) {
-      return { ok: false, reason: failureReason(error) };
-    }
-    const instructionsSaved =
-      instructions === undefined
-        ? true
-        : await saveInstructions(bot.botId, instructions);
-    return { ok: true, bot, instructionsSaved };
+    return createBotAsPerson(dependencies, parsed.data);
   };
 }
 

@@ -21,36 +21,21 @@ import {
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
 import { validateWorktreeChatScope } from '../lib/validation';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { getFeatureFlagService } from '../feature-flags';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 const PERSONAL_WORK_OWNER: WorkOwner = { kind: 'personal' };
 
 export function resolveEnforcementOwner(
   owner: WorkOwner | undefined,
 ): WorkOwner | undefined {
-  try {
-    return getFeatureFlagService().isEnabled(
-      CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-    )
-      ? owner
-      : undefined;
-  } catch {
-    return undefined;
-  }
+  return organizationProjectsAvailable() ? owner : undefined;
 }
 
 export function shouldRecordUnknownEnforcementOwner(
   owner: WorkOwner | undefined,
 ): boolean {
   if (owner !== undefined) return false;
-  try {
-    return getFeatureFlagService().isEnabled(
-      CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-    );
-  } catch {
-    return false;
-  }
+  return organizationProjectsAvailable();
 }
 
 /** Where the work runs. An absent project is work outside any workspace. */
@@ -181,8 +166,8 @@ async function captureNavigationContext(): Promise<WorkspaceContext> {
 
 /**
  * Owner of background work (pipeline steps, automations, hooks), captured by
- * the run's persisted `execution_context`. A run without one (flag off when it
- * started, a CLI run, or a run from before capture existed) is resolved in the
+ * the run's persisted `execution_context`. A run without one (organization
+ * projects off when it started, a CLI run, or a run from before capture existed) is resolved in the
  * Personal context, matching `authorizeBackgroundExecution`. A malformed value
  * omits the claim.
  */

@@ -1,5 +1,4 @@
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import { useCloudAccountAvailable } from '@/lib/cloud-account';
 import { useEffect, useLayoutEffect, useMemo, useRef, type JSX } from 'react';
 import { useOnboardingTipsStore } from '@canopy/app-state';
 import { ReleaseHighlightsDialog } from '@canopy/ui-shared/components';
@@ -32,9 +31,8 @@ interface ReleaseHighlightsHostProps {
 export function ReleaseHighlightsHost({
   ready,
 }: ReleaseHighlightsHostProps): JSX.Element | null {
-  const enabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopySharedReleaseNotesEnabled.key),
-  );
+  // Release notes come from the hosted app; a local-only build has none.
+  const enabled = useCloudAccountAvailable();
   const initialSnapshot = useReleaseHighlightsStore((s) => s.initialSnapshot);
   const presentation = useReleaseHighlightsStore((s) => s.presentation);
   const automaticStatus = useReleaseHighlightsStore((s) => s.automaticStatus);

@@ -70,9 +70,10 @@ export function createWorktreeCreationActions({
       if (!item || item.type === 'cowork') return undefined;
       const attempt = beginAttempt(JSON.stringify(['create', projectId]));
 
-      // Immediately uncollapse and show loading placeholder
+      // Immediately uncollapse and show loading placeholder; an agent's
+      // create (CAN-9531) leaves a collapsed project collapsed.
       const expanding = get().projects.map((p) => {
-        if (p.id !== projectId) return p;
+        if (p.id !== projectId || options?.background) return p;
         return { ...p, collapsed: false };
       });
       const nextCreating = new Set(get().creatingWorktreeForProject);
@@ -142,6 +143,7 @@ export function createWorktreeCreationActions({
             set,
             {
               select: options?.select,
+              background: options?.background,
               onRegistered: options?.onRegistered,
               suppressStartPage: options?.suppressStartPage,
               eagerChat: !options?.existingBranch,
@@ -197,6 +199,7 @@ export function createWorktreeCreationActions({
           set,
           {
             select: options?.select,
+            background: options?.background,
             onRegistered: options?.onRegistered,
             suppressStartPage: options?.suppressStartPage,
             eagerChat: !options?.existingBranch,

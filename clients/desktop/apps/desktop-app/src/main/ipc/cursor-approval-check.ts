@@ -1,7 +1,4 @@
-import {
-  isCursorHarnessEnabled,
-  assertCursorHarnessEnabled,
-} from '../cursor/feature-flag';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { app, BrowserWindow, type WebContents } from 'electron';
 import {
   IPC_CHANNELS,
@@ -23,9 +20,7 @@ export async function shutdownCursorApprovalChecks(): Promise<void> {
 /** Local developer surface only. It does not register a general chat harness. */
 export function registerCursorApprovalCheckHandlers(): void {
   const available = (): boolean =>
-    isCursorHarnessEnabled() &&
-    !app.isPackaged &&
-    process.platform === 'darwin';
+    !app.isPackaged && hostOperatingSystem() === 'darwin';
   const cancel = async (sender: WebContents): Promise<void> => {
     const run = active.get(sender.id);
     run?.controller.abort();
@@ -39,7 +34,6 @@ export function registerCursorApprovalCheckHandlers(): void {
   registerIpcHandler<[string], CursorApprovalCheckResult>(
     IPC_CHANNELS.cursorApprovalCheckRun,
     async (event, binaryPath) => {
-      assertCursorHarnessEnabled();
       if (!available())
         throw new Error(
           'Cursor approval checks are available in local macOS builds only.',
@@ -65,7 +59,6 @@ export function registerCursorApprovalCheckHandlers(): void {
         // Keep the SDK and child-process code off the normal startup path.
         const { runCursorApprovalCheck } =
           await import('../cursor/approval-check');
-        assertCursorHarnessEnabled();
         return runCursorApprovalCheck({
           binaryPath,
           signal: controller.signal,

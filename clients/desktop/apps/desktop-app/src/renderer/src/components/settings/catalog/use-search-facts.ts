@@ -11,7 +11,7 @@ import { useClaudeMods } from '@canopy/ui-app/capability';
 import { desktopMemorySyncClient } from '@/client/ipc-local-memory-client';
 import { isDesktopSharedSidebarEnabled } from '@/components/sidebar/desktop-shared-sidebar-flag';
 import { useAiCreditsAvailability } from '@/hooks/useAiCreditsAvailability';
-import { useCodeGraphExperimentEnabled } from '@/hooks/useCodeGraphExperimentEnabled';
+import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
 import { useDesktopSharedArtifactsEnabled } from '@/hooks/useDesktopSharedArtifactsHost';
 import { getBrandHostedServicesUrl } from '@/lib/brand';
 import { useClaudeTuiChatsEnabled } from '@/lib/claude-tui-chats';
@@ -96,10 +96,7 @@ function readMemorySyncSwitchShown(): Promise<boolean> {
  */
 export function useSettingsSearchFacts(): SettingsSearchFacts {
   const digests = useFlag(CLIENT_FEATURE_FLAGS.canopyDigestsEnabled.key);
-  const voice = useFlag(CLIENT_FEATURE_FLAGS.canopyVoiceFeatures.key);
-  const orgProjects = useFlag(
-    CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-  );
+  const orgProjects = useCanopyOrgProjectsEnabled();
   const ledger = useFlag(CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.key);
   const learnFromChats = useFlag(
     CLIENT_FEATURE_FLAGS.canopyDesktopMemoryLearnFromChats.key,
@@ -110,7 +107,6 @@ export function useSettingsSearchFacts(): SettingsSearchFacts {
   const hostedAccount = useHostedAccountSignedIn();
   const capabilities = useOptionalCanopyClient()?.capabilities;
   const sharedArtifacts = useDesktopSharedArtifactsEnabled();
-  const codeGraph = useCodeGraphExperimentEnabled();
   const claudeTuiChats = useClaudeTuiChatsEnabled();
   const claudeMods = useClaudeMods().state?.enabled === true;
   const tips = useTipsToShowAgain();
@@ -152,13 +148,14 @@ export function useSettingsSearchFacts(): SettingsSearchFacts {
     orgProjects,
     ledger,
     learnFromChats,
-    codeGraph,
+    codeGraph: true,
     claudeTuiChats,
     claudeTuiWorkers,
     claudeMods: capabilities?.claudeModAdmission === true && claudeMods,
     macOS: window.platform === 'darwin',
     dictation: isVoiceDictationPlatform(localPlatform()),
-    voice,
+    // Read aloud and voice mode ship on every desktop (CAN-8467).
+    voice: true,
     launchAtLogin: launchAtLoginRendererPlatform() !== 'linux',
     tips: tips.ready && tips.retired,
     telemetrySharing,

@@ -6,7 +6,6 @@ import type { ProjectStartPage } from '@canopy/protocol/start-page';
 import { readCanopyJson } from './canopy-json';
 import { getWorktreeDir, getWorkspaceWorktreeRootRepoDir } from './paths';
 import { resolveProjectReferenceRepoPath } from './project-reference-repo';
-import { isStartPageFeatureEnabled } from './start-page-feature-flag';
 import { readWorkspaceConfig } from './workspace-persistence';
 import { resolveWorkspaceReferenceRepoPath } from './workspace-reference-repo';
 
@@ -20,8 +19,6 @@ export async function resolveProjectStartPage({
   projectId,
   worktreeId,
 }: ResolveProjectStartPageRequest): Promise<ResolvedProjectStartPage | null> {
-  if (!isStartPageFeatureEnabled()) return null;
-
   const config = await readWorkspaceConfig(projectId);
   if (config.type === 'cowork') {
     return config.cowork?.startPage

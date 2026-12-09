@@ -88,6 +88,15 @@ export class RemotePushSummaryAccumulator {
   constructor(
     private readonly getInterest: () => ChatInterestDeclaration | undefined,
     private readonly record: (summary: RemotePushSummary) => void,
+    /**
+     * Runs after each window, the last one at close included, so the
+     * session's other diagnostics share this window. `recorded` says whether
+     * this window wrote a record.
+     */
+    private readonly onWindow?: (window: {
+      closing: boolean;
+      recorded: boolean;
+    }) => void,
   ) {
     this.timer = setInterval(() => this.flush(), WINDOW_MS);
     this.timer.unref?.();
@@ -211,13 +220,13 @@ export class RemotePushSummaryAccumulator {
     summary.windowMs = Math.max(0, now - this.windowStartedAt);
     this.windowStartedAt = now;
     this.summary = emptySummary(WINDOW_MS);
-    if (
+    const recorded =
       summary.chatState.pushes +
         summary.chatEvent.pushes +
         summary.terminal.pushes +
         summary.other.pushes >
-      0
-    )
-      this.record(summary);
+      0;
+    if (recorded) this.record(summary);
+    this.onWindow?.({ closing: this.closed, recorded });
   }
 }

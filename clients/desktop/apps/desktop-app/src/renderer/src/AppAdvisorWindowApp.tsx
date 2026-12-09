@@ -82,8 +82,6 @@ import { useRendererDiagnostics } from '@/lib/renderer-diagnostics';
 import { applyDisplayPreferences } from '@/lib/theme';
 import { useInAppNotificationPlacement } from '@/lib/useInAppNotificationPlacement';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
-import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
-import { ORCHESTRATOR_PAGE_EXPERIMENT_ID } from '@/lib/orchestratorPageExperiment';
 import {
   ensureArchivedContainersSubscription,
   useArchivedContainersStore,
@@ -183,9 +181,6 @@ export function AppAdvisorWindowApp(): JSX.Element {
   // Docked in the main window's content area, the page draws only its panel
   // cards; the window material around them is the main window's.
   const docked = useAppAdvisorStore((s) => s.layout === 'docked');
-  // Subscribes this window to main's Labs snapshot early, so the floating
-  // panel's Open full window knows whether the Orchestrator page is on.
-  useLabsExperimentEnabled(ORCHESTRATOR_PAGE_EXPERIMENT_ID);
   // Before paint, so no frame shows the body's background behind the panel.
   useLayoutEffect(() => {
     document.body.toggleAttribute('data-app-advisor-floating', floating);

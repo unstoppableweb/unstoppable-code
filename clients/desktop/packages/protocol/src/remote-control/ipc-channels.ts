@@ -25,6 +25,8 @@ export const REMOTE_IPC_CHANNELS = {
   homeListBranchTargets: 'home:list-branch-targets',
   activityFileDiff: 'activity:file-diff',
   activityReadChatWorkflowRun: 'activity:read-chat-workflow-run',
+  activityReadChatWorkflowAgentTranscript:
+    'activity:read-chat-workflow-agent-transcript',
   activityStopBgProcess: 'activity:stop-bg-process',
   // Harness setup (gap 1 of CAN-6718): the managed Antigravity CLI.
   antigravityRuntimeCancel: 'antigravity-runtime:cancel',

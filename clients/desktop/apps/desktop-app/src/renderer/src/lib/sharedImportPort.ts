@@ -1,12 +1,9 @@
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type { SharedImportPort } from '@canopy/desktop-shared/lib/shared-import/port';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import { organizationProjectsAvailable } from '@/hooks/useCanopyOrgProjectsEnabled';
 
 /** Whether scoped skill installs are receipt-bound (context enforcement). */
 export function sharedSkillReceiptsEnforced(): boolean {
-  return useFeatureFlagsStore
-    .getState()
-    .isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key);
+  return organizationProjectsAvailable();
 }
 
 /** The window's preload APIs, read when an import runs. */

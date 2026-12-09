@@ -1,6 +1,4 @@
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { readCoworkFolderMissing } from '@canopy/protocol/canopy-core';
-import { useFeatureFlagsStore } from './featureFlagsStore';
 import { useWorkspaceContextStore } from './workspaceContextStore';
 // Renderer-side mirror of the persisted automations (triggered activities)
 // list. The main-process automations service is the source of truth: this
@@ -29,6 +27,7 @@ import type {
   ScheduledActivity,
   ScheduledActivityRun,
 } from '@canopy/desktop-shared/types';
+import { organizationProjectsAvailable } from '@/hooks/useCanopyOrgProjectsEnabled';
 
 export interface AutomationsStore {
   activities: ScheduledActivity[];
@@ -107,9 +106,7 @@ function getApi(): typeof window.api.automations | undefined {
 }
 
 function resourceContextGeneration(): number | undefined {
-  return useFeatureFlagsStore
-    .getState()
-    .isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key)
+  return organizationProjectsAvailable()
     ? useWorkspaceContextStore.getState().appliedGeneration
     : undefined;
 }

@@ -12,8 +12,7 @@ import type { AgentJsonSchema } from './definition';
  * named secrets, then uses them by name; values never appear in a tool
  * argument or result. Desktop and the cloud (Agentic Core) take these
  * schemas, results and fixed texts unchanged, so the model sees the same
- * contract everywhere. No surface offers the tools yet: hosts wire them
- * behind the `canopy-shared-agent-secret-requests` flag.
+ * contract everywhere. Each host decides which of its sessions offer them.
  */
 
 /** Canonical injected-tool keys of the secret tools. */

@@ -77,6 +77,14 @@ const settingsHeld: BackgroundServiceStatus = {
   sequence: 5,
 };
 
+// Reached, operation ledger events recovering on their own (CAN-9518).
+const trackingLost: BackgroundServiceStatus = {
+  state: 'ok',
+  operationTrackingLost: true,
+  retry: 'idle',
+  sequence: 6,
+};
+
 const degradedHandoff: BackgroundServiceStatus = {
   state: 'unavailable',
   reason: 'start_failed',
@@ -158,6 +166,26 @@ const desktopCases: readonly Case[] = [
   {
     label: 'Outage with settings changes kept: Try again',
     props: { service: { ...local, status: { ...outage, settingsHeld: true } } },
+  },
+  {
+    label: 'Restoring operation tracking: service reached (after 3 s)',
+    props: { service: { ...local, status: trackingLost } },
+  },
+  {
+    label:
+      'Restoring operation tracking beside settings changes waiting (after 3 s)',
+    props: {
+      service: { ...local, status: { ...trackingLost, settingsHeld: true } },
+    },
+  },
+  {
+    label: 'Outage while restoring operation tracking: one notice, Try again',
+    props: {
+      service: {
+        ...local,
+        status: { ...outage, operationTrackingLost: true },
+      },
+    },
   },
   {
     label: 'Degraded startup with settings changes kept: Restart app',
@@ -327,6 +355,26 @@ const remoteControlCases: readonly Case[] = [
     },
   },
   {
+    label: 'Restoring operation tracking on the paired computer (after 3 s)',
+    props: { service: { ...remote, status: trackingLost } },
+  },
+  {
+    label:
+      'Restoring operation tracking with settings changes waiting on the paired computer (after 3 s)',
+    props: {
+      service: { ...remote, status: { ...trackingLost, settingsHeld: true } },
+    },
+  },
+  {
+    label: 'Outage while restoring operation tracking on the paired computer',
+    props: {
+      service: {
+        ...remote,
+        status: { ...outage, operationTrackingLost: true },
+      },
+    },
+  },
+  {
     label: 'Startup backup warning alone on the paired computer',
     props: { service: { ...remote, status: backupWarning } },
   },
@@ -428,6 +476,11 @@ const longTextCases: readonly Case[] = [
     label: 'Narrow settings changes waiting (after 3 s)',
     narrow: true,
     props: { service: { ...local, status: settingsHeld } },
+  },
+  {
+    label: 'Narrow restoring operation tracking (after 3 s)',
+    narrow: true,
+    props: { service: { ...local, status: trackingLost } },
   },
   {
     label: 'Narrow startup backup warning on the paired computer',

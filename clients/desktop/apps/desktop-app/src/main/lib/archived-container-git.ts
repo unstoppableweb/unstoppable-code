@@ -3614,17 +3614,18 @@ async function continueRecoveredArchive(args: {
   // reused and the already-completed teardown advances through payload
   // relocation, version-2 manifest commit, and descriptor cleanup. The
   // dynamic import avoids the worktree-service -> archived-git module cycle.
-  const worktreeService = await import('./worktree-service');
+  const { archiveSingleRepoWorktree, archiveMultiRepoWorktree } =
+    await import('./worktree-service');
   const response =
     args.workspaceType === 'single-repo'
-      ? await worktreeService.archiveSingleRepoWorktree({
+      ? await archiveSingleRepoWorktree({
           archiveTrigger: 'internal-rollback',
           workspaceId: args.workspaceId,
           worktreeId: args.containerId,
           retainAsArchivedContainer: true,
           ...(args.preserveBranches ? { deleteBranch: false } : {}),
         })
-      : await worktreeService.archiveMultiRepoWorktree({
+      : await archiveMultiRepoWorktree({
           archiveTrigger: 'internal-rollback',
           workspaceId: args.workspaceId,
           worktreeId: args.containerId,

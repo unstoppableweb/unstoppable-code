@@ -159,6 +159,7 @@ import {
   MUTATION_FENCE_GRANTS,
 } from '@canopy/protocol/canopy-core';
 import type { CanopyDaemonArguments } from './arguments';
+import type { DaemonMigrationHook } from './migration';
 import {
   awaitingOwnerLogLine,
   createMutationFenceGuard,
@@ -708,10 +709,11 @@ function daemonW5Modules(
 
 export interface StartCanopyDaemonOptions extends CanopyDaemonArguments {
   readonly buildVersion: string;
-  /** Trusted qualification composition only; production main never supplies V5 ports. */
-  readonly migration?: (
-    obligations: CanopyObligationRegistry,
-  ) => Promise<CanopyControlStreamSession>;
+  /**
+   * Trusted composition only: the device key's copy (CAN-9055) or a
+   * qualification. Passing it opens the vault's migration slot for it.
+   */
+  readonly migration?: DaemonMigrationHook;
   /** Trusted build brand, supplied by packaged composition, never a peer. */
   readonly brandId: string;
   /** Resolved by daemon main from its compiled brand and build, never a peer. */
@@ -1472,6 +1474,9 @@ async function startOwnedDaemon(
       platform,
       slots,
       loadFailure,
+      ...(options.migration && {
+        migrationSlots: ['remote-control-device-key'],
+      }),
     });
     const ownedVault = vault;
     const credentialIdentity = options.githubCredentialIdentity ?? {
@@ -2425,7 +2430,11 @@ async function startOwnedDaemon(
       : undefined;
     undo.push(() => Promise.resolve(offPreferenceRetry?.()));
     if (options.migration) {
-      migration = await options.migration(controlPlane.obligations);
+      migration = await options.migration({
+        obligations: controlPlane.obligations,
+        migrationSlot: (family) => ownedVault.migrationSlot(family),
+        identity,
+      });
       undo.push(() => migration?.close() ?? Promise.resolve());
     }
     let stopping: Promise<ShutdownReport> | undefined;

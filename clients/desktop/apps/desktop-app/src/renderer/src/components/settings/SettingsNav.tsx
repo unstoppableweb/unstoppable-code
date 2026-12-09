@@ -7,7 +7,6 @@ import {
   type JSX,
   type ReactNode,
 } from 'react';
-import { useAccountProxyPageAvailable } from '@/stores/accountProxyStore';
 import {
   isOllamaSupportedOnPlatform,
   isVoiceDictationPlatform,
@@ -75,8 +74,6 @@ import { offeredSearchEntries } from './catalog/search-facts';
 import { useSettingsSearchFacts } from './catalog/use-search-facts';
 import { isShortcutEvent } from '@canopy/ui-app/find';
 import { formatShortcut } from '@/lib/keyboardShortcuts';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { localPlatform } from '@/lib/local-platform';
 
 export type SettingsSection = SharedSettingsSection;
@@ -85,7 +82,6 @@ interface SettingsNavProps {
   activeSection: SettingsSection;
   onNavigate: (section: SettingsSection) => void;
   onClose: () => void;
-  codeGraphEnabled?: boolean;
   claudeSettingsAvailable?: boolean;
   /** Remote access is available in this window (flag on, local window). */
   remoteAccessEnabled?: boolean;
@@ -754,8 +750,6 @@ export interface VisibleNavItemsOptions {
 export function getVisibleNavItems(
   platform: NodeJS.Platform,
   claudeSettingsAvailable = true,
-  codeGraphEnabled = true,
-  accountProxyAvailable = false,
   remoteAccessEnabled = false,
   options: VisibleNavItemsOptions = {},
 ): NavItem[] {
@@ -764,9 +758,6 @@ export function getVisibleNavItems(
       ? getHostedOrderedNavItems()
       : getOrderedNavItems();
   return orderedItems.filter((item) => {
-    if (item.key === 'code-graph') return codeGraphEnabled;
-    // Offered whenever the flag is on, also while the proxy is turned off.
-    if (item.key === 'account-proxy') return accountProxyAvailable;
     if (item.key === 'remote-access') return remoteAccessEnabled;
     if (item.key === 'voice') return options.voiceEnabled === true;
     if (item.key === 'dictation') {
@@ -789,7 +780,6 @@ export function SettingsNav({
   activeSection,
   onNavigate,
   onClose,
-  codeGraphEnabled = true,
   claudeSettingsAvailable = true,
   remoteAccessEnabled = false,
   width = SIDEBAR_DEFAULT_WIDTH,
@@ -797,19 +787,13 @@ export function SettingsNav({
   renderHostedRail,
   localSelected = true,
 }: SettingsNavProps): JSX.Element {
-  const accountProxyAvailable = useAccountProxyPageAvailable();
-  const voiceEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyVoiceFeatures.key),
-  );
   const hostedLayout = renderHostedRail !== undefined;
   // Its only platform gate is dictation, which runs on this computer.
   const navItems = getVisibleNavItems(
     localPlatform(),
     claudeSettingsAvailable,
-    codeGraphEnabled,
-    accountProxyAvailable,
     remoteAccessEnabled,
-    { hostedLayout, voiceEnabled },
+    { hostedLayout, voiceEnabled: true },
   );
   const visibleNavItems = new Map(
     navItems.map((item) => [item.key, item] as const),

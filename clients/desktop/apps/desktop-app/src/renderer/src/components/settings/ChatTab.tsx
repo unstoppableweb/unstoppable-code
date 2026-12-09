@@ -44,7 +44,6 @@ import {
   resolveClientAppError,
 } from '@canopy/desktop-instrumentation/client';
 import { toAppError } from '@canopy/protocol/app-errors';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import {
   ThinkingLevelControl,
@@ -93,7 +92,6 @@ import { brandText } from '@/lib/brand';
 import { inlineFailure, type InlineFailure } from '@/lib/inline-app-error';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useChatStore } from '@/stores/chatStore';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import {
   modelReplacedNoticeFacts,
@@ -571,10 +569,7 @@ export function ChatTab(): JSX.Element {
   const loadModelDefaults = useChatStore((state) => state.loadModelDefaults);
   const availability = useProviderAvailability();
   const credits = useAiCreditsAvailability();
-  const antigravityEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarness.key),
-  );
-  const offersAntigravity = useAntigravityHostSupported(antigravityEnabled);
+  const offersAntigravity = useAntigravityHostSupported(true);
   // The gateway route below reads module-level catalog and lane facts React
   // can't see; these versions re-render the rows when they settle.
   useSyncExternalStore(

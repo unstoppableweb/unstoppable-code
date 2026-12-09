@@ -17,7 +17,6 @@ import type {
 import type { PreferencesData } from '@canopy/desktop-shared/types';
 import {
   useAccountProxyLiveRefresh,
-  useAccountProxyPageAvailable,
   useAccountProxyStatus,
   useAccountProxyStore,
 } from '@/stores/accountProxyStore';
@@ -673,7 +672,6 @@ export function AccountProxyProviderDialog({
   readonly onClose: () => void;
 }): JSX.Element {
   const status = useAccountProxyStatus();
-  const pageAvailable = useAccountProxyPageAvailable();
   const [mode, setMode] = useState<AccountProxyMode>('server');
   const [changingKey, setChangingKey] = useState(false);
   const local = status?.connection?.kind === 'local';
@@ -689,7 +687,7 @@ export function AccountProxyProviderDialog({
     status.connection !== null &&
     !local;
   if (changingKey && !serverConnection) setChangingKey(false);
-  const shown = pageAvailable && status !== null;
+  const shown = status !== null;
   const purpose: ConnectFormPurpose | null = !shown
     ? null
     : !status.available

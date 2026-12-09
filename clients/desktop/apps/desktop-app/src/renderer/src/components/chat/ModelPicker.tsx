@@ -14,8 +14,6 @@ import { useOpenCodeModels } from '@/hooks/useOpenCodeModels';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { openAccountOrganizationPage } from '@/lib/navigation/settings-destinations';
-import { isCursorHarnessReleased } from '@/lib/cursor-settings';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { useCopilotChatAvailable } from '@/hooks/useCopilotChatAvailable';
 import { useCopilotModels } from '@/hooks/useCopilotModels';
 import { brandText } from '@/lib/brand';
@@ -657,16 +655,6 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
   const antigravityReleased = useFeatureFlagsStore(
     isAntigravityHarnessReleased,
   );
-  const antigravityHarnessEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarness.key),
-  );
-  const cursorReleased = useFeatureFlagsStore(isCursorHarnessReleased);
-  const opencodeEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopOpenCodeHarness.key),
-  );
-  const copilotEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarness.key),
-  );
   const opencodeAvailable = useOpenCodeChatAvailable(
     props.allowOpenCode === true,
   );
@@ -862,9 +850,7 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
   );
   const antigravityModels = catalogSnapshot?.antigravity;
   const antigravityWanted =
-    props.allowAntigravity === true &&
-    antigravityHarnessEnabled &&
-    !modelGatewayEnforced;
+    props.allowAntigravity === true && !modelGatewayEnforced;
   // Main pins a CLI for this host (macOS or Linux, arm64 or x64); asked only
   // once Google chats are on here.
   const antigravityHostSupport = useAntigravityHostSupport(antigravityWanted);
@@ -874,14 +860,9 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
   // Disconnected managed harnesses this computer may not support at all; the
   // rail then says so instead of offering a connect that can't succeed.
   const disconnectedManagedHarnesses: ModelPickerManagedHarness[] = [];
-  if (props.allowOpenCode === true && opencodeEnabled && !opencodeAvailable)
+  if (props.allowOpenCode === true && !opencodeAvailable)
     disconnectedManagedHarnesses.push('opencode');
-  if (
-    props.allowCopilot === true &&
-    copilotEnabled &&
-    !copilotAvailable &&
-    !modelGatewayEnforced
-  )
+  if (props.allowCopilot === true && !copilotAvailable && !modelGatewayEnforced)
     disconnectedManagedHarnesses.push('copilot');
   if (props.allowCursor === true && !cursorAvailable && !modelGatewayEnforced)
     disconnectedManagedHarnesses.push('cursor');
@@ -2494,7 +2475,7 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
             },
           ]
         : []),
-      ...(props.allowOpenCode === true && opencodeEnabled
+      ...(props.allowOpenCode === true
         ? [
             {
               id: 'opencode' as const,
@@ -2513,7 +2494,7 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
         connected: providerAvailability?.codex.selectable ?? true,
         connectVia: 'sign-in',
       },
-      ...(props.allowCopilot === true && copilotEnabled && !modelGatewayEnforced
+      ...(props.allowCopilot === true && !modelGatewayEnforced
         ? [
             {
               id: 'copilot' as const,
@@ -2522,11 +2503,8 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
             },
           ]
         : []),
-      // Released Cursor is discoverable before setup. Experimental Cursor
-      // appears here only after connecting it in Labs.
-      ...(props.allowCursor === true &&
-      !modelGatewayEnforced &&
-      (cursorReleased || cursorAvailable)
+      // Cursor is discoverable before setup.
+      ...(props.allowCursor === true && !modelGatewayEnforced
         ? [
             {
               id: 'cursor' as const,
@@ -3090,7 +3068,6 @@ function ConcreteModelPicker(props: ModelPickerProps): JSX.Element {
       )}
       <ModelPickerMenu
         triggerControlProps={props.triggerControlProps}
-        cursorExperimental={!cursorReleased}
         catalog={catalog}
         libraryAccess={libraryLabelAccess}
         // Composers opt into the harness browser; every other surface keeps

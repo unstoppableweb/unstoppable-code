@@ -23,6 +23,7 @@ import {
   listTargetUpdateVersions,
   reportRendererBusyState,
 } from '../updater';
+import { getLinuxPackageStatus } from '../updater/linux-package-status';
 import { openLinuxSystemUpdater } from '../updater/linux-system-updater';
 import { getCanopyReleaseFlavor } from '../lib/app-identity';
 import { getInternalReleaseIndicatorForDisplay } from '../lib/internal-release-version';
@@ -210,6 +211,9 @@ export function registerUpdateHandlers(
   registerIpcHandler(
     IPC_CHANNELS.updateOpenSystemUpdater,
     openLinuxSystemUpdater,
+  );
+  registerIpcHandler(IPC_CHANNELS.updateGetLinuxPackageStatus, () =>
+    getLinuxPackageStatus(),
   );
   registerIpcHandler(
     IPC_CHANNELS.updateGetState,

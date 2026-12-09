@@ -1,9 +1,9 @@
 import type { VoiceCallUnavailableReason } from '@canopy/protocol/remote-control';
 
 /**
- * Voice call settings. Phone calls run with the phone call flag and the
- * voice flag (CAN-8781, `phoneVoiceCallsEnabled`); voice mode in the chat
- * composers (CAN-8468) with the voice flag alone (`voiceFeaturesEnabled`).
+ * Voice call settings. Phone calls run with the phone call flag
+ * (CAN-8781, `phoneVoiceCallsEnabled`); voice mode in the chat composers
+ * (CAN-8468) everywhere but Linux.
  * Both speak and listen with the managed,
  * verified speech models (CAN-8467): the recognition model Linux dictation
  * shares and the voices read aloud uses, in the chosen voice, and talk with
@@ -42,9 +42,9 @@ export interface TtsModelFiles {
 }
 
 export interface VoiceCallConfig {
-  /** Phone calls are on (the phone call and voice flags, CAN-8781). */
+  /** Phone calls are on (the phone call flag, CAN-8781). */
   readonly enabled: boolean;
-  /** Voice mode runs (the voice flag, CAN-8468). */
+  /** Voice mode runs (not on Linux yet, CAN-8468). */
   readonly localEnabled: boolean;
   readonly asr: AsrModelFiles | null;
   readonly tts: TtsModelFiles | null;

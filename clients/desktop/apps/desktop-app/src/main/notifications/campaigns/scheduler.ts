@@ -167,10 +167,9 @@ function describeDestination(destination: CampaignDestination): string {
 async function evaluateAllCampaigns(
   deps: ActivationJourneyDeps,
 ): Promise<number | null> {
-  // Nothing is schedulable while the journey is dark, and returning before
-  // the reads below keeps a dark install completely quiet -- no journey-state
-  // read, no preference parse, no timer. The flag's `onSnapshotChanged`
-  // listener recomputes when it flips on.
+  // Nothing is schedulable while the journey is dark (a local-only build),
+  // and returning before the reads below keeps a dark install completely
+  // quiet -- no journey-state read, no preference parse, no timer.
   if (!deps.isCampaignFlagEnabled()) return null;
 
   // `let`, not `const`: a send refreshes this snapshot (below), so the next

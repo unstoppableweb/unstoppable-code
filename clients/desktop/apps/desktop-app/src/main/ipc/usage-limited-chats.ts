@@ -13,7 +13,6 @@ import {
   readAccountProxyPipelineInterruptions,
   canResumeAccountProxyPipelineEntry,
 } from '../account-proxy/pipeline-recovery';
-import { isAccountProxyFlagEnabled } from '../account-proxy/feature-flag';
 import { previewAccountProxySessionRoute } from '../account-proxy/routing';
 import { resolveAiCreditsScopeOwner } from '../agents/work-owner';
 import {
@@ -47,6 +46,7 @@ import {
   type ChatActiveSessions,
   type ChatTabsFile,
   type PersistedChatMessage,
+  type PersistedChatTab,
   type ResumeQueueEntry,
   type ResumeQueueItem,
   type ResumeQueueControl,
@@ -57,6 +57,7 @@ import {
   type ListUsageLimitedIdleSessionsRequest,
   type ListUsageLimitedIdleSessionsResponse,
   type ResumeUsageLimitedChatsRequest,
+  type ChatSendMessageRequest,
   type ResumeUsageLimitedChatsResponse,
   type ResumeUsageLimitedSessionsRequest,
   type ResumeUsageLimitedSessionsResponse,
@@ -71,6 +72,7 @@ import {
   buildTrustedAutoResume,
   claimTrustedChatResume,
 } from '../lib/trusted-auto-resume';
+import { isRootUserTurnBoundary } from '@canopy/agent-transcript/lib/turn-boundary';
 import { describeUsageLimitResumePromptKind } from '@canopy/execution-engine/lib/usage-limit-resume-prompt';
 import { describeLastAgentStep } from '@canopy/desktop-shared/lib/interrupted-chat-step';
 import {
@@ -97,8 +99,14 @@ import { readWorkEntriesFile } from '../lib/cowork-work-entries-file';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import {
   buildExistingTabDispatchOptions,
+  dispatchLocalWorktreeChatMessage,
   sendWorktreeChatMessage,
 } from '../services/chat-service';
+import {
+  remoteBridgeCommitGuard,
+  resolveRemoteBridgeSender,
+} from '../remote-control/host/bridge-window';
+import { noteChatDriver } from '../remote-control/host/chat-drivers';
 import { validateId } from '../lib/validation';
 import { registerIpcHandler } from './register';
 import {
@@ -370,12 +378,203 @@ async function assertResumeBotScope(
   await assertBotChatScope(target, 'send');
 }
 
+/** Who clicked a notice Resume (CAN-8555): a paired Remote Control device or not. */
+export interface UsageResumeSender {
+  readonly remote: boolean;
+}
+
+/** The sender of a Resume IPC call: a bridge's call is another computer's. */
+export function usageResumeSenderOf(event: {
+  readonly sender: Parameters<typeof remoteBridgeCommitGuard>[0] &
+    Parameters<typeof resolveRemoteBridgeSender>[0];
+}): UsageResumeSender {
+  return {
+    remote:
+      remoteBridgeCommitGuard(event.sender) !== undefined ||
+      resolveRemoteBridgeSender(event.sender) !== null,
+  };
+}
+
+/**
+ * The tab this interruption's first Resume built its prompt from (rule B). A
+ * send can fail after the chat saved its prompt, before accepting it. The
+ * retry leaves out that saved prompt (the last turn boundary, under this
+ * interruption's Resume id) and its turn's output, so it resends the same
+ * prompt under the same id, which the chat's same-id send matches. Saving
+ * the prompt also linked a restart-interrupted turn to it (`resumedBy`); a
+ * link to the turn's own Resume id is not yet resumed for that retry.
+ */
+function withoutSavedOwnResume(
+  tab: PersistedChatTab,
+  ownResumeId: (resumesUserMessageId: string) => string | undefined,
+): PersistedChatTab {
+  const unlinked: PersistedChatTab = tab.interruptedTurns
+    ? {
+        ...tab,
+        interruptedTurns: Object.fromEntries(
+          Object.entries(tab.interruptedTurns).map(([id, turn]) => [
+            id,
+            turn.resumedBy !== undefined && turn.resumedBy === ownResumeId(id)
+              ? {}
+              : turn,
+          ]),
+        ),
+      }
+    : tab;
+  let index = tab.messages.length - 1;
+  for (; index >= 0; index -= 1) {
+    const message = tab.messages[index];
+    if (message && isRootUserTurnBoundary(message)) break;
+  }
+  const saved = tab.messages[index];
+  const resumes = saved?.autoResume?.resumesUserMessageId;
+  if (
+    saved?.userMessageSource !== 'auto_resume' ||
+    resumes === undefined ||
+    saved.id !== ownResumeId(resumes)
+  )
+    return unlinked;
+  return { ...unlinked, messages: tab.messages.slice(0, index) };
+}
+
+/**
+ * CAN-8555: an Orchestrator or Bot notice Resume clicked on this computer is
+ * the message a person would send. It takes the composer's send for these
+ * chats, so the Bot admission runs when the queue row is written and again
+ * when it dispatches; it starts now in an idle chat and otherwise runs after
+ * the running turn. A Remote Control device's Resume never gets here.
+ *
+ * A Resume is never the person's message (Sergii's option (a)): it is sent
+ * as automation input and marks nothing, as a worktree chat's Resume is, so
+ * a resumed Bot turn runs without Bot memory. The person's next typed
+ * message has it as usual.
+ *
+ * Its driver effect is the composer's (rule A, `ipc/chat.ts`): this computer
+ * becomes the chat's driver before the send, because the queue reads it
+ * while it prepares the turn, and it is never undone, as for a typed message
+ * Stop cancels.
+ *
+ * The send is done only once the chat admitted it (rule B,
+ * `botResumeAdmitted`). A send that throws propagates unchanged and keeps the
+ * record; its retry finds the Resume admitted or sends it again under the
+ * same id.
+ */
+async function dispatchBotUsageResume(
+  request: ChatSendMessageRequest,
+  sender: UsageResumeSender | undefined,
+): Promise<void> {
+  if (sender) noteChatDriver(request.chatId, null);
+  await dispatchLocalWorktreeChatMessage({
+    ...request,
+    initiationSource: 'automation',
+  });
+  // Stop during its preparation, or a send the queue let go, keeps the record
+  // and notice.
+  if (!(await botResumeAdmitted(request, request.userMessageId)))
+    throw new Error('The resume was stopped before the chat accepted it.');
+}
+
+/** What the chat held when its Resume was clicked (CAN-8555 rule B). */
+interface BotResumeClickSnapshot {
+  readonly lastAcceptedUserMessageId: string | undefined;
+  readonly admittedUserMessageIds: ReadonlySet<string>;
+  readonly interfaceMode: Awaited<
+    ReturnType<typeof buildExistingTabDispatchOptions>
+  >['interfaceMode'];
+}
+
+/**
+ * Whether the chat admitted this send (CAN-8555 rule B, the one definition):
+ * the chat queue holds it as a queued or held row or as the running turn it
+ * dispatched, never as a Stop reservation, or its transcript has the send's
+ * `:accepted` receipt. One interruption's fixed message id gives one prompt.
+ */
+function botResumeAdmitted(
+  target: UsageLimitedChatTarget,
+  userMessageId: string,
+): Promise<boolean> {
+  return getChatQueueService().hasAdmittedUserMessage(target, userMessageId);
+}
+
+/**
+ * Whether a Bot or Orchestrator Resume sends, checked right before its send:
+ * - `admitted`: the chat already has it (`botResumeAdmitted`), so nothing is
+ *   sent again and only the record's clear is left;
+ * - `fresh`: it still acts on the chat's current interruption (I3): the saved
+ *   binding is the one it was built from, the chat's effective interface
+ *   mode is the one it was clicked in (never the terminal), and no user input
+ *   was admitted since the click, neither accepted into the transcript nor
+ *   admitted by the chat queue.
+ * Anything else refuses the click and keeps the record. The tab page, saved
+ * binding and effective mode are read together, then the binding and mode are
+ * read again once all of them settled, and both readings must match; the
+ * queue read, the comparison and the send handoff follow with no await. A
+ * send written while the Resume's prepares is ordered with it as any two
+ * sends are.
+ */
+async function botResumeAdmission(
+  target: UsageLimitedChatTarget,
+  dispatchTarget: UsageLimitedChatTarget,
+  interruption: UsageLimitResumeInterruption,
+  userMessageId: string,
+  atClick: BotResumeClickSnapshot,
+): Promise<'admitted' | 'fresh'> {
+  if (await botResumeAdmitted(dispatchTarget, userMessageId)) return 'admitted';
+  const readBindingAndMode = (): Promise<
+    [
+      UsageLimitedChatEntry[],
+      Awaited<ReturnType<typeof buildExistingTabDispatchOptions>>,
+    ]
+  > =>
+    Promise.all([
+      readUsageLimitedChats(true),
+      buildExistingTabDispatchOptions(
+        dispatchTarget.projectId,
+        dispatchTarget.worktreeId,
+        target.chatId,
+      ),
+    ]);
+  const [tabsFile, [registry, { interfaceMode }]] = await Promise.all([
+    readChatTabsFile(dispatchTarget.projectId, dispatchTarget.worktreeId, {
+      chatIds: [target.chatId],
+      pageOnly: true,
+    }),
+    readBindingAndMode(),
+  ]);
+  // The reads above settle at different times, so a binding or mode read
+  // that resolved first may be stale by the time the tab page read does.
+  // Read both again once every read has settled and refuse if either
+  // changed. The last await: insert none between it and the decision or the
+  // send handoff.
+  const [registryAgain, { interfaceMode: interfaceModeAgain }] =
+    await readBindingAndMode();
+  const tab = tabsFile.tabs.find((candidate) => candidate.id === target.chatId);
+  const binding = usageResumeBinding(findUsageResumeEntry(registry, target));
+  const bindingAgain = usageResumeBinding(
+    findUsageResumeEntry(registryAgain, target),
+  );
+  const admittedSinceClick = [
+    ...getChatQueueService().admittedUserMessageIds(dispatchTarget),
+  ].some((id) => !atClick.admittedUserMessageIds.has(id));
+  if (
+    admittedSinceClick ||
+    !matchesUsageResumeBinding(interruption, binding) ||
+    !matchesUsageResumeBinding(interruption, bindingAgain) ||
+    tab?.lastAcceptedUserMessageId !== atClick.lastAcceptedUserMessageId ||
+    interfaceMode !== atClick.interfaceMode ||
+    interfaceModeAgain !== atClick.interfaceMode ||
+    isTerminalBackedInterfaceMode(interfaceModeAgain)
+  )
+    throw new Error(USAGE_RESUME_INELIGIBLE);
+  return 'fresh';
+}
+
 /**
  * One chat's own record, for the usage-limit notice shown in that chat
  * (CAN-8413). Unlike the account-change listing it keeps Orchestrator and Bot
  * chats, which the listing leaves out, so their notice finds them. The
- * chat is open, so no workspace or tab lookup applies; a chat with a running
- * turn is still left out.
+ * chat is open, so no workspace or tab lookup applies; a worktree chat with a
+ * running turn is still left out.
  */
 async function listUsageLimitedChatForTarget(
   req: ListUsageLimitedIdleChatsRequest,
@@ -416,7 +615,10 @@ async function listUsageLimitedChatForTarget(
   const entries = await readUsageLimitedChats();
   const entry = findUsageResumeEntry(entries, chatTarget);
   if (!entry) return [];
-  const sessions = getAllActiveSessionInfos();
+  // An Orchestrator or Bot Resume is an ordinary send (CAN-8555): clicked
+  // while the interrupted turn is still finishing, it queues behind it, so
+  // its record is read while the chat runs. A worktree chat's stays idle-only.
+  const sessions = isBotProjectId(projectId) ? [] : getAllActiveSessionInfos();
   const groups = buildUsageLimitedChatGroups(
     [entry],
     req.provider,
@@ -889,6 +1091,8 @@ export async function handleResumeUsageLimitedChats(
           requireClearUsage: boolean;
         };
       },
+  /** The notice click's sender; set only by the Resume IPC handler. */
+  sender?: UsageResumeSender,
 ): Promise<ResumeUsageLimitedChatsResponse> {
   const scheduled =
     typeof resumeContext === 'object' && 'scheduledInputId' in resumeContext
@@ -923,16 +1127,34 @@ export async function handleResumeUsageLimitedChats(
       validateUsageLimitedChatTarget(target);
       const dispatchTarget = await requireResumeChatTarget(target);
       dispatchTargets.set(targetKey(target), dispatchTarget);
-      // An Orchestrator or Bot chat has no usage resume yet (CAN-8413;
-      // CAN-8555 and CAN-8505 add it): its notice asks the person to send a
-      // message once the limit resets. Refused before any read or send.
-      if (isBotProjectId(dispatchTarget.projectId))
-        throw new Error(USAGE_RESUME_INELIGIBLE);
+      // An Orchestrator or Bot chat resumes only from its notice's own
+      // Resume on this computer, bound to the interruption it shows
+      // (CAN-8555); a scheduled (CAN-8505), account-change, sign-in or Remote
+      // Control resume is refused before any read, and the notice keeps
+      // asking for a message.
+      const botResume = isBotProjectId(dispatchTarget.projectId);
+      let admittedAtClick: ReadonlySet<string> | undefined;
+      if (botResume) {
+        if (requestedInterruption === undefined || sender?.remote)
+          throw new Error(USAGE_RESUME_INELIGIBLE);
+        await assertResumeBotScope(dispatchTarget);
+        // The chat's saved queue rows are restored after a restart before
+        // it is read. The user sends it admitted by now are the click's: a
+        // Resume refuses input admitted after them (rule B).
+        admittedAtClick =
+          await getChatQueueService().recoveredAdmittedUserMessageIds(
+            dispatchTarget,
+          );
+      }
       const tabOptions = await buildExistingTabDispatchOptions(
         dispatchTarget.projectId,
         dispatchTarget.worktreeId,
         target.chatId,
       );
+      // A terminal-backed one takes its prompt in the terminal, so its notice
+      // keeps asking the person to send a message there.
+      if (botResume && isTerminalBackedInterfaceMode(tabOptions.interfaceMode))
+        throw new Error(USAGE_RESUME_INELIGIBLE);
       const tabsFile = await readChatTabsFile(
         dispatchTarget.projectId,
         dispatchTarget.worktreeId,
@@ -1005,8 +1227,42 @@ export async function handleResumeUsageLimitedChats(
         )
       )
         return;
+      const resumeIdFor = (
+        resumesUserMessageId: string | undefined,
+      ): string | undefined =>
+        interrupted
+          ? deterministicResumeMessageId(
+              JSON.stringify([
+                'resume',
+                target,
+                interrupted.detectedAt,
+                resumesUserMessageId,
+              ]),
+            )
+          : undefined;
+      // A retry whose Resume the chat already admitted only clears the
+      // record (rule B), even if a newer prompt has run since. This
+      // interruption's id is known before its prompt is built.
+      const boundResumeId =
+        authentication?.userMessageId ??
+        userMessageId ??
+        resumeIdFor(interrupted?.interruptedUserMessageId);
+      if (
+        botResume &&
+        interrupted?.interruptedUserMessageId !== undefined &&
+        boundResumeId !== undefined &&
+        (await botResumeAdmitted(dispatchTarget, boundResumeId))
+      )
+        return;
+      const resumeTab =
+        botResume && interrupted
+          ? withoutSavedOwnResume(tab, resumeIdFor)
+          : tab;
       const resumePrompt = buildTrustedAutoResume(
-        { ...tab, providerType: interrupted?.provider ?? tab.providerType },
+        {
+          ...resumeTab,
+          providerType: interrupted?.provider ?? tab.providerType,
+        },
         interrupted?.resumeReason ??
           (legacyBanner ? 'usage_limit' : 'app_shutdown'),
         interrupted?.detectedAt ?? legacyBanner?.detectedAt,
@@ -1015,17 +1271,54 @@ export async function handleResumeUsageLimitedChats(
       const durableResumeMessageId =
         authentication?.userMessageId ??
         userMessageId ??
-        (interrupted
-          ? deterministicResumeMessageId(
-              JSON.stringify([
-                'resume',
-                target,
-                interrupted.detectedAt,
-                resumePrompt.autoResume.resumesUserMessageId,
-              ]),
-            )
-          : undefined);
+        resumeIdFor(resumePrompt.autoResume.resumesUserMessageId);
       try {
+        if (botResume) {
+          if (!gatedResume || !durableResumeMessageId || !admittedAtClick)
+            throw new Error(USAGE_RESUME_INELIGIBLE);
+          const admission = await botResumeAdmission(
+            target,
+            dispatchTarget,
+            gatedResume.interruption,
+            durableResumeMessageId,
+            {
+              lastAcceptedUserMessageId: tab.lastAcceptedUserMessageId,
+              admittedUserMessageIds: admittedAtClick,
+              interfaceMode: tabOptions.interfaceMode,
+            },
+          );
+          if (admission === 'admitted') return;
+          await dispatchBotUsageResume(
+            {
+              projectId: dispatchTarget.projectId,
+              worktreeId: dispatchTarget.worktreeId,
+              chatId: target.chatId,
+              text: resumePrompt.text,
+              ...(resumePrompt.fileReferences?.length
+                ? { fileReferences: resumePrompt.fileReferences }
+                : {}),
+              ...(resumePrompt.attachmentPaths?.length
+                ? { attachmentPaths: resumePrompt.attachmentPaths }
+                : {}),
+              ...(resumePrompt.attachmentPromptContexts?.length
+                ? {
+                    attachmentPromptContexts:
+                      resumePrompt.attachmentPromptContexts,
+                  }
+                : {}),
+              // One identity per interruption: a repeat adds no prompt.
+              userMessageId: durableResumeMessageId,
+              resumesInterruptedTurn: true,
+              autoResume: resumePrompt.autoResume,
+              ...(resumePrompt.resendsUserMessage && resumePrompt.inputMode
+                ? { inputMode: resumePrompt.inputMode }
+                : {}),
+              ...tabOptions,
+            },
+            sender,
+          );
+          return;
+        }
         await sendWorktreeChatMessage(
           {
             projectId: dispatchTarget.projectId,
@@ -1818,9 +2111,7 @@ function configureUsageLimitResumeQueue(
       }
       return live;
     },
-    collect: async (queue) => {
-      if (isAccountProxyFlagEnabled()) await proxyRecovery.collect(queue);
-    },
+    collect: (queue) => proxyRecovery.collect(queue),
     reconcile: reconcileResumeQueueEntry,
     dispatch: (entry) => dispatchResumeQueueEntry(entry, getWindow),
     canDispatch: async (entries) => {
@@ -1956,8 +2247,13 @@ export function registerUsageLimitedChatsHandlers(
   registerIpcHandler<
     [ResumeUsageLimitedChatsRequest],
     ResumeUsageLimitedChatsResponse
-  >(IPC_CHANNELS.resumeUsageLimitedChats, (_event, req) =>
-    handleResumeUsageLimitedChats(req, getMainWindow),
+  >(IPC_CHANNELS.resumeUsageLimitedChats, (event, req) =>
+    handleResumeUsageLimitedChats(
+      req,
+      getMainWindow,
+      undefined,
+      usageResumeSenderOf(event),
+    ),
   );
   registerIpcHandler<
     [ListUsageLimitedIdleSessionsRequest],

@@ -15,20 +15,24 @@ import {
 } from '@/stores/chat/paired-computer/connection-store';
 import { pairedTaskHidesPanelKind } from '@/lib/panels/paired-computer-support';
 import { pairedComputerAddress } from '@/stores/remoteControlStore';
+import { usePairedTerminalCloseRefusals } from '@/stores/chat/paired-computer/terminal-close-refusals';
 
 /**
  * Why a paired terminal takes no input, in the paired client's own order
- * (`inputBlocked`): gone, ended, the account being checked, offline.
+ * (`inputBlocked`): gone, ended, the account being checked, then a close
+ * that computer refused (CAN-9478), then offline.
  */
 export function pairedTerminalBlock(
   session: { readonly live: boolean; readonly signal: string | null },
   unconfirmed: boolean,
   serves: boolean,
-): PairedTerminalInputBlock | null {
+  closeRefused = false,
+): PairedTerminalInputBlock | 'close-refused' | null {
   if (!session.live && session.signal === TERMINAL_CONNECTION_LOST_SIGNAL)
     return 'gone';
   if (!session.live) return 'exited';
   if (unconfirmed) return 'unconfirmed-account';
+  if (closeRefused) return 'close-refused';
   return serves ? null : 'offline';
 }
 
@@ -75,6 +79,7 @@ export function usePairedTerminalStatus(
   session:
     | { readonly live: boolean; readonly signal: string | null }
     | undefined,
+  terminalId?: string,
 ): ReactNode {
   const deviceId = pairedComputerAddress(projectId)?.deviceId;
   const unconfirmed = useSyncExternalStore(
@@ -84,16 +89,40 @@ export function usePairedTerminalStatus(
   const serves = usePairedComputerConnectionStore((state) =>
     pairedComputerHasCapability(state, projectId, 'terminal'),
   );
+  const closeRefused = usePairedTerminalCloseRefusals(
+    (state) => terminalId !== undefined && state.refused.has(terminalId),
+  );
   const computer = usePairedComputerName(projectId);
   const opening = usePairedComputerName(projectId, true);
-  if (deviceId === undefined || session === undefined) return null;
-  switch (pairedTerminalBlock(session, unconfirmed, serves)) {
+  if (deviceId === undefined) return null;
+  // A tab restored after a refused close may not have its session yet; the
+  // account check still comes first.
+  const block =
+    session === undefined
+      ? closeRefused && (unconfirmed ? 'unconfirmed-account' : 'close-refused')
+      : pairedTerminalBlock(session, unconfirmed, serves, closeRefused);
+  switch (block) {
     case 'gone':
       return <>This terminal is no longer on {computer}.</>;
     case 'exited':
       return <>This shell ended on {computer}.</>;
     case 'unconfirmed-account':
-      return "Checking your account. You can type here again once it's confirmed.";
+      // A refused close keeps the pane read-only after the check.
+      return closeRefused
+        ? 'Checking your account.'
+        : "Checking your account. You can type here again once it's confirmed.";
+    case 'close-refused':
+      return serves ? (
+        <>
+          This terminal may still be open on {computer}. Close the tab to try
+          again.
+        </>
+      ) : (
+        <>
+          {opening} is offline, so this terminal may still be open there. Close
+          the tab again once it reconnects.
+        </>
+      );
     case 'offline':
       return (
         <>

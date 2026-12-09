@@ -1,4 +1,3 @@
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { orgDefaultCoworkWorkspaceId } from '@canopy/protocol/ui-labels';
 import {
   IPC_CHANNELS,
@@ -15,7 +14,6 @@ import {
   requestCanopyCloudJson,
 } from '../canopy-cloud/client';
 import { getDesktopOAuthClientDeviceId } from '../canopy-cloud/oauth-login';
-import { getFeatureFlagService } from '../feature-flags';
 import { getObservabilityService } from '../observability';
 import {
   createOrgCoworkBinding,
@@ -38,6 +36,7 @@ import { getWorkspaceContextService } from './workspace-context-service';
 import { readWorkspaceOwnership } from './workspace-persistence';
 import { sendToAllWindows } from './window-send';
 import { detachedWorkCallback } from '@canopy/desktop-shared/node/lib/detached-work';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 export type OrgDefaultCoworkEligibility = 'eligible' | 'ineligible';
 export type OrgMemberCodeEligibility = 'eligible' | 'ineligible';
@@ -121,11 +120,7 @@ export async function isOrgCoworkOperationEligible(
   options: OrgOperationEligibilityOptions = {},
 ): Promise<boolean> {
   if (permanentlyIneligibleOrganizations.has(organizationId)) return false;
-  if (
-    !getFeatureFlagService().isEnabled(
-      CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-    )
-  ) {
+  if (!organizationProjectsAvailable()) {
     return false;
   }
   if (!isOrganizationInScope(organizationId, options.scope ?? 'selected')) {

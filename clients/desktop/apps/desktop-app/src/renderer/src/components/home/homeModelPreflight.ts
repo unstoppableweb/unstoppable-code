@@ -1,4 +1,3 @@
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type { ModelLibraryAccess } from '@canopy/protocol/models';
 import type {
@@ -37,7 +36,6 @@ import {
   billingSeedFields,
   isTabAiCreditsRouted,
 } from '@/stores/chat/tab-utils';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import {
   getRendererModelFactsVersion,
   getRendererModelGatewayEnforced,
@@ -47,6 +45,7 @@ import {
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { homeModelDisplayLabel } from './homeModelFailureCopy';
 import { getHomeScope } from './homeScope';
+import { organizationProjectsAvailable } from '@/hooks/useCanopyOrgProjectsEnabled';
 
 /**
  * CAN-5021 — refuse a Home send before it creates anything when the client
@@ -291,9 +290,7 @@ function readOwnerPolicyFacts(
   workspaceId: string | null,
 ): Pick<HomeModelEligibilityFacts, 'modelPolicy' | 'modelGatewayEnforced'> {
   if (!isRendererModelPolicyHydrated()) return {};
-  const orgProjects = useFeatureFlagsStore
-    .getState()
-    .isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key);
+  const orgProjects = organizationProjectsAvailable();
   if (orgProjects && !useWorkspaceContextStore.getState().hydrated) return {};
   if (workspaceId !== null && !getHomeScope().isInScope(workspaceId)) return {};
   return {

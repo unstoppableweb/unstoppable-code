@@ -1,5 +1,7 @@
 import type { useActivityStore as ActivityStoreHook } from '../../renderer/src/stores/activityStore';
 import type { useProjectsStore as ProjectsStoreHook } from '../../renderer/src/stores/projectsStore';
+import type { ipcTranscriptReadClient as IpcTranscriptReads } from '../../renderer/src/client/ipc-transcript-read-client';
+import type { readPairedBackgroundOutput as ReadPairedBackgroundOutput } from '../../renderer/src/stores/chat/paired-computer/background-output-seam';
 // Real Git and registered activity IPC, through the production renderer refresh
 // entry points and store. Only IPC registration and unrelated host APIs are fake.
 jest.mock('@canopy/ui-shared/primitives/Skeleton', () => ({
@@ -40,9 +42,12 @@ import {
 } from './helpers/diff-golden-fixtures';
 import { registerActivityGoldenHandlers } from './helpers/activity-golden-registration';
 import * as windowSend from '../lib/window-send';
+import * as bridgeWindow from '../remote-control/host/bridge-window';
+import * as chatTabsReader from '../lib/chat-tabs-reader';
 import {
   buildSessionKey,
   destroyAllSessions,
+  getLiveBackgroundTasksForChat,
   recordSessionEvent,
   registerSession,
 } from '../agents/session-manager';
@@ -82,6 +87,10 @@ jest.mock('../ipc/register', () => ({
 // its path resolves.
 let mockBeforeRealpath: ((path: unknown) => void) | undefined;
 let mockBeforeOpen: (() => Promise<void>) | undefined;
+// CAN-8752: a test can rewrite a file in place once its first read is done.
+let mockAfterFirstRead: (() => void) | undefined;
+// CAN-8752: a test can grow a file once its size has been taken.
+let mockAfterStat: (() => void) | undefined;
 jest.mock('node:fs/promises', () => {
   const actual = jest.requireActual<typeof FsPromises>('node:fs/promises');
   const realpath = (
@@ -97,7 +106,32 @@ jest.mock('node:fs/promises', () => {
     const before = mockBeforeOpen;
     mockBeforeOpen = undefined;
     await before?.();
-    return actual.open(...args);
+    const handle = await actual.open(...args);
+    const grow = mockAfterStat;
+    mockAfterStat = undefined;
+    if (grow) {
+      const stat = handle.stat.bind(handle);
+      handle.stat = (async (...statArgs: Parameters<typeof stat>) => {
+        const result = await stat(...statArgs);
+        grow();
+        return result;
+      }) as typeof handle.stat;
+    }
+    const after = mockAfterFirstRead;
+    mockAfterFirstRead = undefined;
+    if (after) {
+      const read = handle.read.bind(handle);
+      let first = true;
+      handle.read = async (
+        ...readArgs: Parameters<typeof read>
+      ): ReturnType<typeof read> => {
+        const result = await read(...readArgs);
+        if (first) after();
+        first = false;
+        return result;
+      };
+    }
+    return handle;
   };
   return { ...actual, realpath, open };
 });
@@ -890,6 +924,59 @@ describe('activity:read-chat-workflow-run (CAN-8572)', () => {
         remoteEvent,
       ),
     ).resolves.toMatchObject({ lines: agentLines });
+  });
+
+  it("serves a one-window paired window a chat's run and agent transcript only while the chat is open, checked again after the read (CAN-9286)", async () => {
+    const dir = seedRun('wf_open', { state: state('wf_open', 'Deploy check') });
+    writeFileSync(join(dir, 'agent-a1.jsonl'), `${agentLines.join('\n')}\n`);
+    chatWith(CHAT.chatId, receiptBlocks('wf_open', dir));
+    const oneWindow = { sender: { id: 9_002 }, remoteDeviceId: 'device-01' };
+    jest
+      .spyOn(bridgeWindow, 'remoteBridgeIsOneWindow')
+      .mockImplementation((sender) => sender.id === 9_002);
+    // The task's live tabs: the chat closes now, or while its read runs.
+    let open = true;
+    let closeDuringRead = false;
+    jest.spyOn(chatTabsReader, 'readChatTabsFile').mockImplementation(() => {
+      const tabs = open ? [{ id: CHAT.chatId }] : [];
+      if (closeDuringRead) open = false;
+      return Promise.resolve({ tabs } as never);
+    });
+    const run = { ...CHAT, runId: 'wf_open' };
+    const agent = { ...run, agentId: 'a1' };
+    // An open chat reads both.
+    await expect(readChatRun(run, oneWindow)).resolves.toMatchObject({
+      result: { runId: 'wf_open', workflowName: 'Deploy check' },
+    });
+    await expect(readChatAgent(agent, oneWindow)).resolves.toMatchObject({
+      lines: agentLines,
+    });
+    // A closed chat reads neither, and its receipt is never searched.
+    open = false;
+    const searched = pageCallers.length;
+    await expect(readChatRun(run, oneWindow)).resolves.toEqual({
+      result: null,
+    });
+    await expect(readChatAgent(agent, oneWindow)).resolves.toEqual({
+      lines: [],
+    });
+    expect(pageCallers).toHaveLength(searched);
+    // A chat closed while its read runs reads nothing either.
+    open = true;
+    closeDuringRead = true;
+    await expect(readChatRun(run, oneWindow)).resolves.toEqual({
+      result: null,
+    });
+    open = true;
+    await expect(readChatAgent(agent, oneWindow)).resolves.toEqual({
+      lines: [],
+    });
+    closeDuringRead = false;
+    // Every other caller reads as before, a closed chat included.
+    open = false;
+    await expect(readChatRun(run, remoteEvent)).resolves.toMatchObject({
+      result: { runId: 'wf_open' },
+    });
   });
 
   it("never follows an agent's transcript out of its run (CAN-9219)", async () => {
@@ -1693,6 +1780,136 @@ describe("settles a paired task's Activity rows from that computer's live tasks 
       'chat-2/task-1': 'running',
     });
   });
+
+  it("gives a row its workflow's run id from that computer's live task, before its transcript loads (CAN-9441)", async () => {
+    const { pairedLiveChatState } =
+      await import('../../renderer/src/stores/chat/paired-computer/activity-reads');
+    // Only a `wf_` run id crosses; anything else is dropped, not the task.
+    const read = pairedLiveChatState({
+      sessionActive: true,
+      liveTasks: [
+        { taskId: 'task-w', toolUseId: 'tool-w', runId: 'wf_new' },
+        { taskId: 'task-1', runId: 'wf_old' },
+        { taskId: 'task-x', runId: '../wf_x' },
+        { taskId: 'task-y', runId: 7 },
+      ],
+    });
+    expect(read?.liveTasks.map((task) => task.runId)).toEqual([
+      'wf_new',
+      'wf_old',
+      undefined,
+      undefined,
+    ]);
+    if (!read) throw new Error('The read was dropped.');
+    answer({ 'chat-1': read });
+    // A row the read created earlier, before that computer had its receipt.
+    seed([rowIn('chat-1', 'bg-1', 'task-1')]);
+    await settle();
+    const runIds = Object.fromEntries(
+      (store.getState().bgProcesses[PAIRED_KEY] ?? []).map(
+        (row): [string, string | undefined] => [
+          row.taskId ?? row.id,
+          row.runId,
+        ],
+      ),
+    );
+    expect(runIds).toEqual({
+      'task-1': 'wf_old',
+      'task-w': 'wf_new',
+      'task-x': undefined,
+      'task-y': undefined,
+    });
+  });
+  it("gives an open row the run id a later receipt's push names, keeping its status (CAN-9441)", async () => {
+    answer({ 'chat-1': liveChat('task-w') });
+    await settle();
+    const row = (): BackgroundProcess | undefined =>
+      store
+        .getState()
+        .bgProcesses[PAIRED_KEY]?.find((entry) => entry.taskId === 'task-w');
+    expect(row()?.runId).toBeUndefined();
+    liveTasks.deliverLiveBackgroundTaskPush({
+      projectId: PAIRED_PROJECT,
+      worktreeId: PAIRED_WORKTREE,
+      chatId: qMac('chat-1'),
+      sessionActive: true,
+      liveTasks: [{ taskId: 'task-w', status: 'running', runId: 'wf_late' }],
+    });
+    expect(row()).toMatchObject({ runId: 'wf_late', status: 'running' });
+  });
+});
+
+// CAN-9441: the host puts a Workflow launch's run id on the live task it
+// reports, whichever of the receipt and the task comes first, so a paired
+// window can read the run before the chat's transcript loads.
+describe("puts a workflow launch's run id on its live task (CAN-9441)", () => {
+  const CHAT = { projectId: 'shop', worktreeId: 'release', chatId: 'chat-1' };
+  const key = buildSessionKey(CHAT.projectId, CHAT.worktreeId, CHAT.chatId);
+  beforeEach(() => {
+    const session: Partial<AgentSession> = {
+      isDisposed: (): boolean => false,
+      destroy: (): Promise<void> => Promise.resolve(),
+    };
+    registerSession(
+      key,
+      session as AgentSession,
+      new AbortController(),
+      'claude',
+    );
+  });
+  afterEach(() => destroyAllSessions());
+  const start = (taskId: string): void =>
+    recordSessionEvent(key, {
+      type: 'system',
+      subtype: 'task_started',
+      task_id: taskId,
+      tool_use_id: `toolu_${taskId}`,
+      task_type: 'local_workflow',
+      description: 'Review',
+    });
+  const receipt = (taskId: string, runId: string): void =>
+    recordSessionEvent(key, {
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: `toolu_${taskId}`,
+            content: [
+              {
+                type: 'text',
+                text: `Workflow launched in background.\nTask ID: ${taskId}\nRun ID: ${runId}\nTranscript dir: /tmp/subagents/workflows/${runId}`,
+              },
+            ],
+          },
+        ],
+      },
+    });
+  const runIds = (): Record<string, string | undefined> =>
+    Object.fromEntries(
+      (
+        getLiveBackgroundTasksForChat(
+          CHAT.projectId,
+          CHAT.worktreeId,
+          CHAT.chatId,
+        ) ?? []
+      ).map((task) => [task.taskId, task.runId]),
+    );
+
+  it('whether the task starts before or after its receipt', () => {
+    start('task-a');
+    receipt('task-a', 'wf_after');
+    receipt('task-b', 'wf_before');
+    start('task-b');
+    expect(runIds()).toEqual({ 'task-a': 'wf_after', 'task-b': 'wf_before' });
+  });
+
+  it('and only a run id', () => {
+    start('task-c');
+    receipt('task-c', 'wf_../../etc');
+    expect(runIds()).toEqual({ 'task-c': undefined });
+  });
 });
 
 // CAN-9010: a request path can name any file under the temp folders, so
@@ -1949,6 +2166,7 @@ it('streams background output across polls with no empty row after each poll (CA
       chat: typeof CHAT,
       taskId: string,
       outputFile: string,
+      closing = 'You will be notified automatically when it completes.',
     ): void => {
       const key = buildSessionKey(chat.projectId, chat.worktreeId, chat.chatId);
       const session: Partial<AgentSession> = {
@@ -1979,7 +2197,7 @@ it('streams background output across polls with no empty row after each poll (CA
             {
               type: 'tool_result',
               tool_use_id: toolUseId,
-              content: `Command running in background with ID: ${taskId}. Output is being written to: ${outputFile}. You will be notified automatically when it completes.`,
+              content: `Command running in background with ID: ${taskId}. Output is being written to: ${outputFile}. ${closing}`,
             },
           ],
         },
@@ -1987,7 +2205,7 @@ it('streams background output across polls with no empty row after each poll (CA
     };
     const read = (
       request: Record<string, unknown>,
-      event: unknown = {},
+      event: unknown = { sender: { id: 1 } },
     ): Promise<unknown> => {
       const handler = mockHandlers.get(IPC_CHANNELS.activityReadTaskOutput);
       if (!handler) throw new Error('activity:read-task-output not registered');
@@ -2004,6 +2222,238 @@ it('streams background output across polls with no empty row after each poll (CA
       expect(
         await read({ ...CHAT, taskId: 'task-1' }, remoteEvent),
       ).toMatchObject(answer);
+    });
+
+    it("records the file from the provider's current receipt, whose closing sentence is followed by another (CAN-8752)", async () => {
+      const output = join(folder, 'task-current.output');
+      writeFileSync(output, 'ready in 412 ms\n');
+      launch(
+        CHAT,
+        'task-current',
+        output,
+        'You will be notified when it completes. To check interim output, use Read on that file path.',
+      );
+      expect(await read({ ...CHAT, taskId: 'task-current' })).toMatchObject({
+        status: 'ok',
+        lines: ['ready in 412 ms'],
+      });
+    });
+
+    it("serves a one-window paired window a task's output only while its chat is open, checked again after the read (CAN-8752)", async () => {
+      const output = join(folder, 'task-open.output');
+      writeFileSync(output, 'open output\n');
+      launch(CHAT, 'task-open', output);
+      const oneWindow = { sender: { id: 9_002 }, remoteDeviceId: 'device-01' };
+      const isOneWindow = jest
+        .spyOn(bridgeWindow, 'remoteBridgeIsOneWindow')
+        .mockImplementation((sender) => sender.id === 9_002);
+      // The task's live tabs: the chat closes now, or while its read runs.
+      let open = true;
+      let closeDuringRead = false;
+      const tabs = jest
+        .spyOn(chatTabsReader, 'readChatTabsFile')
+        .mockImplementation(() => {
+          const live = open ? [{ id: CHAT.chatId }] : [];
+          if (closeDuringRead) open = false;
+          return Promise.resolve({ tabs: live } as never);
+        });
+      try {
+        const request = { ...CHAT, taskId: 'task-open' };
+        expect(await read(request, oneWindow)).toMatchObject({
+          status: 'ok',
+          lines: ['open output'],
+        });
+        open = false;
+        expect(await read(request, oneWindow)).toEqual(notFound);
+        open = true;
+        closeDuringRead = true;
+        expect(await read(request, oneWindow)).toEqual(notFound);
+        // Every other caller reads as before, a closed chat included.
+        closeDuringRead = false;
+        open = false;
+        expect(await read(request, remoteEvent)).toMatchObject({
+          status: 'ok',
+        });
+      } finally {
+        isOneWindow.mockRestore();
+        tabs.mockRestore();
+      }
+    });
+
+    it("serves a one-window paired window only pages of whole lines, so a page never starts or ends inside a secret its screening can't see whole (CAN-8752)", async () => {
+      const secretLine = 'token canary-split-secret-value';
+      const longLine = 'x'.repeat(70 * 1024);
+      const output = join(folder, 'task-lines.output');
+      writeFileSync(output, `${secretLine}\nnext line\n${longLine}\n`);
+      launch(CHAT, 'task-lines', output);
+      const oneWindow = { sender: { id: 9_002 }, remoteDeviceId: 'device-01' };
+      const isOneWindow = jest
+        .spyOn(bridgeWindow, 'remoteBridgeIsOneWindow')
+        .mockImplementation((sender) => sender.id === 9_002);
+      const tabs = jest
+        .spyOn(chatTabsReader, 'readChatTabsFile')
+        .mockResolvedValue({ tabs: [{ id: CHAT.chatId }] } as never);
+      try {
+        const request = { ...CHAT, taskId: 'task-lines' };
+        const inside = { ...request, fromOffset: secretLine.indexOf('split') };
+        const afterSecret = { ...request, fromOffset: secretLine.length + 1 };
+        const intoLong = {
+          ...request,
+          fromOffset: secretLine.length + 1 + 'next line\n'.length,
+        };
+        // From a line's start, whole lines.
+        expect(await read(request, oneWindow)).toMatchObject({
+          status: 'ok',
+          lines: [secretLine, 'next line', longLine],
+        });
+        expect(await read(afterSecret, oneWindow)).toMatchObject({
+          status: 'ok',
+          lines: ['next line'],
+        });
+        // From inside the secret, nothing; nor a page that ends inside a
+        // line longer than a page.
+        expect(await read(inside, oneWindow)).toEqual(notFound);
+        expect(await read(intoLong, oneWindow)).toEqual(notFound);
+        // This computer's own window reads any page, as before.
+        expect(await read(inside, { sender: { id: 1 } })).toMatchObject({
+          status: 'ok',
+          lines: ['split-secret-value', 'next line'],
+        });
+        expect(await read(intoLong, { sender: { id: 1 } })).toMatchObject({
+          status: 'ok',
+          lines: ['x'.repeat(64 * 1024)],
+        });
+      } finally {
+        isOneWindow.mockRestore();
+        tabs.mockRestore();
+      }
+    });
+
+    it("never marks a paired window's page whole from a byte read apart from the page, when the file is rewritten in place between reads (CAN-8752)", async () => {
+      const output = join(folder, 'task-rewritten.output');
+      // Only the byte before the requested offset changes, to a newline.
+      writeFileSync(output, 'xxxxxxxx-split-value\nnext\n');
+      launch(CHAT, 'task-rewritten', output);
+      const oneWindow = { sender: { id: 9_002 }, remoteDeviceId: 'device-01' };
+      const isOneWindow = jest
+        .spyOn(bridgeWindow, 'remoteBridgeIsOneWindow')
+        .mockImplementation((sender) => sender.id === 9_002);
+      const tabs = jest
+        .spyOn(chatTabsReader, 'readChatTabsFile')
+        .mockResolvedValue({ tabs: [{ id: CHAT.chatId }] } as never);
+      try {
+        mockAfterFirstRead = (): void =>
+          writeFileSync(output, 'xxxxxxxx\nsplit-value\nnext\n', {
+            flag: 'r+',
+          });
+        expect(
+          await read(
+            { ...CHAT, taskId: 'task-rewritten', fromOffset: 9 },
+            oneWindow,
+          ),
+        ).toEqual(notFound);
+      } finally {
+        mockAfterFirstRead = undefined;
+        isOneWindow.mockRestore();
+        tabs.mockRestore();
+      }
+    });
+
+    /** A task, finished, whose output file is `content`. */
+    const finished = (taskId: string, content: string): string => {
+      const output = join(folder, `${taskId}.output`);
+      writeFileSync(output, content);
+      launch(CHAT, taskId, join(folder, 'missing.output'));
+      recordSessionEvent(
+        buildSessionKey(CHAT.projectId, CHAT.worktreeId, CHAT.chatId),
+        {
+          type: 'system',
+          subtype: 'task_updated',
+          task_id: taskId,
+          patch: { status: 'completed', output_file: output },
+        },
+      );
+      return output;
+    };
+
+    it("never hands a paired window a finished task's unfinished last line, yet tells it the output is done (CAN-8752)", async () => {
+      // Finishing doesn't seal the file: its last line may be cut mid-write.
+      const output = finished('task-unfinished', 'line one\ntoken split-sec');
+      const oneWindow = { sender: { id: 9_002 }, remoteDeviceId: 'device-01' };
+      const isOneWindow = jest
+        .spyOn(bridgeWindow, 'remoteBridgeIsOneWindow')
+        .mockImplementation((sender) => sender.id === 9_002);
+      const tabs = jest
+        .spyOn(chatTabsReader, 'readChatTabsFile')
+        .mockResolvedValue({ tabs: [{ id: CHAT.chatId }] } as never);
+      const request = { ...CHAT, taskId: 'task-unfinished' };
+      try {
+        expect(await read(request, oneWindow)).toMatchObject({
+          status: 'ok',
+          lines: ['line one'],
+          done: true,
+        });
+        expect(
+          await read(
+            { ...request, fromOffset: 'line one\n'.length },
+            oneWindow,
+          ),
+        ).toMatchObject({ status: 'ok', lines: [], done: true });
+        // Grown once its size was taken: still only whole lines, not done.
+        mockAfterStat = (): void =>
+          writeFileSync(output, 'ret-value\n', { flag: 'a' });
+        expect(await read(request, oneWindow)).toMatchObject({
+          status: 'ok',
+          lines: ['line one'],
+          done: false,
+        });
+        // This computer's own window reads the last line, as before.
+        writeFileSync(output, 'line one\ntoken split-sec');
+        expect(await read(request)).toMatchObject({
+          status: 'ok',
+          lines: ['line one', 'token split-sec'],
+          done: true,
+        });
+      } finally {
+        mockAfterStat = undefined;
+        isOneWindow.mockRestore();
+        tabs.mockRestore();
+      }
+    });
+
+    it("isn't done for this computer while a finished task's unterminated last line waits past a full page of lines (CAN-8752)", async () => {
+      const full = Array.from({ length: 500 }, (_, i) => `line ${i}`);
+      finished('task-full-page', `head\n${full.join('\n')}\nlast`);
+      const request = { ...CHAT, taskId: 'task-full-page' };
+      const first = await read({ ...request, fromOffset: 'head\n'.length });
+      expect(first).toMatchObject({ status: 'ok', lines: full, done: false });
+      const { nextOffset } = first as { nextOffset: number };
+      expect(await read({ ...request, fromOffset: nextOffset })).toMatchObject({
+        status: 'ok',
+        lines: ['last'],
+        done: true,
+      });
+    });
+
+    it("isn't done while a finished task's file goes on past the size taken when it was opened (CAN-8752)", async () => {
+      const output = finished('task-growing', 'line one\n');
+      const request = { ...CHAT, taskId: 'task-growing' };
+      mockAfterStat = (): void =>
+        writeFileSync(output, 'line two\n', { flag: 'a' });
+      try {
+        const first = await read(request);
+        expect(first).toMatchObject({
+          status: 'ok',
+          lines: ['line one'],
+          done: false,
+        });
+        const { nextOffset } = first as { nextOffset: number };
+        expect(
+          await read({ ...request, fromOffset: nextOffset }),
+        ).toMatchObject({ status: 'ok', lines: ['line two'], done: true });
+      } finally {
+        mockAfterStat = undefined;
+      }
     });
 
     it('serves the file a task_updated patch reports, over the receipt', async () => {
@@ -2105,3 +2555,389 @@ it('streams background output across polls with no empty row after each poll (CA
     });
   },
 );
+
+// CAN-9185: a paired chat's delegate card reads its child pages on that
+// computer, by that computer's own ids, only where it serves them.
+describe("reads a paired chat's delegate child pages on that computer (CAN-9185)", () => {
+  const DEVICE = 'Mb8kQz3Vh2xN0pRt5LwY7a';
+  const paired = (id: string): string =>
+    qualifyId({ kind: 'paired-computer', deviceId: DEVICE }, id);
+  const pageRequest = {
+    scope: {
+      workspaceId: paired('proj-1'),
+      worktreeId: paired('wt-1'),
+      chatId: paired('chat-1'),
+    },
+    target: {
+      kind: 'delegation' as const,
+      chatId: paired('chat-1'),
+      delegationId: 'deleg-1',
+      runGeneration: 1,
+    },
+  };
+  /**
+   * That computer, connected and announcing `capabilities`, or still
+   * connecting when `connecting`, with its state changes sent through
+   * `changeState`.
+   */
+  function pairedApi(
+    capabilities: string[],
+    connecting = false,
+  ): {
+    api: unknown;
+    invoke: jest.Mock;
+    changeState: (state: unknown) => void;
+  } {
+    const state = connecting
+      ? { status: 'connecting' }
+      : { status: 'connected', version: {}, capabilities };
+    let stateListener: (state: unknown) => void = () => undefined;
+    const invoke = jest.fn((_device: string, channel: string) =>
+      Promise.resolve(
+        channel === 'chat:read-delegation-page'
+          ? {
+              ok: true,
+              value: { messages: [], totalMessages: 0, transcriptRevision: 7 },
+            }
+          : undefined,
+      ),
+    );
+    return {
+      invoke,
+      changeState: (next) => stateListener(next),
+      api: {
+        hold: () => Promise.resolve({ holdId: 'hold-1', state }),
+        release: () => Promise.resolve(),
+        invoke,
+        send: () => undefined,
+        getState: () => Promise.resolve(state),
+        update: () => Promise.resolve(),
+        localProjectFacts: () => Promise.resolve({}),
+        onUpdate: () => () => undefined,
+        onStateChanged: (_device: string, listener: (s: unknown) => void) => {
+          stateListener = listener;
+          return () => undefined;
+        },
+      },
+    };
+  }
+  /** The window's transcript reads, with that computer's backend wired in. */
+  async function windowReads(api: unknown): Promise<typeof IpcTranscriptReads> {
+    const { createPairedComputerChatBackendCore } =
+      await import('../../renderer/src/stores/chat/paired-computer/paired-computer-chat-backend');
+    const { setPairedDelegationPageReads } =
+      await import('../../renderer/src/stores/chat/paired-computer/delegation-page-seam');
+    const core = createPairedComputerChatBackendCore({
+      getApi: () => api as never,
+    });
+    setPairedDelegationPageReads(core.delegationPageReads);
+    return (
+      await import('../../renderer/src/client/ipc-transcript-read-client')
+    ).ipcTranscriptReadClient;
+  }
+  const delegateReads = (invoke: jest.Mock): unknown[][] =>
+    (invoke.mock.calls as unknown[][]).filter((call) =>
+      String(call[1]).startsWith('chat:read-delegation-'),
+    );
+
+  afterEach(async () => {
+    (
+      await import('../../renderer/src/stores/chat/paired-computer/delegation-page-seam')
+    ).setPairedDelegationPageReads(null);
+  });
+
+  it("reads a delegate's child page there, sending that computer's own ids", async () => {
+    const { api, invoke } = pairedApi(['delegationPages']);
+    const reads = await windowReads(api);
+    await expect(
+      reads.delegationPage(pageRequest, new AbortController().signal),
+    ).resolves.toEqual({
+      ok: true,
+      value: { rows: [], transcriptRevision: 7 },
+    });
+    const sent = delegateReads(invoke);
+    expect(sent).toHaveLength(1);
+    const [device, channel, args] = sent[0] as [string, string, unknown[]];
+    expect([device, channel]).toEqual([DEVICE, 'chat:read-delegation-page']);
+    expect(args[0]).toMatchObject({
+      projectId: 'proj-1',
+      worktreeId: 'wt-1',
+      chatId: 'chat-1',
+      target: { chatId: 'chat-1', delegationId: 'deleg-1' },
+    });
+  });
+
+  it("answers unavailable, sending no read, where that computer doesn't serve delegate pages", async () => {
+    const { api, invoke } = pairedApi(['composer']);
+    const reads = await windowReads(api);
+    await expect(
+      reads.delegationPage(pageRequest, new AbortController().signal),
+    ).resolves.toEqual({ ok: false, kind: 'unavailable' });
+    expect(delegateReads(invoke)).toEqual([]);
+  });
+
+  it('refuses a read whose target names another chat than its scope, sending nothing', async () => {
+    const { api, invoke } = pairedApi(['delegationPages']);
+    const reads = await windowReads(api);
+    await expect(
+      reads.delegationPage(
+        {
+          ...pageRequest,
+          target: { ...pageRequest.target, chatId: paired('chat-2') },
+        },
+        new AbortController().signal,
+      ),
+    ).resolves.toEqual({ ok: false, kind: 'unavailable' });
+    expect(delegateReads(invoke)).toEqual([]);
+  });
+
+  it('answers unavailable when a read started while connecting is refused because the handshake ended without delegate pages', async () => {
+    const { api, invoke, changeState } = pairedApi([], true);
+    // Main refuses the read once the handshake shows no delegationPages,
+    // and its refusal's code doesn't cross IPC.
+    invoke.mockImplementation((_device: string, channel: string) => {
+      if (!channel.startsWith('chat:read-delegation-'))
+        return Promise.resolve(undefined);
+      changeState({
+        status: 'connected',
+        version: {},
+        capabilities: ['composer'],
+      });
+      return Promise.reject(new Error('Error invoking remote method: refused'));
+    });
+    const reads = await windowReads(api);
+    await expect(
+      reads.delegationPage(pageRequest, new AbortController().signal),
+    ).resolves.toEqual({ ok: false, kind: 'unavailable' });
+    expect(delegateReads(invoke)).toHaveLength(1);
+  });
+});
+
+describe("reads a paired task's background output on that computer (CAN-8752)", () => {
+  const DEVICE = 'Mb8kQz3Vh2xN0pRt5LwY7a';
+  const paired = (id: string): string =>
+    qualifyId({ kind: 'paired-computer', deviceId: DEVICE }, id);
+  const chat = {
+    projectId: paired('proj-1'),
+    worktreeId: paired('wt-1'),
+    chatId: paired('chat-1'),
+  };
+  const output = {
+    status: 'ok',
+    lines: ['deploy token [secret:API_TOKEN]'],
+    nextOffset: 31,
+    reset: false,
+    truncated: false,
+    done: true,
+  };
+  /** That computer, connected, announcing `capabilities` and answering `reply`. */
+  async function pairedOutputReads(
+    capabilities: string[],
+    reply: (taskId: string) => unknown,
+  ): Promise<{
+    invoke: jest.Mock;
+    seam: { readPairedBackgroundOutput: typeof ReadPairedBackgroundOutput };
+    readTaskOutput: (taskId: string) => Promise<unknown>;
+  }> {
+    const state = { status: 'connected', version: {}, capabilities };
+    const invoke = jest.fn(
+      (_device: string, channel: string, args: unknown[]) =>
+        Promise.resolve(
+          channel === 'activity:read-task-output'
+            ? reply((args[0] as { taskId: string }).taskId)
+            : undefined,
+        ),
+    );
+    const api: unknown = {
+      hold: () => Promise.resolve({ holdId: 'hold-1', state }),
+      release: () => Promise.resolve(),
+      invoke,
+      send: () => undefined,
+      getState: () => Promise.resolve(state),
+      update: () => Promise.resolve(),
+      localProjectFacts: () => Promise.resolve({}),
+      onUpdate: () => () => undefined,
+      onStateChanged: () => () => undefined,
+    };
+    const { createPairedComputerChatBackendCore } =
+      await import('../../renderer/src/stores/chat/paired-computer/paired-computer-chat-backend');
+    const seam =
+      await import('../../renderer/src/stores/chat/paired-computer/background-output-seam');
+    const core = createPairedComputerChatBackendCore({
+      getApi: () => api as never,
+    });
+    seam.setPairedBackgroundOutputSource((target, taskId) =>
+      core.readTaskOutput(target, taskId),
+    );
+    return {
+      invoke,
+      seam,
+      readTaskOutput: (taskId) => core.readTaskOutput(chat, taskId),
+    };
+  }
+  const unavailable = { lines: [], truncated: false, unavailable: true };
+  const outputReads = (invoke: jest.Mock): unknown[][] =>
+    (invoke.mock.calls as unknown[][]).filter(
+      (call) => call[1] === 'activity:read-task-output',
+    );
+
+  afterEach(async () => {
+    (
+      await import('../../renderer/src/stores/chat/paired-computer/background-output-seam')
+    ).setPairedBackgroundOutputSource(null);
+  });
+
+  it("reads it there by that computer's own chat ids and the task's id alone, keeping only the reply's known fields", async () => {
+    const { invoke, seam, readTaskOutput } = await pairedOutputReads(
+      ['backgroundOutput'],
+      () => ({ ...output, outputFile: '/Users/sam/.claude/tasks/task-1' }),
+    );
+    await expect(readTaskOutput('task-1')).resolves.toEqual(output);
+    await expect(
+      seam.readPairedBackgroundOutput(chat, ['task-1']),
+    ).resolves.toEqual({ lines: output.lines, truncated: false });
+    expect(outputReads(invoke)).toHaveLength(2);
+    expect(outputReads(invoke)[1]).toEqual([
+      DEVICE,
+      'activity:read-task-output',
+      [
+        {
+          projectId: 'proj-1',
+          worktreeId: 'wt-1',
+          chatId: 'chat-1',
+          taskId: 'task-1',
+        },
+      ],
+    ]);
+  });
+
+  it("tries the provider's task id, then the launch receipt's, and answers unavailable, so the dialog drops what it showed, when that computer withholds both", async () => {
+    let found = 'receipt-1';
+    const { invoke, seam } = await pairedOutputReads(
+      ['backgroundOutput'],
+      (taskId) => (taskId === found ? output : { status: 'not_found' }),
+    );
+    await expect(
+      seam.readPairedBackgroundOutput(chat, ['task-1', 'receipt-1']),
+    ).resolves.toEqual({ lines: output.lines, truncated: false });
+    expect(
+      outputReads(invoke).map(
+        (call) => (call[2] as [{ taskId: string }])[0].taskId,
+      ),
+    ).toEqual(['task-1', 'receipt-1']);
+    // Withheld, as a chat whose secret values were forgotten is.
+    found = '';
+    await expect(
+      seam.readPairedBackgroundOutput(chat, ['task-1', 'receipt-1']),
+    ).resolves.toEqual(unavailable);
+  });
+
+  it("starts a new read once a row learns its provider's task id, by a new generation", async () => {
+    const { pairedOutputGeneration } =
+      await import('../../renderer/src/stores/chat/paired-computer/background-output-seam');
+    const before = pairedOutputGeneration({});
+    expect(pairedOutputGeneration({ taskId: 'task-1' })).not.toBe(before);
+    expect(
+      pairedOutputGeneration({ taskId: 'task-1', outputTaskId: 'receipt-1' }),
+    ).not.toBe(pairedOutputGeneration({ taskId: 'task-1' }));
+  });
+
+  it('reads a reply outside its schema as not found: too many lines, too much text, a bad offset or a missing field', async () => {
+    for (const reply of [
+      { ...output, lines: Array.from({ length: 2_001 }, () => 'x') },
+      { ...output, lines: ['x'.repeat(700_000), 'y'.repeat(400_000)] },
+      // 600,000 characters, 1.2 MB once encoded: the cap counts UTF-8 bytes.
+      { ...output, lines: ['é'.repeat(600_000)] },
+      { ...output, nextOffset: -1 },
+      { ...output, done: undefined },
+      { ...output, lines: [7] },
+    ]) {
+      const { seam } = await pairedOutputReads(
+        ['backgroundOutput'],
+        () => reply,
+      );
+      await expect(
+        seam.readPairedBackgroundOutput(chat, ['task-1']),
+      ).resolves.toEqual(unavailable);
+    }
+  });
+
+  it("reads nothing where that computer doesn't serve background output", async () => {
+    const { invoke, seam } = await pairedOutputReads(
+      ['activityReads', 'workflowRuns'],
+      () => output,
+    );
+    await expect(
+      seam.readPairedBackgroundOutput(chat, ['task-1']),
+    ).rejects.toThrow();
+    expect(outputReads(invoke)).toEqual([]);
+  });
+});
+
+// CAN-9185 2b-2: a stream card that computer settled stays a card when the
+// paired chat is reopened (CAN-9414).
+describe("shows a paired chat's delegate cards (CAN-9185)", () => {
+  const DEVICE = 'Mb8kQz3Vh2xN0pRt5LwY7a';
+
+  it("reads a paired card's child pages there only for a stream card, so a logged card keeps its notice", async () => {
+    const { pairedDelegateCardSource } =
+      await import('../../renderer/src/components/chat/paired-delegate-read-source');
+    const paired = {
+      scope: { workspaceId: 'proj', worktreeId: 'wt', chatId: 'chat-1' },
+    };
+    expect(pairedDelegateCardSource(paired, true, 'chat-stream-v2')).toBe(
+      paired,
+    );
+    // A logged card has no child pages there; it shows the notice instead.
+    expect(pairedDelegateCardSource(paired, true, 'chat-log-v1')).toBeNull();
+    expect(pairedDelegateCardSource(paired, true, undefined)).toBeNull();
+    // Where that computer doesn't serve them, no card reads there.
+    expect(
+      pairedDelegateCardSource(paired, false, 'chat-stream-v2'),
+    ).toBeNull();
+  });
+
+  it('keeps a stream card that computer settled, with no route of its own, as a card (CAN-9414)', async () => {
+    const { sanitizePairedMessage } =
+      await import('../../renderer/src/stores/chat/paired-computer/translate');
+    const settled = {
+      type: 'delegated_agent_call',
+      agentBlockId: 'agent-block-1',
+      delegationId: 'deleg-1',
+      runGeneration: 1,
+      sequence: 2,
+      parentHarnessId: 'claude',
+      parentTurnId: 'turn-1',
+      parentToolCallId: 'tool-1',
+      createdAt: 1_786_104_000_000,
+      selectedModelId: 'claude-sonnet-4-6',
+      runtimeModelId: 'claude-sonnet-4-6',
+      targetHarnessId: 'claude',
+      description: 'Review the diff',
+      prompt: 'Review the diff',
+      executionMode: 'foreground',
+      transcriptStore: 'chat-stream-v2',
+      status: 'completed',
+      finalText: 'Done',
+      outputTruncated: false,
+    };
+    const reopened = sanitizePairedMessage(DEVICE, {
+      id: 'message-1',
+      role: 'assistant',
+      timestamp: 1_786_104_000_000,
+      blocks: [settled],
+    } as never) as unknown as {
+      readonly blocks: readonly Record<string, unknown>[];
+    };
+    expect(reopened.blocks).toHaveLength(1);
+    expect(reopened.blocks[0]).toMatchObject({
+      type: 'delegated_agent_call',
+      status: 'completed',
+      routeSnapshot: {
+        selectedModelId: 'claude-sonnet-4-6',
+        runtimeModelId: 'claude-sonnet-4-6',
+        harnessId: 'claude',
+      },
+    });
+  });
+});

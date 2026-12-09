@@ -8,7 +8,6 @@ import {
 } from '@canopy/protocol/chat-targets';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import {
-  MESSAGING_CHANNEL_FLAG_KEYS,
   MESSAGING_CHANNEL_IDS,
   MESSAGING_CHANNELS,
   isMessagingChannelId,
@@ -46,6 +45,7 @@ import {
 } from '../../lib/paths';
 import { logMainProcessWarn } from '../../lib/main-process-logging';
 import { getFeatureFlagService } from '../../feature-flags';
+import { messagingChannelEnabled } from '../messaging-channel-enabled';
 import { readPreferencesFile } from '../../lib/preferences-store';
 import { allowsAutomaticCall } from '../../local-only/policy';
 import type {
@@ -961,8 +961,9 @@ export function createHostedOrchestratorDesktop(
   });
 
   /**
-   * This computer's flag and listening preference for one channel, read for
-   * every send. Slack listens only while its old key and the per-channel map
+   * Whether this computer serves one channel (its flag, or for a channel
+   * without one whether the hosted service is available here) and its
+   * listening preference, read for every send. Slack listens only while its old key and the per-channel map
    * agree (`messagingChannelListening`). A later channel is also
    * unavailable while this computer can't serve its record
    * (`laterRecordServes`).
@@ -970,10 +971,7 @@ export function createHostedOrchestratorDesktop(
   const requests = async (
     channel: MessagingChannelId,
   ): Promise<HostedSlackRequestsState> => {
-    if (
-      !getFeatureFlagService().isEnabled(MESSAGING_CHANNEL_FLAG_KEYS[channel])
-    )
-      return 'unavailable';
+    if (!messagingChannelEnabled(channel)) return 'unavailable';
     if (channel !== 'slack' && !(await laterRecordServes()))
       return 'unavailable';
     return messagingChannelListening(await readPreferencesFile(), channel)

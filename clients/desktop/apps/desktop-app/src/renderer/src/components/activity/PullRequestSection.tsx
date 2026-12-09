@@ -26,7 +26,6 @@ import { useActivityStore } from '@/stores/activityStore';
 import { useSplitPrGatingPreferences } from '@/hooks/useSplitPrPreferences';
 import { useSplitPrReadiness } from '@/hooks/useSplitPrReadiness';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
-import { useCanopyDesktopPrSplitEnabled } from '@/hooks/useCanopyDesktopPrSplitEnabled';
 import {
   deriveSplitPrEligibilityInputs,
   splitPrLineCount,
@@ -575,7 +574,6 @@ export function PullRequestSection({
 
   const { splitPrEnabled, splitPrThresholdLines } =
     useSplitPrGatingPreferences();
-  const canopyDesktopPrSplitEnabled = useCanopyDesktopPrSplitEnabled();
   const reviewApprovalRunOwner = useProjectReviewApprovalRunOwner(projectId);
   const isSingleRepoWorkspace = useProjectsStore(
     (state) =>
@@ -716,7 +714,6 @@ export function PullRequestSection({
   // blocked-but-eligible worktree still surfaces the entry point.
   const showSplitButton =
     !paired &&
-    canopyDesktopPrSplitEnabled &&
     splitEligible &&
     !isPlanningSplit &&
     !isSplitting &&

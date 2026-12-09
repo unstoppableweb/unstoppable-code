@@ -5,7 +5,6 @@ import {
 } from '@canopy/desktop-shared/types';
 import { registerIpcHandler } from './register';
 import { sendToWebContents } from '../lib/web-contents-send';
-import { assertCopilotHarnessEnabled } from '../copilot/feature-flag';
 import { COPILOT_SETUP_TIMEOUT_MS } from '../copilot/connection';
 import { broadcastModelRegistryUpdated } from '../models/model-registry';
 import { notifyModelCatalogChanged } from '../remote-projection/agent-catalog-compatibility';
@@ -101,7 +100,6 @@ export function registerCopilotConnectionHandlers(): void {
   });
   registerIpcHandler(IPC_CHANNELS.copilotConnectionModels, (event) =>
     owned(event, false, async (signal) => {
-      assertCopilotHarnessEnabled();
       const { listCopilotModels } = await import('../copilot/connection');
       const models = await listCopilotModels(signal);
       publish();
@@ -110,7 +108,6 @@ export function registerCopilotConnectionHandlers(): void {
   );
   registerIpcHandler(IPC_CHANNELS.copilotConnectionUsage, (event) =>
     owned(event, false, async (signal) => {
-      assertCopilotHarnessEnabled();
       return (await import('../copilot/connection')).readCopilotAccountUsage(
         signal,
       );
@@ -118,7 +115,6 @@ export function registerCopilotConnectionHandlers(): void {
   );
   registerIpcHandler(IPC_CHANNELS.copilotConnectionAccount, (event) =>
     owned(event, false, async () => {
-      assertCopilotHarnessEnabled();
       const { readCopilotAccount } = await import('../copilot/connection');
       return readCopilotAccount();
     }),
@@ -128,7 +124,6 @@ export function registerCopilotConnectionHandlers(): void {
     change: boolean,
   ): Promise<CopilotConnectionStatus> =>
     owned(event, true, async (signal, progress) => {
-      assertCopilotHarnessEnabled();
       const { connectCopilot, listCopilotModels } =
         await import('../copilot/connection');
       try {

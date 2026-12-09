@@ -36,6 +36,8 @@ const MASKED_CONTENT_ATTRIBUTES: ReadonlySet<string> = new Set([
   'placeholder',
   'title',
 ]);
+/** Prefix of a workflow phase's Subagents node id, in any attribute. */
+const WORKFLOW_PHASE_NODE_ID = 'workflow-phase:';
 const LOCAL_FILE_URL = /file:\/\//i;
 const CSS_URL = /url\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\)/gi;
 
@@ -159,7 +161,7 @@ function stripLocalFileUrls(value: string): string {
  * (`data-branch`, `data-workspace-id`, `data-sidebar-workspace-id`,
  * `data-project-id`, `data-worktree-id`, `data-worktree-selection-row`, and
  * related sidebar identifiers), dynamic identifier-bearing `data-testid`
- * values, and, on or inside a {@link POSTHOG_REPLAY_MASK_CLASS} element, the
+ * values, any value holding a workflow phase's node id, and, on or inside a {@link POSTHOG_REPLAY_MASK_CLASS} element, the
  * attributes that can carry its content (`placeholder`, `title`, `aria-label`,
  * `data-value` and the like). Local file URLs are dropped and credentials
  * redacted from every other attribute.
@@ -195,6 +197,8 @@ export function maskReplayAttribute(
     element?.closest(MASKED_TITLE_SELECTOR)
   )
     return INPUT_VALUE_MASK;
+  // A workflow phase's node id ends in a hash of its title (CAN-9507).
+  if (value.includes(WORKFLOW_PHASE_NODE_ID)) return INPUT_VALUE_MASK;
   if (normalizedName === '_csstext') return sanitizeCssText(value);
   return maskCredentialText(redactReplaySecrets(stripLocalFileUrls(value)));
 }

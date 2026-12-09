@@ -1,5 +1,4 @@
 import { executeDesktopAiGateway } from './desktop-ai-gateway';
-import { aiGatewaySettingsAvailable } from '../services/ai-gateway-availability';
 import type {
   AgentActionCall,
   AgentSettingsOpenResult,
@@ -117,14 +116,12 @@ export const desktopSettingsPort: AgentSettingsPort<CanopyInjectedToolRuntime> =
     ...createDesktopSettingsPort({
       readAccount: readDesktopSettingsAccount,
       opensSignedOut: (route) =>
-        route.scope === 'account' &&
-        route.page === 'ai-gateway' &&
-        aiGatewaySettingsAvailable(),
+        route.scope === 'account' && route.page === 'ai-gateway',
       getWindow: (call) =>
         call.host.worktreeActionRuntime?.getWindow() ??
         call.host.settingsWindow?.() ??
         null,
     }),
-    aiGatewayEnabled: aiGatewaySettingsAvailable,
+    aiGatewayEnabled: () => true,
     aiGateway: executeDesktopAiGateway,
   };

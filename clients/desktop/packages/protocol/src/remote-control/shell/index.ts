@@ -8210,6 +8210,12 @@ export interface RemoteControlChatPart {
   /** Free-form per-part data; shape depends on `kind`. */
   data?: unknown;
   /**
+   * Set on the first part written after the message's `text`, so a view
+   * renders the text before it, in the order the agent wrote them
+   * (CAN-9614). Absent from older hosts, which keep the parts first.
+   */
+  followsText?: true;
+  /**
    * For an unfolded `tool_result`, the original zero-based block position in
    * its persisted message. Omitted for the default folded projection.
    */

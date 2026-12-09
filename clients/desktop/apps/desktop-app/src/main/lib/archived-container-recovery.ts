@@ -1819,7 +1819,8 @@ export async function recoverArchivedFileTeardownsForWorkspace(
         const config = await readWorkspaceConfig(projectId);
         // Intentional local import breaks the recovery/service initialization
         // cycle; build:e2e verifies this module resolves in packaged bytecode.
-        const service = await import('./worktree-service');
+        const { archiveSingleRepoWorktree, archiveMultiRepoWorktree } =
+          await import('./worktree-service');
         const options = {
           workspaceId: projectId,
           worktreeId: entry.name,
@@ -1848,12 +1849,12 @@ export async function recoverArchivedFileTeardownsForWorkspace(
           },
         };
         if (config.type === 'single-repo')
-          await service.archiveSingleRepoWorktree({
+          await archiveSingleRepoWorktree({
             ...options,
             archiveTrigger: 'internal-rollback',
           });
         else if (config.type === 'multi-repo')
-          await service.archiveMultiRepoWorktree({
+          await archiveMultiRepoWorktree({
             ...options,
             archiveTrigger: 'internal-rollback',
           });

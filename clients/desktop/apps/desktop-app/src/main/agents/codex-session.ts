@@ -90,7 +90,6 @@ import {
 } from '../auth/provider-auth-state';
 import { isCodeGraphAvailableForWorkspace } from '../lib/code-graph-availability';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
-import { isAgentSecretRequestsEnabled } from '../agent-secrets/feature-gate';
 import { requestSecrets } from '../agent-secrets/request-secrets';
 import { agentSecretUseTools } from '../agent-secrets/secret-tool-runtime';
 import {
@@ -3138,13 +3137,12 @@ export class CodexProvider implements AgentProvider {
           assistantMode: opts.assistantMode,
         });
         // RequestSecrets: interactive root chats only (a background run
-        // carries an executionContext), while the flag is on. Dynamic tools
-        // are fixed for the thread; each call re-checks the flag.
+        // carries an executionContext). Dynamic tools are fixed for the
+        // thread.
         const includeSecretRequests =
           this.providerType === 'codex' &&
           (opts.assistantMode ?? 'default') === 'default' &&
-          opts.executionContext === undefined &&
-          isAgentSecretRequestsEnabled();
+          opts.executionContext === undefined;
         const canopyRuntime: CanopyInjectedToolRuntime = {
           authorizeInstalledItemUninstall: (request, context) =>
             authorizeInstalledItemUninstall(approvalSession, request, context),

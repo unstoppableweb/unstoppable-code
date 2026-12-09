@@ -15,7 +15,7 @@ import { useTerminalActivityStore } from '@/stores/terminalActivityStore';
 import { disposeInstance } from '@/lib/terminal-instances';
 import { isWebCoreScope } from '@/lib/chat-authority';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
-import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import { startPairedTerminalClose } from '@/stores/chat/paired-computer/terminal-close-refusals';
 import { layoutScopeServesPanelKind } from './scope-panel-kinds';
 import { ensureTerminalPanelVisible } from './terminal-panel-activation';
 
@@ -64,6 +64,10 @@ async function closeTerminalBinding(
   // them, so there is nothing here to read or close.
   const cloud = isWebCoreScope(worktreeId);
   if (cloud && !layoutScopeServesPanelKind(ownerKey, 'terminal')) return;
+  // Started before the wait below, so a teardown during it leaves no refusal.
+  const pairedClose = isPairedComputerId(terminalId)
+    ? startPairedTerminalClose(terminalId)
+    : null;
   let session =
     useTerminalStore.getState().worktrees[ownerKey]?.sessions[terminalId];
   if (session === undefined) {
@@ -75,25 +79,21 @@ async function closeTerminalBinding(
         .get(ownerKey)
         ?.has(terminalId)
     ) {
+      pairedClose?.cancel();
       return;
     }
     session =
       useTerminalStore.getState().worktrees[ownerKey]?.sessions[terminalId];
   }
   const live = session === undefined || session.live;
+  if (!live) pairedClose?.cancel();
   if (live)
     useTerminalActivityStore.getState().markUserInitiatedClose(terminalId);
   // A paired computer's shell is killed there, through its client
   // (CAN-7779). One it can't be told about keeps running there, so its tab
-  // comes back, saying why it takes no input; closing it again retries.
-  if (live && isPairedComputerId(terminalId)) {
-    try {
-      await requireTerminalClient().command('terminal.kill', {
-        terminalId,
-        scope: { projectId, worktreeId },
-      });
-    } catch (error: unknown) {
-      reportClientAppError(error);
+  // comes back, saying why (CAN-9478); closing it again retries.
+  if (live && pairedClose) {
+    if (!(await pairedClose.send({ projectId, worktreeId }))) {
       const title = session?.title?.trim() || 'Terminal';
       ensureTerminalPanelVisible(ownerKey, null, { terminalId, title });
       return;

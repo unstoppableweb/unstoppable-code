@@ -63,8 +63,7 @@ import {
   presentMcpRewriteFailure,
   type McpRewriteFailure,
 } from '@/lib/mcpRewriteFailure';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import { useCloudAccountAvailable } from '@/lib/cloud-account';
 import {
   type JSX,
   useEffect,
@@ -927,9 +926,7 @@ function McpServerDialogOpening({
   const [accountFields, setAccountFields] = useState<Record<string, string>>(
     {},
   );
-  const accountConnectionsEnabled = useFeatureFlagsStore((state): boolean =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopySharedMcpAccountConnections.key),
-  );
+  const accountConnectionsEnabled = useCloudAccountAvailable();
 
   // Form state
   const [serverType, setServerType] = useState<'command' | 'http'>('http');
@@ -3434,9 +3431,7 @@ export function McpServerDetailOverlay({
   configId?: string;
   onBack: () => void;
 }): JSX.Element {
-  const accountEnabled = useFeatureFlagsStore((state): boolean =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopySharedMcpAccountConnections.key),
-  );
+  const accountEnabled = useCloudAccountAvailable();
   const [accountConnection, setAccountConnection] =
     useState<AccountMcpConnection | null>(null);
   const [server, setServer] = useState<McpServerDataView | null>(null);

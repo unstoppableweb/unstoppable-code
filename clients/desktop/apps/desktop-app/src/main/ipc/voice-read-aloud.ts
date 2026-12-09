@@ -32,8 +32,6 @@ import {
   type ReadAloudOwner,
 } from '../voice/read-aloud-service';
 import { resolveInstalledVoiceModel } from '../voice/speech-model-source';
-import { voiceFeaturesEnabled } from '../voice/voice-features';
-import { getFeatureFlagService } from '../feature-flags';
 import { logMainProcessInfo } from '../lib/main-process-logging';
 import { registerIpcHandler } from './register';
 import type { DesktopIpcCallerResolver } from './file-tree';
@@ -171,7 +169,7 @@ export function registerReadAloudHandlers(
   let service: ReadAloudService | null = null;
   const readAloud = (): ReadAloudService =>
     (service ??= new ReadAloudService({
-      enabled: voiceFeaturesEnabled,
+      enabled: () => true,
       modelStatus: mainActions.status,
       installModel: mainActions.install,
       modelDirectory: resolveInstalledVoiceModel,
@@ -223,13 +221,7 @@ export function registerReadAloudHandlers(
       }
     },
   );
-  // Turning voice features off stops a reply mid-sentence and unloads the
-  // engine: the speaker button that could stop it is gone from the window.
-  const offFlagChange = getFeatureFlagService().onSnapshotChanged(() => {
-    if (!voiceFeaturesEnabled()) service?.dispose();
-  });
   app.once('will-quit', () => {
-    offFlagChange();
     service?.dispose();
   });
 }

@@ -1,6 +1,5 @@
 import { type JSX, useEffect, useState } from 'react';
 import { toAppError } from '@canopy/protocol/app-errors';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import {
   reportClientAppError,
   resolveClientAppError,
@@ -21,7 +20,7 @@ import {
 } from '@canopy/ui-shared/components';
 import { DesktopErrorBanner } from '@/components/shared/DesktopErrorBanner';
 import { inlineFailure, type InlineFailure } from '@/lib/inline-app-error';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import { useCloudAccountAvailable } from '@/lib/cloud-account';
 import {
   MCP_HTTP_AUTH_CANOPY_DESCRIPTION,
   MCP_HTTP_AUTH_CANOPY_LABEL,
@@ -127,9 +126,7 @@ export function McpProxySettingsRows({
   port,
   onAuthHandlerChange,
 }: McpProxySettingsRowsProps): JSX.Element {
-  const accountConnectionsEnabled = useFeatureFlagsStore((state): boolean =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopySharedMcpAccountConnections.key),
-  );
+  const accountConnectionsEnabled = useCloudAccountAvailable();
   const proxyState = useMcpProxyState();
   const portLocked = proxyState?.portLocked === true;
   const [portInput, setPortInput] = useState(String(port));

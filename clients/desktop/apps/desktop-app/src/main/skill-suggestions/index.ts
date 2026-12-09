@@ -31,7 +31,6 @@ import {
   onSkillSuggestionsGateChanged,
   setSkillSuggestionsPreference,
   setSkillSuggestionsSourceAllowed,
-  startSkillSuggestionsGate,
 } from './feature-gate';
 import {
   chainMatchId,
@@ -412,7 +411,6 @@ export function applySkillSuggestionsPreference(enabled: boolean): void {
 export function startSkillSuggestions(): void {
   if (stopFns.length > 0) return;
   skillSuggestionTurnRecorder.setSink(handleRecordedTurn);
-  stopFns.push(startSkillSuggestionsGate());
   stopFns.push(
     onSkillSuggestionsGateChanged((change) => {
       if (!change.enabled) {

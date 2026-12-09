@@ -10,7 +10,6 @@ import type {
   AccountProxySignInRequest,
 } from '@canopy/desktop-shared/types/account-proxy';
 import { accountProxyRemoteSignInFor } from '../account-proxy/remote-sign-in';
-import { getFeatureFlagService } from '../feature-flags';
 import { validateId } from '../lib/validation';
 import { registerIpcHandler } from './register';
 
@@ -123,8 +122,6 @@ export function notifyAccountProxyPreferencesChanged(): void {
 }
 
 export function registerAccountProxyHandlers(): void {
-  // Turning the flag off hides every proxy surface at once.
-  getFeatureFlagService().onSnapshotChanged(publishStatus);
   registerIpcHandler(
     IPC_CHANNELS.accountProxyStatus,
     async (_event, options?: unknown) => {

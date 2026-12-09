@@ -44,13 +44,14 @@ export interface ElectronMigrationDeviceKey {
 
 /**
  * Hello, then the device key for its own offer only; other offers get no
- * frame. Never fails the launch: the next launch offers again.
+ * frame. Never fails the launch: the next launch offers again. True only
+ * when the daemon answers that it holds the key (imported or exists).
  */
 async function importDeviceKey(
   exchange: (frame: MigrationWireFrame) => Promise<readonly unknown[]>,
   deviceKey: ElectronMigrationDeviceKey,
   signal: AbortSignal,
-): Promise<void> {
+): Promise<boolean> {
   let value: Uint8Array | null = null;
   let reading: Promise<Uint8Array | null> | undefined;
   try {
@@ -68,7 +69,7 @@ async function importDeviceKey(
       }),
     ]);
     const frames = await exchange(encodeMigrationFrame({ type: 'hello' }));
-    if (!value) return;
+    if (!value) return false;
     const [offer] = frames.flatMap((raw) => {
       const parsed = parseMigrationCoreFrame(raw);
       return parsed.ok &&
@@ -77,8 +78,8 @@ async function importDeviceKey(
         ? [parsed.frame]
         : [];
     });
-    if (!offer) return;
-    await exchange(
+    if (!offer) return false;
+    const [answer] = await exchange(
       encodeMigrationFrame({
         type: 'import',
         sessionId: offer.sessionId,
@@ -88,8 +89,15 @@ async function importDeviceKey(
         value,
       }),
     );
+    const result = parseMigrationCoreFrame(answer);
+    return (
+      result.ok &&
+      result.frame.type === 'result' &&
+      (result.frame.outcome === 'imported' || result.frame.outcome === 'exists')
+    );
   } catch {
     // Migration is best effort; the launch goes on.
+    return false;
   } finally {
     value?.fill(0);
     // A key that lands after the budget is zeroed and never sent.
@@ -122,6 +130,8 @@ export function createElectronMigrationLaunch(
     },
     true,
   );
+  // One-shot (CAN-9055 Q8): dropped once the daemon holds the key, so a re-spawn sends nothing.
+  let deviceKey = options.deviceKey;
   return {
     async spawn(request, auth, signal): Promise<CanopyOwnedDaemonChild> {
       signal.throwIfAborted();
@@ -166,14 +176,14 @@ export function createElectronMigrationLaunch(
           clientVersion: '1',
         });
         // V5 owns deletion; the device key is the only source read here.
-        if (options.deviceKey) {
+        if (deviceKey) {
           // One budget for the key read and both exchanges; the daemon
           // recovers and verifies before it answers.
           const exchangeSignal = AbortSignal.any([
             signal,
             AbortSignal.timeout(5000),
           ]);
-          await importDeviceKey(
+          const held = await importDeviceKey(
             async (frame) =>
               (
                 await client.instruction(
@@ -182,9 +192,10 @@ export function createElectronMigrationLaunch(
                   { signal: exchangeSignal },
                 )
               ).frames,
-            options.deviceKey,
+            deviceKey,
             exchangeSignal,
           );
+          if (held) deviceKey = undefined;
         }
         void child.exited
           .then(

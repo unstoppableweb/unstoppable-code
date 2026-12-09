@@ -1,5 +1,3 @@
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -22,6 +20,7 @@ import {
   writeLastSharedAccountIdentity,
   writeSharedPipelineCache,
 } from '@/lib/sharedPipelineCache';
+import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
 
 const PAGE_SIZE = 25;
 
@@ -149,9 +148,7 @@ function getCloudAccountIdentity(
 export function useSharedPipelineList(
   initialFilters?: SharedListFilters,
 ): UseSharedPipelineListReturn {
-  const contextEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key),
-  );
+  const contextEnabled = useCanopyOrgProjectsEnabled();
   const contextGeneration = useWorkspaceContextStore((state) =>
     contextEnabled ? state.appliedGeneration : 0,
   );

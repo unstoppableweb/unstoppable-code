@@ -17,9 +17,6 @@ import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { IPC_REMOTE_DISPOSITIONS } from '@canopy/desktop-shared/remote-control/channel-dispositions';
 
 let ambientDir = '';
-jest.mock('../feature-gate', () => ({
-  isAgentSecretRequestsEnabled: jest.fn(() => true),
-}));
 // Every values-file write, with the approval mode it was made in.
 const valuesWrites: Array<{ mode: ApprovalMode; content: string }> = [];
 jest.mock('../../lib/atomic-file', () => {
@@ -42,7 +39,6 @@ jest.mock('../../lib/paths', () => ({
   getAgentSecretAmbientEnvDir: (): string => ambientDir,
 }));
 
-import { isAgentSecretRequestsEnabled } from '../feature-gate';
 import {
   CHAT_SECRET_TTL_MS,
   ChatSecretStore,
@@ -161,7 +157,6 @@ beforeEach(() => {
   setChatSecretStoreForTests(store);
   resetDesktopExecutionSecretsForTests();
   resetAmbientSecretEnvForTests();
-  jest.mocked(isAgentSecretRequestsEnabled).mockReturnValue(true);
 });
 
 afterEach(() => {
@@ -437,10 +432,6 @@ describePosix('Claude Full-access env file', () => {
         getApprovalMode: () => mode,
         platform: 'win32',
       }),
-    ).toBeNull();
-    jest.mocked(isAgentSecretRequestsEnabled).mockReturnValue(false);
-    expect(
-      await openClaudeAmbientSecretEnv({ scope, getApprovalMode: () => mode }),
     ).toBeNull();
   });
 

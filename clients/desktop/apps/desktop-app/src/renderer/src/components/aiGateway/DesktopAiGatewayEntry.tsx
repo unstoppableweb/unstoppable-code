@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useState, type JSX } from 'react';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type { AiGatewayEditorConfig } from '@canopy/ui-app/settings/ai-gateway/ai-gateway-adapter';
 import {
   AiGatewaySetupDialog,
@@ -18,7 +17,6 @@ import { usePersonalModelGateway } from '@/hooks/useOrgModelGateway';
 import { useLocalModelGateway } from '@/hooks/useLocalModelGateway';
 import { createDeviceAiGatewaySettingsClient } from '@/client/device-ai-gateway-settings-client';
 import { isConnectedNonGuest } from '@/stores/cloudConnectGateStore';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 
 /**
  * The desktop's personal AI gateway entry and its adapters over the shared
@@ -38,14 +36,10 @@ export type DesktopAiGatewayEntry = AiGatewayEntry;
 
 /**
  * The gateway entry this account can use, or `null` while the account is
- * unread, without a scope, or with AI gateway settings turned off and no
- * gateway already configured.
+ * unread or without a scope.
  */
 export function useDesktopAiGatewayEntry(): DesktopAiGatewayEntry | null {
   const hostedClient = useHostedSettingsClient();
-  const enabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyAiGatewaySettingsEnabled.key),
-  );
   const { account } = useCanopyCloudAccountState();
   const accountId = account?.account?.id;
   const signedIn = isConnectedNonGuest(account);
@@ -69,12 +63,7 @@ export function useDesktopAiGatewayEntry(): DesktopAiGatewayEntry | null {
     setSaved(null);
   }, [organizationId, accountId]);
 
-  // The flag gates first setup; a gateway that is already routing (the
-  // account's projected one, or this device's) stays reachable without it.
-  const configured = signedIn
-    ? projected !== null && projected.organizationId === scope?.organizationId
-    : Boolean(device?.gateway?.baseUrl);
-  if ((!enabled && !configured) || account === null || !scope) return null;
+  if (account === null || !scope) return null;
 
   const summary: DesktopAiGatewaySummary | null =
     saved?.baseUrl && saved.models.length > 0

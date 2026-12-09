@@ -43,8 +43,6 @@ import {
   scopesOf,
   type RunWorkflowStepProblems,
 } from '@/lib/runWorkflowStepProblems';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { resolvePipelineTriggerInputs } from '@/lib/pipelineTriggerInputs';
 import {
   buildStepTargetFromForm,
@@ -60,6 +58,7 @@ import {
   useReturnCount,
   useRunnableWorkflows,
 } from '@/lib/runnableWorkflows';
+import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
 
 /** The longest workflow name, input description or choice shown. */
 const MAX_LABEL = 200;
@@ -506,13 +505,11 @@ export function DesignerRunWorkflowSetup({
     disabled: disabledPipelineIds,
   } = useRunnableWorkflows(returns);
   // Which workflows this one may run depends on who owns each, once
-  // workflows have owners (the org-projects flag the host's
+  // workflows have owners (the organization projects gate the host's
   // `pipelineResourceContextEnabled` reads): the child resolver then admits
   // a child only by `validateDependencyGraph` (execution-engine's
   // resource-context-policy.ts), and owners aren't in this window's list.
-  const ownersDecide = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key),
-  );
+  const ownersDecide = useCanopyOrgProjectsEnabled();
   // Why no listed workflow is sure to run as shown, if none is.
   const byReference = packaged
     ? RUN_WORKFLOW_PACKAGED

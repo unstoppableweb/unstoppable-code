@@ -137,7 +137,6 @@ import { reconcileWorktreeRecovery } from '../lib/worktree-repair';
 import { settleWorktreeGitSetup } from '../lib/worktree-git-setup';
 import { getOrgMemberMultiRepoSync } from '../lib/org-member-multi-repo-sync-deps';
 import { resolveProjectStartPage } from '../lib/project-start-page';
-import { assertStartPageFeatureEnabled } from '../lib/start-page-feature-flag';
 import { convertWorkspaceType } from '../lib/workspace-type-conversion';
 import { saveDefaultPluginsAndVisibility } from '../lib/workspace-default-plugins-save';
 import { readWorkspaceRepoOrThrow } from '../lib/workspace-script-config';
@@ -770,7 +769,6 @@ export function registerWorkspaceHandlers(
     IPC_CHANNELS.workspaceSetStartPage,
     async (event, request): Promise<void> => {
       validateId(request.workspaceId, 'workspaceId');
-      assertStartPageFeatureEnabled();
       await metadataCommands(event).updateMetadata({
         workspaceId: request.workspaceId,
         patch: {
@@ -847,9 +845,6 @@ export function registerWorkspaceHandlers(
       request: WorkspaceApplySourceChangesRequest,
     ): Promise<WorkspaceApplySourceChangesResponse> => {
       validateId(request.workspaceId, 'workspaceId');
-      if (request.startPage !== undefined) {
-        assertStartPageFeatureEnabled();
-      }
       if (request.target.mode === 'existing') {
         validateId(request.target.worktreeId, 'worktreeId');
       }

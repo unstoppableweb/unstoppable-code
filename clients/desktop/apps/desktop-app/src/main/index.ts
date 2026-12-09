@@ -66,6 +66,7 @@ import {
 } from './ipc/bot-proposals';
 import { isBotsExperimentEnabled } from './bots/gate';
 import { registerBotCreateHandler } from './ipc/bot-create';
+import { registerLegacyTaskMigrationHandler } from './ipc/bot-legacy-task-migration';
 import { registerBotSettingsHandlers } from './ipc/bot-settings';
 import {
   getBotProposalNoticeDelivery,
@@ -506,10 +507,7 @@ import { readChatArchivesFile } from './lib/chat-archives';
 import { readChatTabsFile } from './lib/chat-tabs-reader';
 import { syncWorktreeChatBadgesFromWrite } from './lib/chat-badge-sync';
 import { startChatStorageActivityDiagnostics } from './lib/chat-storage-activity-diagnostics';
-import {
-  reconcileCodeGraphAvailability,
-  setCodeGraphPreferences,
-} from './lib/code-graph-availability';
+import { setCodeGraphPreferences } from './lib/code-graph-availability';
 import { shutdownCodeGraphBaseManager } from './lib/code-graph-base-manager';
 import { migrateStandaloneChatToCowork } from './lib/cowork-migration';
 import { loadCoworkMigrationMapCache } from './lib/cowork-migration-map';
@@ -541,6 +539,7 @@ import { buildMainEventLoopStallDiagnostic } from './lib/main-event-loop-stall-d
 import {
   focusMainWindow,
   focusWindow,
+  isAppFrontmost,
   mayTakeForeground,
   setMainWindowResolver,
 } from './lib/main-window-focus';
@@ -584,6 +583,7 @@ import {
   arePreferencesUnconfirmed,
   flushPreferencesWrites,
   readPreferencesFile,
+  readPreferencesFileDetailed,
   startPreferencesGenerationStamp,
   stopPreferencesGenerationStamp,
   updatePreferencesFile,
@@ -673,7 +673,6 @@ import {
   discloseCloseToTray,
   isActivationJourneyEnabled,
   isCloseToTrayEnabled,
-  setActivationJourneyFlagEnabled,
   setCloseToTrayPreference,
   setTrayOptions,
   shouldDiscloseCloseToTray,
@@ -770,7 +769,6 @@ import { startModelGatewayStaleKeyCleanup } from './lib/model-gateway-stale-key-
 import { startOrgProjectAutoConversion } from './services/org-project-auto-conversion-host';
 import { getOrgProjectCatalogService } from './services/org-project-catalog-service';
 import { installOrgProjectSnapshotInvalidation } from './services/org-project-snapshot-invalidation';
-import { installOrgProjectsCapabilityRefresh } from './services/org-projects-capability-refresh';
 import {
   startPersonalCatalogSync,
   stopPersonalCatalogSync,
@@ -821,7 +819,18 @@ import {
 } from './terminal/persistence';
 import { getElectronDaemonHealth } from './canopy-runtime/electron-daemon-health';
 import { workerTerminal } from './terminal/worker-terminal';
-import { startUpdater, stopUpdater, reportWorkflowDirtyState } from './updater';
+import {
+  startUpdater,
+  stopUpdater,
+  reportWorkflowDirtyState,
+  isInstalledUpdateRelaunchReady,
+} from './updater';
+import { createInstalledUpdateNotifier } from './updater/installed-update-notification';
+import { linuxUpdateCopy } from '@canopy/desktop-shared/lib/linux-update-copy';
+import {
+  closeOsNotification,
+  showOsNotification,
+} from './ipc/os-notifications';
 import {
   createTerminalTransactionTracker,
   type TerminalTransactionTracker,
@@ -2186,9 +2195,37 @@ function unlockStartupWork(): void {
         }`,
       });
     });
+  const installedUpdateNotifier = createInstalledUpdateNotifier({
+    isAppFocused: isAppFrontmost,
+    isRelaunchReady: isInstalledUpdateRelaunchReady,
+    readOsNotificationsEnabled: async (): Promise<boolean> => {
+      const read = await readPreferencesFileDetailed();
+      if (read.authority === 'unreadable')
+        throw new Error('OS notification preference authority is unreadable');
+      return read.preferences.osNotifications.enabled;
+    },
+    show: (request, onFailed) =>
+      showOsNotification(request, () => mainWindow, onFailed),
+    close: closeOsNotification,
+    log: (outcome, rawVersion): void => {
+      logMainProcessInfo('Installed update notification', {
+        outcome,
+        rawVersion,
+      });
+      if (outcome === 'failed-read')
+        logMainProcessWarn(
+          'Installed update notification preference read failed',
+          {
+            rawVersion,
+          },
+        );
+    },
+    copy: linuxUpdateCopy(BRAND, getCanopyReleaseFlavor()).installed,
+  });
   startUpdater(
     () => mainWindow,
     () => {
+      installedUpdateNotifier.beginRelaunch();
       // CAN-8315: only this quit stops this build's daemon (see cleanup).
       noteUpdateInstallQuit();
       return cleanupRuntimeResources('app-quit').catch(() => {
@@ -2198,6 +2235,7 @@ function unlockStartupWork(): void {
       });
     },
     {
+      installedUpdateNotifier,
       isWorkflowDirty: (): boolean => unsavedCloseGuard.isDirty(),
       isPackageTransactionRunning: (): boolean =>
         packageTransactionTracker?.isRunning() ?? false,
@@ -4534,11 +4572,10 @@ function createWindowWithState(preferences: PreferencesData): void {
   // cheapest reliable "user is here" signal; the mutator is monotonic so a
   // burst of focus events costs one write at most.
   mainWindow.on('focus', () => {
-    // Skip entirely while the journey is dark. The write is throttled to once
-    // a minute but it is now fsynced, and paying that on every install for a
-    // feature that cannot fire is not worth an anchor nobody reads. The
-    // flag-flip handler writes a fresh anchor when the journey turns on, so a
-    // continuously-focused session is not left without one.
+    // Skip entirely while the journey is dark (a local-only build). The
+    // write is throttled to once a minute but it is now fsynced, and paying
+    // that on every install for a feature that cannot fire is not worth an
+    // anchor nobody reads.
     if (!isActivationJourneyEnabled()) return;
     // A changed anchor can make an abandonment campaign schedulable for the
     // first time, so the journey has to re-derive -- the first focus of a
@@ -5904,11 +5941,6 @@ void app.whenReady().then(async (): Promise<void> => {
     await loginShellPathPrewarm;
     await getOllamaService().initialize();
   }
-  // The proxy on this device starts in the background when it is the
-  // connection and set to start with the app; nothing here waits on it.
-  void import('./account-proxy/service')
-    .then(({ initializeLocalAccountProxy }) => initializeLocalAccountProxy())
-    .catch(() => undefined);
   await initializeModelHarnessRegistry();
   setModelHarnessAssignmentController(modelHarnessAssignmentController);
   await refreshAgentModelsFromStore();
@@ -5943,70 +5975,12 @@ void app.whenReady().then(async (): Promise<void> => {
       getObservabilityService().recordSessionDiagnostic(diagnostic),
     getChatStateService(),
   );
-  let previousActivationJourneyEnabled = getFeatureFlagService().isEnabled(
-    CLIENT_FEATURE_FLAGS.canopyActivationJourneyEnabled.key,
-  );
-  let previousCodeGraphEnabled = getFeatureFlagService().isEnabled(
-    CLIENT_FEATURE_FLAGS.canopyDesktopWorkspaceCodeGraph.key,
-  );
   getFeatureFlagService().onSnapshotChanged((snapshot) => {
     refreshModelsForFeatureFlags(snapshot.values);
     refreshModelHarnessAssignments();
     void refreshAgentModelsFromStore().then(() =>
       broadcastModelRegistryUpdated(),
     );
-
-    // The journey flag gates close-to-tray, so it has to track live changes
-    // like its siblings here -- otherwise the kill switch needs a restart to
-    // take effect, and a slow LaunchDarkly init would pin the feature off for
-    // the whole session. It also re-arms the scheduler, which no longer polls
-    // for `campaign-disabled`.
-    const nextActivationJourneyEnabled =
-      snapshot.values[
-        CLIENT_FEATURE_FLAGS.canopyActivationJourneyEnabled.key
-      ] === true;
-    // Diff before acting, like the code-graph handler below:
-    // otherwise every unrelated flag flip costs a journey evaluation.
-    if (nextActivationJourneyEnabled !== previousActivationJourneyEnabled) {
-      setActivationJourneyFlagEnabled(nextActivationJourneyEnabled);
-      // Keep the creation-failure fallback the other call sites have. Without
-      // it, a runtime flip on Windows where `new Tray()` throws leaves
-      // close-to-tray enabled with no icon -- and the close handler then hides
-      // the window, stranding a running app with no way back.
-      if (!syncActivationTray()) {
-        setCloseToTrayPreference(false);
-      }
-      if (nextActivationJourneyEnabled) {
-        // Seed the abandonment anchor. The focus handler is flag-gated, and a
-        // rollout targets installs whose window is already focused -- so no
-        // new focus transition fires and `lastActiveAt` would stay null. With
-        // the no-anchor ceiling that leaves campaigns 1 and 2 dormant for the
-        // rest of the session on any install older than ~13 hours.
-        // The recompute must happen whether or not the seed write succeeds:
-        // this is the one call site whose entire purpose is guaranteeing it,
-        // and `mutateState` returns an un-caught promise.
-        void recordActivity(new Date().toISOString())
-          .catch(() => undefined)
-          .then(() => {
-            requestActivationRecompute();
-          });
-      } else {
-        requestActivationRecompute();
-      }
-    }
-    previousActivationJourneyEnabled = nextActivationJourneyEnabled;
-
-    const nextCodeGraphEnabled =
-      snapshot.values[
-        CLIENT_FEATURE_FLAGS.canopyDesktopWorkspaceCodeGraph.key
-      ] === true;
-    if (nextCodeGraphEnabled !== previousCodeGraphEnabled) {
-      previousCodeGraphEnabled = nextCodeGraphEnabled;
-      void reconcileCodeGraphAvailability().catch((error: unknown) => {
-        // eslint-disable-next-line no-console
-        console.error('Failed to reconcile Code Graph availability:', error);
-      });
-    }
 
     setLedgerSyncEnabled(
       snapshot.values[CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.key] === true,
@@ -7357,6 +7331,19 @@ void app.whenReady().then(async (): Promise<void> => {
     saveInstructions: async (botId, request) =>
       (await import('./bots/bot-home')).saveBotInstructions(botId, request),
   });
+  registerLegacyTaskMigrationHandler({
+    isTrustedSender: (event) =>
+      isLocalAppWindowSender(event, {
+        getAppWindows: () => [getMainWindow(), getAppAdvisorRendererSurface()],
+        resolveRemoteBridgeSender,
+        packagedRendererUrls: rendererOrigin.trustedRendererPageUrls(),
+        devServerUrl: is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined,
+      }),
+    isEnabled: isBotsExperimentEnabled,
+    // Loaded on first use: the migration is not on the startup path.
+    migrate: async (request) =>
+      (await import('./bots/legacy-task-migration')).migrateLegacyTask(request),
+  });
   registerBotSettingsHandlers({
     isTrustedSender: (event) =>
       isLocalAppWindowSender(event, {
@@ -7419,11 +7406,6 @@ void app.whenReady().then(async (): Promise<void> => {
     accelerator: preferences.globalFocusShortcut,
   });
   await getDefaultBrowserRegistrationService().refresh();
-  setActivationJourneyFlagEnabled(
-    getFeatureFlagService().isEnabled(
-      CLIENT_FEATURE_FLAGS.canopyActivationJourneyEnabled.key,
-    ),
-  );
   // Register how to build the tray unconditionally, so enabling close-to-tray
   // later in Settings can create one without restarting the app.
   setTrayOptions({
@@ -7544,19 +7526,6 @@ void app.whenReady().then(async (): Promise<void> => {
     // Signed out the re-probe never applies, so the device AI gateway reaches
     // the catalog through its own pass, after the model registries above.
     disposeLocalModelGatewayPolicySync ??= startLocalModelGatewayPolicySync();
-    installOrgProjectsCapabilityRefresh({
-      flags: {
-        isEnabled: (): boolean =>
-          getFeatureFlagService().isEnabled(
-            CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-          ),
-        onSnapshotChanged: (listener): (() => void) =>
-          getFeatureFlagService().onSnapshotChanged(listener),
-      },
-      refresh: async (): Promise<void> => {
-        await reprobeAndApplyCanopyCloudEnforcedSettings();
-      },
-    });
     if (appIsQuitting) return;
     await runStartupStep('migration.app_managed_chats', async () => {
       await migrateAppManagedChatWorkspaces();
@@ -7730,6 +7699,13 @@ void app.whenReady().then(async (): Promise<void> => {
     },
     focusMainWindow,
   }).catch(() => undefined);
+  // The proxy on this device starts in the background when it is the
+  // connection and set to start with the app; nothing here waits on it.
+  // After the first window, where it used to start once its rollout flag
+  // arrived.
+  void import('./account-proxy/service')
+    .then(({ initializeLocalAccountProxy }) => initializeLocalAccountProxy())
+    .catch(() => undefined);
   // Cloud inventory sync (CAN-2830) follows Allow incoming and this device's
   // inventory sync switch (CAN-5986). The gate stays closed until Remote
   // Control's first settings read reports both, and re-applies on every

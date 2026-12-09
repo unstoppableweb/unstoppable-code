@@ -1228,9 +1228,6 @@ test.describe('Home chat send', () => {
       userDataDir,
       env: {
         CANOPY_MOCK_API_KEY: mockKey,
-        CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
-          'canopy-ai-gateway-settings-enabled': true,
-        }),
       },
     });
     try {

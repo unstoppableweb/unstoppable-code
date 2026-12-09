@@ -4,8 +4,6 @@ import {
   observeArtifactProjectPipelines,
   type ArtifactProjectIdentity,
 } from '@/stores/agentArtifactInventoryStore';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import type { PipelineInfo } from '@canopy/execution-engine/types/pipeline';
@@ -22,6 +20,7 @@ import {
   type SharedCloudListState,
   type UseSharedPipelineListReturn,
 } from './useSharedPipelineList';
+import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
 
 interface UsePipelineListReturn {
   pipelines: PipelineInfo[];
@@ -91,9 +90,7 @@ export function usePipelineList(
   const [disabledPipelineIds, setDisabledPipelineIds] = useState<Set<string>>(
     () => new Set(),
   );
-  const contextEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key),
-  );
+  const contextEnabled = useCanopyOrgProjectsEnabled();
   const contextGeneration = useWorkspaceContextStore((state) =>
     contextEnabled ? state.appliedGeneration : 0,
   );

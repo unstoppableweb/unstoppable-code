@@ -9,6 +9,7 @@ import {
   type OsNotificationShowResponse,
 } from '@canopy/desktop-shared/types';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import { INSTALLED_UPDATE_NOTIFICATION_ID_PREFIX } from '@canopy/desktop-shared/lib/linux-update-copy';
 import {
   resolveOsNotificationSoundForPlatform,
   windowsToastSoundEvent,
@@ -85,23 +86,28 @@ function holdTeardownBanner(
 }
 
 /**
- * Activation campaigns are the one caller whose click genuinely arrives long
- * after delivery: the banner sits in Notification Center until the user comes
- * back, which is the entire point of a re-engagement nudge. Dropping the
- * reference after ten minutes lets V8 collect the wrapper, and Electron then
- * never dispatches `click` -- silently disabling the create-window-and-buffer
- * routing built for exactly those delayed clicks. Still bounded, so a
- * notification the OS never closes cannot leak for the process lifetime.
+ * Activation campaigns and installed-update notifications can be clicked hours
+ * after delivery, from Notification Center or GNOME's message list. Dropping
+ * the reference after ten minutes lets V8 collect the wrapper, and Electron
+ * then never dispatches `click`. Still bounded, so a notification the OS never
+ * closes cannot leak for the process lifetime.
  */
 const CAMPAIGN_NOTIFICATION_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 function retentionMsFor(id: string): number {
   // Imported rather than re-declared: a local copy that drifted from the
-  // router's would silently drop retention back to ten minutes and kill
+  // callers' would silently drop retention back to ten minutes and kill
   // delayed click routing again, with no test to catch it.
-  return id.startsWith(NOTIFICATION_ID_PREFIX)
+  return id.startsWith(NOTIFICATION_ID_PREFIX) ||
+    id.startsWith(INSTALLED_UPDATE_NOTIFICATION_ID_PREFIX)
     ? CAMPAIGN_NOTIFICATION_RETENTION_MS
     : NOTIFICATION_RETENTION_MS;
+}
+
+export function closeOsNotification(id: string): void {
+  const key = `main:${id}`;
+  activeNotifications.get(key)?.close();
+  activeNotifications.delete(key);
 }
 
 function truncateBody(text: string): string {
@@ -397,8 +403,8 @@ export async function recordOsNotificationRefusal(
 }
 
 /**
- * `onFailed` reports the ASYNCHRONOUS presentation failure. `show()` returning
- * without throwing does not mean the banner appeared: macOS accepts the
+ * `onFailed` can run during `show()` or after it returns. Returning without
+ * throwing does not mean the banner appeared: macOS accepts the
  * request and then rejects it (`UNErrorDomain` 1 when the app lacks
  * notification authorization), which arrives on the `failed` event long after
  * this function has returned `{ shown: true }`. Callers with once-per-user
@@ -435,9 +441,11 @@ export function showOsNotification(
     const teardown = request.closeOnTeardown === true && sender !== undefined;
     if (teardown) holdTeardownBanner(sender, request.id, notification);
     const retentionTimer = setTimeout(() => {
-      // Only its own banner: a reloaded window can reuse the id.
-      if (activeNotifications.get(key) === notification)
-        activeNotifications.delete(key);
+      if (activeNotifications.get(key) !== notification) return;
+      if (request.id.startsWith(INSTALLED_UPDATE_NOTIFICATION_ID_PREFIX)) {
+        notification.close();
+      }
+      activeNotifications.delete(key);
     }, retentionMsFor(request.id));
 
     notification.on('click', () => {

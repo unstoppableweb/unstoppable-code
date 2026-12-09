@@ -41,6 +41,7 @@ import {
 } from '@canopy/protocol/delegation';
 import { isPersistedToolOutputReference } from '@canopy/agent-transcript/transcript-storage';
 import { CoreChatVisualReferenceSchema } from '@canopy/protocol/canopy-core/core';
+import { serializeAgentArtifactReceipts } from '@canopy/protocol/agent-artifacts';
 import {
   isWorkflowLaunchReceipt,
   parseWorkflowReceipt,
@@ -565,14 +566,26 @@ function sanitizePairedApprovalMode(
     : undefined;
 }
 
+/** Marks a paired saved image by its block position, never its path (CAN-9186). */
+export const PAIRED_IMAGE_PATH_PREFIX = 'paired-image:';
+
+/** The block position a paired image's marker names, or undefined. */
+export function pairedImageBlockOrdinal(path: string): number | undefined {
+  if (!path.startsWith(PAIRED_IMAGE_PATH_PREFIX)) return undefined;
+  const ordinal = Number(path.slice(PAIRED_IMAGE_PATH_PREFIX.length));
+  return Number.isSafeInteger(ordinal) && ordinal >= 0 ? ordinal : undefined;
+}
+
 /**
  * Rebuilds every incoming persisted message block from a per-type allowlist.
- * Drops `path` on image blocks, external output/text/input refs, visual/artifact
- * refs, unsupported block kinds, and any unknown peer-supplied keys.
+ * Drops `path` on image blocks (a saved one keeps only its position marker),
+ * external output/text/input refs, visual/artifact refs, unsupported block
+ * kinds, and any unknown peer-supplied keys.
  */
 function sanitizePairedBlock(
   deviceId: string,
   block: PersistedMessageBlock,
+  ordinal?: number,
 ): PersistedMessageBlock {
   // A string type naming one of the table's own kinds, never an inherited
   // key such as `__proto__`.
@@ -590,7 +603,13 @@ function sanitizePairedBlock(
     case 'image':
       return {
         type: 'image',
-        path: '',
+        path:
+          block.dataUrl === undefined &&
+          typeof block.path === 'string' &&
+          block.path !== '' &&
+          ordinal !== undefined
+            ? `${PAIRED_IMAGE_PATH_PREFIX}${ordinal}`
+            : '',
         alt: block.alt,
         ...(block.dataUrl !== undefined ? { dataUrl: block.dataUrl } : {}),
       };
@@ -699,6 +718,10 @@ function sanitizePairedBlock(
       // Its visual, read from that computer by ids (CAN-9383).
       const visual = CoreChatVisualReferenceSchema.safeParse(block.visualRef);
       if (visual.success) sanitized.visualRef = visual.data;
+      // The capabilities its tool made, as their receipts (CAN-9383): a
+      // chat here opens only the ones that aren't local to that computer.
+      const receipts = serializeAgentArtifactReceipts(block.agentArtifacts);
+      if (receipts.length > 0) sanitized.agentArtifacts = receipts;
       return sanitized;
     }
     case 'turn_timer': {
@@ -1050,9 +1073,27 @@ function sanitizePairedDelegatedAgentBlock(
   deviceId: string,
   block: Extract<PersistedMessageBlock, { type: 'delegated_agent_call' }>,
 ): PersistedMessageBlock {
+  // A stream card settled by its overlay keeps only its selected model; its
+  // route is rebuilt from that so the reopened chat still shows the card
+  // (CAN-9414).
+  const routed =
+    block.routeSnapshot === undefined &&
+    block.requestedModelId === undefined &&
+    typeof block.selectedModelId === 'string' &&
+    typeof block.runtimeModelId === 'string' &&
+    typeof block.targetHarnessId === 'string'
+      ? {
+          ...block,
+          routeSnapshot: {
+            selectedModelId: block.selectedModelId,
+            runtimeModelId: block.runtimeModelId,
+            harnessId: block.targetHarnessId,
+          },
+        }
+      : block;
   const part = projectRemoteControlDelegationPart({
     kind: 'agent',
-    data: { delegation: block, subBlocks: [] },
+    data: { delegation: routed, subBlocks: [] },
   });
   const projected: unknown = isPlainRecord(part?.data)
     ? part.data.delegation
@@ -1146,7 +1187,9 @@ export function sanitizePairedMessage(
   const sanitized: PersistedChatMessage = {
     id: message.id,
     role: message.role,
-    blocks: message.blocks.map((block) => sanitizePairedBlock(deviceId, block)),
+    blocks: message.blocks.map((block, ordinal) =>
+      sanitizePairedBlock(deviceId, block, ordinal),
+    ),
     timestamp: message.timestamp,
   };
   for (const key of PAIRED_MESSAGE_OPTIONAL_KEYS) {

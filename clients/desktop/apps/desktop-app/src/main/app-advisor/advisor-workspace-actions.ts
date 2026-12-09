@@ -120,7 +120,6 @@ export interface AdvisorWorkspaceActionHost {
   ): Promise<WorkspaceSettingsDataResponse>;
   /** The project's CLAUDE.md through core.workspace.instructions.get. */
   readInstructions(workspaceId: string): Promise<string>;
-  isStartPageEnabled(): boolean;
   resolveStartPage(request: {
     projectId: string;
     worktreeId?: string;
@@ -224,12 +223,6 @@ const ORG_CONTEXT_REQUIRED: AppAdvisorActionError = {
   code: 'surface_unavailable',
   message:
     'Organization projects are only available while an organization context is selected. Choose an organization from the context switcher above the account in the sidebar first.',
-};
-
-const START_PAGE_UNAVAILABLE: AppAdvisorActionError = {
-  code: 'surface_unavailable',
-  message: 'Project start pages are not available.',
-  retryable: false,
 };
 
 function failure(error: AppAdvisorActionError): Outcome {
@@ -435,7 +428,6 @@ async function getStartPage(
   action: Extract<AdvisorWorkspaceAction, { type: 'workspace.get_start_page' }>,
   host: AdvisorWorkspaceActionHost,
 ): Promise<Outcome> {
-  if (!host.isStartPageEnabled()) return failure(START_PAGE_UNAVAILABLE);
   const workspace = findWorkspace(await host.readItems(), action.workspaceId);
   if ('error' in workspace) return failure(workspace.error);
   const resolved = await host.resolveStartPage({

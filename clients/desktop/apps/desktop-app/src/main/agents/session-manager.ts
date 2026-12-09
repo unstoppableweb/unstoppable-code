@@ -126,6 +126,11 @@ import {
 } from '../lib/provider-run-reconciliation';
 import { isE2eBuild } from '../lib/e2e-gate';
 import { TaskOutputRecords } from './task-output-record';
+import { WORKFLOW_RUN_ID_RE } from '../lib/workflow-run-reader';
+import {
+  isWorkflowLaunchReceipt,
+  parseWorkflowReceipt,
+} from '@canopy/desktop-shared/lib/workflow-receipt';
 import { notifySteeringEligibilityChanged } from './steering-eligibility-events';
 import { setAppliedApprovalReader } from '../approvals/live-approval-modes';
 import { shouldReloadForClaudeModChange } from './claude-mod-admission-session';
@@ -226,6 +231,8 @@ interface LiveBackgroundTask {
   summary?: string;
   usage?: LiveBackgroundTaskUsage;
   stoppable?: false;
+  /** A workflow's `wf_` run id, from its launch receipt (CAN-9441). */
+  runId?: string;
 }
 
 export interface CodexLiveBackgroundTaskInput {
@@ -271,6 +278,8 @@ interface LiveBackgroundTaskStateOwner {
   foregroundTaskMetadata: Map<string, LiveBackgroundTask>;
   activeBackgroundTaskIds?: Set<string>;
   unknownTaskTypesLogged: Set<string>;
+  /** Receipts' run ids whose task hasn't started yet, by tool use. */
+  pendingWorkflowRunIds?: Map<string, string>;
 }
 
 /** Current session or E2E ingress owner and its renderer-safe live tasks. */
@@ -931,6 +940,7 @@ function removeSessionEntry(
   }
 
   sessions.delete(key);
+  clearClaudeSessionIdleTimer(key);
   // Canonical removal-awaiting-settle and surviving owners keep the hold.
   syncChatWake(key);
   notifyLiveBackgroundTasksListeners(key);
@@ -3372,11 +3382,19 @@ function startClaudeSessionIdleWatch(key: string): void {
   armClaudeSessionIdleTimer(key, claudeSessionIdleTimeoutMs);
 }
 
-/** A session on another harness has no Claude watch or durable crons. */
-function clearClaudeSessionIdleState(key: string): void {
+/**
+ * A removed session has nothing to release. Its pending timer would otherwise
+ * keep this module alive for the whole idle timeout.
+ */
+function clearClaudeSessionIdleTimer(key: string): void {
   clearTimeout(claudeSessionIdleTimers.get(key));
   claudeSessionIdleTimers.delete(key);
   claudeSessionBusySeenAt.delete(key);
+}
+
+/** A session on another harness has no Claude watch or durable crons. */
+function clearClaudeSessionIdleState(key: string): void {
+  clearClaudeSessionIdleTimer(key);
   claudeDurableCronIds.delete(key);
 }
 
@@ -4710,7 +4728,8 @@ export function recordSessionEvent(key: string, data: unknown): void {
   updateClaudeSessionCronToolUses(entry, data);
   const backgroundTaskActivityChanged = updateBackgroundTaskState(entry, data);
   const liveBackgroundTasksChanged = updateLiveBackgroundTaskState(entry, data);
-  if (liveBackgroundTasksChanged) notifyLiveBackgroundTasksListeners(key);
+  if (noteWorkflowRunIds(entry, data) || liveBackgroundTasksChanged)
+    notifyLiveBackgroundTasksListeners(key);
   entry.taskOutputs.note(
     data,
     (toolUseId) =>
@@ -5491,6 +5510,7 @@ function liveBackgroundTaskMapsEqual(
       'status',
       'phase',
       'summary',
+      'runId',
     ];
     if (fields.some((field) => firstTask[field] !== secondTask[field])) {
       return false;
@@ -5540,6 +5560,61 @@ function rememberForegroundTaskMetadata(
     if (typeof oldestTaskId !== 'string') break;
     entry.foregroundTaskMetadata.delete(oldestTaskId);
   }
+}
+
+/** The run id a tool result's Workflow launch receipt names, if valid. */
+function workflowReceiptRunId(content: unknown): string | undefined {
+  const body = Array.isArray(content)
+    ? content
+        .map((part) =>
+          isPlainRecord(part) ? readRecordString(part, 'text') : '',
+        )
+        .join('\n')
+    : typeof content === 'string'
+      ? content
+      : '';
+  if (!isWorkflowLaunchReceipt(body)) return undefined;
+  const { runId } = parseWorkflowReceipt(body);
+  return runId !== undefined && WORKFLOW_RUN_ID_RE.test(runId)
+    ? runId
+    : undefined;
+}
+
+/**
+ * Puts a Workflow launch receipt's run id on the live task started for its
+ * tool use (CAN-9441), so a paired window can read the run before the chat's
+ * transcript loads. A receipt that comes before its task waits, bounded.
+ */
+function noteWorkflowRunIds(
+  entry: LiveBackgroundTaskStateOwner,
+  data: unknown,
+): boolean {
+  if (!isPlainRecord(data)) return false;
+  const pending = (entry.pendingWorkflowRunIds ??= new Map<string, string>());
+  const message = isPlainRecord(data.message) ? data.message : undefined;
+  if (data.type === 'user' && Array.isArray(message?.content)) {
+    for (const block of message.content) {
+      if (!isPlainRecord(block) || block.type !== 'tool_result') continue;
+      const toolUseId = readRecordString(block, 'tool_use_id');
+      const runId = workflowReceiptRunId(block.content);
+      if (toolUseId === undefined || runId === undefined) continue;
+      pending.delete(toolUseId);
+      pending.set(toolUseId, runId);
+      if (pending.size > 32) pending.delete(pending.keys().next().value ?? '');
+    }
+  }
+  if (pending.size === 0) return false;
+  let changed = false;
+  for (const [taskId, task] of entry.liveBackgroundTasks) {
+    const runId =
+      task.toolUseId === undefined ? undefined : pending.get(task.toolUseId);
+    if (runId === undefined || task.toolUseId === undefined) continue;
+    pending.delete(task.toolUseId);
+    if (task.runId === runId) continue;
+    entry.liveBackgroundTasks.set(taskId, { ...task, runId });
+    changed = true;
+  }
+  return changed;
 }
 
 function rememberLiveBackgroundTask(
@@ -5963,7 +6038,8 @@ export function applyE2eIngestedLiveBackgroundTaskEvent(
   data: unknown,
 ): void {
   if (!isE2eBuild()) return;
-  if (!isPlainRecord(data) || data.type !== 'system') return;
+  if (!isPlainRecord(data) || (data.type !== 'system' && data.type !== 'user'))
+    return;
 
   const key = sessionKey(projectId, worktreeId, chatId);
   let owner = e2eIngestedLiveBackgroundTasks.get(key);
@@ -5975,7 +6051,8 @@ export function applyE2eIngestedLiveBackgroundTaskEvent(
     };
     e2eIngestedLiveBackgroundTasks.set(key, owner);
   }
-  if (updateLiveBackgroundTaskState(owner, data)) {
+  const changed = updateLiveBackgroundTaskState(owner, data);
+  if (noteWorkflowRunIds(owner, data) || changed) {
     notifyLiveBackgroundTasksListeners(key);
   }
 }

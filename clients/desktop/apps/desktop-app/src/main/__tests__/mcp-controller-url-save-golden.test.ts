@@ -61,7 +61,7 @@ jest.mock('../remote-control/host/bridge-window', () => ({
 jest.mock('../canopy-runtime/mcp-removal-dispatch', () => ({}));
 jest.mock('../canopy-cloud/mcp-connections', () => ({}));
 jest.mock('../mcp/account-catalog', () => ({
-  accountMcpConnectionsEnabled: (): boolean => false,
+  accountMcpConnectionsAvailable: (): boolean => false,
   withAccountMcpInventory: (index: unknown): Promise<unknown> =>
     Promise.resolve(index),
   normalizeAccountMcpSelections: (selections: unknown): Promise<unknown> =>
@@ -140,15 +140,6 @@ jest.mock('../mcp/server-ref-rewrite-outcome', () => ({
     _phase: string,
     run: () => Promise<T>,
   ): Promise<T> => run(),
-}));
-jest.mock('../cursor/feature-flag', () => ({
-  isCursorHarnessEnabled: (): boolean => false,
-}));
-jest.mock('../copilot/feature-flag', () => ({
-  isCopilotHarnessEnabled: (): boolean => false,
-}));
-jest.mock('../opencode/feature-flag', () => ({
-  isOpenCodeHarnessEnabled: (): boolean => false,
 }));
 jest.mock('../auth/provider-auth-state', () => ({
   getCachedClaudeAuthStatusObserved: (): Promise<{ authenticated: boolean }> =>
@@ -949,6 +940,9 @@ describe("a failed MCP reference rewrite in the MCP server dialog's move to this
         saveServer: () => Promise.resolve({ server: deviceServer }),
         loadServer: () => Promise.resolve({ server: deviceServer }),
         loadIndex: () => Promise.resolve({ servers: [] }),
+        // Account connections show wherever the cloud account does, so the
+        // dialog lists them; this account has none.
+        listAccountConnections: () => Promise.resolve([]),
       }),
     });
   }

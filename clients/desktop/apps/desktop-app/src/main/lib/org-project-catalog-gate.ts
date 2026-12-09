@@ -1,10 +1,9 @@
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import {
   serializeWorkspaceContext,
   type DesktopOrgProjectCatalogSnapshot,
   type WorkspaceContext,
 } from '@canopy/desktop-shared/types';
-import { getFeatureFlagService } from '../feature-flags';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 /**
  * The empty, unavailable catalog every organization project read answers
@@ -13,12 +12,7 @@ import { getFeatureFlagService } from '../feature-flags';
 export function disabledOrgProjectCatalog(
   context: WorkspaceContext,
 ): DesktopOrgProjectCatalogSnapshot | null {
-  if (
-    getFeatureFlagService().isEnabled(
-      CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-    )
-  )
-    return null;
+  if (organizationProjectsAvailable()) return null;
   return {
     context: serializeWorkspaceContext(context),
     revision: '',

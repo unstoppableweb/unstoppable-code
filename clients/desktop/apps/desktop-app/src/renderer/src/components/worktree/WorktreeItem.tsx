@@ -159,7 +159,6 @@ import {
 } from '@/stores/sharedContainersStore';
 import { InviteTeammateModal } from '@/components/shared/InviteTeammateModal';
 import { SPLIT_PR_BLOCKER_COPY } from '@/lib/splitPrEligibilityInputs';
-import { useCanopyDesktopPrSplitEnabled } from '@/hooks/useCanopyDesktopPrSplitEnabled';
 import {
   buildIdleWatcherChatRows,
   hasIdleWatcherChat,
@@ -612,9 +611,7 @@ function WorktreeItemContent({
   // eligibility-only and doesn't know about worktree lifecycle status.
   const { splitPrEnabled, splitPrThresholdLines } =
     useSplitPrGatingPreferences();
-  const canopyDesktopPrSplitEnabled = useCanopyDesktopPrSplitEnabled();
   const canSplitPr =
-    canopyDesktopPrSplitEnabled &&
     !isDone &&
     isSplitPrEligible(
       deriveSplitPrEligibilityInputs({

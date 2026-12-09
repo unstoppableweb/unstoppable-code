@@ -21,8 +21,6 @@ import { useSharedContainerReplicasStore } from '@/stores/sharedContainerReplica
 import { useChatStore } from '@/stores/chatStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { isPageAvailable } from '@/lib/navigation/page-availability';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from './featureFlagsStore';
 import {
   workflowEditKey,
   type WorkflowEditTarget,
@@ -270,13 +268,6 @@ function isLocationNavigable(location: NavigationHistoryLocation): boolean {
     location.pluginsPresentation &&
     location.pluginsContextGeneration !==
       getPluginsPresentationContextGeneration()
-  )
-    return false;
-  if (
-    location.pluginsAgentTab &&
-    !useFeatureFlagsStore
-      .getState()
-      .isEnabled(CLIENT_FEATURE_FLAGS.canopySharedCustomAgents.key)
   )
     return false;
   // A page switched off since it was recorded is skipped and pruned like a

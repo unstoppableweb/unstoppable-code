@@ -28,7 +28,6 @@ import { organizationVisibleTabsFromBootstrap } from '@canopy/ui-app/settings/na
 import { lazyLoadErrorBoundaryHost } from '@/lib/desktop-error-boundary-host';
 import { openAuthenticatedCloudPage } from '@/lib/openAuthenticatedCloudPage';
 import { useNavigationStore } from '@/stores/navigationStore';
-import { useDeviceAiGatewaySettingsAvailable } from '@/hooks/useDeviceAiGatewaySettingsAvailable';
 // Imported here, inside the hosted content chunk, so the device sections
 // load with hosted pages rather than with the overlay.
 import { AccountDeviceSettings } from './AccountDeviceSettings';
@@ -398,8 +397,6 @@ export function HostedSettingsContent({
   location,
 }: HostedSettingsContentProps): JSX.Element {
   const account = useHostedSettingsAccount();
-  // Signed out, the AI gateway page sets up this device's own gateway.
-  const aiGatewayEnabled = useDeviceAiGatewaySettingsAvailable();
   const route = location.route;
   if (account.status === 'loading') {
     if (route.scope !== 'account') return <HostedRouteLoading route={route} />;
@@ -421,7 +418,8 @@ export function HostedSettingsContent({
     // sign-in prompt (the Account page is the sign-in). Pages with nothing
     // on this computer say what signing in gives there, and their Sign in
     // opens the Account page.
-    const deviceGateway = route.page === 'ai-gateway' && aiGatewayEnabled;
+    // Signed out, the AI gateway page sets up this device's own gateway.
+    const deviceGateway = route.page === 'ai-gateway';
     const deviceSections = SIGNED_OUT_DEVICE_PAGES.has(route.page);
     return (
       <AccountScopeShell

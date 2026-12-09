@@ -12,6 +12,14 @@ export type WorkEntryAutoDeleteMode = 'delete' | 'archive';
 export type WorkEntryAutoDeleteTargetKind = 'worktree' | 'work-entry';
 export type WorkEntryAutoDeleteTeardown = 'error' | 'force';
 export type WorkEntryAutoDeleteUnmergedBranch = 'ask' | 'error' | 'force';
+/**
+ * What an agent may ask for: a stored policy, or `keep`, which never deletes
+ * the local branch. `keep` is stored as the policy `ask` already answered
+ * `keep-branch`, so a stored arm keeps its schema.
+ */
+export type WorkEntryAutoDeleteBranchOption =
+  | WorkEntryAutoDeleteUnmergedBranch
+  | 'keep';
 export type WorkEntryAutoDeleteState = 'armed' | 'awaiting-branch-confirmation';
 export type WorkEntryAutoDeleteBranchAnswer =
   | 'delete-branch'

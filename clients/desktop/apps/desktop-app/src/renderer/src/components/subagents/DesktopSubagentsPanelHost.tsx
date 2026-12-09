@@ -23,6 +23,7 @@ import {
   useSubagentViewStateStore,
   type SubagentCommandResult,
 } from '@canopy/ui-app/subagents';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { useChatStore, type ChatMessage } from '@/stores/chatStore';
 import { openSubagentChatPanel } from '@/lib/panels/subagent-panel-open';
 import { findWorkflowRunLocation } from './workflow-run-launches';
@@ -214,16 +215,22 @@ function ServedSubagentsPanelHost({
       const location = findWorkflowRunLocation(
         readRootMessages(scopeKey, selectedRootId),
         runId,
+        isPairedComputerId(scope.projectId)
+          ? { ...scope, chatId: selectedRootId }
+          : undefined,
       );
       if (!location) return;
       setWorkflowTarget({
         runId,
-        transcriptDir: location.transcriptDir,
+        chatId: selectedRootId,
+        ...(location.transcriptDir
+          ? { transcriptDir: location.transcriptDir }
+          : {}),
         title: run.workflow?.runName || run.title,
         ...(location.taskId ? { taskId: location.taskId } : {}),
       });
     },
-    [scopeKey, selectedRootId],
+    [scope, scopeKey, selectedRootId],
   );
   const stopWorkflow = useCallback(
     (run: SubagentNode): Promise<SubagentCommandResult> => {

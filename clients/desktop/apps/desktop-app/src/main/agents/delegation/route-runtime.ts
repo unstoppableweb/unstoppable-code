@@ -18,7 +18,6 @@ import type { CopilotAccount } from '@canopy/desktop-shared/types';
 import { getRawCopilotModelId } from '@canopy/execution-engine/lib/copilot-models';
 import { COPILOT_RUNTIME_VERSION } from '@canopy/desktop-shared/node/copilot/runtime-metadata';
 import { readCopilotAccount } from '../../copilot/connection';
-import { isCopilotHarnessEnabled } from '../../copilot/feature-flag';
 import type { CopilotDelegationPreparation } from './copilot-runner';
 import { getRawCursorModelId } from '@canopy/execution-engine/lib/cursor-models';
 import { CURSOR_RUNTIME_VERSION } from '@canopy/desktop-shared/node/cursor/runtime-metadata';
@@ -26,7 +25,6 @@ import { prepareCursorProfileDirectory } from '@canopy/desktop-shared/node/curso
 import type { CursorTurnGates } from '@canopy/desktop-shared/node/cursor/turn-driver';
 import { readCursorAccount } from '../../cursor/connection';
 import { readPreferencesFile } from '../../lib/preferences-store';
-import { assertCursorHarnessEnabled } from '../../cursor/feature-flag';
 import type { CursorDelegationPreparation } from './cursor-runner';
 import { getRawAntigravityModelId } from '@canopy/execution-engine/lib/antigravity-models';
 import { ANTIGRAVITY_RUNTIME_VERSION } from '@canopy/desktop-shared/node/antigravity/runtime-metadata';
@@ -448,8 +446,7 @@ export async function isDelegationRouteAuthorized(options: {
     (route.harnessId !== 'cursor' ||
       (await readPreferencesFile()).cursorEnabled === true) &&
     (route.harnessId !== 'copilot' ||
-      (isCopilotHarnessEnabled() &&
-        (await readPreferencesFile()).copilotEnabled === true)) &&
+      (await readPreferencesFile()).copilotEnabled === true) &&
     (route.harnessId !== 'opencode' ||
       (await readPreferencesFile()).opencodeEnabled === true) &&
     getAuthoritativeConfiguredModel(route.runtimeModelId)?.enabled === true &&
@@ -857,7 +854,6 @@ export class DelegationRouteRuntime {
           if (!copilotAccount) return unavailable('auth_required');
         }
         if (harness === 'cursor') {
-          assertCursorHarnessEnabled();
           if (!(await readPreferencesFile()).cursorEnabled)
             return unavailable('auth_required');
           cursorAccount = await readCursorAccount(signal);

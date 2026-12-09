@@ -112,9 +112,8 @@ export interface AnalyzeSharedContainerCapabilityPackageInput {
    */
   repositories?: readonly SharedContainerCapabilityPackageRepository[];
   /**
-   * Publish automations in workflow form
-   * (`canopy-desktop-shared-automations-workflow-form`, CAN-6455). Callers
-   * set it from the flag; absent publishes as before.
+   * Publish automations in workflow form (CAN-6455). Desktop always sets
+   * it; absent publishes in chat form.
    */
   workflowForm?: boolean;
   signal?: AbortSignal;

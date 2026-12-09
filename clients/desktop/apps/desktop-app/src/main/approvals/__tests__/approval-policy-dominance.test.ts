@@ -3,18 +3,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCliAntigravityHost } from '@canopy/desktop-shared/node/antigravity/cli-host';
 import { openAntigravityRuntime } from '@canopy/desktop-shared/node/antigravity/runtime';
-import type { CliAntigravityRollout } from '@canopy/desktop-shared/node/antigravity/cli-rollout';
 import type { AcpClient } from '@canopy/desktop-shared/node/acp';
 
 jest.mock('@canopy/desktop-shared/node/antigravity/runtime', () => ({
   openAntigravityRuntime: jest.fn(),
-}));
-jest.mock('@canopy/desktop-shared/node/antigravity/cli-rollout', () => ({
-  openCliAntigravityRollout: (): Promise<CliAntigravityRollout> =>
-    Promise.resolve({
-      isEnabled: (): boolean => true,
-      close: (): Promise<void> => Promise.resolve(),
-    }),
 }));
 
 import { evaluateApproval } from '@canopy/desktop-shared/lib/approval-engine';

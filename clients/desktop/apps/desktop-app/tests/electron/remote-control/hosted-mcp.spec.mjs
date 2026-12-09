@@ -461,7 +461,6 @@ test.beforeAll(async ({ remoteControlServerManager }) => {
     // entries beside Slack's.
     env: {
       CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
-        'canopy-desktop-telegram-orchestrator-requests': true,
         'canopy-desktop-webhook-orchestrator-requests': true,
       }),
     },

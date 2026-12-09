@@ -33,10 +33,7 @@ import {
 import { useCloudConnectGateStore } from '@/stores/cloudConnectGateStore';
 import { openImportSessionModal } from '@/stores/importSessionModalStore';
 import { ProjectIcon } from '../shared/ProjectIcon';
-import {
-  DesktopBotsProjectGlyph,
-  DesktopBotsProjectUnpinMenuItems,
-} from '@/components/bots/DesktopBotsProjectGlyph';
+import { DesktopBotsProjectUnpinMenuItems } from '@/components/bots/DesktopBotsProjectUnpinMenuItems';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 
 interface ProjectHeaderProps {
@@ -177,20 +174,13 @@ export const ProjectHeader = memo(function ProjectHeader({
     clearPointerFocus();
   }, [clearPointerFocus, onOpenSettings]);
 
-  // The first Bot pinned to the project replaces its icon (CAN-8938), as on
-  // the shared rail.
   const projectIcon = (
-    <DesktopBotsProjectGlyph
-      projectId={projectId}
-      fallback={
-        <ProjectIcon
-          kind={isMultiRepo ? 'multi-repo' : 'single-repo'}
-          temporary={temporary}
-          color={color}
-          repoPath={repoPath}
-          testIdSuffix={surface === 'flow' ? '' : `-${surface}`}
-        />
-      }
+    <ProjectIcon
+      kind={isMultiRepo ? 'multi-repo' : 'single-repo'}
+      temporary={temporary}
+      color={color}
+      repoPath={repoPath}
+      testIdSuffix={surface === 'flow' ? '' : `-${surface}`}
     />
   );
   // The icon doubles as the disclosure affordance: at rest only the icon is

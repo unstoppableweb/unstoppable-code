@@ -5,23 +5,23 @@ import {
   type ConversationPort,
 } from '@canopy/agent-actions/families/conversation/dispatch';
 import {
-  MESSAGING_CHANNEL_FLAG_KEYS,
   MESSAGING_CHANNELS,
   messagingChannelReadsHistory,
   type MessagingChannelId,
 } from '@canopy/protocol/messaging-channels';
 import { createDiscordConversationReader } from '../canopy-cloud/discord-conversation-client';
-import { getFeatureFlagService } from '../feature-flags';
 import { logMainProcessInfo } from '../lib/main-process-logging';
 import { conversationsChannelOf } from '../remote-control/host/hosted-orchestrator-desktop';
+import { messagingChannelEnabled } from '../remote-control/messaging-channel-enabled';
 
 // ---------------------------------------------------------------------------
 // The Orchestrator's `conversation.read` (CAN-9004): earlier messages of the
 // conversation behind a messaging channel tab's request, for every channel
 // after Slack (Slack tabs keep `slack_thread.read`). The tab and its channel
 // come from the turn, never from the model. It is offered only in a tab of a
-// channel whose flag is on and whose platform keeps a history to read
-// (`history` is `platform`). The webhook has none, and Telegram's bot can't
+// channel this computer serves (`messagingChannelEnabled`: Telegram and
+// Discord are off in a local-only build) and whose platform keeps a history
+// to read (`history` is `platform`). The webhook has none, and Telegram's bot can't
 // read one (CAN-9005): its tab already holds every message the core received.
 //
 // Where a channel's earlier messages come from is that channel's own hosted
@@ -69,7 +69,7 @@ export interface DesktopConversationDeps {
 
 /**
  * Whether `conversation.read` is offered in a tab of this channel: any
- * channel but Slack, with its flag on and earlier messages to read.
+ * channel but Slack that this computer serves, with earlier messages to read.
  */
 export function conversationReadOffered(
   channel: MessagingChannelId | null,
@@ -166,12 +166,6 @@ export function createDesktopConversation(deps: DesktopConversationDeps): {
   };
 }
 
-function channelFlagEnabled(channel: MessagingChannelId): boolean {
-  return getFeatureFlagService().isEnabled(
-    MESSAGING_CHANNEL_FLAG_KEYS[channel],
-  );
-}
-
 let defaultConversation: ReturnType<typeof createDesktopConversation> | null =
   null;
 
@@ -182,7 +176,9 @@ export function dispatchDesktopConversation(
 ): Promise<AgentActionResponse<string>> {
   defaultConversation ??= createDesktopConversation({
     channelOf: conversationsChannelOf,
-    flagEnabled: channelFlagEnabled,
+    // Telegram and Discord are refused here, before any hosted read, in a
+    // local-only build (docs/local-only-build.md).
+    flagEnabled: messagingChannelEnabled,
     // Discord reads the platform's own history through the hosted bot
     // (CAN-9007).
     readers: { discord: createDiscordConversationReader() },
@@ -200,5 +196,5 @@ export async function conversationReadOfferedIn(
   const channel = await conversationsChannelOf(worktreeId, chatId).catch(
     (): null => null,
   );
-  return conversationReadOffered(channel, channelFlagEnabled);
+  return conversationReadOffered(channel, messagingChannelEnabled);
 }

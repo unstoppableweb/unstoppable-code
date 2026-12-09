@@ -1,5 +1,5 @@
 import { classifyError } from '@canopy/protocol/app-errors/classification';
-import { open, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { open, realpath, stat, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { type Stats } from 'node:fs';
 import { documentPreviewMaxBytes } from '@canopy/protocol/document-preview';
@@ -38,6 +38,9 @@ import { getFileBrowserRoots } from '../lib/file-browser-roots';
 import {
   getAuthorizedFileRoots,
   openAuthorizedRegularFile,
+  openRegularFileForRead,
+  readUpTo,
+  type AuthorizedRegularFile,
 } from '../lib/authorized-file-open';
 import { assertExternalFileOpenAllowed } from '../lib/external-file-open';
 import { openExternalGuarded } from '../lib/open-external';
@@ -441,55 +444,57 @@ async function openWorkspaceDocumentFile(
   return openAuthorizedRegularFile(request.absolutePath, roots);
 }
 
-async function openCodexGeneratedImage(absolutePath: string): Promise<{
-  absolutePath: string;
-  fileHandle: FileHandle;
-  fileStat: Stats;
-}> {
-  if (isWindowsNetworkOrDevicePath(absolutePath)) {
-    throw new Error(
-      'Invalid absolutePath: network and device paths are not allowed',
-    );
-  }
-
+async function openCodexGeneratedImage(
+  absolutePath: string,
+): Promise<AuthorizedRegularFile> {
   const { codexHome } = await getCodexRuntimeService().getCanonicalState();
-  const generatedImageRoot = join(codexHome, 'generated_images');
-  const [resolvedFilePath, resolvedRootPath] = await Promise.all([
-    realpath(absolutePath),
-    realpath(generatedImageRoot),
-  ]);
-  if (!isPathInsideRoot(resolvedFilePath, resolvedRootPath)) {
-    throw new Error('Cannot read image outside the Codex generated-image root');
-  }
-
-  const fileHandle = await open(resolvedFilePath, 'r');
-  try {
-    const [fileStat, currentPathStat] = await Promise.all([
-      fileHandle.stat(),
-      stat(resolvedFilePath),
-    ]);
-    if (!fileStat.isFile()) {
-      throw new Error('Cannot read a generated-image path that is not a file');
-    }
-    if (
-      fileStat.dev !== currentPathStat.dev ||
-      fileStat.ino !== currentPathStat.ino
-    ) {
-      throw new Error('Cannot read a file that changed while being validated');
-    }
-    return { absolutePath: resolvedFilePath, fileHandle, fileStat };
-  } catch (error) {
-    await fileHandle.close();
-    throw error;
-  }
+  const root = await realpath(join(codexHome, 'generated_images'));
+  // The shared open checks the root again once the file is open, so a link
+  // swapped in between the check and the open is refused (CAN-9500).
+  return openRegularFileForRead(absolutePath, { paths: [root] });
 }
+
+// Saved-image reads at once (5 MiB and its base64 each), waiters, and their
+// wait, well inside the 60 s paired read deadline (CAN-9519).
+const IMAGE_READ_SLOTS = 4;
+const IMAGE_READ_WAITERS = 256;
+const IMAGE_READ_WAIT_MS = 20_000;
+let imageReads = 0;
+const imageReadQueue: Array<() => void> = [];
+
+/** The slot's release; undefined when none came up in time. */
+async function takeImageRead(): Promise<(() => void) | undefined> {
+  if (imageReads < IMAGE_READ_SLOTS) imageReads += 1;
+  else if (imageReadQueue.length >= IMAGE_READ_WAITERS) return;
+  else if (
+    !(await new Promise<boolean>((resolve) => {
+      const admit = (): void => (clearTimeout(timer), resolve(true));
+      // One that gives up leaves the queue, so it never takes a slot later.
+      const timer = setTimeout(() => {
+        imageReadQueue.splice(imageReadQueue.indexOf(admit), 1);
+        resolve(false);
+      }, IMAGE_READ_WAIT_MS);
+      imageReadQueue.push(admit);
+    }))
+  )
+    return;
+  return () => {
+    // Hands the slot to the next waiter, or frees it.
+    const next = imageReadQueue.shift();
+    if (next) next();
+    else imageReads -= 1;
+  };
+}
+
+/** Busy: the read limit turned it away, and it may be asked again (CAN-9639). */
+type ImageBlockReply = { dataUrl: string } | { busy: true } | null;
 
 /** A live chat's saved image block, read as the caller; else null (CAN-9186). */
 async function readChatImageBlock(
   dispatcher: FilePreviewDispatcher,
   caller: ReturnType<DesktopIpcCallerResolver>,
   request: ChatImageBlockReadRequest,
-): Promise<{ dataUrl: string } | null> {
+): Promise<ImageBlockReply> {
   // An archived chat's history isn't served here, checked again once the
   // image is read so an archive during the read is refused too.
   const live = async (): Promise<boolean> =>
@@ -521,7 +526,14 @@ async function readChatImageBlock(
   )
     return null;
   // The root check resolves links first (openCodexGeneratedImage).
-  const opened = await openCodexGeneratedImage(block.path);
+  const release = await takeImageRead();
+  if (release === undefined) return { busy: true };
+  const opened = await openCodexGeneratedImage(block.path).catch(
+    (error: unknown) => {
+      release();
+      throw error;
+    },
+  );
   try {
     // Only an image file is read, as the local view reads it.
     if (classifyExtension(opened.absolutePath) !== 'image') return null;
@@ -542,7 +554,12 @@ async function readChatImageBlock(
     });
     return (await live()) ? { dataUrl: content.content } : null;
   } finally {
-    await opened.fileHandle.close();
+    // The slot is held until the file has closed, even if the close fails.
+    try {
+      await opened.fileHandle.close();
+    } finally {
+      release();
+    }
   }
 }
 
@@ -610,9 +627,18 @@ async function readImageContent(
   if (sizeBytes > MAX_IMAGE_BYTES) {
     return buildUnsupportedResponse(filename, sizeBytes, modifiedAtMs);
   }
-  const data = fileHandle
-    ? await fileHandle.readFile()
-    : await readFile(absolutePath);
+  // Never more than the limit, even if the file grew after its stat
+  // (CAN-9501): one byte over is unsupported.
+  const handle = fileHandle ?? (await open(absolutePath, 'r'));
+  let data: Buffer;
+  try {
+    data = await readUpTo(handle, MAX_IMAGE_BYTES + 1);
+  } finally {
+    if (!fileHandle) await handle.close();
+  }
+  if (data.length > MAX_IMAGE_BYTES) {
+    return buildUnsupportedResponse(filename, sizeBytes, modifiedAtMs);
+  }
   const mime = IMAGE_MIME_MAP[extension] ?? 'application/octet-stream';
   const dataUrl = `data:${mime};base64,${data.toString('base64')}`;
   return {
@@ -1436,7 +1462,7 @@ export function registerFilePreviewHandlers(
   );
 
   // A chat's saved image by ids only, for a paired window (CAN-9186).
-  registerIpcHandler<[ChatImageBlockReadRequest], { dataUrl: string } | null>(
+  registerIpcHandler<[ChatImageBlockReadRequest], ImageBlockReply>(
     IPC_CHANNELS.chatReadImageBlock,
     async (event, request) => {
       validateId(request.projectId, 'projectId');

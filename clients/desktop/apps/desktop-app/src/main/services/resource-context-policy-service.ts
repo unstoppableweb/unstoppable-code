@@ -12,8 +12,7 @@ import { classifyResourceOwner } from '@canopy/execution-engine/lib/resource-con
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
 import { readCanopyCloudAccountWithStatus } from '../lib/canopy-cloud-account-store';
 import { getObservabilityService } from '../observability';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { getFeatureFlagService } from '../feature-flags';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 export interface ResourceContextDecideOptions {
   recordDenial?: boolean;
@@ -37,15 +36,10 @@ async function decide(
   input: ResourceContextInput,
   { recordDenial = true, readScope }: ResourceContextDecideOptions = {},
 ): Promise<ResourceContextDecision> {
-  // CAN-2960: with the rollout flag off the policy plane is inert. Every
+  // CAN-2960: without organization projects the policy plane is inert. Every
   // landed caller is gated separately; this keeps a stray call from reading
   // the account or recording denial diagnostics.
-  if (
-    !getFeatureFlagService().isEnabled(
-      CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-    )
-  )
-    return { allow: true };
+  if (!organizationProjectsAvailable()) return { allow: true };
   const contextService = getWorkspaceContextService();
   await contextService.initialize();
   await contextService.whenIdle();

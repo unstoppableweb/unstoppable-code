@@ -264,7 +264,7 @@ import {
 } from './core-chat-visual-stage-adapter';
 import { createCoreCatalogAdapter } from './core-catalog-adapter';
 import { createCoreMcpAccountAdapter } from './core-mcp-account-adapter';
-import { accountMcpConnectionsEnabled } from '../mcp/account-catalog';
+import { accountMcpConnectionsAvailable } from '../mcp/account-catalog';
 import { workerOperationReceiptAdapter } from './worker-operation-receipt-adapter';
 import { createWorkerCatalogAdapter } from './worker-catalog-adapter';
 import {
@@ -393,7 +393,10 @@ import {
   createDaemonCoreOperationAdapter,
   type CoreOperationAdapter,
 } from './core-operation-adapter';
-import { getDaemonPipelineOwnerClient } from './electron-daemon-owner';
+import {
+  getDaemonPipelineOwnerClient,
+  replaceDaemonOwnerConnection,
+} from './electron-daemon-owner';
 import {
   DAEMON_OPERATION_LEDGER_PLATFORMS,
   LocalWorkerExecution,
@@ -1837,7 +1840,7 @@ export function createDesktopRuntime(
     options.integrationHost,
   );
   const mcpAccountAdapter = createCoreMcpAccountAdapter({
-    accountEnabled: accountMcpConnectionsEnabled,
+    accountEnabled: accountMcpConnectionsAvailable,
   });
   const pullRequestAdapter = routePullRequestReadsToDaemon(
     createCorePullRequestAdapter(options.pullRequestHost),
@@ -1861,6 +1864,7 @@ export function createDesktopRuntime(
     (DAEMON_OPERATION_LEDGER_PLATFORMS[hostPlatformOperatingSystem()]
       ? createDaemonCoreOperationAdapter({
           ownerClient: getDaemonPipelineOwnerClient,
+          replaceConnection: replaceDaemonOwnerConnection,
         })
       : createCoreOperationAdapter({
           ledgerPath: () => operationLedgerPath(getDataDir()),

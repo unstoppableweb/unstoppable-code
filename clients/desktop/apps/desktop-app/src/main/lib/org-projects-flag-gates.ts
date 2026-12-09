@@ -1,14 +1,17 @@
-/** CAN-2960 rollout boundary inventory. Paths are repository-relative.
- * Keep known missing gates here: an audit must fail until they are resolved or
- * explicitly accepted in the rollout plan. Recovery routes deliberately use
- * growth:false; helper presence does not prove those operations are disabled.
+/** CAN-2960 organization projects boundary inventory, desktop only. Paths are
+ * repository-relative. Organization projects need the hosted service, so a
+ * local-only build keeps them off: main gates on
+ * `organizationProjectsAvailable()` (main/local-only/hosted-features.ts) and
+ * the renderer on the `orgProjects` client capability. Hosted and self-host
+ * builds always have them; the web serves them to every signed-in non-guest
+ * account, so it has no entries here.
  */
 export type OrgProjectsFlagGateKind =
   /** The module itself evaluates `gate` at runtime. */
   | 'direct'
   /** The module is reachable only through `host`, which evaluates `gate`. */
   | 'host'
-  /** Intentionally outside the rollout flag; `reason` records the decision. */
+  /** Intentionally outside the gate; `reason` records the decision. */
   | 'exception';
 
 export interface OrgProjectsFlagGate {
@@ -23,85 +26,82 @@ export interface OrgProjectsFlagGate {
   readonly reason?: string;
 }
 
-const OWNER_PROJECTION_EXCEPTION =
-  'Canonical owner projection is a protocol/classification foundation with no authority (docs/shared-resource-authorization.md); family read authorization is unchanged and enforcement is gated in the CAN-2962 slices.';
-
 export const ORG_PROJECTS_FLAG_GATES: readonly OrgProjectsFlagGate[] = [
   {
     ticket: 'CAN-2955/2956',
     file: 'apps/desktop-app/src/main/lib/org-project-materialization-deps.ts',
     entryPoint: 'createProductionDeps',
-    gate: 'canopyOrgProjectsEnabled',
+    gate: 'organizationProjectsAvailable',
     kind: 'direct',
   },
   {
     ticket: 'CAN-2955/2956',
     file: 'apps/desktop-app/src/main/deep-link/org-project-deep-link-host.ts',
     entryPoint: 'handleOrgProjectDeepLink',
-    gate: 'canopyOrgProjectsEnabled',
+    gate: 'organizationProjectsAvailable',
     kind: 'direct',
   },
   {
     ticket: 'CAN-2955/2956',
     file: 'apps/desktop-app/src/main/services/org-project-relationship-service.ts',
     entryPoint: 'listOrgProjectRelationships',
-    gate: 'canopyOrgProjectsEnabled',
+    gate: 'organizationProjectsAvailable',
     kind: 'direct',
   },
   {
     ticket: 'CAN-2957',
     file: 'apps/desktop-app/src/main/services/desktop-session-snapshot-service.ts',
     entryPoint: 'buildDesktopSessionSnapshot',
-    gate: 'canopyOrgProjectsEnabled',
+    gate: 'organizationProjectsAvailable',
     kind: 'direct',
   },
   {
     ticket: 'CAN-2959 A',
     file: 'apps/desktop-app/src/main/services/foreign-activity-carryover-service.ts',
     entryPoint: 'ForeignActivityCarryoverService',
-    gate: 'canopyOrgProjectsEnabled',
+    gate: 'organizationProjectsAvailable',
     kind: 'direct',
   },
   {
     ticket: 'CAN-2962 slice 1',
     file: 'apps/desktop-app/src/main/services/resource-context-policy-service.ts',
     entryPoint: 'getResourceContextPolicyService',
-    gate: 'canopyOrgProjectsEnabled',
+    gate: 'organizationProjectsAvailable',
     kind: 'direct',
   },
   {
     ticket: 'CAN-3416',
     file: 'apps/desktop-app/src/main/services/org-project-auto-conversion-host.ts',
     entryPoint: 'startOrgProjectAutoConversion',
-    gate: 'canopyOrgProjectsEnabled',
+    gate: 'organizationProjectsAvailable',
     kind: 'direct',
   },
   {
     ticket: 'CAN-2958',
     file: 'apps/desktop-app/src/main/lib/workspace-context-service.ts',
     entryPoint: 'createWorkspaceContextService',
-    gate: 'canopyOrgProjectsEnabled',
+    gate: 'organizationProjectsAvailable',
     kind: 'direct',
   },
   {
     ticket: 'CAN-2957',
     file: 'apps/desktop-app/src/main/services/org-project-catalog-service.ts',
     entryPoint: 'createOrgProjectCatalogService',
-    gate: 'canopyOrgProjectsEnabled',
+    gate: 'organizationProjectsAvailable',
     kind: 'direct',
   },
   {
     ticket: 'CAN-2960',
     file: 'apps/desktop-app/src/main/ipc/org-projects.ts',
     entryPoint: 'registerOrgProjectsHandlers',
-    gate: 'canopyOrgProjectsEnabled',
+    gate: 'disabledCatalog',
     kind: 'direct',
   },
   {
     ticket: 'CAN-3278/3296',
     file: 'apps/desktop-app/src/main/services/telemetry-sync-service.ts',
     entryPoint: 'TelemetrySyncService',
-    gate: 'canopyOrgProjectsEnabled',
+    gate: 'organizationProjectsAvailable',
     kind: 'host',
     host: 'apps/desktop-app/src/main/lib/workspace-context-service.ts',
   },
@@ -109,14 +109,14 @@ export const ORG_PROJECTS_FLAG_GATES: readonly OrgProjectsFlagGate[] = [
     ticket: 'CAN-2958',
     file: 'apps/desktop-app/src/renderer/src/hooks/useCanopyOrgProjectsEnabled.ts',
     entryPoint: 'useCanopyOrgProjectsEnabled',
-    gate: 'canopyOrgProjectsEnabled',
+    gate: 'orgProjects',
     kind: 'direct',
   },
   {
     ticket: 'CAN-2958',
     file: 'apps/desktop-app/src/renderer/src/components/sidebar/useSidebarScopingContext.ts',
     entryPoint: 'getSidebarScopingContext',
-    gate: 'canopyOrgProjectsEnabled',
+    gate: 'orgProjects',
     kind: 'direct',
   },
   {
@@ -138,140 +138,14 @@ export const ORG_PROJECTS_FLAG_GATES: readonly OrgProjectsFlagGate[] = [
     ticket: 'CAN-2958',
     file: 'apps/desktop-app/src/renderer/src/components/command-palette/CommandPalette.tsx',
     entryPoint: 'CommandPalette',
-    gate: 'canopyOrgProjectsEnabled',
+    gate: 'orgProjects',
     kind: 'direct',
   },
   {
     ticket: 'CAN-2958 / CAN-3155',
     file: 'apps/desktop-app/src/renderer/src/lib/app-actions/dispatcher.ts',
     entryPoint: 'dispatchAppAction',
-    gate: 'canopyOrgProjectsEnabled',
-    kind: 'direct',
-  },
-  {
-    ticket: 'CAN-2958 / CAN-3155',
-    file: 'packages/desktop-shared/src/lib/app-advisor-actions.ts',
-    entryPoint: 'APP_ADVISOR_ACTION_CATALOG',
-    gate: 'canopyOrgProjectsEnabled',
-    kind: 'direct',
-  },
-  {
-    ticket: 'CAN-2955/2956',
-    file: 'apps/web/src/lib/feature-flags/org-projects.ts',
-    entryPoint: 'isCanopyOrgProjectsEnabledForApiUser',
-    gate: 'canopyOrgProjectsEnabled',
-    kind: 'direct',
-  },
-  {
-    ticket: 'CAN-2955/2956',
-    file: 'apps/web/src/lib/tracked-workspaces/bearer-support.ts',
-    entryPoint: 'requireOrgProjectsApiUser',
-    gate: 'isCanopyOrgProjectsEnabledForApiUser',
-    kind: 'direct',
-  },
-  {
-    ticket: 'CAN-2955/2956',
-    file: 'apps/web/src/lib/tracked-workspaces/route-support.ts',
-    entryPoint: 'requireOrgProjectsApiEnabled',
-    gate: 'isCanopyOrgProjectsEnabledForBrowserUser',
-    kind: 'direct',
-  },
-  {
-    ticket: 'CAN-2955/2956',
-    file: 'apps/web/src/lib/canopy-account-response.ts',
-    entryPoint: 'buildCanopyAccountResponseForApiUser',
-    gate: 'isCanopyOrgProjectsEnabledForApiUser',
-    kind: 'direct',
-  },
-  {
-    ticket: 'CAN-2955/2956',
-    file: 'apps/web/src/app/api/account/organizations/[orgId]/projects/[projectId]/grants/route.ts',
-    entryPoint: 'PUT',
-    gate: 'requireOrgProjectsApiEnabled',
-    kind: 'direct',
-  },
-  {
-    ticket: 'CAN-2955/2956',
-    file: 'apps/web/src/app/api/account/organizations/[orgId]/projects/[projectId]/lifecycle/route.ts',
-    entryPoint: 'POST',
-    gate: 'requireOrgProjectsApiEnabled',
-    kind: 'direct',
-  },
-  {
-    ticket: 'CAN-2955/2956',
-    file: 'apps/web/src/app/api/account/organizations/[orgId]/projects/[projectId]/preference/route.ts',
-    entryPoint: 'PUT',
-    gate: 'requireOrgProjectsApiEnabled',
-    kind: 'direct',
-  },
-  {
-    ticket: 'CAN-2955/2956',
-    file: 'apps/web/src/app/api/account/organizations/[orgId]/projects/[projectId]/route.ts',
-    entryPoint: 'GET',
-    gate: 'requireOrgProjectsApiEnabled',
-    kind: 'direct',
-  },
-  {
-    ticket: 'CAN-2955/2956',
-    file: 'apps/web/src/app/api/account/organizations/[orgId]/projects/route.ts',
-    entryPoint: 'GET',
-    gate: 'requireOrgProjectsApiEnabled',
-    kind: 'direct',
-  },
-  {
-    ticket: 'CAN-2963',
-    file: 'apps/web/src/app/api/account/projects/personal/route.ts',
-    entryPoint: 'GET',
-    gate: 'isCanopyOrgProjectsEnabledForBrowserUser',
-    kind: 'direct',
-  },
-  {
-    ticket: 'CAN-2955/2956',
-    file: 'apps/web/src/app/api/account/teams/[orgId]/github/repositories/route.ts',
-    entryPoint: 'GET',
-    gate: 'isCanopyOrgProjectsEnabledForBrowserUser',
-    kind: 'direct',
-  },
-  {
-    ticket: 'CAN-2955/2956',
-    file: 'apps/web/src/app/api/v1/projects/[projectId]/instances/claim/route.ts',
-    entryPoint: 'POST',
-    gate: 'requireOrgProjectsApiUser',
-    kind: 'direct',
-  },
-  {
-    ticket: 'CAN-2955/2956',
-    file: 'apps/web/src/app/api/v1/projects/[projectId]/preference/route.ts',
-    entryPoint: 'PUT',
-    gate: 'requireOrgProjectsApiUser',
-    kind: 'direct',
-  },
-  {
-    ticket: 'CAN-2955/2956',
-    file: 'apps/web/src/app/api/v1/projects/catalog/route.ts',
-    entryPoint: 'GET',
-    gate: 'requireOrgProjectsApiUser',
-    kind: 'direct',
-  },
-  {
-    ticket: 'CAN-2955/2956',
-    file: 'apps/web/src/app/api/v1/projects/instances/[instanceId]/complete/route.ts',
-    entryPoint: 'POST',
-    gate: 'requireOrgProjectsApiUser',
-    kind: 'direct',
-  },
-  {
-    ticket: 'CAN-2955/2956',
-    file: 'apps/web/src/app/api/v1/projects/instances/[instanceId]/detach/route.ts',
-    entryPoint: 'POST',
-    gate: 'requireOrgProjectsApiUser',
-    kind: 'direct',
-  },
-  {
-    ticket: 'CAN-3453',
-    file: 'apps/web/src/app/api/v1/projects/member/route.ts',
-    entryPoint: 'POST',
-    gate: 'requireOrgProjectsApiUser',
+    gate: 'orgProjects',
     kind: 'direct',
   },
   {
@@ -298,17 +172,10 @@ export const ORG_PROJECTS_FLAG_GATES: readonly OrgProjectsFlagGate[] = [
     kind: 'direct',
   },
   {
-    ticket: 'CAN-3517',
-    file: 'apps/web/src/app/api/v1/projects/personal/activity-return/route.ts',
-    entryPoint: 'POST',
-    gate: 'requireOrgProjectsApiUser',
-    kind: 'direct',
-  },
-  {
     ticket: 'CAN-3453',
     file: 'apps/desktop-app/src/main/lib/org-cowork-binding-deps.ts',
     entryPoint: 'isOrgCoworkOperationEligible',
-    gate: 'canopyOrgProjectsEnabled',
+    gate: 'organizationProjectsAvailable',
     kind: 'direct',
   },
   {
@@ -328,131 +195,10 @@ export const ORG_PROJECTS_FLAG_GATES: readonly OrgProjectsFlagGate[] = [
     host: 'apps/desktop-app/src/main/lib/org-cowork-binding-deps.ts',
   },
   {
-    ticket: 'CAN-2963',
-    file: 'apps/web/src/app/api/v1/projects/personal/registrations/route.ts',
-    entryPoint: 'GET',
-    gate: 'requireOrgProjectsApiUser',
-    kind: 'direct',
-  },
-  {
-    ticket: 'CAN-2961',
-    file: 'apps/web/src/lib/agents/agent-api.ts',
-    entryPoint: 'toAgentOwnerApi',
-    gate: 'canopyOrgProjectsEnabled',
-    kind: 'exception',
-    reason: OWNER_PROJECTION_EXCEPTION,
-  },
-  {
-    ticket: 'CAN-2961',
-    file: 'apps/web/src/lib/skills/skill-api.ts',
-    entryPoint: 'toSkillOwnerApi',
-    gate: 'canopyOrgProjectsEnabled',
-    kind: 'exception',
-    reason: OWNER_PROJECTION_EXCEPTION,
-  },
-  {
-    ticket: 'CAN-2961',
-    file: 'apps/web/src/lib/automations/automation-api.ts',
-    entryPoint: 'toAutomationOwnerApi',
-    gate: 'canopyOrgProjectsEnabled',
-    kind: 'exception',
-    reason: OWNER_PROJECTION_EXCEPTION,
-  },
-  {
-    ticket: 'CAN-2961',
-    file: 'apps/web/src/lib/collections/collection-api.ts',
-    entryPoint: 'toCollectionOwnerApi',
-    gate: 'canopyOrgProjectsEnabled',
-    kind: 'exception',
-    reason: OWNER_PROJECTION_EXCEPTION,
-  },
-  {
-    ticket: 'CAN-2961',
-    file: 'apps/web/src/lib/plans/plan-api.ts',
-    entryPoint: 'toSharedPlanOwnerApi',
-    gate: 'canopyOrgProjectsEnabled',
-    kind: 'exception',
-    reason: OWNER_PROJECTION_EXCEPTION,
-  },
-  {
-    ticket: 'CAN-2961',
-    file: 'apps/web/src/lib/pipelines/pipeline-api.ts',
-    entryPoint: 'toPipelineOwnerApi',
-    gate: 'canopyOrgProjectsEnabled',
-    kind: 'exception',
-    reason: OWNER_PROJECTION_EXCEPTION,
-  },
-  {
-    ticket: 'CAN-2961',
-    file: 'apps/web/src/lib/plugins/shared-plugin-service.ts',
-    entryPoint: 'listSharedPlugins',
-    gate: 'canopyOrgProjectsEnabled',
-    kind: 'exception',
-    reason: OWNER_PROJECTION_EXCEPTION,
-  },
-  {
-    ticket: 'CAN-2961',
-    file: 'apps/web/src/lib/plugin-marketplaces/marketplace-service.ts',
-    entryPoint: 'listPluginMarketplaces',
-    gate: 'canopyOrgProjectsEnabled',
-    kind: 'exception',
-    reason: OWNER_PROJECTION_EXCEPTION,
-  },
-  {
-    ticket: 'CAN-2958',
-    file: 'apps/web/src/app/(protected)/layout.tsx',
-    entryPoint: 'ProtectedLayout',
-    gate: 'isCanopyOrgProjectsEnabledForBrowserUser',
-    kind: 'direct',
-  },
-  {
-    ticket: 'CAN-2955/2956',
-    file: 'apps/web/src/app/(protected)/organization/[orgId]/team-page-data.ts',
-    entryPoint: 'loadTeamPageData',
-    gate: 'isCanopyOrgProjectsEnabledForBrowserUser',
-    kind: 'host',
-    host: 'apps/web/src/lib/settings-nav/load-organization-settings-nav-model.ts',
-  },
-  {
-    ticket: 'CAN-2958',
-    file: 'apps/web/src/components/app-shell.tsx',
-    entryPoint: 'AppShell',
-    gate: 'canopyOrgProjectsEnabled',
-    kind: 'direct',
-  },
-  {
-    ticket: 'CAN-2958',
-    file: 'apps/web/src/components/chat/chat-page.tsx',
-    entryPoint: 'ChatPage',
-    gate: 'canopyOrgProjectsEnabled',
-    kind: 'direct',
-  },
-  {
     ticket: 'CAN-2958',
     file: 'packages/ui-app/src/code/shell/sidebar-context-actions.ts',
     entryPoint: 'sidebarContextSwitcherAvailable',
     gate: 'orgProjectsEnabled',
-    kind: 'direct',
-  },
-  {
-    ticket: 'CAN-2957',
-    file: 'apps/web/src/components/remote-control/sidebar/SidebarDataProvider.tsx',
-    entryPoint: 'SidebarDataProvider',
-    gate: 'canopyOrgProjectsEnabled',
-    kind: 'direct',
-  },
-  {
-    ticket: 'CAN-2957',
-    file: 'apps/web/src/components/remote-control/org-project-catalog-context.tsx',
-    entryPoint: 'OrgProjectCatalogProvider',
-    gate: 'useWorkspaceContextOrganizations',
-    kind: 'direct',
-  },
-  {
-    ticket: 'CAN-2963',
-    file: 'apps/web/src/components/remote-control/sidebar/AppSidebar.tsx',
-    entryPoint: 'AppSidebar',
-    gate: 'useWorkspaceContextOrganizations',
     kind: 'direct',
   },
   {
@@ -461,14 +207,5 @@ export const ORG_PROJECTS_FLAG_GATES: readonly OrgProjectsFlagGate[] = [
     entryPoint: 'AddRepoModal',
     gate: 'useSidebarScopingContext',
     kind: 'direct',
-  },
-  {
-    ticket: 'CAN-3296',
-    file: 'apps/web/src/lib/telemetry/telemetry-service.ts',
-    entryPoint: 'assertTargetMatchesSourceOrganization',
-    gate: 'canopyOrgProjectsEnabled',
-    kind: 'exception',
-    reason:
-      'Privacy ceiling that must hold independently of rollout (CAN-3278/CAN-3296, docs/desktop-instrumentation.md): telemetry never reaches an organization other than the tracked source owner.',
   },
 ];

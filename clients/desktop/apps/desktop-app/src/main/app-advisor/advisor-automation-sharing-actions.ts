@@ -101,8 +101,7 @@ export interface AdvisorAutomationSharingHost extends Pick<
   accountCapabilities(): Promise<readonly string[]>;
   /**
    * Whether a chat automation shares as a workflow when the shared converter
-   * accepts its document (`canopy-desktop-shared-automations-workflow-form`,
-   * CAN-6455). Absent means no.
+   * accepts its document (CAN-6455). Absent means no.
    */
   sharesChatAsWorkflow?(): boolean;
   /** Reads the workflow an automation runs. */

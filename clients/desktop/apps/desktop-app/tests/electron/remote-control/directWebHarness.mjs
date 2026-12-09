@@ -18,7 +18,7 @@ import { resolveRemoteControlWebBrandId } from './harness/web-server.mjs';
 
 /**
  * Web server options for direct Remote Control: the relay it mints tokens
- * for, and the hosted MCP opt-ins. The device and direct rollout flags need
+ * for and the hosted MCP origin. The device and direct rollout flags need
  * no opt-in: the harness runs without LaunchDarkly, where both default on
  * (`launchDarklyDisabledDefaultValue: true`), and the production-mode stub
  * serves the same disabled defaults.
@@ -29,8 +29,6 @@ export function directWebServerOptions({ relay, env = {}, ...options }) {
     env: {
       DEVICE_RELAY_URL: relay.url,
       DEVICE_RELAY_TOKEN_SECRET: relay.secret,
-      CANOPY_PORTAL_E2E_MCP_SERVER: '1',
-      CANOPY_PORTAL_E2E_MCP_REMOTE_CONTROL: '1',
       // The OAuth issuer, MCP resources and the hosted routes' exact-origin
       // check all use this origin; without it the default brand falls back
       // to the local development port.

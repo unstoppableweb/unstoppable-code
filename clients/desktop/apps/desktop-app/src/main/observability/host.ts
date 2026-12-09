@@ -24,16 +24,12 @@ import {
 } from '../auth/provider-auth-state';
 import { getCodexRuntimeService } from '../codex/runtime-service';
 import { readCopilotUsageSummary } from '../copilot/account-usage';
-import { isCopilotHarnessEnabled } from '../copilot/feature-flag';
 import { onCopilotUsageChanged } from '../copilot/usage-events';
 import { readCursorAccountUsage } from '../cursor/account-usage';
 import {
   onAntigravityAccountChanged,
   peekAntigravityAccount,
 } from '../antigravity/account';
-import { isAntigravityHarnessEnabled } from '../antigravity/feature-flag';
-import { isCursorHarnessEnabled } from '../cursor/feature-flag';
-import { getFeatureFlagService } from '../feature-flags';
 import {
   fetchMockControlPlaneRecord,
   getMockLlmOrigin,
@@ -60,11 +56,9 @@ export interface DesktopObservabilityHost extends ObservabilityHostServices {
   };
   codexAdmin(): CodexAdmin;
   cursor: {
-    isEnabled: typeof isCursorHarnessEnabled;
     readUsage: typeof readCursorAccountUsage;
   };
   copilot: {
-    isEnabled: typeof isCopilotHarnessEnabled;
     readUsage: typeof readCopilotUsageSummary;
     onUsageChanged: typeof onCopilotUsageChanged;
   };
@@ -77,12 +71,10 @@ export interface DesktopObservabilityHost extends ObservabilityHostServices {
    * `refreshAccount`, the Usage surfaces' explicit read, may run discovery.
    */
   antigravity?: {
-    isEnabled: typeof isAntigravityHarnessEnabled;
     peekAccount: typeof peekAntigravityAccount;
     onAccountChanged: typeof onAntigravityAccountChanged;
     refreshAccount(): Promise<void>;
   };
-  onFeatureFlagsChanged(listener: () => void): () => void;
   accountProxy: {
     onResponse: typeof onAccountProxyResponse;
     sessionUsage: typeof getAccountProxySessionUsage;
@@ -130,11 +122,9 @@ export function createDesktopObservabilityHost(): DesktopObservabilityHost {
     },
     codexAdmin: () => getCodexRuntimeService().admin(),
     cursor: {
-      isEnabled: () => isCursorHarnessEnabled(),
       readUsage: (...args) => readCursorAccountUsage(...args),
     },
     copilot: {
-      isEnabled: () => isCopilotHarnessEnabled(),
       readUsage: (...args) => readCopilotUsageSummary(...args),
       onUsageChanged: (...args) => onCopilotUsageChanged(...args),
     },
@@ -143,14 +133,11 @@ export function createDesktopObservabilityHost(): DesktopObservabilityHost {
       onAccountsChanged: (...args) => onOpenCodeAccountsChanged(...args),
     },
     antigravity: {
-      isEnabled: () => isAntigravityHarnessEnabled(),
       peekAccount: () => peekAntigravityAccount(),
       onAccountChanged: (...args) => onAntigravityAccountChanged(...args),
       refreshAccount: async () =>
         (await import('../antigravity/models')).refreshAntigravityAccount(),
     },
-    onFeatureFlagsChanged: (listener) =>
-      getFeatureFlagService().onSnapshotChanged(listener),
     accountProxy: {
       onResponse: (...args) => onAccountProxyResponse(...args),
       sessionUsage: (...args) => getAccountProxySessionUsage(...args),

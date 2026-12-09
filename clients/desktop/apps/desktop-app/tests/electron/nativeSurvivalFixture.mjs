@@ -25,7 +25,6 @@ import { pipelineRunsSection, reopenCompletedStep } from './pipelineUi.mjs';
 import { seedStoredPipeline } from './seeders/seedStoredPipeline.mjs';
 import { openNativeObserver } from './nativeSurvivalClient';
 import { connectMockCloudAccount } from './seeders/connectMockCloudAccount.mjs';
-import { CANOPY_ORG_PROJECTS_ENABLED_ENV } from './featureFlagEnv.mjs';
 import {
   DEFAULT_MOCK_BASE_URL,
   registerScenario,
@@ -533,11 +532,7 @@ export function nativeFixture(
   return { userDataDir, home, key, name, model };
 }
 
-export function nativeLaunchEnvironment(
-  home,
-  key,
-  organizationProjects = false,
-) {
+export function nativeLaunchEnvironment(home, key) {
   // This fixture models a clean native profile, not the coding agent's own
   // provider connection. Empty values suppress inheritance without changing
   // the production admission allowlist. launchCanopy supplies isolated roots.
@@ -557,12 +552,6 @@ export function nativeLaunchEnvironment(
     // E2E starts with enabled-but-unavailable flag defaults (Ledger off).
     // This case needs an actual open Ledger session before owner loss.
     CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
-      // Merge flag values, not environment objects: both use the same JSON key.
-      ...(organizationProjects
-        ? JSON.parse(
-            CANOPY_ORG_PROJECTS_ENABLED_ENV.CANOPY_E2E_CLIENT_FEATURE_FLAGS,
-          )
-        : {}),
       'canopy-ledger-enabled': true,
     }),
   };
@@ -862,7 +851,7 @@ export async function runNativeSurvivalBatch(
     const options = {
       retainDaemon: true,
       env: {
-        ...nativeLaunchEnvironment(home, key, managed),
+        ...nativeLaunchEnvironment(home, key),
         ...(managed && {
           CANOPY_E2E_DAEMON_CLOUD_ACCOUNT: '1',
           CANOPY_E2E_CLOUD_BASE_URL: DEFAULT_MOCK_BASE_URL,

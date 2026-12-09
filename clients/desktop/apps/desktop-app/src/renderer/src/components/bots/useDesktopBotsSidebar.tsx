@@ -98,8 +98,6 @@ export interface DesktopBotsSidebarInput {
   readonly appAdvisorOpen: boolean;
   readonly appAdvisorThinking: boolean;
   readonly appAdvisorUnread: boolean;
-  /** The Orchestrator page experiment: Bots open as a page here. */
-  readonly orchestratorPageEnabled: boolean;
   /** Opens the Orchestrator exactly as its nav row did. */
   readonly onOpenAppAdvisor: () => void;
   /** Opens the Bots list page. */
@@ -184,7 +182,6 @@ export function useDesktopBotsSidebar(
     appAdvisorOpen,
     appAdvisorThinking,
     appAdvisorUnread,
-    orchestratorPageEnabled,
     onOpenAppAdvisor,
   } = input;
 
@@ -201,7 +198,7 @@ export function useDesktopBotsSidebar(
     readonly botId: string;
     readonly pinnedProjectId: string;
   } | null>(null);
-  const showChats = orchestratorPageEnabled && appAdvisorEntries.length > 0;
+  const showChats = appAdvisorEntries.length > 0;
   // Docked, an Orchestrator chat listed under its row that is active carries
   // the selection, as under the nav row; otherwise (its Primary chat, or the
   // Orchestrator open elsewhere) the Orchestrator row is selected. A custom
@@ -281,28 +278,24 @@ export function useDesktopBotsSidebar(
           openAppAdvisor: onOpenAppAdvisor,
           openCustomBot: (customBotId, contextProjectId) =>
             useAppAdvisorStore.getState().openBot(customBotId, {
-              docked: orchestratorPageEnabled,
+              docked: true,
               ...(contextProjectId === undefined ? {} : { contextProjectId }),
             }),
         },
         origin,
       );
     },
-    [onOpenAppAdvisor, orchestratorPageEnabled],
+    [onOpenAppAdvisor],
   );
   // A row's cog and its menu's Settings open the same settings as the Bot
-  // page header's gear (CAN-7405), on the page when it docks, otherwise in
-  // the window as it is placed. Main refuses a Bot archived or deleted
-  // since the row rendered.
-  const onOpenBotSettings = useCallback(
-    (botId: string): void => {
-      useAppAdvisorStore.getState().openBot(botId, {
-        docked: orchestratorPageEnabled,
-        openSettings: true,
-      });
-    },
-    [orchestratorPageEnabled],
-  );
+  // page header's gear (CAN-7405), on the docked page. Main refuses a Bot
+  // archived or deleted since the row rendered.
+  const onOpenBotSettings = useCallback((botId: string): void => {
+    useAppAdvisorStore.getState().openBot(botId, {
+      docked: true,
+      openSettings: true,
+    });
+  }, []);
   const newBot = useNewBotDialog(
     client?.capabilities.bots === true ? client.bots : undefined,
     snapshot,

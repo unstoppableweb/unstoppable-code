@@ -13,9 +13,16 @@ export function migrationImportPrefix(slot: string): string {
     ? MIGRATION_IMPORT_PREFIX
     : `migration:${slot}:`;
 }
+/** Where a build sits in release order: its version, then its build number. */
+export interface MigrationBuildOrder {
+  readonly version: string;
+  readonly number: number;
+}
 export interface MigrationIdentity {
   readonly brand: string;
   readonly build: string;
+  /** Every slot but Copilot's, whose journal bytes never change (CAN-9055 Q9). */
+  readonly buildOrder?: MigrationBuildOrder;
   readonly sourceFlavor: string;
   readonly sourceMode: string;
   readonly slot: string;
@@ -106,9 +113,11 @@ export function migrationIdentity(
   value: unknown,
   slot: string = COPILOT_MIGRATION_SLOT,
 ): MigrationIdentity {
+  const ordered = slot !== COPILOT_MIGRATION_SLOT;
   const row = object(value, [
     'brand',
     'build',
+    ...(ordered ? ['buildOrder'] : []),
     'sourceFlavor',
     'sourceMode',
     'slot',
@@ -117,11 +126,18 @@ export function migrationIdentity(
   return {
     brand: text(row.brand),
     build: text(row.build),
+    ...(ordered && { buildOrder: buildOrder(row.buildOrder) }),
     sourceFlavor: text(row.sourceFlavor),
     sourceMode: text(row.sourceMode),
     slot: choice(row.slot, [slot]),
     generation: text(row.generation),
   };
+}
+function buildOrder(value: unknown): MigrationBuildOrder {
+  const row = object(value, ['version', 'number']);
+  const version = text(row.version);
+  if (!/^\d+(\.\d+)*$/.test(version)) return invalidMigration();
+  return { version, number: uint(row.number) };
 }
 export function migrationUse(value: unknown): MigrationUseReceipt {
   const hasProvenance =

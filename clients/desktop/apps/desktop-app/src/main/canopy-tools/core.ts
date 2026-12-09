@@ -109,7 +109,6 @@ import {
   type WriteSecretsFileResult,
 } from '@canopy/agent-actions';
 import { AgentSecretToolError } from '../agent-secrets/secret-tool-host';
-import { SecretRequestUnavailableError } from '../agent-secrets/request-secrets';
 import { SecretToolUnavailableError } from '../agent-secrets/run-with-secrets';
 import { executeDesktopAgentActionTool } from '../agent-actions/desktop-surface';
 import { worktreeWatcherDestination } from '../agent-actions/desktop-watcher-port';
@@ -174,8 +173,8 @@ export interface CanopyInjectedToolRuntime {
     options?: { toolUseId?: string; signal?: AbortSignal },
   ): Promise<McpQuestionAnswer[]>;
   /**
-   * Present only for a root local chat that offers RequestSecrets (flag on,
-   * not terminal mode, a delegate or a subagent). Shows the secret request
+   * Present only for a root local chat that offers RequestSecrets (not
+   * terminal mode, a delegate or a subagent). Shows the secret request
    * form and resolves names and states, never values.
    */
   requestSecrets?: (
@@ -511,7 +510,7 @@ async function runCanopyInjectedTool(
     case 'set_auto_archive':
       return executeSetAutoArchive(rawArgs, runtime, context);
     case 'set_work_entry_auto_delete':
-      return executeSetWorkEntryAutoDelete(rawArgs, runtime);
+      return executeSetWorkEntryAutoDelete(rawArgs, runtime, context);
     case 'set_base_branch':
       return executeSetBaseBranch(rawArgs, runtime, context);
     case 'get_code_graph_context':
@@ -668,10 +667,6 @@ async function executeRequestSecrets(
   } catch (error) {
     if (error instanceof Error && error.message === 'Window not available')
       return { text: 'Window not available', isError: true };
-    // The live secret-requests gate off, or a mid-call flip, is an expected
-    // "unavailable" outcome, not a defect to report.
-    if (error instanceof SecretRequestUnavailableError)
-      return SECRET_REQUESTS_UNAVAILABLE;
     reportMainAppError(error, { source: 'host_tool' });
     return SECRET_REQUESTS_UNAVAILABLE;
   }
@@ -723,8 +718,8 @@ async function executeSecretUseTool<Input, Result>(
   } catch (error) {
     if (error instanceof AgentSecretToolError)
       return { isError: true, text: error.message };
-    // The live secret-requests gate off, a mid-call flip, or a platform that
-    // does not support the tool is an expected "unavailable" outcome.
+    // A platform that does not support the tool is an expected
+    // "unavailable" outcome.
     if (error instanceof SecretToolUnavailableError)
       return SECRET_REQUESTS_UNAVAILABLE;
     reportMainAppError(error, { source: 'host_tool' });
@@ -1248,6 +1243,7 @@ async function executeSetAutoArchive(
 async function executeSetWorkEntryAutoDelete(
   rawArgs: unknown,
   runtime: CanopyInjectedToolRuntime,
+  context: CanopyInjectedToolContext | undefined,
 ): Promise<CanopyInjectedToolTextResult> {
   const parsed = setWorkEntryAutoDeleteSchema.safeParse(rawArgs);
   if (!parsed.success) return invalidArguments('SetWorkEntryAutoDelete');
@@ -1271,6 +1267,7 @@ async function executeSetWorkEntryAutoDelete(
     targetId: chat.worktreeId,
     chatId: chat.chatId,
     ...parsed.data,
+    ...(context?.signal ? { signal: context.signal } : {}),
   });
   return { text: result.message, isError: !result.ok };
 }

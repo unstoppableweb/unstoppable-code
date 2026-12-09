@@ -35,6 +35,7 @@ import { assertNotSplitLocked } from './split-lock-service';
 import {
   isBlockedManagedEnvName,
   isRestorableExitSignal,
+  type RemoteTerminalKillOutcome,
 } from '@canopy/core-runtime/node/terminal';
 import {
   desktopManagedTerminalEnvironmentFor,
@@ -1234,6 +1235,26 @@ export function closeTerminal(
   workerTerminal.kill(request.terminalId, {
     signal: TERMINAL_USER_CLOSE_SIGNAL,
     canCommit,
+  });
+}
+
+/**
+ * `closeTerminal` for a caller that must know the close ran: a daemon shell's
+ * close is queued, and may be dropped before it runs (CAN-9478).
+ */
+export function closeTerminalSettled(
+  request: TerminalKillRequest & TerminalOperationScope,
+  canCommit: () => boolean,
+): Promise<RemoteTerminalKillOutcome> {
+  validateTerminalId(request.terminalId);
+  validateTerminalOperationScope(request);
+  assertTerminalAuthorized(request.terminalId, request);
+  return new Promise((resolve) => {
+    workerTerminal.kill(request.terminalId, {
+      signal: TERMINAL_USER_CLOSE_SIGNAL,
+      canCommit,
+      onSettled: resolve,
+    });
   });
 }
 

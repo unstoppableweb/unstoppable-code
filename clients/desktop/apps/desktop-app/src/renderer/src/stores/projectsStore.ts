@@ -2198,6 +2198,12 @@ export interface CreateWorktreeOptions {
   baseWorktreeId?: string;
   baseBranch?: string;
   select?: boolean;
+  /**
+   * CAN-9531: an agent's create. The row joins its project's list and nothing
+   * else in the person's view moves: the worktree is not selected, the
+   * sidebar does not scroll to it and a collapsed project stays collapsed.
+   */
+  background?: boolean;
   existingBranch?: string;
   branchName?: string;
   suggestedBranch?: string;
@@ -2219,7 +2225,7 @@ export async function finalizeCreatedWorktree(
   set: (state: Partial<ProjectsState>) => void,
   options: Pick<
     CreateWorktreeOptions,
-    'select' | 'onRegistered' | 'suppressStartPage'
+    'select' | 'background' | 'onRegistered' | 'suppressStartPage'
   > & {
     eagerChat?: boolean;
   } = {},
@@ -2304,7 +2310,7 @@ export async function finalizeCreatedWorktree(
     if (worktreeEffective) {
       return {
         ...project,
-        collapsed: false,
+        collapsed: options.background ? project.collapsed : false,
         worktrees: nextWorktrees,
         worktreeEffective: {
           ...(project.worktreeEffective ?? {}),
@@ -2315,7 +2321,7 @@ export async function finalizeCreatedWorktree(
 
     return {
       ...project,
-      collapsed: false,
+      collapsed: options.background ? project.collapsed : false,
       worktrees: nextWorktrees,
     };
   });
@@ -2327,11 +2333,15 @@ export async function finalizeCreatedWorktree(
   const seededBaseBranch = worktree.trackedBaseBranch;
   set({
     projects: updatedProjects,
-    pendingScrollToWorktree: {
-      projectId,
-      worktreeId: worktree.uuid,
-      reason: 'created',
-    },
+    ...(options.background
+      ? {}
+      : {
+          pendingScrollToWorktree: {
+            projectId,
+            worktreeId: worktree.uuid,
+            reason: 'created',
+          },
+        }),
     ...(seededBaseBranch
       ? {
           baseBranches: {
@@ -2341,7 +2351,7 @@ export async function finalizeCreatedWorktree(
         }
       : {}),
   });
-  if (options.select !== false) {
+  if (!options.background && options.select !== false) {
     if (options.eagerChat && !existingWorktree && !bufferedFailedEvent) {
       useChatStore
         .getState()

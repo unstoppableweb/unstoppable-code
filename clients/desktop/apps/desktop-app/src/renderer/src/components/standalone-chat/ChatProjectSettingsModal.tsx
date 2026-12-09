@@ -59,7 +59,6 @@ import { WorkspaceEnvironmentTab } from '../worktree/WorkspaceEnvironmentTab';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { WorkspaceTemplateShareTab } from './WorkspaceTemplateShareTab';
-import { useCanopyDesktopStartPageEnabled } from '@/hooks/useCanopyDesktopStartPageEnabled';
 import {
   StartPageSettingControl,
   type StartPageSettingValue,
@@ -260,7 +259,6 @@ export function ChatProjectSettingsModal({
   const [error, setError] = useState('');
   // The failure's own text: copied by Copy details, never shown.
   const [errorDetails, setErrorDetails] = useState('');
-  const startPageEnabled = useCanopyDesktopStartPageEnabled();
   const privateMemory = usePrivateMemoryDraft(project);
   const resetPrivateMemory = privateMemory.reset;
   // Only opening the dialog drops the draft. The effect below also re-runs
@@ -648,16 +646,14 @@ export function ChatProjectSettingsModal({
               dataTestId="chat-project-settings-private-memory"
             />
 
-            {startPageEnabled && (
-              <StartPageSettingControl
-                workspaceId={currentProject.id}
-                target={{ kind: 'cowork' }}
-                projectType="cowork"
-                value={startPage}
-                onChange={setStartPage}
-                onValidityChange={setStartPageValid}
-              />
-            )}
+            <StartPageSettingControl
+              workspaceId={currentProject.id}
+              target={{ kind: 'cowork' }}
+              projectType="cowork"
+              value={startPage}
+              onChange={setStartPage}
+              onValidityChange={setStartPageValid}
+            />
 
             <Surface
               variant="outline"

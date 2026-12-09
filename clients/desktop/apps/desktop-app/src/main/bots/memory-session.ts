@@ -315,6 +315,7 @@ export interface BotChatInput {
   automationName?: unknown;
   initiationSource?: unknown;
   origin?: unknown;
+  remoteInput?: unknown;
 }
 
 /**
@@ -335,6 +336,9 @@ function isLocalPersonBotInput(input: BotChatInput): boolean {
     (input.initiationSource === undefined ||
       input.initiationSource === 'user') &&
     (input.origin === undefined || input.origin === 'desktop') &&
+    // Another computer's input never takes this computer's mark, even when
+    // it reuses a marked message id (CAN-8555).
+    input.remoteInput === undefined &&
     isLocalPersonBotMessage(input)
   );
 }

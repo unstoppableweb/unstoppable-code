@@ -18,7 +18,14 @@ import {
   migrationResultFrame,
   migrationRefusedFrame,
   MIGRATION_SLOTS_AT_PIN,
+  createRemoteControlDeviceKeyPorts,
+  createRemoteControlDeviceKeySnapshot,
+  type DaemonVault,
   type MigrationAdmissionOptions,
+  type MigrationBuildOrder,
+  type MigrationHostFacts,
+  type MigrationLauncherExpectation,
+  type MigrationSlotDefinition,
   type MigrationAdmissionPort,
   type MigrationModuleOptions,
   type MigrationWireFrame,
@@ -368,27 +375,129 @@ export interface DaemonMigrationBuild {
   readonly secureMode: string;
 }
 
-/** Claims fd 3 before the host can spawn; even a disabled launch closes its end. */
+/** Claims fd 3 before the host can spawn; only a switched-on release build keeps it open. */
 export function prepareDaemonMigration(options: {
   readonly requested: boolean;
   readonly os: 'darwin' | 'win32' | 'linux';
   readonly peerIdentity: PeerIdentityServices;
   readonly build: DaemonMigrationBuild;
-}): {
-  readonly kind: 'disabled' | 'not_launcher' | 'unavailable';
-  readonly reason: string;
-} {
+  /** MIGRATION_PRODUCTION_ENABLED in production; only tests pass true. */
+  readonly enabled?: boolean;
+}):
+  | {
+      readonly kind: 'disabled' | 'not_launcher' | 'unavailable';
+      readonly reason: string;
+    }
+  | { readonly kind: 'ready'; readonly channel: LauncherChannel } {
   if (!options.requested) return { kind: 'not_launcher', reason: 'no-channel' };
   if (options.os !== 'darwin')
     return { kind: 'unavailable', reason: 'no-launch-primitive' };
   const claimed = options.peerIdentity.claimLauncherChannel();
   if (!claimed.ok) return { kind: 'not_launcher', reason: claimed.reason };
+  const release =
+    options.build.buildId !== '' && options.build.flavor !== 'development';
+  if (options.enabled === true && release)
+    return { kind: 'ready', channel: claimed.channel };
   claimed.channel.close();
   return {
     kind: 'disabled',
-    reason:
-      options.build.buildId === '' || options.build.flavor === 'development'
-        ? 'development-build'
-        : 'release-gate-and-v5-ports',
+    reason: release ? 'release-gate-and-v5-ports' : 'development-build',
+  };
+}
+
+/**
+ * The identity facts the device key's composition admits by (CAN-9055).
+ * Production has no source for any of them yet, so main passes none.
+ */
+export interface DaemonMigrationFacts {
+  readonly expected: MigrationLauncherExpectation;
+  readonly host: () => MigrationHostFacts;
+  readonly missingPrerequisites: () => readonly string[];
+  /** The device key slot's epoch; never taken from the launcher. */
+  readonly epoch: () => number;
+  /** This daemon's place in release order, for a copy resumed across builds. */
+  readonly buildOrder: MigrationBuildOrder;
+}
+
+/** What the daemon hands its migration hook once the vault and control plane exist. */
+export interface DaemonMigrationContext {
+  readonly obligations: CanopyObligationRegistry;
+  readonly migrationSlot: DaemonVault['migrationSlot'];
+  readonly identity: CanopyRuntimeIdentity;
+}
+
+export type DaemonMigrationHook = (
+  context: DaemonMigrationContext,
+) => Promise<CanopyControlStreamSession>;
+
+/**
+ * The device key's copy over the launcher channel (CAN-8407 5w-3). Nothing
+ * for a channel that isn't ready; a ready one without its per-spawn auth or
+ * facts is closed and refuses startup.
+ */
+export function daemonDeviceKeyMigration(options: {
+  readonly prepared: ReturnType<typeof prepareDaemonMigration>;
+  readonly migrationAuth: CanopyFramedAuthOptions | undefined;
+  readonly facts: DaemonMigrationFacts | undefined;
+  readonly peerIdentity: PeerIdentityServices;
+  /** Electron's data root, where Remote Control keeps the key's public record. */
+  readonly dataRoot: string;
+  readonly brand: string;
+  readonly buildVersion: string;
+  /** Tests only; production offers MIGRATION_ENABLED_SLOTS. */
+  readonly slots?: readonly MigrationSlotDefinition[];
+}): DaemonMigrationHook | undefined {
+  const { prepared, migrationAuth, facts } = options;
+  if (prepared.kind !== 'ready') return undefined;
+  const { channel } = prepared;
+  if (!migrationAuth || !facts) {
+    channel.close();
+    throw new Error('Migration channel unavailable.');
+  }
+  return async ({ obligations, migrationSlot, identity }) => {
+    let slot: Awaited<ReturnType<DaemonVault['migrationSlot']>>;
+    try {
+      slot = await migrationSlot('remote-control-device-key');
+    } catch (error) {
+      channel.close();
+      throw error;
+    }
+    return serveMigrationChannel({
+      channel,
+      peerIdentity: options.peerIdentity,
+      admission: {
+        os: 'darwin',
+        expected: facts.expected,
+        host: facts.host,
+        missingPrerequisites: facts.missingPrerequisites,
+      },
+      migrations: [
+        {
+          storage: slot.storage,
+          brand: options.brand,
+          build: facts.expected.buildId,
+          source: {
+            flavorId: facts.expected.flavorId,
+            secureMode: facts.expected.secureMode,
+          },
+          epoch: facts.epoch,
+          buildOrder: facts.buildOrder,
+          families: [
+            createRemoteControlDeviceKeyPorts({
+              writer: slot.writer,
+              repository: slot.repository,
+              snapshot: createRemoteControlDeviceKeySnapshot({
+                dataRoot: options.dataRoot,
+              }),
+            }),
+          ],
+          ...(options.slots && { slots: options.slots }),
+        },
+      ],
+      identity,
+      buildVersion: options.buildVersion,
+      auth: migrationAuth,
+      obligations,
+    });
   };
 }

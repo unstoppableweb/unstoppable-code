@@ -118,8 +118,7 @@ export interface AdvisorCatalogActionHost {
       installedSkillName?: string | null;
     }>
   >;
-  /** Null when skill suggestions are turned off. */
-  listSkillSuggestions(): Promise<SkillSuggestion[] | null>;
+  listSkillSuggestions(): Promise<SkillSuggestion[]>;
   /** The work owner the window's sidebar scopes to. */
   activeOwner(): WorkOwner | undefined;
   /** The global plugin defaults and their core.catalog.selection revision. */
@@ -418,11 +417,6 @@ async function run(
     }
     case 'skill_suggestions.list': {
       const all = await host.listSkillSuggestions();
-      if (all === null)
-        return failure(
-          'surface_unavailable',
-          'Skill suggestions are not available.',
-        );
       // Partitions are never mixed: only the active owner's non-private
       // suggestions, and a count of the rest.
       const owner = host.activeOwner() ?? { kind: 'personal' };

@@ -1,12 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CoreCoworkRequestError } from '@canopy/app-state/core-cowork';
 import { toAppError } from '@canopy/protocol/app-errors';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import {
   listWebCoreChatSecrets,
   revokeWebCoreChatSecret,
 } from '@/stores/chat/web-core';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import type { ComposerAgentSecrets } from './useChatAgentSecrets';
 
 /*
@@ -51,19 +49,15 @@ function summaries(
 /**
  * The cloud chat's held secrets, read when the chat opens and whenever
  * `settledKey` changes (a secret request appearing or settling, a turn
- * ending). Nothing is read while agent secret requests are off for this
- * person.
+ * ending).
  */
 export function useWebCoreChatSecrets(
   cloudChatId: string | undefined,
   settledKey: string,
 ): ComposerAgentSecrets {
-  const enabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopySharedAgentSecretRequests.key),
-  );
-  const chatId = enabled ? cloudChatId : undefined;
-  // The list with the chat it was read for: another chat's, or one read
-  // before the feature turned off, never shows, not even for one render.
+  const chatId = cloudChatId;
+  // The list with the chat it was read for: another chat's never shows, not
+  // even for one render.
   const [held, setHeld] = useState<{
     readonly chatId: string | undefined;
     readonly secrets: CloudSecrets;
@@ -85,7 +79,7 @@ export function useWebCoreChatSecrets(
   // The composer outlives a chat switch, so each reply checks it is still
   // for the chat on show; undefined once the chat closes.
   const shownChat = useRef<string | undefined>(undefined);
-  // Bumped each time a chat opens (a switch, or the flag turning back on),
+  // Bumped each time a chat opens (a switch),
   // so a reply from an earlier opening of the same chat does nothing.
   const opening = useRef(0);
   const retry = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);

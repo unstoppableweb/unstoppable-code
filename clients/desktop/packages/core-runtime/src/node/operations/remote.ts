@@ -93,6 +93,20 @@ export interface OperationLedgerTransport {
 export interface RemoteOperationServiceOptions {
   /** The owner connection's client; read at each call. */
   readonly transport: () => Promise<OperationLedgerTransport>;
+  readonly replaceConnection?: (
+    stale: OperationLedgerTransport,
+    signal: AbortSignal,
+  ) => Promise<void>;
+  readonly onEventsTracking?: (state: 'lost' | 'restored') => void;
+  readonly onEventRecoveryDiagnostic?: (message: string) => void;
+  readonly eventRecovery?: {
+    readonly initialDelayMs?: number;
+    readonly maxDelayMs?: number;
+    readonly jitter?: number;
+    readonly stabilityMs?: number;
+    readonly sameConnectionAttempts?: number;
+    readonly timeoutMs?: number;
+  };
   /**
    * This owner process's run, the same for every owner session it opens,
    * so a reconnect or a restart of the ledger's process resumes the run
@@ -259,6 +273,13 @@ function daemonAnswered(error: unknown): boolean {
   );
 }
 
+function changedSessionError(): OperationLedgerError {
+  return new OperationLedgerError(
+    'STORAGE_UNAVAILABLE',
+    'The operation ledger owner session changed.',
+  );
+}
+
 function closedError(): OperationLedgerError {
   return new OperationLedgerError(
     'STORAGE_UNAVAILABLE',
@@ -281,7 +302,31 @@ function claimOf(domain: OperationDomain): {
 interface Registration {
   readonly transport: OperationLedgerTransport;
   readonly done: Promise<SessionRun>;
+  readonly controller: AbortController;
+  readonly episode: EventRecoveryEpisode | null;
+  registered: boolean;
 }
+
+interface EventRecoveryEpisode {
+  readonly error: OperationLedgerError;
+  readonly controller: AbortController;
+  stale: OperationLedgerTransport;
+  attempts: number;
+  attempt?: AbortController;
+  catchUp: boolean;
+  retry?: ReturnType<typeof setTimeout>;
+  stability?: ReturnType<typeof setTimeout>;
+}
+
+interface TrackedEventStream {
+  readonly handle: Awaited<ReturnType<OperationLedgerTransport['openStream']>>;
+  readonly subscribedAt: number;
+  delivered: boolean;
+  ready: boolean;
+  detach?: () => void;
+}
+
+type EventStreamEnd = Extract<OperationLedgerEventFrame, { kind: 'end' }>;
 
 /** The ledger an owner session reached, and the run it claimed there. */
 interface SessionRun {
@@ -389,14 +434,15 @@ export class RemoteOperationService implements OperationServicePort {
   private readonly recoveries = new Set<Promise<void>>();
   private readonly cancelDeliveries = new Map<string, Promise<unknown>>();
   private registration: Registration | null = null;
-  private events: { close(): void } | null = null;
+  private registrationGeneration = 0;
+  private events: TrackedEventStream | null = null;
   /** The last event delivered to subscribers, kept across owner sessions. */
   private lastDelivered: CanopyStreamCursor | null = null;
   /**
-   * Set when the events could not be resumed: every call answers it until
-   * a new owner session, so no caller goes on with state it can't track.
+   * Refuse calls while a lost stream has no usable registration.
    */
   private eventsLost: OperationLedgerError | null = null;
+  private eventRecovery: EventRecoveryEpisode | null = null;
   private readonly waits = new Set<TerminalWait>();
   private closed = false;
   private readonly ownerRun: string;
@@ -441,7 +487,7 @@ export class RemoteOperationService implements OperationServicePort {
           ),
         );
         await this.recoverAwaiting(
-          registration.transport,
+          registration,
           domain.kinds,
           `${ledgerId}:${claimId}`,
         );
@@ -1012,8 +1058,15 @@ export class RemoteOperationService implements OperationServicePort {
   close(): void {
     this.closed = true;
     this.listeners.clear();
-    this.registration = null;
-    this.stopEvents();
+    const episode = this.eventRecovery;
+    this.eventRecovery = null;
+    if (episode) {
+      clearTimeout(episode.retry);
+      clearTimeout(episode.stability);
+      episode.attempt?.abort();
+      episode.controller.abort();
+    }
+    if (this.registration) this.dropRegistration(this.registration);
   }
 
   /**
@@ -1084,37 +1137,110 @@ export class RemoteOperationService implements OperationServicePort {
     SessionRun & { transport: OperationLedgerTransport }
   > {
     if (this.closed) throw closedError();
+    const observed = this.registration;
+    const generation = this.registrationGeneration;
+    const episode = this.eventRecovery;
     let transport: OperationLedgerTransport;
     try {
-      transport = await this.options.transport();
+      const lookup = this.options.transport();
+      transport = await (episode
+        ? this.withEventDeadline(
+            lookup,
+            episode.controller.signal,
+            this.eventsLost && !observed ? 0 : undefined,
+          )
+        : lookup);
     } catch (error) {
-      throw fromRemote(error);
+      if (this.closed) throw closedError();
+      if (this.registration && this.registration !== observed)
+        return this.awaitRegistration(this.registration);
+      throw this.eventsLost ?? fromRemote(error);
     }
-    // A close while the connection was being acquired starts no session.
     if (this.closed) throw closedError();
-    let registration = this.registration;
-    if (registration?.transport !== transport) {
-      this.eventsLost = null;
-      const done = this.register(transport);
-      registration = { transport, done };
-      this.registration = registration;
-      const started = registration;
-      done.catch(() => {
-        if (this.registration === started) this.registration = null;
-      });
-    }
-    const run = await registration.done;
-    if (this.closed) throw closedError();
-    if (this.eventsLost) throw this.eventsLost;
-    return { transport, ...run };
+    const current = this.registration;
+    if (current && (current.transport === transport || current !== observed))
+      return this.awaitRegistration(current);
+    if (generation !== this.registrationGeneration)
+      throw this.eventsLost ?? changedSessionError();
+    if (this.eventsLost && transport === this.eventRecovery?.stale)
+      throw this.eventsLost;
+    return this.awaitRegistration(this.beginRegistration(transport));
   }
 
-  private async register(
-    transport: OperationLedgerTransport,
-  ): Promise<SessionRun> {
-    if (this.closed) throw closedError();
-    const domains = Array.from(new Set(this.domains.values()), claimOf);
+  private async awaitRegistration(
+    registration: Registration,
+  ): Promise<SessionRun & { transport: OperationLedgerTransport }> {
+    try {
+      const run = await registration.done;
+      if (this.closed) throw closedError();
+      if (this.registration !== registration) throw changedSessionError();
+      if (this.eventsLost) throw this.eventsLost;
+      return { transport: registration.transport, ...run };
+    } catch (error) {
+      if (this.closed) throw closedError();
+      if (this.registration && this.registration !== registration)
+        return this.awaitRegistration(this.registration);
+      throw this.eventsLost ?? error;
+    }
+  }
+
+  private beginRegistration(transport: OperationLedgerTransport): Registration {
+    if (this.registration) this.dropRegistration(this.registration);
+    const episode = this.eventRecovery;
+    if (episode) {
+      clearTimeout(episode.retry);
+      episode.retry = undefined;
+      episode.stale = transport;
+    }
+    const controller = new AbortController();
+    const done = Promise.resolve().then(async (): Promise<SessionRun> => {
+      const work = this.register(registration);
+      const run = await (episode
+        ? this.withEventDeadline(work, controller.signal)
+        : work);
+      if (this.registration === registration && episode && !this.events?.ready)
+        throw episode.error;
+      return run;
+    });
+    const registration: Registration = {
+      transport,
+      controller,
+      episode,
+      done,
+      registered: false,
+    };
+    this.registration = registration;
+    this.registrationGeneration += 1;
+    episode?.attempt?.abort();
+    void done.then(
+      () => {
+        if (this.registration !== registration) return;
+        registration.registered = true;
+        if (episode && this.events)
+          this.acceptRecoveryStream(registration, this.events);
+      },
+      (error: unknown) => {
+        if (this.registration !== registration) return;
+        if (episode) this.failEventRecovery(registration, episode, error);
+        else this.dropRegistration(registration);
+      },
+    );
+    return registration;
+  }
+
+  private dropRegistration(registration: Registration): void {
+    this.registration = null;
+    clearTimeout(registration.episode?.stability);
+    if (registration.episode) registration.episode.stability = undefined;
+    registration.controller.abort();
     this.stopEvents();
+  }
+
+  private async register(registration: Registration): Promise<SessionRun> {
+    if (this.closed) throw closedError();
+    const { transport, episode } = registration;
+    if (this.registration !== registration) throw closedError();
+    const domains = Array.from(new Set(this.domains.values()), claimOf);
     const { ledgerId, eventsHead, runEpoch, claimId } = await this.request(() =>
       transport.instruction('core.operationLedger.registerDomains', {
         ownerRun: this.ownerRun,
@@ -1124,7 +1250,7 @@ export class RemoteOperationService implements OperationServicePort {
     if (this.closed) throw closedError();
     const run = { ledgerId, runEpoch };
     // A newer session claimed the domains while this one registered.
-    if (!this.isCurrent(transport)) return run;
+    if (this.registration !== registration) return run;
     // The events resume from the last one delivered, when it is this
     // ledger's, and otherwise from the head read before the registration
     // changed anything, so its reconciliation reaches subscribers. Waits
@@ -1132,18 +1258,18 @@ export class RemoteOperationService implements OperationServicePort {
     // reach another ledger, where a waited operation does not exist.
     const head = { daemonEpoch: ledgerId, sequence: eventsHead };
     const last = this.lastDelivered;
-    await this.openEvents(transport, {
+    await this.openEvents(registration, {
       cursor: last?.daemonEpoch === ledgerId ? last : head,
       fallback: head,
       failures: 0,
       resync: true,
-      catchUp: false,
+      catchUp: episode?.catchUp ?? false,
     });
-    if (!this.isCurrent(transport)) return run;
+    if (this.registration !== registration) return run;
     // Kinds already recovered in the ledger's run are not asked again; one
     // whose recovery an earlier session did not reach is asked now.
     await this.recoverAwaiting(
-      transport,
+      registration,
       domains.flatMap(({ kinds }) => kinds),
       `${ledgerId}:${claimId}`,
     );
@@ -1162,48 +1288,128 @@ export class RemoteOperationService implements OperationServicePort {
    * times in a row; then the ledger answers unavailable.
    */
   private async openEvents(
-    transport: OperationLedgerTransport,
+    registration: Registration,
     plan: EventsPlan,
   ): Promise<void> {
-    let stream: Awaited<ReturnType<OperationLedgerTransport['openStream']>>;
+    const { transport, controller, episode } = registration;
+    let stream: TrackedEventStream;
     try {
-      stream = await this.request(() =>
-        transport.openStream('core.operationLedger.events', {
-          cursor: plan.cursor,
-        }),
-      );
+      const opening = transport.openStream('core.operationLedger.events', {
+        cursor: plan.cursor,
+      });
+      try {
+        const handle = await this.withEventDeadline(opening, controller.signal);
+        stream = {
+          handle,
+          subscribedAt: performance.now(),
+          delivered: false,
+          ready: false,
+        };
+      } catch (error) {
+        void opening.then(
+          (handle) => handle.close(),
+          () => undefined,
+        );
+        throw error;
+      }
     } catch (error) {
-      this.options.onError?.(error, 'events');
-      this.reopenEvents(transport, plan, { delivered: false, stale: false });
+      if (this.registration !== registration) return;
+      this.reportEventsError(fromRemote(error));
+      const stale =
+        typeof error === 'object' &&
+        error !== null &&
+        'payload' in error &&
+        CanopyErrorPayloadSchema.safeParse(error.payload).data?.code ===
+          OPERATION_LEDGER_ERROR_CODES.snapshotRequired;
+      await this.reopenEvents(registration, plan, {
+        delivered: false,
+        stale,
+      });
       return;
     }
-    if (this.closed || this.registration?.transport !== transport) {
-      stream.close();
+    if (this.registration !== registration) {
+      stream.handle.close();
       return;
     }
     this.events = stream;
-    let delivered = false;
-    const subscribed: EventsPlan = { ...plan, resync: false, catchUp: false };
-    stream.onFrame((frame) => {
-      // A stopped stream's late frames are not this session's.
-      if (this.events !== stream) return;
+    let bufferedEnd: EventStreamEnd | undefined;
+    let subscribing = true;
+    stream.detach = stream.handle.onFrame((frame) => {
+      if (
+        this.events !== stream ||
+        this.registration !== registration ||
+        bufferedEnd
+      )
+        return;
       if (frame.kind === 'item') {
-        delivered = true;
+        stream.delivered = true;
         this.deliver(frame.cursor, frame.item);
+        this.acceptRecoveryStream(registration, stream);
         return;
       }
-      this.events = null;
-      const stale =
-        frame.error?.code === OPERATION_LEDGER_ERROR_CODES.snapshotRequired;
-      if (frame.error)
-        this.options.onError?.(
-          new OperationLedgerError('STORAGE_UNAVAILABLE', frame.error.message),
+      if (subscribing) bufferedEnd = frame;
+      else
+        this.track(
+          this.eventStreamEnded(registration, stream, plan, frame),
           'events',
         );
-      this.reopenEvents(transport, subscribed, { delivered, stale });
     });
-    if (plan.resync) this.resyncWaits();
-    if (plan.catchUp) this.track(this.catchUp(transport), 'events');
+    subscribing = false;
+    if (this.events !== stream || this.registration !== registration) {
+      stream.detach();
+      return;
+    }
+    if (bufferedEnd) {
+      await this.eventStreamEnded(registration, stream, plan, bufferedEnd);
+      return;
+    }
+    if (plan.catchUp) {
+      const catchUp = this.catchUp(registration, stream);
+      if (episode && this.eventRecovery === episode) {
+        await this.withEventDeadline(catchUp, controller.signal);
+        if (this.events !== stream || this.registration !== registration)
+          return;
+        episode.catchUp = false;
+      } else this.track(catchUp, 'events');
+    }
+    stream.ready = true;
+    if (plan.resync && (!episode || this.eventRecovery !== episode))
+      this.resyncWaits();
+    this.acceptRecoveryStream(registration, stream);
+  }
+
+  private async eventStreamEnded(
+    registration: Registration,
+    stream: TrackedEventStream,
+    plan: EventsPlan,
+    frame: EventStreamEnd,
+  ): Promise<void> {
+    this.events = null;
+    stream.detach?.();
+    if (frame.error)
+      this.reportEventsError(
+        new OperationLedgerError('STORAGE_UNAVAILABLE', frame.error.message),
+      );
+    const stale =
+      frame.error?.code === OPERATION_LEDGER_ERROR_CODES.snapshotRequired;
+    const next = stream.ready
+      ? { ...plan, resync: false, catchUp: false }
+      : plan;
+    try {
+      await this.reopenEvents(registration, next, {
+        delivered: stream.delivered,
+        stale,
+      });
+    } catch (error) {
+      const episode = registration.episode;
+      if (
+        this.registration === registration &&
+        episode &&
+        this.eventRecovery === episode
+      )
+        this.failEventRecovery(registration, episode, error);
+      else throw error;
+    }
   }
 
   /**
@@ -1213,7 +1419,11 @@ export class RemoteOperationService implements OperationServicePort {
    * before each page. These move no cursor, and a subscriber reading them
    * again changes nothing. Work that finished in the gap is not read again.
    */
-  private async catchUp(transport: OperationLedgerTransport): Promise<void> {
+  private async catchUp(
+    registration: Registration,
+    stream: TrackedEventStream,
+  ): Promise<void> {
+    const { transport } = registration;
     const kinds = Array.from(this.domains.keys());
     if (kinds.length === 0) return;
     let after: number | undefined;
@@ -1226,7 +1436,7 @@ export class RemoteOperationService implements OperationServicePort {
       const page = await this.request(() =>
         transport.query('core.operationLedger.listUnfinished', query),
       );
-      if (!this.isCurrent(transport)) return;
+      if (this.registration !== registration || this.events !== stream) return;
       for (const operation of page.items)
         this.publish({
           sequence: page.eventsHead,
@@ -1239,43 +1449,56 @@ export class RemoteOperationService implements OperationServicePort {
     } while (after !== undefined);
   }
 
-  private reopenEvents(
-    transport: OperationLedgerTransport,
+  private async reopenEvents(
+    registration: Registration,
     plan: EventsPlan,
     ended: { delivered: boolean; stale: boolean },
-  ): void {
-    if (this.closed || this.registration?.transport !== transport) return;
+  ): Promise<void> {
+    if (this.registration !== registration) return;
     const failures = ended.delivered ? 0 : plan.failures + 1;
+    const episode = registration.episode;
+    if (episode && this.eventRecovery === episode) {
+      clearTimeout(episode.stability);
+      episode.stability = undefined;
+      this.eventsLost = episode.error;
+      if (ended.stale) episode.catchUp = true;
+      if (
+        !ended.stale ||
+        (plan.cursor === null && plan.fallback === null) ||
+        failures > EVENT_REOPENS_MAX
+      ) {
+        this.failEventRecovery(
+          registration,
+          episode,
+          new Error('The recovery stream did not stay subscribed.'),
+        );
+        return;
+      }
+    }
     if (failures > EVENT_REOPENS_MAX) {
-      this.loseEvents();
+      this.loseEvents(registration, plan.catchUp || ended.stale);
       return;
     }
     if (ended.stale) {
       // Events after the refused cursor may be missed: waits read again,
       // and subscribers catch up, once the replacement stream is subscribed.
       this.lastDelivered = null;
-      this.track(
-        this.openEvents(transport, {
-          cursor: plan.fallback,
-          fallback: null,
-          failures,
-          resync: true,
-          catchUp: true,
-        }),
-        'events',
-      );
+      await this.openEvents(registration, {
+        cursor: plan.fallback,
+        fallback: null,
+        failures,
+        resync: true,
+        catchUp: true,
+      });
       return;
     }
-    this.track(
-      this.openEvents(transport, {
-        cursor: this.lastDelivered ?? plan.cursor,
-        fallback: plan.fallback,
-        failures,
-        resync: plan.resync,
-        catchUp: plan.catchUp,
-      }),
-      'events',
-    );
+    await this.openEvents(registration, {
+      cursor: this.lastDelivered ?? plan.cursor,
+      fallback: plan.fallback,
+      failures,
+      resync: plan.resync,
+      catchUp: plan.catchUp,
+    });
   }
 
   /** Publish an event once: a resumed stream may repeat delivered ones. */
@@ -1306,14 +1529,225 @@ export class RemoteOperationService implements OperationServicePort {
   }
 
   /** The events can't be resumed: the ledger answers unavailable. */
-  private loseEvents(): void {
+  private loseEvents(registration: Registration, catchUp: boolean): void {
     const lost = new OperationLedgerError(
       'STORAGE_UNAVAILABLE',
       "The operation ledger's events could not be resumed; operations can't be tracked until the owner connection is made again.",
     );
-    this.eventsLost = lost;
-    this.options.onError?.(lost, 'events');
-    for (const wait of Array.from(this.waits)) wait.fail(lost);
+    const episode: EventRecoveryEpisode = {
+      error: lost,
+      controller: new AbortController(),
+      stale: registration.transport,
+      attempts: 0,
+      catchUp,
+    };
+    this.eventRecovery = episode;
+    this.refuseTracking(lost);
+    this.dropRegistration(registration);
+    this.reportEventsError(lost);
+    if (this.eventRecovery === episode) this.notifyTracking('lost');
+    this.scheduleEventRecovery(episode);
+  }
+
+  private refuseTracking(error: OperationLedgerError): void {
+    this.eventsLost = error;
+    for (const wait of Array.from(this.waits)) wait.fail(error);
+  }
+
+  private failEventRecovery(
+    registration: Registration,
+    episode: EventRecoveryEpisode,
+    error: unknown,
+  ): void {
+    this.refuseTracking(episode.error);
+    this.dropRegistration(registration);
+    this.reportEventsError(error, 'event recovery');
+    this.scheduleEventRecovery(episode);
+  }
+
+  private scheduleEventRecovery(episode: EventRecoveryEpisode): void {
+    if (
+      this.eventRecovery !== episode ||
+      episode.retry ||
+      episode.attempt ||
+      this.registration
+    )
+      return;
+    const config = this.options.eventRecovery;
+    const initial = config?.initialDelayMs ?? 1_000;
+    const max = Math.min(config?.maxDelayMs ?? 60_000, 60_000);
+    const jitter = config?.jitter ?? 0.2;
+    const delay = Math.min(
+      max,
+      initial *
+        2 ** Math.min(episode.attempts, 16) *
+        (1 + jitter * (2 * Math.random() - 1)),
+    );
+    episode.retry = setTimeout(() => {
+      episode.retry = undefined;
+      void this.attemptEventRecovery(episode);
+    }, delay);
+    episode.retry.unref?.();
+    this.eventRecoveryDiagnostic(
+      `Operation tracking retry in ${Math.round(delay)} ms`,
+    );
+  }
+
+  private async attemptEventRecovery(
+    episode: EventRecoveryEpisode,
+  ): Promise<void> {
+    if (this.eventRecovery !== episode || this.registration || episode.attempt)
+      return;
+    const attempt = new AbortController();
+    episode.attempt = attempt;
+    episode.attempts = Math.min(episode.attempts + 1, Number.MAX_SAFE_INTEGER);
+    const { signal } = attempt;
+    const generation = this.registrationGeneration;
+    const isCurrentAttempt = (): boolean =>
+      this.eventRecovery === episode &&
+      !this.registration &&
+      this.registrationGeneration === generation;
+    try {
+      let transport = await this.withEventDeadline(
+        this.options.transport(),
+        signal,
+      );
+      if (!isCurrentAttempt()) return;
+      const replace = this.options.replaceConnection;
+      const escalate =
+        replace &&
+        transport === episode.stale &&
+        episode.attempts >
+          (this.options.eventRecovery?.sameConnectionAttempts ?? 2);
+      this.eventRecoveryDiagnostic(
+        `Operation tracking recovery attempt ${episode.attempts} (${escalate ? 'replace connection' : 'register on available connection'})`,
+      );
+      if (!isCurrentAttempt()) return;
+      if (replace && escalate) {
+        await this.withEventDeadline(replace(transport, signal), signal);
+        if (!isCurrentAttempt()) return;
+        transport = await this.withEventDeadline(
+          this.options.transport(),
+          signal,
+        );
+        if (!isCurrentAttempt()) return;
+      }
+      this.beginRegistration(transport);
+    } catch (error) {
+      if (isCurrentAttempt())
+        this.reportEventsError(error, 'event recovery attempt');
+    } finally {
+      attempt.abort();
+      episode.attempt = undefined;
+      this.scheduleEventRecovery(episode);
+    }
+  }
+
+  private acceptRecoveryStream(
+    registration: Registration,
+    stream: TrackedEventStream,
+  ): void {
+    const episode = registration.episode;
+    if (
+      !episode ||
+      this.eventRecovery !== episode ||
+      this.registration !== registration ||
+      this.events !== stream ||
+      !registration.registered ||
+      !stream.ready
+    )
+      return;
+    if (this.eventsLost) {
+      this.eventsLost = null;
+      this.resyncWaits();
+    }
+    const remaining =
+      (this.options.eventRecovery?.stabilityMs ?? 10_000) -
+      (performance.now() - stream.subscribedAt);
+    if (stream.delivered || remaining <= 0)
+      this.restoreEvents(episode, registration, stream);
+    else if (!episode.stability) {
+      episode.stability = setTimeout(
+        () => this.restoreEvents(episode, registration, stream),
+        remaining,
+      );
+      episode.stability.unref?.();
+    }
+  }
+
+  private restoreEvents(
+    episode: EventRecoveryEpisode,
+    registration: Registration,
+    stream: TrackedEventStream,
+  ): void {
+    if (
+      this.eventRecovery !== episode ||
+      this.registration !== registration ||
+      this.events !== stream
+    )
+      return;
+    this.eventRecovery = null;
+    clearTimeout(episode.stability);
+    this.eventRecoveryDiagnostic('Operation tracking restored');
+    if (!this.closed) this.notifyTracking('restored');
+  }
+
+  private async withEventDeadline<T>(
+    work: Promise<T>,
+    signal: AbortSignal,
+    timeoutMs = this.options.eventRecovery?.timeoutMs ??
+      REMOTE_OPERATION_LIVE_SESSION_CEILING_MS,
+  ): Promise<T> {
+    let dispose = (): void => undefined;
+    const deadline = new Promise<never>((_resolve, reject) => {
+      const onAbort = (): void => reject(closedError());
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+      const timer = setTimeout(
+        () =>
+          reject(
+            new OperationLedgerError(
+              'STORAGE_UNAVAILABLE',
+              'Operation tracking recovery timed out.',
+            ),
+          ),
+        timeoutMs,
+      );
+      timer.unref?.();
+      dispose = (): void => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+      };
+    });
+    try {
+      return await Promise.race([work, deadline]);
+    } finally {
+      dispose();
+    }
+  }
+
+  private reportEventsError(error: unknown, context = 'events'): void {
+    try {
+      this.options.onError?.(error, context);
+    } catch {
+      return;
+    }
+  }
+
+  private eventRecoveryDiagnostic(message: string): void {
+    try {
+      this.options.onEventRecoveryDiagnostic?.(message);
+    } catch {
+      return;
+    }
+  }
+
+  private notifyTracking(state: 'lost' | 'restored'): void {
+    try {
+      this.options.onEventsTracking?.(state);
+    } catch (error) {
+      this.reportEventsError(error, 'event recovery observer');
+    }
   }
 
   /** Whether `transport` is still this open service's owner session. */
@@ -1325,7 +1759,8 @@ export class RemoteOperationService implements OperationServicePort {
   private stopEvents(): void {
     const events = this.events;
     this.events = null;
-    events?.close();
+    events?.detach?.();
+    events?.handle.close();
   }
 
   /**
@@ -1335,10 +1770,11 @@ export class RemoteOperationService implements OperationServicePort {
    * session's calls wait for.
    */
   private async recoverAwaiting(
-    transport: OperationLedgerTransport,
+    registration: Registration,
     kinds: readonly string[],
     run: string,
   ): Promise<void> {
+    const { transport } = registration;
     const recoverable = kinds.filter((kind) => {
       const domain = this.domains.get(kind);
       return domain?.recover !== undefined && domain.restartClass !== 'lost';
@@ -1355,6 +1791,7 @@ export class RemoteOperationService implements OperationServicePort {
       const page = await this.request(() =>
         transport.query('core.operationLedger.listUnfinished', query),
       );
+      if (this.registration !== registration) return;
       for (const operation of page.items)
         if (
           operation.status === 'paused' &&
@@ -1364,7 +1801,7 @@ export class RemoteOperationService implements OperationServicePort {
           awaiting.push(operation);
       after = page.next ?? undefined;
     } while (after !== undefined);
-    if (!this.isCurrent(transport)) return;
+    if (this.registration !== registration) return;
     if (this.recovered?.run !== run) this.recovered = { run, kinds: new Set() };
     const recovered = this.recovered.kinds;
     const asked = recoverable.filter((kind) => !recovered.has(kind));
@@ -1569,7 +2006,7 @@ export class RemoteOperationService implements OperationServicePort {
   private track(work: Promise<void>, context: string): void {
     const tracked = work
       .catch((error: unknown) => {
-        this.options.onError?.(error, context);
+        this.reportEventsError(error, context);
       })
       .finally(() => {
         this.recoveries.delete(tracked);
@@ -1582,7 +2019,7 @@ export class RemoteOperationService implements OperationServicePort {
       try {
         listener(event);
       } catch (error) {
-        this.options.onError?.(error, 'listener');
+        this.reportEventsError(error, 'listener');
       }
     }
   }

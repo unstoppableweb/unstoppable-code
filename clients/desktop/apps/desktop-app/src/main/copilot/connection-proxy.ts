@@ -102,7 +102,8 @@ export function createCopilotConnectionProxy(options: {
   vault(): CopilotConnectionBackend;
   /** Stop an already-bound owner even when custody has never been queried. */
   shutdownVault?(): Promise<void>;
-  assertEnabled(): void;
+  /** Extra admission check run with every generation check. */
+  assertEnabled?(): void;
 }): CopilotConnectionProxy {
   let selected = false;
   let generation = 0;
@@ -111,7 +112,7 @@ export function createCopilotConnectionProxy(options: {
   let transitioning: Promise<void> | undefined;
   const handles = new Set<() => Promise<void>>();
   function assert(expected: number): void {
-    options.assertEnabled();
+    options.assertEnabled?.();
     if (shutdown || expected !== generation)
       throw new Error('Copilot connection was revoked.');
   }

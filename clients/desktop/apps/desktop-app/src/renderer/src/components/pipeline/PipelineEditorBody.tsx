@@ -121,8 +121,7 @@ import {
   useReturnCount,
   useRunnableWorkflows,
 } from '@/lib/runnableWorkflows';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
 
 const DEFAULT_DETAIL_WIDTH = 320;
 /**
@@ -813,9 +812,7 @@ export function PipelineEditorBody({
   const packagedWorkflow =
     triggerFacts?.packageInstalled === true ||
     editor.pipelineInfo?.distributionMode === 'package';
-  const ownersDecide = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key),
-  );
+  const ownersDecide = useCanopyOrgProjectsEnabled();
   const workflowReturns = useReturnCount();
   const runnableWorkflows = useRunnableWorkflows(
     workflowReturns,

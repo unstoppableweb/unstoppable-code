@@ -1,6 +1,6 @@
 import type { ResourceContextDecision } from '@canopy/execution-engine/lib/resource-context-policy';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
-import { readAllSidebarItems } from '../lib/sidebar-items';
+import { readSharedSidebarItems } from '../lib/shared-sidebar-items-read';
 import { getOrgProjectCatalogService } from './org-project-catalog-service';
 import { resolveOrgProjectRelationships } from './org-project-relationship-service';
 
@@ -38,10 +38,10 @@ export async function resolveWorkspaceTarget(
   let linkedPersonalCandidate = options.linkedPersonalCandidate;
   if (!workspaceOwner) {
     let workspace:
-      | Awaited<ReturnType<typeof readAllSidebarItems>>['items'][number]
+      | Awaited<ReturnType<typeof readSharedSidebarItems>>['items'][number]
       | undefined;
     try {
-      workspace = (await readAllSidebarItems()).items.find(
+      workspace = (await readSharedSidebarItems()).items.find(
         (item) => item.id === projectId,
       );
     } catch {

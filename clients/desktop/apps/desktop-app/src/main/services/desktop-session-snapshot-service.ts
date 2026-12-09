@@ -3,8 +3,6 @@ import { resolveCatalogAgentDefaultModel } from '../agents/agent-default-model';
 import { resolveAiCreditsScopeOwner } from '../agents/work-owner';
 import { peekRemoteControlProviderAvailability } from '../auth/provider-auth-state';
 import { projectSidebarItemGroups } from './sidebar-item-groups-service';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { getFeatureFlagService } from '../feature-flags';
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
 import { getOrgProjectCatalogService } from './org-project-catalog-service';
 import { appendOrgProjectPlaceholderRows } from './org-project-placeholder-rows';
@@ -32,11 +30,14 @@ import {
 } from '../canopy-runtime/w5-read-cache-server';
 import { workspaceStorageUnavailable } from '../lib/workspace-storage-availability';
 import { createFreshCoalescer } from '../lib/coalesce-fresh';
+import { createPacedFreshRead } from '../lib/paced-fresh-read';
+import { meterRemoteRead } from '../lib/remote-read-meter';
 import {
   listStandaloneChats,
   projectStandaloneChatSnapshot,
   withStandalonePendingQuestions,
 } from './standalone-chat-service';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 /** Placeholders belong to the unscoped overview only; a scoped snapshot names real rows. */
 function isOverviewTarget(target: RemoteControlTarget | undefined): boolean {
@@ -65,17 +66,25 @@ function isActivityId(value: string): boolean {
  * result across callers is safe. Joiners receive the same object: the only
  * caller returns it to IPC, which copies it per reply.
  *
- * Discovery (the full sidebar read) is shared across every key the same way,
- * so at most one runs and one waits. A request arriving while a read runs
- * waits for that read and then its own.
+ * Discovery (the full sidebar read) is shared across every key: at most one
+ * runs and one waits, and every request still gets a read that started after
+ * it. Discovery is also paced: a read starts no sooner than the last one took
+ * (between DISCOVERY_MIN_GAP_MS and DISCOVERY_MAX_GAP_MS) after it settled.
+ * The upper bound keeps one stalled read from delaying every snapshot as
+ * long again, past the web's 30 s read deadline. Capping coalescing alone
+ * left a client that re-read on every stale push or stream tick running the
+ * read back to back, so main spent all its time in it (2026-12-07).
  */
+const DISCOVERY_MIN_GAP_MS = 250;
+const DISCOVERY_MAX_GAP_MS = 2_000;
+
 let coalesceSnapshotBuild =
   createFreshCoalescer<RemoteControlSessionShellState>();
-let coalesceSidebarDiscovery = createFreshCoalescer<SidebarItemsSnapshot>();
+let readPacedSidebarDiscovery = createSidebarDiscovery();
 
 export function __resetDesktopSessionSnapshotCoalescersForTests(): void {
   coalesceSnapshotBuild = createFreshCoalescer();
-  coalesceSidebarDiscovery = createFreshCoalescer();
+  readPacedSidebarDiscovery = createSidebarDiscovery();
 }
 
 /**
@@ -168,19 +177,21 @@ export async function buildDesktopSessionSnapshot(
  * only filter, map and copy its rows. Recheck before adding a consumer.
  *
  * One read serves every argument set, with no deadline: a request waits for
- * the running read and then its own, and a read that never settles stalls
- * every snapshot, the desktop's own included. Before, each call read on its
- * own but waited on the same repository locks.
+ * the running read, then the pacing gap, then its own, and a read that never
+ * settles stalls every snapshot, the desktop's own included. Before, each
+ * call read on its own but waited on the same repository locks.
  */
-function readSessionSidebarSnapshot(): Promise<SidebarItemsSnapshot> {
-  return coalesceSidebarDiscovery('discover', () =>
-    runDesktopW5CachedReadView(W5_DISCOVER_REQUEST, async (view) => {
-      if (view.status === 'uncaptured' && view.error) throw view.error;
-      const sidebarSnapshot = await readAllSidebarItemsSnapshot();
-      if (sidebarSnapshot.indexAuthority === 'unreadable')
-        throw workspaceStorageUnavailable(sidebarSnapshot.indexUnserved);
-      return sidebarSnapshot;
-    }),
+function createSidebarDiscovery(): () => Promise<SidebarItemsSnapshot> {
+  return createPacedFreshRead(
+    () =>
+      runDesktopW5CachedReadView(W5_DISCOVER_REQUEST, async (view) => {
+        if (view.status === 'uncaptured' && view.error) throw view.error;
+        const sidebarSnapshot = await readAllSidebarItemsSnapshot();
+        if (sidebarSnapshot.indexAuthority === 'unreadable')
+          throw workspaceStorageUnavailable(sidebarSnapshot.indexUnserved);
+        return sidebarSnapshot;
+      }),
+    { minGapMs: DISCOVERY_MIN_GAP_MS, maxGapMs: DISCOVERY_MAX_GAP_MS },
   );
 }
 
@@ -246,25 +257,28 @@ async function composeDesktopSessionSnapshot(
   const worktrees: RemoteControlSessionShellState['worktrees'] = [];
   // Share discovery, not composition: default-project provisioning and runtime
   // decoration must run after the write-refusing view has closed.
-  const sidebarSnapshot = await readSessionSidebarSnapshot();
-  await listWorkspaceRemoteControlEntities(target, {
-    sidebarSnapshot,
-    statsSource: 'desktop-session-snapshot',
-    onWorkspace: (workspace): void => {
-      workspaces.push(workspace);
-    },
-    onWorktree: (worktree): void => {
-      worktrees.push(worktree);
-    },
-  });
+  const sidebarSnapshot = await meterRemoteRead(
+    'snapshot.discovery',
+    readPacedSidebarDiscovery,
+  );
+  await meterRemoteRead('snapshot.entities', () =>
+    listWorkspaceRemoteControlEntities(target, {
+      sidebarSnapshot,
+      statsSource: 'desktop-session-snapshot',
+      onWorkspace: (workspace): void => {
+        workspaces.push(workspace);
+      },
+      onWorktree: (worktree): void => {
+        worktrees.push(worktree);
+      },
+    }),
+  );
   const context = getWorkspaceContextService().getState().context;
   let snapshotWorkspaces = workspaces;
   if (
     isOverviewTarget(target) &&
     context.kind === 'organization' &&
-    getFeatureFlagService().isEnabled(
-      CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-    )
+    organizationProjectsAvailable()
   ) {
     // `peek` and not `list`: `list` refreshes a stale entry and clears an
     // unavailable one, and both broadcast — which invalidates this snapshot,
@@ -286,21 +300,23 @@ async function composeDesktopSessionSnapshot(
   }
   const listedStandaloneChats = !includeStandalone
     ? []
-    : await listStandaloneChats(
-        includeChatSummaries === true
-          ? {
-              sidebarSnapshot,
-              strict: true,
-              projectIds: workspaces
-                .filter(
-                  (workspace) =>
-                    !workspace.hidden &&
-                    workspace.type === 'cowork' &&
-                    isActivityId(workspace.localId),
-                )
-                .map((workspace) => workspace.localId),
-            }
-          : { sidebarSnapshot },
+    : await meterRemoteRead('snapshot.standaloneChats', () =>
+        listStandaloneChats(
+          includeChatSummaries === true
+            ? {
+                sidebarSnapshot,
+                strict: true,
+                projectIds: workspaces
+                  .filter(
+                    (workspace) =>
+                      !workspace.hidden &&
+                      workspace.type === 'cowork' &&
+                      isActivityId(workspace.localId),
+                  )
+                  .map((workspace) => workspace.localId),
+              }
+            : { sidebarSnapshot },
+        ),
       );
   // Compact listings carry no turn end, so a chat whose session is gone would
   // read as never having ended. One chat's read takes them from its tabs
@@ -353,15 +369,18 @@ async function composeDesktopSessionSnapshot(
         workspaceLocalId: worktree.workspaceLocalId,
         worktreeLocalId: worktree.localId,
       }));
-    chatSummaries = (await listWorktreeChatSummaryBatch(targets)).flatMap(
-      ({ target: pair, summaries }) =>
-        summaries.filter(
-          (summary) =>
-            summary.scope === 'worktree' &&
-            isActivityId(summary.chatId) &&
-            summary.workspaceLocalId === pair.workspaceLocalId &&
-            summary.worktreeLocalId === pair.worktreeLocalId,
-        ),
+    chatSummaries = (
+      await meterRemoteRead('snapshot.chatSummaries', () =>
+        listWorktreeChatSummaryBatch(targets),
+      )
+    ).flatMap(({ target: pair, summaries }) =>
+      summaries.filter(
+        (summary) =>
+          summary.scope === 'worktree' &&
+          isActivityId(summary.chatId) &&
+          summary.workspaceLocalId === pair.workspaceLocalId &&
+          summary.worktreeLocalId === pair.worktreeLocalId,
+      ),
     );
     standaloneChats = standaloneChats.filter((chat) => {
       if (!isOverviewTarget(target)) return false;
@@ -375,29 +394,28 @@ async function composeDesktopSessionSnapshot(
     });
   }
 
-  const destinationCatalog = async (
+  const destinationCatalog = (
     projectId: string,
     worktreeId?: string,
     chatId?: string,
-  ): Promise<
-    NonNullable<RemoteControlSessionShellState['availableModels']>
-  > => {
-    const owner = await resolveAiCreditsScopeOwner({
-      kind: 'work',
-      projectId,
-      worktreeId,
-      chatId,
+  ): Promise<NonNullable<RemoteControlSessionShellState['availableModels']>> =>
+    meterRemoteRead('snapshot.catalog', async () => {
+      const owner = await resolveAiCreditsScopeOwner({
+        kind: 'work',
+        projectId,
+        worktreeId,
+        chatId,
+      });
+      return buildProjectedModelCatalog(undefined, {
+        cursor: true,
+        antigravity: !isBotProjectId(projectId),
+        copilot: true,
+        opencode: true,
+        owner,
+        projectId,
+        agentDefaultModel: await resolveCatalogAgentDefaultModel(projectId),
+      });
     });
-    return buildProjectedModelCatalog(undefined, {
-      cursor: true,
-      antigravity: !isBotProjectId(projectId),
-      copilot: true,
-      opencode: true,
-      owner,
-      projectId,
-      agentDefaultModel: await resolveCatalogAgentDefaultModel(projectId),
-    });
-  };
   if (standaloneChatLocalId !== undefined) {
     standaloneChats = await Promise.all(
       standaloneChats.map(async (chat) => ({

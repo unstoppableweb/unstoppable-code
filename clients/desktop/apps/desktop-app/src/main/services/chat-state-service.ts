@@ -194,6 +194,7 @@ import {
   isHistoryCandidate,
   isInputLedger,
   isSteerRestoreIntent,
+  queueCopiesTakenByClaims,
 } from './chat-input-delivery-state';
 import type { InputRow } from './chat-input-delivery-state';
 import { reopenAsyncQuestionMutations } from './async-question-reopen';
@@ -6412,6 +6413,14 @@ export class ChatStateService implements ChatStateCommandPort {
     return this.childStreamRepository().openChildStream(scope, target);
   }
 
+  /** Whether a delegate generation has a registered stream (CAN-9561). */
+  public hasRegisteredChildStream(
+    scope: ChatScopeKey,
+    target: TranscriptTarget,
+  ): Promise<boolean> {
+    return this.childStreamRepository().hasRegisteredChildStream(scope, target);
+  }
+
   /** Read the projected child descriptor, including pending journal updates. */
   public getChildStreamState(
     scope: ChatScopeKey,
@@ -6954,7 +6963,11 @@ export class ChatStateService implements ChatStateCommandPort {
             row.id === message.request.userMessageId && row.state === 'queued',
         );
       };
+      const takenByClaims = queueCopiesTakenByClaims(inputLedger);
       for (const message of runtime?.queuedMessages ?? []) {
+        // A copy a steer's claim took never returns; only its restore queues
+        // the input again (CAN-8967).
+        if (takenByClaims.has(message.id)) continue;
         const ledgerRow = queuedLedgerRowFor(message);
         const hydrationOptions:
           | []
@@ -7251,13 +7264,10 @@ export class ChatStateService implements ChatStateCommandPort {
             ...getActiveChatIds(scope.projectId, scope.worktreeId),
             ...getE2eInjectedLiveTurnChatIds(scope.projectId, scope.worktreeId),
           ]);
-          const hostQueueIds = new Map(
-            queueService
-              .getWorktreeSnapshots(scope.projectId, scope.worktreeId)
-              .map((snapshot) => [
-                snapshot.chatId,
-                snapshot.queue.map((message) => message.id),
-              ]),
+          // Includes a steer's held row until its claim's callback (CAN-8967).
+          const hostQueueIds = queueService.reconciledQueueIds(
+            scope.projectId,
+            scope.worktreeId,
           );
           const arrivingIds = queueService.arrivingRowIds(
             scope.projectId,
@@ -7314,7 +7324,13 @@ export class ChatStateService implements ChatStateCommandPort {
               !hasArchiveHandoff
             )
               continue;
-            const liveIds = hostQueueIds.get(chatId) ?? [];
+            // The held row stays listed until its claim's callback, but the
+            // durable claim owns the copy it took: read in this transaction,
+            // as a queue save does, so neither writes it back (CAN-8967).
+            const takenByClaims = queueCopiesTakenByClaims(tab.inputDelivery);
+            const liveIds = (hostQueueIds.get(chatId) ?? []).filter(
+              (id) => !takenByClaims.has(id),
+            );
             // A guarded send or restore whose durable save landed is not
             // live until its commit settles: keep its id, never add one
             // (CAN-8526).
@@ -11498,8 +11514,20 @@ export class ChatStateService implements ChatStateCommandPort {
           previous.status === 'failed';
         const installsDispatchStarting =
           dispatchingInFlight && canStartQueuedDispatch;
-        const nextQueuedMessageIds = [...queuedMessageIds];
-        const nextQueuedMessages = queuedMessages ? [...queuedMessages] : [];
+        // A queue save taken before a steer's claim can commit after it; the
+        // claim owns the copy it took, so no save writes it back (CAN-8967).
+        const takenByClaims = queueCopiesTakenByClaims(
+          tab?.inputDelivery,
+          mutation?.type === 'restore-input'
+            ? { rowId: mutation.rowId, steerAttemptId: mutation.steerAttemptId }
+            : undefined,
+        );
+        const nextQueuedMessageIds = queuedMessageIds.filter(
+          (id) => !takenByClaims.has(id),
+        );
+        const nextQueuedMessages = (queuedMessages ?? []).filter(
+          (message) => !takenByClaims.has(message.id),
+        );
         if (keepInFlight && inFlight)
           nextQueuedMessages.unshift({ ...inFlight, dispatching: true });
         const representedUserMessageIds = new Set(
@@ -11774,8 +11802,21 @@ export class ChatStateService implements ChatStateCommandPort {
                     ...rowWithoutContinuation
                   } = r;
                   void _ordinaryContinuation;
+                  // A workflow steer's restore writes the copy its claim took,
+                  // so the claim hands it back (CAN-8967).
+                  const attempts =
+                    mutation.steerAttemptId === undefined
+                      ? r.attempts
+                      : r.attempts.map((attempt) => {
+                          if (attempt.id !== mutation.steerAttemptId)
+                            return attempt;
+                          const { queueId: _queueId, ...handedBack } = attempt;
+                          void _queueId;
+                          return handedBack;
+                        });
                   return {
                     ...rowWithoutContinuation,
+                    attempts,
                     state: 'queued',
                     revision: r.revision + 1,
                     text: mutation.request.text,

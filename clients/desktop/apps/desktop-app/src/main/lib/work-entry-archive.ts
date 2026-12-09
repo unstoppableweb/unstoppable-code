@@ -44,6 +44,14 @@ export interface ArchiveWorkEntryOptions {
   revalidateAutoArchivePolicy?: () => Promise<{
     deleteBranch?: boolean;
   }>;
+  /**
+   * The caller's admission check, run under the drains and the archive lock
+   * twice: before the first teardown, where a throw aborts with nothing
+   * changed, and again after the session teardown, just before the capture,
+   * where a throw keeps the entry and its data (only
+   * its ephemeral sessions have stopped).
+   */
+  admit?: () => void | Promise<void>;
 }
 
 async function waitForE2eWorkEntryDeletionFenceCheckpoint(): Promise<void> {
@@ -118,6 +126,7 @@ async function archiveWorkEntryWithoutOperationLock({
   expectedCreatedAt,
   expectedLastTouchedAt,
   revalidateAutoArchivePolicy,
+  admit,
 }: ArchiveWorkEntryOptions): Promise<{
   retained: boolean;
   warnings: string[];
@@ -169,6 +178,7 @@ async function archiveWorkEntryWithoutOperationLock({
       'Cannot delete this Work Entry because deletion retention is unavailable.',
     );
   }
+  await admit?.();
 
   let retained = false;
   const warnings: string[] = [];
@@ -205,10 +215,21 @@ async function archiveWorkEntryWithoutOperationLock({
       await destroyWorktreeSessions(workspaceId, entryId);
       sessionsDestroyed = true;
       await chatStateService.runWithScopeDeletion(scope, async () => {
-        await getTelemetrySyncService()
-          .drainWorktreeForDeletion(workspaceId, entryId)
-          .catch(() => undefined);
+        // The session teardown awaited and stopped only ephemeral sessions;
+        // admission is re-checked here, before the capture, so a refusal
+        // leaves the legacy task as it was.
+        // Accepted window (CAN-9553 Rule B): a caller's state can still change
+        // between this check and the manifest publication inside the capture;
+        // closing it needs a lock that caller's writers share with this one.
+        await admit?.();
         if (retentionDays !== null) {
+          // Rule X (CAN-9618): until the row is removed, a failure leaves the
+          // entry's row, chats and archive as they were, so this archive
+          // starts no telemetry flush or drain before the capture succeeds.
+          // The capture reads no telemetry state, so it needs no flush first,
+          // as in deleteWorkEntry(). The session teardown above starts the
+          // same best-effort flush as an ordinary session end, as on develop;
+          // that is accepted window 10 in legacy-task-migration.ts (CAN-9653).
           await captureWorkEntryArchivedContainer({
             workspaceId,
             entryId,
@@ -219,6 +240,9 @@ async function archiveWorkEntryWithoutOperationLock({
           });
           retained = true;
         }
+        await getTelemetrySyncService()
+          .drainWorktreeForDeletion(workspaceId, entryId)
+          .catch(() => undefined);
         const cleanup = await cleanupPersistedWorktreeData(
           workspaceId,
           entryId,

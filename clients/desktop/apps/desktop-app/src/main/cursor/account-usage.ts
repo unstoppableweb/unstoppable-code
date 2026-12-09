@@ -8,7 +8,6 @@ import { readPreferencesFile } from '../lib/preferences-store';
 import { getManagedCursorRuntime } from './connection';
 import { cursorConnectionStatus } from './runtime-status';
 import { runCursorRuntimeCommand } from '@canopy/desktop-shared/node/cursor/runtime-process';
-import { isCursorHarnessEnabled } from './feature-flag';
 import { readCursorAccessToken } from './account-credentials';
 import { cursorUsageRateLimits } from './account-usage-data';
 import { cursorBackendHeaders, readCursorBackendJson } from './backend-request';
@@ -53,10 +52,8 @@ function sameAccount(
 export async function readCursorAccountUsage(
   signal: AbortSignal,
 ): Promise<ProviderUsageSummary | null> {
-  if (!isCursorHarnessEnabled()) return null;
   const mock = __CANOPY_E2E__ ? getMockLlmOrigin() : null;
   const available = async (): Promise<boolean> => {
-    if (!isCursorHarnessEnabled()) return false;
     if (mock) return Boolean((await readPreferencesFile()).cursorEnabled);
     const status = await cursorConnectionStatus();
     return status.enabled && status.supported && status.installed;
@@ -172,7 +169,6 @@ export async function readCursorAccountUsage(
           }),
     };
   } catch (error) {
-    if (!isCursorHarnessEnabled()) return null;
     if (
       signal.aborted &&
       !(signal.reason instanceof Error && signal.reason.name === 'TimeoutError')

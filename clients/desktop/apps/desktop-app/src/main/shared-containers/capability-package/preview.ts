@@ -17,7 +17,6 @@ import type {
 } from '@canopy/desktop-shared/types';
 import type { SharedContainerCapabilityPackageCounts } from '@canopy/protocol/shared-containers';
 import { logMainProcessWarn } from '../../lib/main-process-logging';
-import { isSharedAutomationsWorkflowFormEnabled } from '../../automations/shared-workflow-form-flag';
 import type { SharedContainerLocalRepository } from '../local-repositories';
 import type {
   AnalyzeSharedContainerCapabilityPackageInput,
@@ -83,7 +82,7 @@ const DEFAULT_DEPENDENCIES: SharedContainerCapabilityPackagePreviewDependencies 
     },
     now: () => Date.now(),
     timeoutMs: PREVIEW_ANALYSIS_TIMEOUT_MS,
-    workflowForm: isSharedAutomationsWorkflowFormEnabled,
+    workflowForm: () => true,
   };
 
 function targetKey(target: SharedContainerCapabilityPackageTarget): string {

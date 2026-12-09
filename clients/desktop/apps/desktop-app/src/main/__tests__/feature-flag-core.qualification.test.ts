@@ -131,7 +131,9 @@ jest.mock('../lib/web-contents-send', () => ({
   sendToWebContents: (): boolean => true,
 }));
 
-const GUEST = CLIENT_FEATURE_FLAGS.canopyGuestModeEnabled.key;
+// A core-served flag that is on without LaunchDarkly and off while it is
+// unavailable (it replaced the retired guest-mode flag here).
+const SAMPLE_FLAG = CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls.key;
 const SIGN_IN_REQUIRED = CLIENT_FEATURE_FLAGS.canopyCloudSignInRequired.key;
 
 const suiteRoot = realpathSync(mkdtempSync(join(tmpdir(), 'ff-core-golden-')));
@@ -284,7 +286,7 @@ afterEach(async () => {
 async function expectResetAfter(
   dispatcher: FlagDispatcher,
 ): Promise<() => Promise<void>> {
-  const stream = await collect(dispatcher, { keys: [GUEST] });
+  const stream = await collect(dispatcher, { keys: [SAMPLE_FLAG] });
   await settle();
   const cursor = stream.items[0]?.cursor;
   if (!cursor) throw new Error('no cursor before the change');
@@ -321,7 +323,7 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
 
   it('serves exactly the core and shared flags, from the evaluator main gates read', async () => {
     const service = await liveService({
-      [GUEST]: true,
+      [SAMPLE_FLAG]: true,
       [SIGN_IN_REQUIRED]: true,
     });
     const dispatcher = dispatcherOver();
@@ -342,16 +344,16 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
     const values: Record<string, unknown> = service.getSnapshot().values;
     for (const [key, value] of Object.entries(all.flags))
       expect(value).toBe(values[key]);
-    expect(service.isEnabled(GUEST)).toBe(true);
-    expect(all.flags[GUEST]).toBe(true);
+    expect(service.isEnabled(SAMPLE_FLAG)).toBe(true);
+    expect(all.flags[SAMPLE_FLAG]).toBe(true);
 
     // An interface-only key is left out like an unknown one.
     const narrowed = await dispatcher.query(
       'core.featureFlag.snapshot.get',
-      { keys: [GUEST, SIGN_IN_REQUIRED, 'canopy-not-a-flag'] },
+      { keys: [SAMPLE_FLAG, SIGN_IN_REQUIRED, 'canopy-not-a-flag'] },
       { caller: renderer },
     );
-    expect(narrowed.flags).toEqual({ [GUEST]: true });
+    expect(narrowed.flags).toEqual({ [SAMPLE_FLAG]: true });
 
     // The legacy channel still answers with the same evaluator's values.
     const { registerFeatureFlagHandlers } =
@@ -364,13 +366,13 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
   });
 
   it('never lets a client open a path core keeps closed', async () => {
-    const service = await liveService({ [GUEST]: false });
+    const service = await liveService({ [SAMPLE_FLAG]: false });
     const dispatcher = dispatcherOver();
 
     for (const forged of [
-      { flags: { [GUEST]: true } },
-      { values: { [GUEST]: true } },
-      { keys: [GUEST], provenance: { status: 'ready' } },
+      { flags: { [SAMPLE_FLAG]: true } },
+      { values: { [SAMPLE_FLAG]: true } },
+      { keys: [SAMPLE_FLAG], provenance: { status: 'ready' } },
     ])
       expect(
         (
@@ -395,35 +397,37 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
 
     const after = await dispatcher.query(
       'core.featureFlag.snapshot.get',
-      { keys: [GUEST] },
+      { keys: [SAMPLE_FLAG] },
       { caller: renderer },
     );
-    expect(after.flags).toEqual({ [GUEST]: false });
-    expect(service.isEnabled(GUEST)).toBe(false);
+    expect(after.flags).toEqual({ [SAMPLE_FLAG]: false });
+    expect(service.isEnabled(SAMPLE_FLAG)).toBe(false);
   });
 
   it('streams each change in revision order and resumes from a cursor', async () => {
-    await liveService({ [GUEST]: false });
+    await liveService({ [SAMPLE_FLAG]: false });
     const dispatcher = dispatcherOver();
 
-    const live = await collect(dispatcher, { keys: [GUEST, SIGN_IN_REQUIRED] });
+    const live = await collect(dispatcher, {
+      keys: [SAMPLE_FLAG, SIGN_IN_REQUIRED],
+    });
     await settle();
     expect(
       live.items.map(({ event }) => [event.revision, event.changed]),
-    ).toEqual([[0, { [GUEST]: false }]]);
+    ).toEqual([[0, { [SAMPLE_FLAG]: false }]]);
 
     // A change outside core's flags never makes a revision.
-    ld.values = { [GUEST]: false, [SIGN_IN_REQUIRED]: true };
+    ld.values = { [SAMPLE_FLAG]: false, [SIGN_IN_REQUIRED]: true };
     for (const listener of ld.changeListeners) listener();
     await settle();
-    ld.values = { [GUEST]: true, [SIGN_IN_REQUIRED]: true };
+    ld.values = { [SAMPLE_FLAG]: true, [SIGN_IN_REQUIRED]: true };
     for (const listener of ld.changeListeners) listener();
     await settle();
     expect(
       live.items.map(({ event }) => [event.revision, event.changed]),
     ).toEqual([
-      [0, { [GUEST]: false }],
-      [1, { [GUEST]: true }],
+      [0, { [SAMPLE_FLAG]: false }],
+      [1, { [SAMPLE_FLAG]: true }],
     ]);
     live.close();
 
@@ -433,7 +437,7 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
     await settle();
     expect(
       resumed.items.map(({ event }) => [event.revision, event.changed]),
-    ).toEqual([[1, { [GUEST]: true }]]);
+    ).toEqual([[1, { [SAMPLE_FLAG]: true }]]);
     resumed.close();
 
     const foreign = await openRefusal(dispatcher, {
@@ -470,7 +474,10 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
     publish({ ...snapshot, status: 'error', error: 'x'.repeat(5_000) });
     publish({
       ...snapshot,
-      values: { ...snapshot.values, [GUEST]: !snapshot.values[GUEST] },
+      values: {
+        ...snapshot.values,
+        [SAMPLE_FLAG]: !snapshot.values[SAMPLE_FLAG],
+      },
     });
 
     const now = await dispatcher.query(
@@ -503,7 +510,7 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
   });
 
   it('never serves the raw evaluator error, which can name host paths', async () => {
-    const service = await liveService({ [GUEST]: true });
+    const service = await liveService({ [SAMPLE_FLAG]: true });
     const dispatcher = dispatcherOver();
     const stream = await collect(dispatcher, {});
     await settle();
@@ -538,22 +545,22 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
   });
 
   it('forgets the previous account when the targeting context changes', async () => {
-    const service = await liveService({ [GUEST]: true });
+    const service = await liveService({ [SAMPLE_FLAG]: true });
     const dispatcher = dispatcherOver();
     // A client that reopens straight from the end frame, as the error asks.
     let reopened: ReturnType<typeof collect> | undefined;
     const before = await collect(
       dispatcher,
-      { keys: [GUEST] },
+      { keys: [SAMPLE_FLAG] },
       undefined,
       () => {
-        reopened = collect(dispatcher, { keys: [GUEST] });
+        reopened = collect(dispatcher, { keys: [SAMPLE_FLAG] });
       },
     );
     await settle();
     const cursor = before.items[0]?.cursor;
     expect(before.items.map(({ event }) => event.changed)).toEqual([
-      { [GUEST]: true },
+      { [SAMPLE_FLAG]: true },
     ]);
 
     // Signing in to another account resets the targeting context.
@@ -565,59 +572,61 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
     // The reopened stream sees only the new account's values.
     const reopenedStream = await reopened;
     expect(reopenedStream?.items.map(({ event }) => event.changed)).toEqual([
-      { [GUEST]: service.isEnabled(GUEST) },
+      { [SAMPLE_FLAG]: service.isEnabled(SAMPLE_FLAG) },
     ]);
-    expect(service.isEnabled(GUEST)).toBe(false);
+    expect(service.isEnabled(SAMPLE_FLAG)).toBe(false);
     reopenedStream?.close();
     if (!cursor) throw new Error('no cursor before the switch');
     expect(await openRefusal(dispatcher, cursor)).toMatchObject({
       code: 'core.featureFlag.snapshotRequired',
     });
-    const after = await collect(dispatcher, { keys: [GUEST] });
+    const after = await collect(dispatcher, { keys: [SAMPLE_FLAG] });
     await settle();
     expect(after.items[0]?.cursor.daemonEpoch).not.toBe(cursor.daemonEpoch);
     after.close();
   });
 
   it('ends a lagging reader after its unread items, and the end frame invalidates them', async () => {
-    const service = await liveService({ [GUEST]: false });
+    const service = await liveService({ [SAMPLE_FLAG]: false });
     const dispatcher = dispatcherOver();
     // A pull reader that reads nothing until after the switch.
     const handle = await dispatcher.openStream(
       'core.featureFlag.events',
-      { keys: [GUEST] },
+      { keys: [SAMPLE_FLAG] },
       { caller: renderer },
     );
-    ld.values = { [GUEST]: true };
+    ld.values = { [SAMPLE_FLAG]: true };
     for (const listener of ld.changeListeners) listener();
     service.invalidateContext();
 
     const read: unknown[] = [];
     for await (const frame of handle.frames)
       read.push(
-        frame.kind === 'item' ? frame.item.changed[GUEST] : frame.error?.code,
+        frame.kind === 'item'
+          ? frame.item.changed[SAMPLE_FLAG]
+          : frame.error?.code,
       );
     // Items queued before the switch still come first; the reset end frame
     // that follows invalidates them, so the reader re-reads the snapshot.
     expect(read).toEqual([false, true, 'core.featureFlag.snapshotRequired']);
     const now = await dispatcher.query(
       'core.featureFlag.snapshot.get',
-      { keys: [GUEST] },
+      { keys: [SAMPLE_FLAG] },
       { caller: renderer },
     );
-    expect(now.flags).toEqual({ [GUEST]: false });
-    expect(service.isEnabled(GUEST)).toBe(false);
+    expect(now.flags).toEqual({ [SAMPLE_FLAG]: false });
+    expect(service.isEnabled(SAMPLE_FLAG)).toBe(false);
     handle.close();
   });
 
   it('forgets every earlier account across back-to-back switches', async () => {
-    const service = await liveService({ [GUEST]: true });
+    const service = await liveService({ [SAMPLE_FLAG]: true });
     const dispatcher = dispatcherOver();
     const streams: Array<Awaited<ReturnType<typeof collect>>> = [];
     // Each stream reopens straight from its end frame, as the error asks.
     const open = async (): Promise<void> => {
       streams.push(
-        await collect(dispatcher, { keys: [GUEST] }, undefined, () => {
+        await collect(dispatcher, { keys: [SAMPLE_FLAG] }, undefined, () => {
           void open();
         }),
       );
@@ -640,9 +649,9 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
     expect(
       streams.map(({ items }) => items.map(({ event }) => event.changed)),
     ).toEqual([
-      [{ [GUEST]: true }],
-      [{ [GUEST]: false }],
-      [{ [GUEST]: false }],
+      [{ [SAMPLE_FLAG]: true }],
+      [{ [SAMPLE_FLAG]: false }],
+      [{ [SAMPLE_FLAG]: false }],
     ]);
     expect(streams.map(({ ended }) => ended() !== undefined)).toEqual([
       true,
@@ -653,23 +662,23 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
   });
 
   it('forgets the previous targeting identity when LaunchDarkly restarts under another', async () => {
-    const service = await liveService({ [GUEST]: true });
+    const service = await liveService({ [SAMPLE_FLAG]: true });
     const dispatcher = dispatcherOver();
-    const before = await collect(dispatcher, { keys: [GUEST] });
+    const before = await collect(dispatcher, { keys: [SAMPLE_FLAG] });
     await settle();
     const cursor = before.items[0]?.cursor;
     if (!cursor) throw new Error('no cursor before the restart');
-    ld.values = { [GUEST]: false };
+    ld.values = { [SAMPLE_FLAG]: false };
     for (const listener of ld.changeListeners) listener();
     await settle();
     expect(before.items.map(({ event }) => event.changed)).toEqual([
-      { [GUEST]: true },
-      { [GUEST]: false },
+      { [SAMPLE_FLAG]: true },
+      { [SAMPLE_FLAG]: false },
     ]);
 
     // A restart, as a recovery retry makes, that targets another identity.
     mockTargeting.key = 'another-install';
-    ld.values = { [GUEST]: true };
+    ld.values = { [SAMPLE_FLAG]: true };
     await service.initialize();
     await settle();
     expect(before.ended()).toMatchObject({
@@ -681,7 +690,7 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
   });
 
   it('forgets the previous targeting identity when a recovery retry restarts under another', async () => {
-    const service = await liveService({ [GUEST]: true });
+    const service = await liveService({ [SAMPLE_FLAG]: true });
     const dispatcher = dispatcherOver();
     const reset = await expectResetAfter(dispatcher);
 
@@ -691,24 +700,24 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
     ld.initError = null;
     // Window focus retries early, under another identity.
     mockTargeting.key = 'another-install';
-    ld.values = { [GUEST]: false };
+    ld.values = { [SAMPLE_FLAG]: false };
     const now = Date.now();
     jest
       .spyOn(Date, 'now')
       .mockReturnValue(now + LAUNCHDARKLY_RETRY_TRIGGER_MIN_INTERVAL_MS);
     service.requestRetry('window_focus');
     for (let turn = 0; turn < 5; turn += 1) await settle();
-    expect(service.getSnapshot().values[GUEST]).toBe(false);
+    expect(service.getSnapshot().values[SAMPLE_FLAG]).toBe(false);
     await reset();
   });
 
   it('forgets the previous targeting identity when a context refresh targets another', async () => {
-    const service = await liveService({ [GUEST]: true });
+    const service = await liveService({ [SAMPLE_FLAG]: true });
     const dispatcher = dispatcherOver();
     const reset = await expectResetAfter(dispatcher);
 
     mockTargeting.key = 'another-install';
-    ld.values = { [GUEST]: false };
+    ld.values = { [SAMPLE_FLAG]: false };
     await service.refreshContext();
     await settle();
     await reset();
@@ -719,7 +728,7 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
       apiKey: 'golden-key-a',
       account: { id: 'golden-account-a' },
     };
-    await liveService({ [GUEST]: true });
+    await liveService({ [SAMPLE_FLAG]: true });
     getLabsExperimentsService();
     const dispatcher = dispatcherOver();
 
@@ -735,7 +744,7 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
   });
 
   it('keeps a stream reopened in the newest epoch when an older reset is still queued', async () => {
-    const service = await liveService({ [GUEST]: false });
+    const service = await liveService({ [SAMPLE_FLAG]: false });
     const dispatcher = dispatcherOver();
     let reopened: ReturnType<typeof collect> | undefined;
     let switched = false;
@@ -743,7 +752,7 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
     // two resets; the stream reopened from the first one is already current.
     const first = await collect(
       dispatcher,
-      { keys: [GUEST] },
+      { keys: [SAMPLE_FLAG] },
       (event) => {
         if (event.revision === 0 || switched) return;
         switched = true;
@@ -751,11 +760,11 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
         service.invalidateContext();
       },
       () => {
-        reopened = collect(dispatcher, { keys: [GUEST] });
+        reopened = collect(dispatcher, { keys: [SAMPLE_FLAG] });
       },
     );
     await settle();
-    ld.values = { [GUEST]: true };
+    ld.values = { [SAMPLE_FLAG]: true };
     for (const listener of ld.changeListeners) listener();
     await settle();
     expect(first.ended()).toMatchObject({
@@ -763,7 +772,7 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
     });
     const current = await reopened;
     expect(current?.items.map(({ event }) => event.changed)).toEqual([
-      { [GUEST]: service.isEnabled(GUEST) },
+      { [SAMPLE_FLAG]: service.isEnabled(SAMPLE_FLAG) },
     ]);
     expect(current?.items[0]?.cursor.daemonEpoch).not.toBe(
       first.items[0]?.cursor.daemonEpoch,
@@ -788,7 +797,10 @@ describe('core.featureFlag on the desktop dispatcher (CAN-4181)', () => {
     const flip = (): void => {
       snapshot = {
         ...snapshot,
-        values: { ...snapshot.values, [GUEST]: !snapshot.values[GUEST] },
+        values: {
+          ...snapshot.values,
+          [SAMPLE_FLAG]: !snapshot.values[SAMPLE_FLAG],
+        },
       };
       for (const listener of [...listeners]) listener();
     };

@@ -41,6 +41,7 @@ const TRANSCRIPT_CHANNELS: ReadonlySet<string> = new Set([
   IPC_CHANNELS.chatReadArchive,
   IPC_CHANNELS.chatGetState,
   IPC_CHANNELS.standaloneChatReadArchive,
+  IPC_CHANNELS.activityReadChatWorkflowAgentTranscript,
 ]);
 
 /** Older transcript pages read at most to decide one result. */
@@ -240,6 +241,25 @@ export function redactAuditTranscript(
   return { ...transcript, lines, injectedPrompts };
 }
 
+/**
+ * A Bot chat's workflow agent transcript (CAN-9286) without Bot memory
+ * text: its provider lines and first task message redacted as an Audit
+ * Trail transcript's are.
+ */
+function redactAgentTranscript(result: unknown): unknown {
+  if (!isRecord(result) || !Array.isArray(result.lines)) return result;
+  const lines = redactBotMemoryLines(
+    result.lines.filter((line): line is string => typeof line === 'string'),
+  );
+  return typeof result.initialPrompt === 'string'
+    ? {
+        ...result,
+        lines,
+        initialPrompt: redactBotMemoryLines([result.initialPrompt])[0],
+      }
+    : { ...result, lines };
+}
+
 /** An invoke result as a controller may receive it. */
 export async function projectControllerBotMemoryResult(
   channel: string,
@@ -265,6 +285,8 @@ export async function projectControllerBotMemoryResult(
       return projectTranscriptSearch(request, result, reads);
     case IPC_CHANNELS.chatReadDelegationContent:
       return projectContentRead(request, result);
+    case IPC_CHANNELS.activityReadChatWorkflowAgentTranscript:
+      return redactAgentTranscript(result);
     default:
       return redactBotMemory(result);
   }

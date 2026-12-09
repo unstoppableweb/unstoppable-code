@@ -1,12 +1,11 @@
 import { create } from 'zustand';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { isDefaultCoworkWorkspaceId } from '@canopy/protocol/ui-labels';
 import type { OrgProjectMoveErrorCode } from '@canopy/desktop-shared/types';
 import { isDesktopSharedSidebarEnabled } from '@/components/sidebar/desktop-shared-sidebar-flag';
-import { useFeatureFlagsStore } from './featureFlagsStore';
 import { useGitHubStore } from './githubStore';
 import { useProjectsStore } from './projectsStore';
 import { useWorkspaceContextStore } from './workspaceContextStore';
+import { organizationProjectsAvailable } from '@/hooks/useCanopyOrgProjectsEnabled';
 
 export interface MoveToOrganizationModalTarget {
   workspaceId: string;
@@ -34,7 +33,7 @@ export const useMoveToOrganizationModalStore =
 
 /**
  * The one precondition for offering Move to organization on a project: the
- * organization projects flag is on, the viewer is in Personal with at least
+ * host offers organization projects, the viewer is in Personal with at least
  * one organization, and the project is a Personal project other than the
  * default Chats space. The dialog is mounted by the shared sidebar host, so
  * the legacy sidebar escape hatch offers no move. Main re-checks eligibility
@@ -42,12 +41,7 @@ export const useMoveToOrganizationModalStore =
  * action.
  */
 export function canMoveToOrganization(workspaceId: string): boolean {
-  if (
-    !isDesktopSharedSidebarEnabled() ||
-    !useFeatureFlagsStore
-      .getState()
-      .isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key)
-  ) {
+  if (!isDesktopSharedSidebarEnabled() || !organizationProjectsAvailable()) {
     return false;
   }
   const { context, organizations } = useWorkspaceContextStore.getState().state;

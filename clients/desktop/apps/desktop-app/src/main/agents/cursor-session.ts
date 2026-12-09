@@ -1,5 +1,4 @@
 import { getAttentionTracker } from '../services/attention-tracker';
-import { isAgentSecretRequestsEnabled } from '../agent-secrets/feature-gate';
 import {
   artifactRepublishRuntimeFields,
   unattendedPluginOptions,
@@ -22,7 +21,6 @@ import { logMainProcessWarn } from '../lib/main-process-logging';
 import { randomUUID } from 'node:crypto';
 import { managedDelegationEnabled } from './delegation/gate';
 import type { ManagedDelegationSession } from './delegation/service';
-import { assertCursorHarnessEnabled } from '../cursor/feature-flag';
 import {
   getRawCursorModelId,
   isCursorModel,
@@ -487,7 +485,6 @@ export class CursorProvider implements AgentProvider {
         // A failed initialization is still a new attempt; do not leave the
         // previous response's counters beside its error.
         await emitTurn({ type: 'canopy_cursor_usage', usage: null });
-        assertCursorHarnessEnabled();
         if (!getCursorRuntimeTargetForHost())
           throw new Error('Cursor chat is not available on this device.');
         const rawModelId = getRawCursorModelId(turnModel ?? '');
@@ -940,12 +937,10 @@ export class CursorProvider implements AgentProvider {
                   sdkSessionId: sessionId ?? key,
                   providerType: 'cursor',
                   // RequestSecrets on the `_ui` server: interactive root chats
-                  // only, while the flag is on (re-checked per call). Tools
-                  // only: this provider has no live environment for ambient
+                  // only. Tools only: this provider has no live environment for ambient
                   // secrets (agent-secrets/ambient-env.ts).
                   ...(serverMode === 'default' &&
-                  opts.executionContext === undefined &&
-                  isAgentSecretRequestsEnabled()
+                  opts.executionContext === undefined
                     ? {
                         secretRequests: true,
                         getApprovalMode: (): ApprovalMode => approvalMode,

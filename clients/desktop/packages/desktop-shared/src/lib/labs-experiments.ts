@@ -4,7 +4,6 @@ import {
   STEER_BY_DEFAULT_EXPERIMENT,
   EARLY_ACCESS_EXPERIMENT_ID,
   LOCAL_SANDBOX_EXPERIMENT_ID,
-  ORCHESTRATOR_PAGE_EXPERIMENT_ID,
   BOTS_EXPERIMENT_ID,
   isLabsExperimentId,
   isLabsExperimentAvailability,
@@ -69,18 +68,6 @@ export const LABS_EXPERIMENTS: readonly LabsExperiment[] = [
   },
 
   {
-    // Desktop only, so not in WEB_LABS_EXPERIMENTS. Portal follows the
-    // account's choice (WEB_FOLLOWED_LABS_EXPERIMENTS) as the Bots
-    // prerequisite (CAN-8318).
-    id: ORCHESTRATOR_PAGE_EXPERIMENT_ID,
-    name: 'Orchestrator page',
-    description: `Open the ${ORCHESTRATOR_LABEL} as a page beside the sidebar, like other chats, with its chats under its sidebar row.`,
-    pages: [],
-    sidebarKeys: [],
-    flagKey: CLIENT_FEATURE_FLAGS.canopyDesktopLabsOrchestratorPage.key,
-    requiresEarlyAccess: false,
-  },
-  {
     // Listed on desktop only, so not in WEB_LABS_EXPERIMENTS. Portal follows
     // the account's choice (WEB_FOLLOWED_LABS_EXPERIMENTS) for its Bots
     // section and Bots list (CAN-8318).
@@ -92,8 +79,6 @@ export const LABS_EXPERIMENTS: readonly LabsExperiment[] = [
     sidebarKeys: [],
     flagKey: CLIENT_FEATURE_FLAGS.canopyDesktopLabsBots.key,
     requiresEarlyAccess: false,
-    requiresExperiment: ORCHESTRATOR_PAGE_EXPERIMENT_ID,
-    requiresExperimentReason: `Turn on ${ORCHESTRATOR_LABEL} page to use Bots.`,
   },
 
   {

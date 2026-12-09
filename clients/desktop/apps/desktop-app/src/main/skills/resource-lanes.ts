@@ -7,7 +7,6 @@ import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { classifyResourceOwner } from '@canopy/execution-engine/lib/resource-context';
 import type { ResourceContextInput } from '@canopy/execution-engine/lib/resource-context-policy';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import {
   LanePartitioned,
   composeLanePages,
@@ -21,13 +20,11 @@ import type {
   ListSharedSkillsRequest,
   SharedSkillSummary,
 } from '@canopy/desktop-shared/types/skills';
-import { getFeatureFlagService } from '../feature-flags';
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 export function skillResourceContextEnabled(): boolean {
-  return getFeatureFlagService().isEnabled(
-    CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-  );
+  return organizationProjectsAvailable();
 }
 
 export async function skillContextSnapshot(): Promise<string> {

@@ -95,3 +95,44 @@ export function buildTrustedUserPromptEvent(request: ChatSendMessageRequest): {
     ],
   };
 }
+
+/**
+ * The prompt event an Orchestrator or Bot send saves before its turn is
+ * accepted (`app-advisor/chat-service.ts`). As on the worktree send, a resume
+ * names the interrupted turn it continues, so saving it records that turn
+ * resumed by this prompt, never abandoned, and a retry of a send that failed
+ * before `:accepted` keeps it under the same id (CAN-8555).
+ */
+export function buildAppAdvisorUserPromptEvent<Message>(
+  request: Pick<
+    ChatSendMessageRequest,
+    'text' | 'userMessageId' | 'resumesInterruptedTurn' | 'autoResume'
+  >,
+  provider: AgentProviderType,
+  persistedMessage: Message,
+): {
+  type: 'canopy_user_prompt';
+  original_text: string;
+  canopy_turn_user_message_id: string;
+  canopy_resumes_interrupted_turn?: true;
+  canopy_resumes_user_message_id?: string;
+  provider: AgentProviderType;
+  canopy_persisted_messages: [Message];
+} {
+  const resumesUserMessageId = readAutoResumeMetadata(
+    request.autoResume,
+  )?.resumesUserMessageId;
+  return {
+    type: 'canopy_user_prompt',
+    original_text: request.text,
+    canopy_turn_user_message_id: request.userMessageId,
+    ...(request.resumesInterruptedTurn
+      ? { canopy_resumes_interrupted_turn: true as const }
+      : {}),
+    ...(resumesUserMessageId
+      ? { canopy_resumes_user_message_id: resumesUserMessageId }
+      : {}),
+    provider,
+    canopy_persisted_messages: [persistedMessage],
+  };
+}

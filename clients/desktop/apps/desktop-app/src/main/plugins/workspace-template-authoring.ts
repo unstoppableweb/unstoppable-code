@@ -26,7 +26,6 @@ import {
   type ShareablePluginCatalog,
 } from './shareable-plugin-resolution';
 import { mcpSelectionToPortableIdentity } from '../mcp/share-requirement';
-import { isStartPageFeatureEnabled } from '../lib/start-page-feature-flag';
 
 export interface WorkspaceTemplateAuthoringDependencies {
   loadCatalog(): Promise<ShareablePluginCatalog>;
@@ -244,7 +243,7 @@ export async function buildDesktopWorkspaceTemplateDocument(
       plugins: Array.from(plugins.values()),
       customSkills: Array.from(customSkills.values()),
       starterPrompts: [],
-      ...(!isStartPageFeatureEnabled() || project.startPage === undefined
+      ...(project.startPage === undefined
         ? {}
         : { startPage: project.startPage }),
       ...(mcpServerRefs.size > 0

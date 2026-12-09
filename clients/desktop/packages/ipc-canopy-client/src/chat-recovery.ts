@@ -60,6 +60,12 @@ export interface ChatRecoveryDeps {
   ) => Promise<{ commandId: string; reply: WireChatCommandResult }>;
   /** The host's own plan writes; absent, the tracked-plans channel. */
   readonly plans?: PlanClient;
+  /**
+   * The host takes the revision guard (`features.planApprovalRevision`);
+   * absent or false, the approval is sent without it, as an older host
+   * would refuse the unknown key (CAN-9483).
+   */
+  readonly planApprovalRevisionSupported?: () => boolean;
 }
 
 /**
@@ -311,6 +317,15 @@ export function createChatRecoveryHandlers(
         hasOutstandingProposal: false,
       },
       expectedPendingPlanExitRequestId: approval.requestId,
+      // The host refuses the close if the chat links another revision now.
+      ...(deps.planApprovalRevisionSupported?.() === true
+        ? {
+            expectedTrackedPlanRevision: {
+              planId: approval.planId,
+              revisionNumber: approval.revisionNumber,
+            },
+          }
+        : {}),
     });
     if (decided.reply.outcome !== 'applied') return { outcome: 'conflict' };
 

@@ -6,10 +6,6 @@ import {
   type RemoteControlProviderSetupStatuses,
 } from '@canopy/protocol/remote-control/shell';
 import { peekAntigravitySignIn } from '../antigravity/account';
-import { isAntigravityHarnessEnabled } from '../antigravity/feature-flag';
-import { isCopilotHarnessEnabled } from '../copilot/feature-flag';
-import { isCursorHarnessEnabled } from '../cursor/feature-flag';
-import { isOpenCodeHarnessEnabled } from '../opencode/feature-flag';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { requestDesktopSessionSnapshotInvalidation } from '../services/desktop-session-snapshot-invalidation';
 
@@ -46,13 +42,6 @@ const REFRESH_INTERVAL_MS = 60_000;
  */
 const CATALOG_REREAD_MS = 10_000;
 
-const FLAGS: Readonly<Record<RemoteControlManagedProvider, () => boolean>> = {
-  antigravity: isAntigravityHarnessEnabled,
-  cursor: isCursorHarnessEnabled,
-  copilot: isCopilotHarnessEnabled,
-  opencode: isOpenCodeHarnessEnabled,
-};
-
 let facts = new Map<RemoteControlManagedProvider, ProviderSetupFacts>();
 let refreshedAt = 0;
 let catalogChanged = false;
@@ -65,12 +54,10 @@ let primed = false;
  * availability, which already folds in sign-in and discovery.
  */
 export function deriveProviderSetupState(input: {
-  flagEnabled: boolean;
   available: boolean | undefined;
   signInRequired?: boolean;
   facts: ProviderSetupFacts | undefined;
 }): RemoteControlProviderSetupState | undefined {
-  if (!input.flagEnabled) return 'flag_off';
   if (input.facts?.supported === false) return 'unsupported_host';
   if (input.facts?.enabled === 'unreadable') return 'unavailable';
   if (input.available === true) return 'ready';
@@ -133,7 +120,6 @@ export function peekRemoteControlProviderSetup(
   const statuses: RemoteControlProviderSetupStatuses = {};
   for (const provider of REMOTE_CONTROL_MANAGED_PROVIDERS) {
     const state = deriveProviderSetupState({
-      flagEnabled: FLAGS[provider](),
       available: availability[provider],
       signInRequired:
         provider === 'antigravity' && peekAntigravitySignIn() === 'required',
@@ -261,7 +247,6 @@ async function readFacts(): Promise<boolean> {
   const next = new Map(facts);
   let changed = false;
   for (const provider of REMOTE_CONTROL_MANAGED_PROVIDERS) {
-    if (!FLAGS[provider]()) continue;
     try {
       const read = await READERS[provider]();
       if (!sameFacts(next.get(provider), read)) {

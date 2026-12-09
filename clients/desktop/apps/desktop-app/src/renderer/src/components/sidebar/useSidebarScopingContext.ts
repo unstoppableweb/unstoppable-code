@@ -1,7 +1,8 @@
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import type { WorkspaceContext } from '@canopy/desktop-shared/types';
-import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
+import {
+  organizationProjectsAvailable,
+  useCanopyOrgProjectsEnabled,
+} from '@/hooks/useCanopyOrgProjectsEnabled';
 import {
   useWorkspaceContext,
   useWorkspaceContextStore,
@@ -17,9 +18,7 @@ export function useSidebarScopingContext(): WorkspaceContext | undefined {
 
 /** Read the same scoping rule outside React, including during page cleanup. */
 export function getSidebarScopingContext(): WorkspaceContext | undefined {
-  const enabled = useFeatureFlagsStore
-    .getState()
-    .isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key);
+  const enabled = organizationProjectsAvailable();
   const { state, hydrated } = useWorkspaceContextStore.getState();
   return enabled && hydrated ? state.context : undefined;
 }

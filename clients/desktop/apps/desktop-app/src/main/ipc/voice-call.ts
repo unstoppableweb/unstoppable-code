@@ -23,10 +23,7 @@ import {
   installedAsrModel,
   resolveInstalledVoiceModel,
 } from '../voice/speech-model-source';
-import {
-  phoneVoiceCallsEnabled,
-  voiceFeaturesEnabled,
-} from '../voice/voice-features';
+import { phoneVoiceCallsEnabled } from '../voice/voice-features';
 import { phoneCallCaller, voiceModeCaller } from '../voice/voice-mode-caller';
 import { voiceChatWritable } from '../voice/voice-agent-host';
 import { CanopyOperationError } from '@canopy/core-runtime';
@@ -126,8 +123,7 @@ function readConfig(): Promise<VoiceCallConfig> {
     enabled: phoneVoiceCallsEnabled(),
     // Not on Linux yet: its recognition model serves the dictation helper,
     // which voice mode's speech engine can't read (CAN-8468).
-    localEnabled:
-      voiceFeaturesEnabled() && hostPlatformOperatingSystem() !== 'linux',
+    localEnabled: hostPlatformOperatingSystem() !== 'linux',
     models: installedModels,
   });
 }

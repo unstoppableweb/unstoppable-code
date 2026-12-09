@@ -28,7 +28,7 @@ export function setAntigravitySignIn(state: GoogleSignIn): void {
 /**
  * The Antigravity plan label from the last model discovery, kept in memory.
  * Discovery already opens a native session, so reading this never launches
- * the runtime. Model invalidation (sign-in, disconnect, rollout) clears it.
+ * the runtime. Model invalidation (sign-in, disconnect) clears it.
  */
 let snapshot: AntigravityAccountSnapshot | undefined;
 const listeners = new Set<() => void>();

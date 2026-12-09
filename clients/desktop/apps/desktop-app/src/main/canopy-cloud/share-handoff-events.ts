@@ -21,6 +21,7 @@ export interface ShareHandoffEventInput {
     | 'pipeline'
     | 'plugin'
     | 'agent'
+    | 'bot'
     | 'workspace'
     | 'collection'
     | 'automation';
@@ -46,11 +47,13 @@ export async function reportShareHandoffEvent(
             ? 'PLUGIN'
             : input.entity === 'agent'
               ? 'AGENT'
-              : input.entity === 'collection'
-                ? 'COLLECTION'
-                : input.entity === 'automation'
-                  ? 'AUTOMATION'
-                  : 'WORKSPACE_TEMPLATE',
+              : input.entity === 'bot'
+                ? 'BOT'
+                : input.entity === 'collection'
+                  ? 'COLLECTION'
+                  : input.entity === 'automation'
+                    ? 'AUTOMATION'
+                    : 'WORKSPACE_TEMPLATE',
     eventType: input.eventType,
     audience: input.audience ?? 'PUBLIC',
     entityExternalId: input.externalId,

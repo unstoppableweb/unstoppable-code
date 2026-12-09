@@ -66,7 +66,6 @@ import {
   CODE_GRAPH_UNAVAILABLE_MESSAGE,
   isCodeGraphAvailableForWorkspace,
 } from '../lib/code-graph-availability';
-import { isCodeGraphFeatureEnabled } from '../lib/code-graph-feature-flag';
 import { describeCodeGraphBaseWorkspace } from '../lib/code-graph-base-manager';
 import {
   isCodeGraphPerformanceSchedulerEnabled,
@@ -672,14 +671,11 @@ async function safeSummaryRequest(
 let unsubscribeQueueBroadcast: (() => void) | undefined;
 
 function broadcastQueue(snapshot: CodeGraphGenerationQueueSnapshot): void {
-  const safeSnapshot = isCodeGraphFeatureEnabled()
-    ? snapshot
-    : { revision: snapshot.revision, entries: [] };
   for (const window of BrowserWindow.getAllWindows()) {
     sendToWindow(
       window,
       IPC_CHANNELS.codeGraphGenerationQueueChanged,
-      safeSnapshot,
+      snapshot,
     );
   }
 }
@@ -928,25 +924,13 @@ export function registerCodeGraphHandlers(
     },
   );
   // worker.codeGraph.buildQueue.get (CAN-4149).
-  registerIpcHandler(
-    IPC_CHANNELS.codeGraphGetGenerationQueue,
-    async (event) => {
-      const snapshot = await readGenerationQueue(
-        runtime.dispatcher,
-        runtime.resolveCaller(event),
-      );
-      return isCodeGraphFeatureEnabled()
-        ? snapshot
-        : { revision: snapshot.revision, entries: [] };
-    },
+  registerIpcHandler(IPC_CHANNELS.codeGraphGetGenerationQueue, async (event) =>
+    readGenerationQueue(runtime.dispatcher, runtime.resolveCaller(event)),
   );
   registerIpcHandler(
     IPC_CHANNELS.codeGraphReorderGenerationQueue,
     // worker.codeGraph.buildQueue.update (CAN-4149).
     async (event, raw) => {
-      if (!isCodeGraphFeatureEnabled()) {
-        return ipcError('unavailable', 'Code Graph controls are unavailable.');
-      }
       if (
         !isRecord(raw) ||
         !isSafeInteger(raw.revision) ||

@@ -1,7 +1,6 @@
 import { isDirectChatTurn } from '@canopy/desktop-shared/lib/input-request-kind';
 import { agentProcessIdleTimeoutMinutes } from '@canopy/desktop-shared/lib/agent-idle-timeout';
 import { turnAccountResolution } from '../agents/turn-account-resolution';
-import { assertAntigravityHarnessEnabled } from '../antigravity/feature-flag';
 import { prepareRootMigrationChatNotice } from './root-migration-chat-notice';
 import { assertCoworkChatRootPresent } from './cowork-folder-guard';
 import { loadProviderSwitchSeed } from './provider-switch-seed';
@@ -1732,8 +1731,6 @@ export async function prepareWorktreeTurnSession<
       selectedModel ?? persistedDispatchMetadata.model,
     );
   }
-  if (effectiveExecutionHarness === 'antigravity')
-    assertAntigravityHarnessEnabled();
   await preparationOptions.beforeSessionConfiguration?.();
   const normalizedModelConfig = normalizeAgentModelConfig(options.modelConfig);
   let repoRulesBlockPromise: Promise<string> | undefined;

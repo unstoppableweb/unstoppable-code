@@ -20,7 +20,7 @@ import { showOsNotification } from '../ipc/os-notifications';
 import { getMcpServerFilePath } from '../lib/paths';
 import { isSpaceNotificationDeliverable } from '../lib/space-notification-gate';
 import {
-  accountMcpConnectionsEnabled,
+  accountMcpConnectionsAvailable,
   loadAccountMcpRefConnections,
 } from '../mcp/account-catalog';
 import {
@@ -195,7 +195,7 @@ export async function assertAutomationAccountsReady(
   rawSelections: ChatTabPluginSelections | undefined,
   run: AutomationAccountRun,
 ): Promise<void> {
-  if (!accountMcpConnectionsEnabled()) return;
+  if (!accountMcpConnectionsAvailable()) return;
   // With a target, the chat's inherited layers can bring accounts even when
   // the automation selects nothing itself.
   if (!rawSelections && !run.target) return;
@@ -275,7 +275,7 @@ export async function assertAutomationAccountsReady(
 export async function assertWorkflowStepAccountsReady(
   stepSelections: ChatTabPluginSelections | undefined,
 ): Promise<void> {
-  if (!accountMcpConnectionsEnabled() || !stepSelections) return;
+  if (!accountMcpConnectionsAvailable() || !stepSelections) return;
   // The step's installed collections bring account refs too: expanded by
   // the session's own filter (turned-off ones bring none), as the scheduled
   // check expands them, beside the step's own refs as written.

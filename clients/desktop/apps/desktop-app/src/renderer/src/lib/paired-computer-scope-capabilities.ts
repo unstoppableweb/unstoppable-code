@@ -63,6 +63,10 @@ export const PAIRED_TOKENED_DELIVERY_ROW_ACTIONS: ReadonlySet<ChatInputDeliveryA
  *   (CAN-8815)
  * - `terminal`: the task's shells there, in this window's terminal panel
  *   (CAN-7779)
+ * - `delegationPages`: a delegated agent card's child transcript, read only
+ *   (CAN-9185)
+ * - `workflowRuns`: its chats' workflow runs, which open the Subagents panels
+ *   read only (CAN-9433)
  */
 export const PAIRED_COMPOSER_CAPABILITIES = [
   'composer',
@@ -84,6 +88,8 @@ export const PAIRED_COMPOSER_CAPABILITIES = [
   'deliveryEditTokens',
   'queueRunNow',
   'terminal',
+  'delegationPages',
+  'workflowRuns',
 ] as const;
 
 export type PairedComposerCapability =
@@ -230,6 +236,12 @@ function buildPairedComputerScopeCapabilities(
     sessionBreakdown: false,
     activitySectionIds: PAIRED_ACTIVITY_SECTION_IDS,
     wholeWorktreeDiff: false,
+    // A delegate card's child transcript, read there (CAN-9185).
+    ...(options.delegationPages === true
+      ? { delegationTranscriptReads: true, delegationBlockReads: true }
+      : {}),
+    // Its workflow runs, read only; every other viewer action stays off.
+    ...(options.workflowRuns === true ? { subagentPanels: true } : {}),
   };
 }
 

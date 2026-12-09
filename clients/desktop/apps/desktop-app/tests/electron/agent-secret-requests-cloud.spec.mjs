@@ -60,7 +60,6 @@ test('a cloud chat asks for secrets on desktop and no value leaves the submit', 
       CANOPY_E2E_CLOUD_BASE_URL: cloud.baseUrl,
       CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
         'canopy-desktop-cloud-chats': true,
-        'canopy-shared-agent-secret-requests': true,
       }),
     },
   });

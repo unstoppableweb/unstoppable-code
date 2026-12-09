@@ -15,7 +15,6 @@ import {
   forgetAcknowledgedSkillSuggestionResolutions,
   reportSkillSuggestionResolution,
   useBannerResolutionIntent,
-  useSkillSuggestionsFlagEnabled,
 } from '@/stores/skillSuggestionStore';
 
 interface SkillSuggestionBannerHostProps {
@@ -51,8 +50,7 @@ export function SkillSuggestionBannerHost({
 }: SkillSuggestionBannerHostProps): JSX.Element | null {
   // Suggestions come from the local runtime's skill scans.
   const { localExecution } = useScopeCapabilities({ projectId });
-  const flagEnabled =
-    useSkillSuggestionsFlagEnabled() && localExecution === true;
+  const suggestionsEnabled = localExecution === true;
   const originKey = JSON.stringify([projectId, worktreeId, chatId]);
   const [snapshot, setSnapshot] = useState<{
     originKey: string;
@@ -65,7 +63,7 @@ export function SkillSuggestionBannerHost({
   // Read the chat's pending suggestion, and re-read whenever main says it
   // moved. Events without an origin (scans, modal resolutions) apply to all.
   useEffect(() => {
-    if (!flagEnabled) {
+    if (!suggestionsEnabled) {
       setSnapshot(null);
       return;
     }
@@ -109,7 +107,7 @@ export function SkillSuggestionBannerHost({
       cancelled = true;
       unsubscribe();
     };
-  }, [chatId, flagEnabled, originKey, projectId, worktreeId]);
+  }, [chatId, suggestionsEnabled, originKey, projectId, worktreeId]);
 
   const report = useCallback(
     (
@@ -132,7 +130,7 @@ export function SkillSuggestionBannerHost({
   const locallySettled =
     resolutionIntent !== undefined && resolutionIntent !== 'shown';
   const visible =
-    flagEnabled && pending !== null && !streaming && !locallySettled;
+    suggestionsEnabled && pending !== null && !streaming && !locallySettled;
   const pendingState = pending?.state ?? null;
 
   // A composer mounted behind another page becomes visible without any of

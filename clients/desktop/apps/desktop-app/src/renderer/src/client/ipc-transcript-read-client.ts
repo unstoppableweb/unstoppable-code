@@ -17,7 +17,9 @@ import {
 import { transcriptReadFailure } from '@canopy/protocol/remote-control/shell';
 import type { CanopyCoreRelayReply } from '../../../shared/canopy-core-relay';
 import { createRelayCoreCoworkInvoker } from '@/cloud-chats/relay-invoker';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { webCoreLocalId } from '@/lib/chat-authority';
+import { pairedDelegationPageReads } from '@/stores/chat/paired-computer/delegation-page-seam';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -131,8 +133,24 @@ function sourceAuthority(
   return cloud === ids.length ? 'web-core' : 'mixed';
 }
 
+/** A paired computer's chat, read only through that computer (CAN-9185). */
+function isPairedSource(source: TranscriptReadSource): boolean {
+  const { workspaceId, worktreeId, chatId } = source.scope;
+  return [workspaceId, worktreeId, chatId].some(isPairedComputerId);
+}
+
+const UNAVAILABLE_READS: TranscriptReadClient = {
+  delegationPage: () => Promise.resolve(UNAVAILABLE),
+  content: () => Promise.resolve(UNAVAILABLE),
+  blocks: () => Promise.resolve(UNAVAILABLE),
+};
+
+const pairedReads = (): TranscriptReadClient =>
+  pairedDelegationPageReads() ?? UNAVAILABLE_READS;
+
 /**
- * The window's transcript reads. A cloud chat's delegate pages go to the web
+ * The window's transcript reads. A paired chat's go to that computer (CAN-9185);
+ * a cloud chat's delegate pages go to the web
  * core over the relay, only for a delegate on that chat's own card; a local
  * chat's reads go to the local core as before. A cloud source never reaches
  * the local core, and its bodies and block pages are unavailable, as the web
@@ -140,6 +158,8 @@ function sourceAuthority(
  */
 export const ipcTranscriptReadClient: TranscriptReadClient = {
   delegationPage: (request, signal) => {
+    if (isPairedSource(request))
+      return pairedReads().delegationPage(request, signal);
     const authority = sourceAuthority(request);
     if (authority === 'local')
       return localTranscriptReadClient.delegationPage(request, signal);
@@ -154,11 +174,15 @@ export const ipcTranscriptReadClient: TranscriptReadClient = {
     }).delegationPage(request, signal);
   },
   content: (request, signal) =>
-    sourceAuthority(request) === 'local'
-      ? localTranscriptReadClient.content(request, signal)
-      : Promise.resolve(UNAVAILABLE),
+    isPairedSource(request)
+      ? pairedReads().content(request, signal)
+      : sourceAuthority(request) === 'local'
+        ? localTranscriptReadClient.content(request, signal)
+        : Promise.resolve(UNAVAILABLE),
   blocks: (request, signal) =>
-    sourceAuthority(request) === 'local'
-      ? localTranscriptReadClient.blocks(request, signal)
-      : Promise.resolve(UNAVAILABLE),
+    isPairedSource(request)
+      ? pairedReads().blocks(request, signal)
+      : sourceAuthority(request) === 'local'
+        ? localTranscriptReadClient.blocks(request, signal)
+        : Promise.resolve(UNAVAILABLE),
 };

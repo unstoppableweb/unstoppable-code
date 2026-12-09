@@ -1958,12 +1958,6 @@ function basenameOf(filePath: string): string {
  */
 export function listAddablePanels(
   worktreeKey: string,
-  cursorEnabled = useFeatureFlagsStore
-    .getState()
-    .isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.key),
-  copilotEnabled = useFeatureFlagsStore
-    .getState()
-    .isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarness.key),
   ledgerEnabled = useFeatureFlagsStore
     .getState()
     .isEnabled(CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.key),
@@ -2071,12 +2065,6 @@ export function listAddablePanels(
   // instance of the single `usage` kind, keyed on `instance.variant`, so all
   // variants can coexist while each variant stays deduped.
   for (const variant of USAGE_PANEL_VARIANTS) {
-    if (
-      (variant === 'cursor' && !cursorEnabled) ||
-      (variant === 'copilot' && !copilotEnabled)
-    ) {
-      continue;
-    }
     const instance: Record<string, string> = { variant };
     const instanceKey = getPanelInstanceKey({ kind: 'usage', instance });
     if (findPanelByInstanceKey(worktreeKey, instanceKey) === null) {

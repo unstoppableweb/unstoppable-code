@@ -258,7 +258,6 @@ export const desktopSharedArtifactsPort: AgentSharedArtifactsPort<CanopyInjected
       if (!defaultPort) {
         const [
           { getAutomationsService },
-          { sharedArtifactsFlagEnabled },
           { signedInAccountId },
           { interfaceToolAudience },
           { resolveArtifactAgentSource },
@@ -268,7 +267,6 @@ export const desktopSharedArtifactsPort: AgentSharedArtifactsPort<CanopyInjected
           { userPipelineContentHash },
         ] = await Promise.all([
           import('../automations/service'),
-          import('../shared-artifacts/gate'),
           import('../ipc/cloud-chats'),
           import('../agents/interface-tool-binding'),
           import('../canopy-tools/sharing-runtime'),
@@ -302,7 +300,6 @@ export const desktopSharedArtifactsPort: AgentSharedArtifactsPort<CanopyInjected
             };
           },
           signedInAccount: async () => {
-            if (!sharedArtifactsFlagEnabled()) return null;
             try {
               return await signedInAccountId();
             } catch {

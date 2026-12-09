@@ -185,14 +185,6 @@ export const ADVANCED_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     scrollTo: 'settings-mcp-port-input',
   },
   {
-    id: 'labs-orchestrator-page',
-    label: 'Orchestrator page',
-    tabId: 'labs',
-    keywords: 'Experiments',
-    scrollTo: 'labs-experiment-toggle-orchestrator-page',
-    shown: labsListed('orchestrator-page'),
-  },
-  {
     id: 'labs-bots',
     label: 'Bots',
     tabId: 'labs',

@@ -73,8 +73,6 @@ export interface CoreConfigHost {
     patch: Partial<ConfigAppAdvisorValue>,
     precondition: (current: ConfigAppAdvisorValue) => void,
   ): Promise<ConfigAppAdvisorValue>;
-  /** Whether skill suggestions are offered at all. */
-  skillSuggestionsAvailable(): Promise<boolean>;
 }
 
 function sanitizeBranchPrefix(raw: string): string {
@@ -176,10 +174,6 @@ const desktopConfigHost: CoreConfigHost = {
       sendToWindow(window, IPC_CHANNELS.appAdvisorSettingsChanged, saved);
     return appAdvisorValue(saved);
   },
-  skillSuggestionsAvailable: async () =>
-    (
-      await import('../skill-suggestions/feature-gate')
-    ).isSkillSuggestionsFlagEnabled(),
 };
 
 const notServed = (namespace: string): CanopyOperationError =>
@@ -293,11 +287,10 @@ function offeredModel(model: string, setting: string): string {
 }
 
 /** The preferences a patch writes, checked as Settings checks them. */
-async function preferencePatch(
-  host: CoreConfigHost,
+function preferencePatch(
   params: Exclude<ConfigUpdateParams, { namespace: 'appAdvisor' }>,
   current: PreferencesData,
-): Promise<Partial<PreferencesData>> {
+): Partial<PreferencesData> {
   switch (params.namespace) {
     case 'agent': {
       const { patch } = params;
@@ -380,11 +373,6 @@ async function preferencePatch(
         : { ledgerAgentRecordingEnabled: params.patch.agentRecordingEnabled };
     case 'profile': {
       const { patch } = params;
-      if (
-        patch.skillSuggestionsEnabled !== undefined &&
-        !(await host.skillSuggestionsAvailable())
-      )
-        throw unavailable('Skill suggestions are not available.');
       if (patch.roleDetail !== undefined && patch.role === undefined)
         throw invalid('Set roleDetail together with the role it describes.');
       // The detail belongs to `other` only, as in Settings and onboarding:
@@ -538,11 +526,7 @@ async function updateNamespace(
       );
     }
     const { namespace } = params;
-    const patch = await preferencePatch(
-      host,
-      params,
-      await host.readPreferences(),
-    );
+    const patch = preferencePatch(params, await host.readPreferences());
     const saved = await host.savePreferences(patch, (latest) =>
       unchanged(preferenceValue(namespace, latest)),
     );

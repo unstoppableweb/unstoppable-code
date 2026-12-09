@@ -24,6 +24,7 @@ import { toAppError } from '@canopy/protocol/app-errors';
 import { isChannelUnavailableRejection } from '@canopy/protocol/remote-control';
 import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import { useCloudAccountAvailable } from '@/lib/cloud-account';
 import {
   getRemoteControlApi,
   useRemoteControlStore,
@@ -208,11 +209,15 @@ const DESKTOP_SLACK_LINK_PORTS: SlackLinkHostPorts = {
  * change that. Nothing is reported for a channel while its flag is off.
  */
 function useDesktopThisComputer(): MessagingThisComputerState {
+  // A channel without a flag (Telegram, Discord) is offered wherever the
+  // hosted account is (`cloudAccount`, off in a local-only build).
+  const cloudAccount = useCloudAccountAvailable();
   // One string, so the hook re-renders when any channel's flag changes.
   const offered = useFeatureFlagsStore((store) =>
-    MESSAGING_CHANNEL_IDS.filter((channel) =>
-      store.isEnabled(MESSAGING_CHANNEL_FLAG_KEYS[channel]),
-    ).join(','),
+    MESSAGING_CHANNEL_IDS.filter((channel) => {
+      const flag = MESSAGING_CHANNEL_FLAG_KEYS[channel];
+      return flag === undefined ? cloudAccount : store.isEnabled(flag);
+    }).join(','),
   );
   const deviceId = useRemoteControlStore(
     (store) => store.state.thisDevice?.deviceId ?? null,

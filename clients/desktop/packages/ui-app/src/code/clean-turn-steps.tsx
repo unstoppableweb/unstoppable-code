@@ -120,24 +120,44 @@ function unitsOf(message: RemoteControlChatMessage): readonly CleanUnit[] {
       } else if (parts.length === 0) {
         units = [{ message, key: message.messageId, role: 'break' }];
       } else {
-        // Steps first, then the reply, the order the message draws them in.
+        // Steps and the reply in the order the message wrote them: a host
+        // marks the first part after the text (CAN-9614). Without the mark,
+        // as from an older host, the steps come first.
         const terminal =
           message.status === 'failed' || message.status === 'cancelled';
+        const raw = message.parts ?? [];
+        const textAt = raw.findIndex((part) => part.followsText === true);
+        const split = textAt < 0 ? raw.length : textAt;
+        const steps = (from: number, to: number, key: string): CleanUnit[] => {
+          const slice = raw.slice(from, to);
+          const role: CleanUnitRole = normalizeChatMessageParts(slice)
+            .map(partRole)
+            .includes('step')
+            ? 'step'
+            : 'silent';
+          return slice.length === 0
+            ? []
+            : [
+                {
+                  message: {
+                    ...message,
+                    text: '',
+                    parts: slice,
+                    ...(terminal ? { status: 'complete' as const } : {}),
+                  },
+                  key,
+                  role,
+                },
+              ];
+        };
         units = [
-          {
-            message: {
-              ...message,
-              text: '',
-              ...(terminal ? { status: 'complete' as const } : {}),
-            },
-            key: message.messageId,
-            role: stepRole,
-          },
+          ...steps(0, split, message.messageId),
           {
             message: { ...message, parts: [] },
             key: `${message.messageId}#text`,
             role: 'break',
           },
+          ...steps(split, raw.length, `${message.messageId}#${String(split)}`),
         ];
       }
     }

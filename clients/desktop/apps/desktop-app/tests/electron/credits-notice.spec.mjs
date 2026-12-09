@@ -124,6 +124,7 @@ async function openChat({
   providerType,
   model,
   flags,
+  env,
   prepare,
   blocks,
   tab,
@@ -163,6 +164,7 @@ async function openChat({
           'canopy-desktop-hosted-settings': false,
           ...flags,
         }),
+        ...env,
       },
     }),
   );
@@ -236,7 +238,6 @@ async function openGatewayChat({ prefix, model }) {
         CANOPY_MOCK_API_KEY: authKey,
         CANOPY_E2E_CLOUD_BASE_URL: DEFAULT_MOCK_BASE_URL,
         CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
-          'canopy-ai-gateway-settings-enabled': true,
           'canopy-desktop-hosted-settings': false,
         }),
       },
@@ -441,7 +442,8 @@ test.describe('Credits notice', () => {
       prefix: 'credits-notice-guest',
       providerType: 'claude',
       model: 'opus[1m]',
-      flags: { 'canopy-guest-mode-enabled': true },
+      // The launcher keeps guest mode off; this case mints a guest.
+      env: { CANOPY_E2E_GUEST_MODE: 'on' },
       prepare: (userDataDir) => {
         writeFileSync(
           path.join(userDataDir, 'portal-state.json'),
@@ -503,9 +505,15 @@ test.describe('Credits notice', () => {
     try {
       const { window, app, externalOpen } = fixture;
       await signIn(window, CONTACT_ADMIN_KEY);
+      // Organization projects are on (their flag was retired), so the sidebar
+      // lists this organization's workspace only in its context.
+      await window.getByTestId('sidebar-context-row').click();
+      await window
+        .getByTestId(`sidebar-context-option-${CONTACT_ADMIN_ORG_ID}`)
+        .click();
       const panel = await showWorktree(window, app);
       // The settings:load-native-ai-credits-availability reply gives recovery
-      // the chat's owner even when the workspace is opened from Personal.
+      // the chat's owner whichever context is selected.
       const availability = await window.evaluate(
         (scope) => window.api.loadNativeAiCreditsAvailability(scope),
         {

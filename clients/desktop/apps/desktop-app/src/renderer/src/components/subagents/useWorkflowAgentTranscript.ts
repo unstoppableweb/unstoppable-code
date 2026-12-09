@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import type { ActivityReadWorkflowAgentTranscriptResponse } from '@canopy/desktop-shared/types';
 import { extractIpcErrorMessage } from '@/lib/errors';
 
 const WORKFLOW_AGENT_TRANSCRIPT_POLL_INTERVAL_MS = 2_000;
@@ -20,8 +21,19 @@ export interface WorkflowAgentTranscriptResult {
   readonly error: string | null;
 }
 
+/** A paired chat's run's agents, read on its computer (CAN-9433). */
+export interface PairedWorkflowAgentTranscriptRead {
+  /** Names the run, as `transcriptDir` does for this computer's. */
+  readonly key: string;
+  readonly read: (
+    agentId: string,
+  ) => Promise<ActivityReadWorkflowAgentTranscriptResponse>;
+}
+
 export interface UseWorkflowAgentTranscriptOptions {
   readonly transcriptDir: string | undefined;
+  /** Reads a paired chat's run's agents instead of `transcriptDir`'s. */
+  readonly pairedRead?: PairedWorkflowAgentTranscriptRead;
   readonly agentId: string;
   readonly live: boolean;
   readonly enabled: boolean;
@@ -41,29 +53,39 @@ function sameResponse(
   truncated: boolean,
   initialPrompt: string | undefined,
 ): boolean {
+  // Every line, not just the last: a later reply can mask a secret in an
+  // earlier line that is already shown.
   return (
-    state.lines.length === lines.length &&
-    state.lines[state.lines.length - 1] === lines[lines.length - 1] &&
     state.truncated === truncated &&
-    state.initialPrompt === initialPrompt
+    state.initialPrompt === initialPrompt &&
+    (state.lines === lines ||
+      (state.lines.length === lines.length &&
+        state.lines.every((line, index) => line === lines[index])))
   );
 }
 
 /** Reads a workflow agent transcript, polling only while its agent is live. */
 export function useWorkflowAgentTranscript({
   transcriptDir,
+  pairedRead,
   agentId,
   live,
   enabled,
 }: UseWorkflowAgentTranscriptOptions): WorkflowAgentTranscriptResult {
+  const runKey = pairedRead ? pairedRead.key : transcriptDir;
   const identity =
-    enabled && transcriptDir && agentId.length > 0
-      ? `${transcriptDir}\0${agentId}`
-      : null;
+    enabled && runKey && agentId.length > 0 ? `${runKey}\0${agentId}` : null;
   const [state, setState] = useState<WorkflowAgentTranscriptState>(EMPTY_STATE);
+  // A host may hand a new reader on every render. The read restarts only
+  // when its run or agent changes, and always calls the latest reader.
+  const pairedReadRef = useRef(pairedRead);
+  useEffect((): void => {
+    pairedReadRef.current = pairedRead;
+  });
+  const paired = pairedRead !== undefined;
 
   useEffect((): (() => void) | void => {
-    if (!identity || !transcriptDir || !agentId) {
+    if (!identity || !agentId || (!paired && !transcriptDir)) {
       setState((current) =>
         current.identity === null && !current.loading ? current : EMPTY_STATE,
       );
@@ -80,10 +102,15 @@ export function useWorkflowAgentTranscript({
 
     const readTranscript = async (): Promise<void> => {
       try {
-        const response = await window.api.activity.readWorkflowAgentTranscript({
-          transcriptDir,
-          agentId,
-        });
+        const reader = pairedReadRef.current;
+        const response = reader
+          ? await reader.read(agentId)
+          : transcriptDir
+            ? await window.api.activity.readWorkflowAgentTranscript({
+                transcriptDir,
+                agentId,
+              })
+            : { lines: [] };
         if (cancelled) return;
         const truncated = response.truncated === true;
         setState((current) => {
@@ -142,7 +169,7 @@ export function useWorkflowAgentTranscript({
       cancelled = true;
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [agentId, identity, live, transcriptDir]);
+  }, [agentId, identity, live, paired, transcriptDir]);
 
   if (identity === null) return EMPTY_STATE;
   if (state.identity !== identity) {

@@ -1,16 +1,13 @@
 import { ResourceContextUnavailableError } from './resource-context-error';
 import type { ResourceContextInput } from '@canopy/execution-engine/lib/resource-context-policy';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
-import { getFeatureFlagService } from '../feature-flags';
 import { getWorkspaceContextService } from './workspace-context-service';
 import { getResourceContextPolicyService } from '../services/resource-context-policy-service';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 export function resourceContextEnabled(): boolean {
-  return getFeatureFlagService().isEnabled(
-    CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-  );
+  return organizationProjectsAvailable();
 }
 
 export async function resourceContextSnapshot(): Promise<string> {

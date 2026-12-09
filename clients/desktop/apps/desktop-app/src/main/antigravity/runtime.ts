@@ -1,4 +1,3 @@
-import { assertAntigravityHarnessEnabled } from './feature-flag';
 import { spawnProviderProcess } from '../agent-runs/provider-process-host';
 import { openAntigravityRuntime as openPortableRuntime } from '@canopy/desktop-shared/node/antigravity/runtime';
 export {
@@ -12,14 +11,10 @@ export {
 } from '@canopy/desktop-shared/node/antigravity/runtime';
 
 export function openAntigravityRuntime(
-  input: Omit<
-    Parameters<typeof openPortableRuntime>[0],
-    'spawnProcess' | 'assertEnabled'
-  >,
+  input: Omit<Parameters<typeof openPortableRuntime>[0], 'spawnProcess'>,
 ): ReturnType<typeof openPortableRuntime> {
   return openPortableRuntime({
     ...input,
     spawnProcess: spawnProviderProcess,
-    assertEnabled: assertAntigravityHarnessEnabled,
   });
 }

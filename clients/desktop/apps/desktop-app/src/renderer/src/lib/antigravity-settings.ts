@@ -53,11 +53,8 @@ type FlagReader = Pick<
 >;
 
 export function isAntigravityHarnessReleased(state: FlagReader): boolean {
-  return (
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarness.key) &&
-    state.isEnabled(
-      CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarnessReleased.key,
-    )
+  return state.isEnabled(
+    CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarnessReleased.key,
   );
 }
 

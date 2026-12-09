@@ -24,7 +24,6 @@ import {
   DEFAULT_MOCK_BASE_URL,
   getScenarioActivity,
   registerScenario,
-  ORG_CONTEXT_ENV,
 } from './seeders/index.mjs';
 import { seedChatsSectionFixture } from './seeders/seedChatsSectionFixture.mjs';
 import { seedOrgContextScoping } from './seeders/seedOrgContextScoping.mjs';
@@ -168,8 +167,6 @@ async function openOrganizationCodeCopy(userDataDir, holders) {
     },
   );
   const env = buildSharedContainerE2eEnv(userDataDir, {
-    CANOPY_E2E_CLIENT_FEATURE_FLAGS:
-      ORG_CONTEXT_ENV.CANOPY_E2E_CLIENT_FEATURE_FLAGS,
     CANOPY_E2E_ORG_PROJECT_AUTO_CONVERT: 'off',
   });
   let { electronApp } = await launchCanopy({ userDataDir, env });

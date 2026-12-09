@@ -1,5 +1,3 @@
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useModelCatalogStore } from '@/stores/modelCatalogStore';
 import { useOpenCodeChatAvailable } from './useOpenCodeChatAvailable';
 import { useCopilotChatAvailable } from './useCopilotChatAvailable';
@@ -75,13 +73,9 @@ export function useProviderAvailability(
 export function useProviderAvailabilityForCredits(
   credits: AiCreditsAvailability,
 ): ProviderAvailability {
-  const antigravityEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarness.key),
-  );
-  const antigravityDiscovered = useModelCatalogStore(
+  const antigravity = useModelCatalogStore(
     (state) => (state.snapshot?.antigravity?.length ?? 0) > 0,
   );
-  const antigravity = antigravityEnabled && antigravityDiscovered;
   const opencode = useOpenCodeChatAvailable(true);
   const copilot = useCopilotChatAvailable(true);
   const claudeAuth = useClaudeAuthStatus();

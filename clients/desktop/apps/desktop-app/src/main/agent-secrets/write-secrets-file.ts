@@ -14,9 +14,7 @@ import {
   type ChatSecretScope,
 } from './chat-secret-store';
 import { registerRunningSecretCommand } from './running-commands';
-import { isAgentSecretRequestsEnabled } from './feature-gate';
 import { writePrivateFileAtomically } from './private-file';
-import { SecretToolUnavailableError } from './run-with-secrets';
 import { SecretsFileFormatError, secretsFileText } from './secrets-file-format';
 import {
   AgentSecretToolError,
@@ -246,7 +244,6 @@ async function writeSecretsFileOnce(
   input: WriteSecretsFileInput,
   options: AgentSecretToolCallOptions & { signal: AbortSignal },
 ): Promise<WriteSecretsFileResult> {
-  if (!isAgentSecretRequestsEnabled()) throw new SecretToolUnavailableError();
   // Without secure storage, values live only in this app session: a file
   // would outlive that promise, and its values couldn't be kept to hide it.
   if (getChatSecretStore().storageMode() !== 'encrypted')
@@ -314,7 +311,6 @@ async function writeResolvedSecretsFile(
     );
     if (asked) approvedPaths.add(key);
   }
-  if (!isAgentSecretRequestsEnabled()) throw new SecretToolUnavailableError();
   await assertFolderUnchanged(target, host.root, input.path);
   placement = await gitPlacement(target);
   // The file may have appeared, or changed kind, while the person decided.

@@ -10,10 +10,6 @@ import { ANTIGRAVITY_RUNTIME_VERSION } from '@canopy/desktop-shared/node/antigra
 import { resolveAntigravityExecutable } from '@canopy/desktop-shared/node/antigravity/runtime-resolution';
 import { verifyManagedExecutable } from '@canopy/desktop-shared/node/managed-runtime/verification';
 import { getAntigravityRuntimeRootDir } from '@canopy/execution-engine/pipelines/config-paths';
-import {
-  assertAntigravityHarnessEnabled,
-  isAntigravityHarnessEnabled,
-} from './feature-flag';
 import { getAntigravityRuntimeInstaller } from './runtime-installer';
 import { readPreferencesFileDetailed } from '../lib/preferences-store';
 import { logMainProcessWarn } from '../lib/main-process-logging';
@@ -22,9 +18,7 @@ import { logMainProcessWarn } from '../lib/main-process-logging';
 export async function readAntigravityConnectionEnabled(): Promise<
   boolean | undefined
 > {
-  if (!isAntigravityHarnessEnabled()) return false;
   const { authority, preferences } = await readPreferencesFileDetailed();
-  if (!isAntigravityHarnessEnabled()) return false;
   if (authority === 'unreadable') return undefined;
   return preferences.googleSubscriptionDisconnected !== true;
 }
@@ -314,7 +308,6 @@ export async function installAntigravityRuntime(
   progress: Progress,
 ): Promise<AntigravityRuntimeStatus> {
   if (running) return join(running, operationId, owner, progress);
-  assertAntigravityHarnessEnabled();
   const installer = getAntigravityRuntimeInstaller();
   if (!installer) {
     const status = await readStatus();

@@ -633,7 +633,7 @@ export interface AutomationDefinitionSource {
   origin?: SharedContainerDefinitionOrigin;
   /**
    * Whether the container publishes automations in workflow form
-   * (`canopy-desktop-shared-automations-workflow-form`, CAN-6455). A Cowork
+   * (CAN-6455). A Cowork
    * container then also carries a workflow with a `global` target: a
    * converted chat automation.
    */

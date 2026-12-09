@@ -1,11 +1,9 @@
 import { hasPersonalOrgProjectRelationship } from '../services/org-project-relationship-service';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { readPersonalProjectConversionPolicy } from '../canopy-cloud/personal-organization-upgrade';
 import {
   isOrgProjectSummary,
   type OrgProjectSummary,
 } from '@canopy/protocol/org-projects';
-import { getFeatureFlagService } from '../feature-flags';
 import { getOrgProjectCatalogService } from '../services/org-project-catalog-service';
 import { requestCanopyCloudJson } from '../canopy-cloud/client';
 import { getDesktopOAuthClientDeviceId } from '../canopy-cloud/oauth-login';
@@ -61,6 +59,7 @@ import { app } from 'electron';
 import { parseOrgProjectSetupPause } from './org-project-setup-journal';
 import { reportActivityMove } from './org-project-activity-move-report';
 import { settleAll } from '@canopy/desktop-shared/node/lib/detached-work';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 /** Bounded well inside the server's 15-minute claim lease (see below). */
 export const ORG_PROJECT_CLONE_TIMEOUT_MS = 12 * 60 * 1000;
@@ -319,9 +318,7 @@ export function createProductionDeps(): OrgProjectMaterializationDeps {
       return {
         context: getWorkspaceContextService().getState().context,
         accountId: credentials.account?.id ?? '',
-        enabled: getFeatureFlagService().isEnabled(
-          CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-        ),
+        enabled: organizationProjectsAvailable(),
         capabilities: credentials.capabilities,
       };
     },

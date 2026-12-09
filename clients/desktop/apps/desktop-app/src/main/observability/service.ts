@@ -81,6 +81,7 @@ import type {
   AgentAuditBillingBasis,
   RendererDiagnosticsSummary,
   RemotePushSummary,
+  RemoteRequestSummary,
 } from '@canopy/execution-engine/types/observability';
 import {
   TURN_DISPATCH_PHASES,
@@ -1075,6 +1076,12 @@ export interface AppDiagnosticRecord {
     | 'renderer_frame_summary'
     | 'remote_push_summary'
     /**
+     * What one remote session's requests cost this computer in about 30 s:
+     * per request kind counts and durations, and process-wide read phases.
+     * See `remoteRequestSummary`.
+     */
+    | 'remote_request_summary'
+    /**
      * Remote control's relay connection on this computer opened, closed or
      * could not get a token; durations, counts and close codes only. See
      * `remoteRelayConnection`.
@@ -1432,6 +1439,8 @@ export interface AppDiagnosticRecord {
   rendererSummary?: RendererDiagnosticsSummary;
   /** `remote_push_summary` only; local per-session aggregate without identity. */
   remotePushSummary?: RemotePushSummary;
+  /** `remote_request_summary` only; fixed vocabularies, no identity or arguments. */
+  remoteRequestSummary?: RemoteRequestSummary;
   /** `remote_relay_connection` only; no device, account or token. */
   remoteRelayConnection?: RelayClientDiagnostic;
   /** `remote_session_closed` only; no device or session identifier. */
@@ -3795,7 +3804,6 @@ export class ObservabilityService {
     done: Promise<void>;
   } | null = null;
   private cursorUsage: ProviderUsageSummary | null = null;
-  private unsubscribeCursorRollout: (() => void) | null = null;
   private cursorUsageRefresh: {
     controller: AbortController;
     done: Promise<void>;
@@ -3965,23 +3973,6 @@ export class ObservabilityService {
     await getClaudeSessionCostLedger()
       .load()
       .catch(() => undefined);
-    let cursorEnabled = this.host.cursor.isEnabled();
-    let copilotEnabled = this.host.copilot.isEnabled();
-    this.unsubscribeCursorRollout = this.host.onFeatureFlagsChanged(() => {
-      if (this.disposing) return;
-      const enabled = this.host.cursor.isEnabled();
-      if (enabled !== cursorEnabled) {
-        cursorEnabled = enabled;
-        if (enabled) void this.refreshCursorUsage();
-        else this.invalidateCursorUsage();
-      }
-      const nextCopilotEnabled = this.host.copilot.isEnabled();
-      if (nextCopilotEnabled !== copilotEnabled) {
-        copilotEnabled = nextCopilotEnabled;
-        if (copilotEnabled) void this.refreshCopilotUsage();
-        else this.invalidateCopilotUsage();
-      }
-    });
     this.unsubscribeCopilotUsage = this.host.copilot.onUsageChanged(
       (ready): void => {
         this.invalidateCopilotUsage();
@@ -9208,8 +9199,6 @@ export class ObservabilityService {
     this.clearClaudeUsageRefreshDebounce();
     this.managedDelegationCapture.dispose();
     this.claudeTaskTrackers.clear();
-    this.unsubscribeCursorRollout?.();
-    this.unsubscribeCursorRollout = null;
     this.invalidateCursorUsage();
     this.unsubscribeCopilotUsage?.();
     this.unsubscribeCopilotUsage = null;
@@ -10184,13 +10173,13 @@ export class ObservabilityService {
     );
   }
 
-  /** The Antigravity plan label, only while its master gate is on. */
+  /** The Antigravity plan label, from cached discovery metadata. */
   private antigravityAccountOverview(): Pick<
     AgentUsageOverview,
     'antigravityAccount'
   > {
     const host = this.host.antigravity;
-    const account = host?.isEnabled() ? host.peekAccount() : undefined;
+    const account = host?.peekAccount();
     return account ? { antigravityAccount: account } : {};
   }
 
@@ -10206,17 +10195,10 @@ export class ObservabilityService {
       providers: [
         { ...this.usageProviders.claude },
         { ...this.usageProviders.codex },
-        ...(this.host.copilot.isEnabled() && this.copilotUsage
-          ? [{ ...this.copilotUsage }]
-          : []),
-        ...(this.host.cursor.isEnabled() && this.cursorUsage
-          ? [{ ...this.cursorUsage }]
-          : []),
+        ...(this.copilotUsage ? [{ ...this.copilotUsage }] : []),
+        ...(this.cursorUsage ? [{ ...this.cursorUsage }] : []),
       ],
-      accountSnapshots: accountSnapshots.filter(
-        (snapshot) =>
-          snapshot.provider !== 'cursor' || this.host.cursor.isEnabled(),
-      ),
+      accountSnapshots,
     };
   }
 
@@ -10531,8 +10513,7 @@ export class ObservabilityService {
         ).refreshOpenCodeAccounts();
         break;
       case 'antigravity':
-        if (this.host.antigravity?.isEnabled())
-          await this.host.antigravity.refreshAccount();
+        await this.host.antigravity?.refreshAccount();
         break;
       default:
         throw new Error(
@@ -10620,10 +10601,6 @@ export class ObservabilityService {
 
   private refreshCursorUsage(): Promise<void> {
     if (this.disposing) return Promise.resolve();
-    if (!this.host.cursor.isEnabled()) {
-      this.invalidateCursorUsage();
-      return Promise.resolve();
-    }
     if (this.cursorUsageRefresh) return this.cursorUsageRefresh.done;
     const version = this.beginProviderUsageRefresh('cursor');
     const controller = new AbortController();
@@ -10682,10 +10659,6 @@ export class ObservabilityService {
 
   private refreshCopilotUsage(fresh = false): Promise<void> {
     if (this.disposing) return Promise.resolve();
-    if (!this.host.copilot.isEnabled()) {
-      this.invalidateCopilotUsage();
-      return Promise.resolve();
-    }
     if (this.copilotUsageRefresh && !fresh)
       return this.copilotUsageRefresh.done;
     this.copilotUsageRefresh?.controller.abort();

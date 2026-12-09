@@ -705,7 +705,7 @@ export function persistedParts(
       : {}),
   });
 
-  return message.blocks.flatMap(
+  const blockParts = message.blocks.map(
     (block, blockIndex): RemoteControlChatPart[] => {
       if (block.type === 'delegated_agent_call') {
         const children = relatedMessages.filter(
@@ -1054,6 +1054,38 @@ export function persistedParts(
       return [];
     },
   );
+  // Root text joins `message.text`, not the parts, so the first part written
+  // after it is marked: a view renders the text there, in block order.
+  let textBefore = false;
+  let marked = false;
+  return blockParts.flatMap((parts, blockIndex) => {
+    const block = message.blocks[blockIndex];
+    if (textBefore && !marked && parts[0]) {
+      marked = true;
+      return [{ ...parts[0], followsText: true }, ...parts.slice(1)];
+    }
+    if (block?.type === 'text' && parts.length === 0 && block.text.trim())
+      textBefore = true;
+    return parts;
+  });
+}
+
+/**
+ * A message's parts continued by a later row of the same message, such as a
+ * Claude content block persisted on a row of its own. The first appended
+ * part is marked when the earlier row's text came before it (CAN-9614).
+ */
+export function appendContinuedParts(
+  base: { readonly text: string; readonly parts?: RemoteControlChatPart[] },
+  appended: readonly RemoteControlChatPart[],
+): RemoteControlChatPart[] {
+  const earlier = base.parts ?? [];
+  const [first, ...rest] = appended;
+  return first !== undefined &&
+    base.text.trim() !== '' &&
+    !earlier.some((part) => part.followsText === true)
+    ? [...earlier, { ...first, followsText: true }, ...rest]
+    : [...earlier, ...appended];
 }
 
 /**

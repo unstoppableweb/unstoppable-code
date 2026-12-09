@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { parseWorkflowRunReply } from '@canopy/protocol/remote-control/workflow-run-reply';
 import type {
   ActivityLiveBgTasksChatState,
+  ActivityReadTaskOutputResponse,
   ActivityReadWorkflowAgentTranscriptResponse,
   TrackedPlanData,
   TrackedPlanListWithSkippedResult,
@@ -54,9 +55,12 @@ function pairedLiveTask(value: unknown): ActivityLiveBgTask[] {
     const fieldText = text(value[field]);
     if (fieldText !== null) task[field] = fieldText;
   }
-  const { status } = value;
+  const { status, runId } = value;
   if (status === 'pending' || status === 'running' || status === 'paused')
     task.status = status;
+  // Only a run id, which this window reads the run by (CAN-9441).
+  if (typeof runId === 'string' && /^wf_[A-Za-z0-9_-]{1,128}$/.test(runId))
+    task.runId = runId;
   return [task];
 }
 
@@ -299,6 +303,51 @@ export function pairedWorkflowAgentTranscript(
 ): ActivityReadWorkflowAgentTranscriptResponse {
   const parsed = pairedAgentTranscriptSchema.safeParse(value);
   return parsed.success ? parsed.data : { lines: [] };
+}
+
+// The host sends at most its tail of 2,000 lines in 256 KiB.
+const TASK_OUTPUT_LINE_LIMIT = 2_000;
+const TASK_OUTPUT_BYTE_LIMIT = 1024 * 1024;
+const utf8 = new TextEncoder();
+
+/**
+ * Whether the lines fit in 1 MiB of UTF-8. A line never encodes to fewer
+ * bytes than its length, so one longer than the cap isn't encoded at all.
+ */
+function withinOutputBytes(lines: readonly string[]): boolean {
+  let bytes = 0;
+  for (const line of lines) {
+    if (line.length > TASK_OUTPUT_BYTE_LIMIT) return false;
+    bytes += utf8.encode(line).length;
+    if (bytes > TASK_OUTPUT_BYTE_LIMIT) return false;
+  }
+  return true;
+}
+const byteOffset = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+const pairedTaskOutputSchema = z.union([
+  z.object({
+    status: z.literal('ok'),
+    lines: z
+      .array(z.string())
+      .max(TASK_OUTPUT_LINE_LIMIT)
+      .refine(withinOutputBytes),
+    nextOffset: byteOffset,
+    reset: z.boolean(),
+    truncated: z.boolean(),
+    done: z.boolean(),
+  }),
+  z.object({ status: z.literal('not_found') }),
+]);
+
+/**
+ * A background task's output from that computer (CAN-8752), or not found
+ * outside its schema.
+ */
+export function pairedTaskOutput(
+  value: unknown,
+): ActivityReadTaskOutputResponse {
+  const parsed = pairedTaskOutputSchema.safeParse(value);
+  return parsed.success ? parsed.data : { status: 'not_found' };
 }
 
 /** A chat's workflow run from that computer (CAN-8572), or null. */

@@ -10,44 +10,20 @@ import { spawnProviderProcessDirect } from '../provider-process/spawn';
 import type { AntigravityPromptHost } from '../pipelines/antigravity-prompt-runner';
 import { openAntigravityRuntime } from './runtime';
 import { authorizeAntigravityTool } from './tool-approval';
-import {
-  openCliAntigravityRollout,
-  type CliAntigravityRollout,
-} from './cli-rollout';
 
 /**
  * Run-start check for a workflow that still needs Google: the saved
- * connection and the live rollout, without opening the native runtime.
+ * connection, without opening the native runtime.
  */
 export async function preflightCliAntigravity(
   signal?: AbortSignal,
 ): Promise<void> {
+  signal?.throwIfAborted();
   const preferences = await readHeadlessPreferences();
   if (preferences.googleSubscriptionDisconnected === true)
     throw new Error(
       'This workflow has Google steps. Connect Google before running it.',
     );
-  const lifetime = new AbortController();
-  const scope = signal
-    ? AbortSignal.any([signal, lifetime.signal])
-    : lifetime.signal;
-  const unavailable =
-    'This workflow has Google steps, but Google workflows are unavailable under the current rollout policy.';
-  let rollout: CliAntigravityRollout | undefined;
-  try {
-    rollout = await openCliAntigravityRollout(scope, () => lifetime.abort());
-  } catch (error) {
-    signal?.throwIfAborted();
-    // The rollout's own refusal, an unreadable rollout identity and network
-    // failures all mean availability could not be confirmed.
-    throw Object.assign(new Error(unavailable), { cause: error });
-  }
-  try {
-    if (!rollout.isEnabled()) throw new Error(unavailable);
-  } finally {
-    lifetime.abort();
-    await rollout.close();
-  }
 }
 
 /** Source and packaged CLI use native auth without a desktop process. */
@@ -55,26 +31,23 @@ export function createCliAntigravityHost(
   request: AntigravityPromptRunnerRequest,
 ): AntigravityPromptHost {
   const lifetime = new AbortController();
-  let rollout: CliAntigravityRollout | undefined;
+  let opened = false;
   let watcher: FSWatcher | undefined;
   let signal = lifetime.signal;
   let approval: ReturnType<typeof createHeadlessApprovalSession> | undefined;
   const assertEnabled = async (): Promise<void> => {
     signal.throwIfAborted();
     const preferences = await readHeadlessPreferences();
-    if (
-      preferences.googleSubscriptionDisconnected === true ||
-      !rollout?.isEnabled()
-    )
+    if (preferences.googleSubscriptionDisconnected === true)
       throw new Error(
-        'Google subscription workflows are unavailable under the current connection or rollout policy.',
+        'Google subscription workflows are unavailable under the current connection.',
       );
     signal.throwIfAborted();
   };
   return {
-    // Admission before open checks preferences; live rollout starts in open.
+    // Admission before open checks preferences; the live watch starts in open.
     async assertEnabled() {
-      if (rollout) return assertEnabled();
+      if (opened) return assertEnabled();
       signal.throwIfAborted();
       const preferences = await readHeadlessPreferences();
       if (preferences.googleSubscriptionDisconnected === true)
@@ -82,7 +55,7 @@ export function createCliAntigravityHost(
     },
     async open(input) {
       signal = AbortSignal.any([input.signal, lifetime.signal]);
-      rollout = await openCliAntigravityRollout(signal, () => lifetime.abort());
+      opened = true;
       await assertEnabled();
       watcher = watch(
         getCanopyDataDir(),
@@ -123,10 +96,10 @@ export function createCliAntigravityHost(
       await assertEnabled();
       return result;
     },
-    async dispose() {
+    dispose() {
       lifetime.abort();
       watcher?.close();
-      await rollout?.close();
+      return Promise.resolve();
     },
   };
 }

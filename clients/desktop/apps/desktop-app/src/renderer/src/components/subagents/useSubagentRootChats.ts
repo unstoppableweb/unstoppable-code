@@ -40,7 +40,11 @@ import {
   workflowRunCacheKey,
 } from './workflow-run-cache';
 import { workflowAgentInputState } from './workflow-run-inputs';
-import type { WorkflowRunLocation } from './workflow-run-launches';
+import {
+  collectPairedWorkflowRunLocations,
+  type WorkflowRunLocation,
+} from './workflow-run-launches';
+import { usePairedWorkflowRunReads } from '@/components/activity/usePairedActivityReads';
 import { subagentScopeKey, type SubagentHostScope } from './subagent-scope';
 
 const ROOTS_REFETCH_DELAY_MS = 500;
@@ -347,11 +351,30 @@ function heldCloudLiveKey(
     .join('\n');
 }
 
+/** A root's workflow runs: by dir here, by ids on a paired computer. */
+function rootWorkflowLocations(
+  scope: SubagentHostScope,
+  tab: Exclude<ChatTab, { kind: 'file' }>,
+  localLocations: readonly WorkflowRunLocation[],
+  pairedWorkflowRuns: boolean,
+): readonly WorkflowRunLocation[] {
+  if (isWebCoreScope(scope.projectId)) return [];
+  if (!isPairedComputerId(scope.projectId)) return localLocations;
+  return pairedWorkflowRuns
+    ? collectPairedWorkflowRunLocations(tab.messages, {
+        projectId: scope.projectId,
+        worktreeId: scope.worktreeId,
+        chatId: tab.id,
+      })
+    : [];
+}
+
 function toRootChatSummary(
   scope: SubagentHostScope,
   tabs: readonly ChatTab[],
   snapshot: RootChatsStoreSnapshot,
   processes: readonly BackgroundProcess[],
+  pairedWorkflowRuns: boolean,
 ): readonly SubagentRootChatSummary[] {
   const cloud = isWebCoreScope(scope.projectId);
   const paired = isPairedComputerId(scope.projectId);
@@ -372,9 +395,14 @@ function toRootChatSummary(
       backgroundStatuses.get(`${tab.id}\u0000${toolUseId}`),
     );
     const { native } = summary;
-    // Workflow runs are pipelines on this computer; cloud and paired roots have none.
-    const hasWorkflowLaunch = !cloud && !paired && summary.hasWorkflowLaunches;
-    const workflowLocations = cloud || paired ? [] : summary.workflowLocations;
+    const hasWorkflowLaunch =
+      !cloud && (!paired || pairedWorkflowRuns) && summary.hasWorkflowLaunches;
+    const workflowLocations = rootWorkflowLocations(
+      scope,
+      tab,
+      summary.workflowLocations,
+      pairedWorkflowRuns,
+    );
     const managed = cloud
       ? cloudRootDelegates(scope, tab)
       : rootsByChat.get(tab.id);
@@ -515,18 +543,34 @@ export function useSubagentRootChats(
     getHeldLiveKey,
   );
 
+  const pairedWorkflowRuns =
+    usePairedWorkflowRunReads(scope.projectId) === 'served';
   const workflowLocations = useMemo((): readonly WorkflowRunLocation[] => {
-    if (!enabled || !loaded.hydrated || cloud || paired) return [];
+    if (!enabled || !loaded.hydrated || cloud) return [];
+    if (paired && !pairedWorkflowRuns) return [];
     const locations = new Map<string, WorkflowRunLocation>();
     for (const tab of loaded.tabs) {
       if (tab.kind === 'file') continue;
-      for (const location of subagentRootSummary(tab).workflowLocations) {
+      for (const location of rootWorkflowLocations(
+        scope,
+        tab,
+        paired ? [] : subagentRootSummary(tab).workflowLocations,
+        pairedWorkflowRuns,
+      )) {
         const key = workflowRunCacheKey(location);
         if (!locations.has(key)) locations.set(key, location);
       }
     }
     return Array.from(locations.values());
-  }, [cloud, enabled, loaded.hydrated, loaded.tabs, paired]);
+  }, [
+    cloud,
+    enabled,
+    loaded.hydrated,
+    loaded.tabs,
+    paired,
+    pairedWorkflowRuns,
+    scope,
+  ]);
   const workflowLocationKeys = useMemo(
     () =>
       JSON.stringify(
@@ -559,11 +603,18 @@ export function useSubagentRootChats(
     void workflowCacheVersion;
     void heldLiveKey;
     return enabled && loaded.hydrated
-      ? toRootChatSummary(scope, loaded.tabs, snapshot, backgroundProcesses)
+      ? toRootChatSummary(
+          scope,
+          loaded.tabs,
+          snapshot,
+          backgroundProcesses,
+          pairedWorkflowRuns,
+        )
       : [];
   }, [
     backgroundProcesses,
     enabled,
+    pairedWorkflowRuns,
     heldLiveKey,
     loaded.hydrated,
     loaded.tabs,

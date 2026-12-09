@@ -41,7 +41,7 @@ export type VoiceModel = z.output<typeof VoiceModelSchema>;
 
 /**
  * As `core.dictation.model.status.get` reports its model: `unsupported`
- * while this host offers no voice features (the voice flag is off), then
+ * while this host offers no voice features, then
  * `notInstalled`, `downloading`, `verifying`, `installed` or `failed`.
  */
 export const VoiceModelStatusSchema = z.strictObject({

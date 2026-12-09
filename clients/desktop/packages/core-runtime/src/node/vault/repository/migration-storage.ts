@@ -435,7 +435,14 @@ export function createMigrationStorage(
                 ? {
                     ...item,
                     disposition: 'cancelled' as const,
-                    cancellationReason: 'generation-superseded',
+                    // build-superseded only for another build's attempt that
+                    // never committed (CAN-9055 Q9); a new generation over a
+                    // committed copy is a generation supersede.
+                    cancellationReason:
+                      item.identity.build !== identity.build &&
+                      item.state === 'not_started'
+                        ? 'build-superseded'
+                        : 'generation-superseded',
                   }
                 : item,
             ),

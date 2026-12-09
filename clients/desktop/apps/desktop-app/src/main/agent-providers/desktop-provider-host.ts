@@ -1,4 +1,3 @@
-import { isAntigravityHarnessEnabled } from '../antigravity/feature-flag';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { WorkerAgentProviderHost } from '@canopy/core-runtime/node/agent/providers';
 import {
@@ -13,11 +12,8 @@ import { isOllamaSupportedOnPlatform } from '@canopy/desktop-shared/platform-cap
 import type { ModelRegistrySnapshot } from '@canopy/desktop-shared/types';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
-import { isCopilotHarnessEnabled } from '../copilot/feature-flag';
-import { isCursorHarnessEnabled } from '../cursor/feature-flag';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { isModelBlockedByCurrentPolicy } from '../lib/model-policy-state';
-import { isOpenCodeHarnessEnabled } from '../opencode/feature-flag';
 import {
   availabilityAuthState,
   nativeAuthState,
@@ -107,14 +103,7 @@ const productionSources = {
   },
   platformSupported: readPlatformSupport,
   async supported(): Promise<Readonly<Record<WorkerAgentProviderId, boolean>>> {
-    const platform = await readPlatformSupport();
-    return {
-      ...platform,
-      antigravity: isAntigravityHarnessEnabled() && platform.antigravity,
-      cursor: isCursorHarnessEnabled() && platform.cursor,
-      copilot: isCopilotHarnessEnabled() && platform.copilot,
-      opencode: isOpenCodeHarnessEnabled() && platform.opencode,
-    };
+    return readPlatformSupport();
   },
   async readAuthState(
     provider: WorkerAgentProviderId,

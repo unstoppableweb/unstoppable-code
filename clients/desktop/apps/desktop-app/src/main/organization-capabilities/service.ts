@@ -42,11 +42,11 @@ import {
 import {
   agentResourceContextEnabled,
   agentResourceContextSettledOff,
-  onAgentResourceContextFlagChanged,
 } from '../agents/resource-lanes';
 import {
   createWebCoreOrganizationCapabilityCalls,
   type OrganizationCapabilityCalls,
+  type OrganizationCapabilityRead,
 } from './web-core-calls';
 
 // ---------------------------------------------------------------------------
@@ -368,6 +368,40 @@ export function createOrganizationCapabilityService(deps: {
    * the cache) but not removed while the install that made them runs.
    */
   const installingAgents = new Set<string>();
+  /**
+   * The status path's live project access reads, shared per project for the
+   * account they were read for: every installed-items sweep asks for each
+   * organization project, and each read opens its own web core connection.
+   */
+  // shortcut: at most one read per org project per FRESH_FOR_MS per account while cached (each answered refresh adds at most one); one connection per sweep is deferred.
+  let accessAccountId: string | null = null;
+  const accessReads = new Map<
+    string,
+    {
+      readonly at: number;
+      readonly read: Promise<
+        OrganizationCapabilityRead<CatalogProjectSetupGetResult>
+      >;
+    }
+  >();
+
+  function projectAccess(
+    accountId: string,
+    projectId: string,
+  ): Promise<OrganizationCapabilityRead<CatalogProjectSetupGetResult>> {
+    if (accessAccountId !== accountId) {
+      accessReads.clear();
+      accessAccountId = accountId;
+    }
+    const shared = accessReads.get(projectId);
+    if (shared && now() - shared.at <= FRESH_FOR_MS) return shared.read;
+    const read = deps.calls.projectSetup(projectId);
+    // Each caller awaits `read`; a failure is kept for the window too, and this
+    // only stops it from being reported as unhandled meanwhile.
+    read.catch(() => undefined);
+    accessReads.set(projectId, { at: now(), read });
+    return read;
+  }
 
   const snapshots = (): Promise<Map<string, OrganizationCapabilitySnapshot>> =>
     (loaded ??= deps.store.read().then((cache) => {
@@ -610,6 +644,9 @@ export function createOrganizationCapabilityService(deps: {
       return inOrganizationQueue(scope.organizationId, async () => {
         // A read made for one account is never published for another.
         if ((await deps.accountId()) !== accountId) return null;
+        // This read is newer than the status path's shared one: the sweep it
+        // tells of reads access again, whichever way the answer went.
+        if (scope.projectId !== null) accessReads.delete(scope.projectId);
         if (result.kind !== 'ok') {
           // The account may no longer read this set, or the web serves none:
           // nothing from before keeps applying, and unused copies go.
@@ -717,16 +754,19 @@ export function createOrganizationCapabilityService(deps: {
     const scope = organizationCapabilityScope(connectorScope);
     if (!scope) return undefined;
     const accountId = await deps.accountId();
-    if (accountId === null) return undefined;
+    if (accountId === null) {
+      accessReads.clear();
+      return undefined;
+    }
     if (scope.projectId !== null) {
-      const authorization = await deps.calls.projectSetup(scope.projectId);
+      const authorization = await projectAccess(accountId, scope.projectId);
       if (authorization.kind === 'refused') return null;
       if (authorization.kind === 'unavailable') return undefined;
     }
     const key = organizationCapabilityScopeKey(scope);
-    // Observe the next published layer, including the first one. The live
-    // project read above confirms access; status does not install its result,
-    // refresh copies, or update a workspace's grants.
+    // Observe the next published layer, including the first one. The project
+    // read above (at most FRESH_FOR_MS old) confirms access; status does not
+    // install its result, refresh copies, or update a workspace's grants.
     noteReader(key, workspaceId);
     const known = await snapshots();
     if (accountId !== (await deps.accountId())) return undefined;
@@ -1059,20 +1099,16 @@ export function refreshProjectCapabilities(projectId: string): Promise<void> {
 }
 
 /**
- * Removes the organization's Agent copies once organization projects are
- * known to be off (CAN-6237, phase 10a), checked now and on each flag
- * change, so none stays usable in a Personal workspace. Nothing runs while
- * the flag is on or not known yet.
+ * Removes the organization's Agent copies when this build has no
+ * organization projects (local-only, CAN-6237 phase 10a), so none stays
+ * usable in a Personal workspace. Does nothing where organization projects
+ * are available.
  */
-export function watchOrganizationAgentsFlag(): () => void {
-  const check = (): void => {
-    if (!agentResourceContextSettledOff()) return;
-    void productionService()
-      .reconcileAgents()
-      .catch(() => undefined);
-  };
-  check();
-  return onAgentResourceContextFlagChanged(check);
+export function reconcileOrganizationAgentsWhenUnavailable(): void {
+  if (!agentResourceContextSettledOff()) return;
+  void productionService()
+    .reconcileAgents()
+    .catch(() => undefined);
 }
 
 /**

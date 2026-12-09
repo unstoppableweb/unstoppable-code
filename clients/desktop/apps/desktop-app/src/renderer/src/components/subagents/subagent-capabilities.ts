@@ -14,6 +14,7 @@ import {
   useWebCoreServedOperationsKnown,
 } from '@/lib/web-core-served-operations';
 import type { SubagentHostScope } from './subagent-scope';
+import { usePairedWorkflowRunReads } from '@/components/activity/usePairedActivityReads';
 
 /** The viewer's flags for a host, before any per-subagent narrowing. */
 export function subagentViewerCapabilitiesFrom(
@@ -38,10 +39,12 @@ export function useSubagentViewerCapabilities(
   scope: SubagentHostScope,
 ): SubagentViewerCapabilities {
   const capabilities = useScopeCapabilities({ projectId: scope.projectId });
-  return useMemo(
-    () => subagentViewerCapabilitiesFrom(capabilities),
-    [capabilities],
-  );
+  // A paired run opens read only where served; Stop stays local (CAN-9433).
+  const pairedRuns = usePairedWorkflowRunReads(scope.projectId) === 'served';
+  return useMemo(() => {
+    const flags = subagentViewerCapabilitiesFrom(capabilities);
+    return pairedRuns ? { ...flags, openWorkflow: true } : flags;
+  }, [capabilities, pairedRuns]);
 }
 
 /**

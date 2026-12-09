@@ -447,10 +447,8 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         worktreeId: 'my-worktree',
       },
       keywords: ['code graph', 'symbols', 'dependencies', 'impact', 'review'],
-      requiredFeatureFlag:
-        CLIENT_FEATURE_FLAGS.canopyDesktopWorkspaceCodeGraph.key,
       notes: [
-        'Supply a real Code worktree. Cowork and assistant entries are unavailable. Workspace Code Graph preferences and the live feature flag are enforced by the shared runtime.',
+        'Supply a real Code worktree. Cowork and assistant entries are unavailable. Workspace Code Graph preferences are enforced by the shared runtime.',
         'Start with code-graph.get_context; build a missing or stale graph before querying it.',
       ],
     },
@@ -465,10 +463,8 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         worktreeId: 'my-worktree',
       },
       keywords: ['code graph', 'symbols', 'dependencies', 'impact', 'review'],
-      requiredFeatureFlag:
-        CLIENT_FEATURE_FLAGS.canopyDesktopWorkspaceCodeGraph.key,
       notes: [
-        'Supply a real Code worktree. Cowork and assistant entries are unavailable. Workspace Code Graph preferences and the live feature flag are enforced by the shared runtime.',
+        'Supply a real Code worktree. Cowork and assistant entries are unavailable. Workspace Code Graph preferences are enforced by the shared runtime.',
         'Start with code-graph.get_context; build a missing or stale graph before querying it.',
       ],
     },
@@ -537,10 +533,8 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         target: 'src/main.ts::run',
       },
       keywords: ['code graph', 'symbols', 'dependencies', 'impact', 'review'],
-      requiredFeatureFlag:
-        CLIENT_FEATURE_FLAGS.canopyDesktopWorkspaceCodeGraph.key,
       notes: [
-        'Supply a real Code worktree. Cowork and assistant entries are unavailable. Workspace Code Graph preferences and the live feature flag are enforced by the shared runtime.',
+        'Supply a real Code worktree. Cowork and assistant entries are unavailable. Workspace Code Graph preferences are enforced by the shared runtime.',
         'Start with code-graph.get_context; build a missing or stale graph before querying it.',
       ],
     },
@@ -572,10 +566,8 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         query: 'run',
       },
       keywords: ['code graph', 'symbols', 'dependencies', 'impact', 'review'],
-      requiredFeatureFlag:
-        CLIENT_FEATURE_FLAGS.canopyDesktopWorkspaceCodeGraph.key,
       notes: [
-        'Supply a real Code worktree. Cowork and assistant entries are unavailable. Workspace Code Graph preferences and the live feature flag are enforced by the shared runtime.',
+        'Supply a real Code worktree. Cowork and assistant entries are unavailable. Workspace Code Graph preferences are enforced by the shared runtime.',
         'Start with code-graph.get_context; build a missing or stale graph before querying it.',
       ],
     },
@@ -606,10 +598,8 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         qualifiedName: 'src/main.ts::run',
       },
       keywords: ['code graph', 'symbols', 'dependencies', 'impact', 'review'],
-      requiredFeatureFlag:
-        CLIENT_FEATURE_FLAGS.canopyDesktopWorkspaceCodeGraph.key,
       notes: [
-        'Supply a real Code worktree. Cowork and assistant entries are unavailable. Workspace Code Graph preferences and the live feature flag are enforced by the shared runtime.',
+        'Supply a real Code worktree. Cowork and assistant entries are unavailable. Workspace Code Graph preferences are enforced by the shared runtime.',
         'Start with code-graph.get_context; build a missing or stale graph before querying it.',
       ],
     },
@@ -652,10 +642,8 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         target: 'src/main.ts::run',
       },
       keywords: ['code graph', 'symbols', 'dependencies', 'impact', 'review'],
-      requiredFeatureFlag:
-        CLIENT_FEATURE_FLAGS.canopyDesktopWorkspaceCodeGraph.key,
       notes: [
-        'Supply a real Code worktree. Cowork and assistant entries are unavailable. Workspace Code Graph preferences and the live feature flag are enforced by the shared runtime.',
+        'Supply a real Code worktree. Cowork and assistant entries are unavailable. Workspace Code Graph preferences are enforced by the shared runtime.',
         'Start with code-graph.get_context; build a missing or stale graph before querying it.',
       ],
     },
@@ -691,10 +679,8 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         worktreeId: 'my-worktree',
       },
       keywords: ['code graph', 'symbols', 'dependencies', 'impact', 'review'],
-      requiredFeatureFlag:
-        CLIENT_FEATURE_FLAGS.canopyDesktopWorkspaceCodeGraph.key,
       notes: [
-        'Supply a real Code worktree. Cowork and assistant entries are unavailable. Workspace Code Graph preferences and the live feature flag are enforced by the shared runtime.',
+        'Supply a real Code worktree. Cowork and assistant entries are unavailable. Workspace Code Graph preferences are enforced by the shared runtime.',
         'Start with code-graph.get_context; build a missing or stale graph before querying it.',
       ],
     },
@@ -736,10 +722,8 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         worktreeId: 'my-worktree',
       },
       keywords: ['code graph', 'symbols', 'dependencies', 'impact', 'review'],
-      requiredFeatureFlag:
-        CLIENT_FEATURE_FLAGS.canopyDesktopWorkspaceCodeGraph.key,
       notes: [
-        'Supply a real Code worktree. Cowork and assistant entries are unavailable. Workspace Code Graph preferences and the live feature flag are enforced by the shared runtime.',
+        'Supply a real Code worktree. Cowork and assistant entries are unavailable. Workspace Code Graph preferences are enforced by the shared runtime.',
         'Start with code-graph.get_context; build a missing or stale graph before querying it.',
       ],
     },
@@ -776,10 +760,8 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         worktreeId: 'my-worktree',
       },
       keywords: ['code graph', 'symbols', 'dependencies', 'impact', 'review'],
-      requiredFeatureFlag:
-        CLIENT_FEATURE_FLAGS.canopyDesktopWorkspaceCodeGraph.key,
       notes: [
-        'Supply a real Code worktree. Cowork and assistant entries are unavailable. Workspace Code Graph preferences and the live feature flag are enforced by the shared runtime.',
+        'Supply a real Code worktree. Cowork and assistant entries are unavailable. Workspace Code Graph preferences are enforced by the shared runtime.',
         'Start with code-graph.get_context; build a missing or stale graph before querying it.',
       ],
     },
@@ -1438,8 +1420,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     {
       type: 'navigation.open_code_graph',
       category: 'navigation',
-      requiredFeatureFlag:
-        CLIENT_FEATURE_FLAGS.canopyDesktopWorkspaceCodeGraph.key,
       summary:
         'Open the Code Graph detail panel in the requested project settings modal.',
       fields: [
@@ -1477,7 +1457,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     },
     {
       type: 'account_proxy.set_routing',
-      requiredFeatureFlag: CLIENT_FEATURE_FLAGS.canopyDesktopAccountProxy.key,
       category: 'settings',
       summary:
         "Choose what goes through the connected account proxy on this device: Claude and Codex chats, subagents, and pipeline steps, and whether each chat's id is sent so the server keeps the chat on one account. Pass only the settings to change. Read the current values with account_proxy.status. Connecting stays with the user in Settings → Providers → Multi-account proxy.",
@@ -1513,7 +1492,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     },
     {
       type: 'account_proxy.status',
-      requiredFeatureFlag: CLIENT_FEATURE_FLAGS.canopyDesktopAccountProxy.key,
       category: 'settings',
       summary:
         "Read the account proxy (CLIProxyAPI): whether it is turned on, the connected server, its version, every account it shares with status, cooldown, and 5-hour and weekly limits, and its routing. Read-only. To connect, turn off, or remove an account, open Settings → Providers → Multi-account proxy with navigation.open_settings section 'account-proxy' and let the user act.",
@@ -1540,8 +1518,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     },
     {
       type: 'opencode.connection',
-      requiredFeatureFlag:
-        CLIENT_FEATURE_FLAGS.canopyDesktopOpenCodeHarness.key,
       category: 'settings',
       summary:
         'Manage the OpenCode runtime: read status, discover models, connect, cancel setup, or disconnect. Connect downloads the verified runtime and enables OpenCode after discovery succeeds. Upstream provider authentication is separate.',
@@ -1572,7 +1548,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     },
     {
       type: 'cursor.connection',
-      requiredFeatureFlag: CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.key,
       category: 'settings',
       summary:
         'Open Cursor settings and connect, disconnect, change the signed-in Cursor account, or cancel setup through the visible panel. Connecting downloads the tested runtime on demand and may open browser sign-in; changing the account signs the Cursor CLI on this machine out first.',
@@ -1610,7 +1585,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     },
     {
       type: 'cursor.approval_check',
-      requiredFeatureFlag: CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.key,
       category: 'settings',
       summary:
         'Open Cursor settings and run or stop the local Cursor approval diagnostic with the executable already entered by the user. Available only in local development builds on macOS.',
@@ -1656,7 +1630,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     },
     {
       type: 'workspace_context.switch',
-      requiredFeatureFlag: CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
       category: 'navigation',
       summary:
         'Switch the sidebar between Personal projects and one organization the account belongs to.',
@@ -1697,7 +1670,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       type: 'settings.personalCatalog.set',
       category: 'settings',
       summary: 'Turn private Personal project catalog enrollment on or off.',
-      requiredFeatureFlag: CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
       fields: [
         field(
           'enabled',
@@ -1974,8 +1946,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'Turning it off deletes the local request history used for suggestions and clears open ones; dismissed and accepted suggestions stay resolved.',
         'Rejected while skill suggestions are not available on this desktop. Change it only when the user asks.',
       ],
-      requiredFeatureFlag:
-        CLIENT_FEATURE_FLAGS.canopyDesktopSkillSuggestions.key,
     },
     {
       type: 'settings.get_handoff_model',
@@ -2784,8 +2754,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'Only lists suggestions for the active work owner (personal or the selected organization) and never private-workspace ones; otherSuggestionCount counts the rest, which the user can see with skill_suggestions.open.',
         'Use skill_suggestions.open to show them to the user, who creates or dismisses each one.',
       ],
-      requiredFeatureFlag:
-        CLIENT_FEATURE_FLAGS.canopyDesktopSkillSuggestions.key,
     },
     {
       type: 'skill_suggestions.open',
@@ -2803,8 +2771,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       notes: [
         'The user creates or dismisses each suggestion there. Creating one opens a drafting chat.',
       ],
-      requiredFeatureFlag:
-        CLIENT_FEATURE_FLAGS.canopyDesktopSkillSuggestions.key,
     },
     {
       type: 'skills.open_viewer',
@@ -3100,8 +3066,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     {
       type: 'mcp.account_connect',
       category: 'plugins',
-      requiredFeatureFlag:
-        CLIENT_FEATURE_FLAGS.canopySharedMcpAccountConnections.key,
       summary:
         'Connect an account MCP server from the visible Customize MCP servers surface. Open plugins.open_management with section mcp and read current UI state first. Setup opens for endpoint or fresh credential entry; credentials never come from the device copy.',
       fields: [
@@ -3121,8 +3085,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     {
       type: 'mcp.account_reconnect',
       category: 'plugins',
-      requiredFeatureFlag:
-        CLIENT_FEATURE_FLAGS.canopySharedMcpAccountConnections.key,
       summary:
         'Reconnect an account MCP server from the visible Customize MCP servers surface. Open plugins.open_management with section mcp and read current UI state first. Setup opens for endpoint or fresh credential entry; credentials never come from the device copy.',
       fields: [field('serverId', 'string', true, 'Visible MCP row id.')],
@@ -3135,8 +3097,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     {
       type: 'mcp.account_disconnect',
       category: 'plugins',
-      requiredFeatureFlag:
-        CLIENT_FEATURE_FLAGS.canopySharedMcpAccountConnections.key,
       summary:
         'Disconnect an account MCP server from the visible Customize MCP servers surface. Open plugins.open_management with section mcp and read current UI state first. Setup opens for endpoint or fresh credential entry; credentials never come from the device copy.',
       fields: [field('serverId', 'string', true, 'Visible MCP row id.')],
@@ -3149,8 +3109,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     {
       type: 'mcp.account_promote',
       category: 'plugins',
-      requiredFeatureFlag:
-        CLIENT_FEATURE_FLAGS.canopySharedMcpAccountConnections.key,
       summary:
         'Make a local MCP server available in cloud from the visible Customize MCP servers surface. Open plugins.open_management with section mcp and read current UI state first. Curated servers open setup for endpoint or fresh credential entry. A custom HTTPS server opens the Move to your cloud account confirmation (mcpAccountConnections.promoteDialogOpen), which says its URL, headers, and access token move with it and lets the user clear or replace the token; nothing is sent until the user confirms. One with a header the cloud refuses or a local address stays on the device. One with more than one configuration is refused with that reason, since a move carries a single configuration.',
       fields: [
@@ -3170,8 +3128,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     {
       type: 'mcp.account_edit',
       category: 'plugins',
-      requiredFeatureFlag:
-        CLIENT_FEATURE_FLAGS.canopySharedMcpAccountConnections.key,
       summary:
         "Open the editor for a custom cloud MCP server from the visible MCP panel, like its Edit button. Open plugins.open_management with section mcp and read current UI state first. The editor's Scope control moves the server between the cloud account and this device; each move asks the user to confirm, which mcpServerEditor.moveToDeviceDialogOpen and mcpServerEditor.moveToCloudDialogOpen report. A move to the cloud account carries the server's URL, headers, and access token. When mcpServerEditor.moveDropsStoredHeaders is true, the cloud's stored headers can't come along: the user enters them again or ticks Move without its stored headers. The user saves and confirms.",
       fields: [
@@ -4098,7 +4054,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
       notes: [
         'Creates by name only. Existing folders and folder imports belong in the Add project dialog; folderPath and localWorkspaceId are not supported.',
         'Wait for selected-context hydration. Creation uses the captured context and refuses a context change before mutation; it never switches context or falls back to Personal after an organization failure.',
-        'Personal creation remains available when organization projects are disabled. Organization creation requires the organization-project flag and member Code eligibility; existing organization repository restrictions still apply.',
+        'Personal creation remains available when organization projects are disabled. Organization creation requires organization projects (unavailable in a local-only build) and member Code eligibility; existing organization repository restrictions still apply.',
         `Each member can have up to ${MEMBER_ORG_PROJECT_LIMIT} private projects per organization.`,
         'Creation from chat does not open the project, so the person keeps their current view; the new project appears in the project list. Add its repositories with workspace.add_repo.',
         "state: 'setup-failed' means creation partially completed. Use Try again in the existing Add project dialog; do not use org_project.setup_start or create another project as recovery.",
@@ -4228,7 +4184,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     {
       type: 'workspace.open_add_dialog',
       category: 'workspace',
-      requiredFeatureFlag: CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
       summary: 'Open Add project in the selected context.',
       fields: [],
       example: { type: 'workspace.open_add_dialog' },
@@ -4253,7 +4208,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     {
       type: 'workspace.add_org_project',
       category: 'workspace',
-      requiredFeatureFlag: CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
       summary:
         'Add an organization project to this computer, as Add in the Add project dialog does: list it, then set it up.',
       fields: [
@@ -4278,7 +4232,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     {
       type: 'workspace.find_repository_owner',
       category: 'workspace',
-      requiredFeatureFlag: CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
       summary:
         'Ask which of your organizations holds a repository you are about to add or just imported, by its folder path or clone URL.',
       fields: [
@@ -4404,7 +4357,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     {
       type: 'org_project.open_move_to_organization',
       category: 'workspace',
-      requiredFeatureFlag: CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
       summary:
         'Open the Move to organization dialog for a Personal project so the user can pick one of their organizations and confirm the move.',
       fields: [
@@ -4438,7 +4390,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     {
       type: 'org_project.create_cowork',
       category: 'workspace',
-      requiredFeatureFlag: CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
       summary:
         'Create your own private Cowork project in the selected organization.',
       fields: [
@@ -4470,7 +4421,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     {
       type: 'org_project.create_code',
       category: 'workspace',
-      requiredFeatureFlag: CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
       summary:
         'Create your own private Code project in the selected organization, from a git repository folder or as a new empty repository.',
       fields: [
@@ -4649,7 +4599,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
           'select',
           'boolean',
           false,
-          'Whether to select the new worktree after creation. Defaults to true.',
+          'Whether to select the new worktree after creation. Defaults to false, so the person keeps their current view; set true only when the person asked to go to it.',
         ),
       ],
       example: {
@@ -4725,7 +4675,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
           'select',
           'boolean',
           false,
-          'Whether to select the new worktree after creation. Defaults to true.',
+          'Whether to select the new worktree after creation. Defaults to false, so the person keeps their current view; set true only when the person asked to go to it.',
         ),
       ],
       example: {
@@ -4764,8 +4714,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     {
       type: 'worktree.set_notification_level',
       category: 'worktree',
-      requiredFeatureFlag:
-        CLIENT_FEATURE_FLAGS.canopySharedSpaceNotificationSettings.key,
       summary:
         "Set how much a worktree or Cowork task notifies the signed-in user: all activity (the default), only what needs their attention, or mute. Saves the user's own server-stored choice, the same one as the row menu.",
       fields: [
@@ -5636,7 +5584,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     {
       type: 'github.split_pr',
       category: 'worktree',
-      requiredFeatureFlag: CLIENT_FEATURE_FLAGS.canopyDesktopPrSplit.key,
       summary: `Start splitting a large open PR into a stack of smaller PRs for a ${WORKTREE_LABEL} entry (worktree), matching the PR activity panel's Split PR button.`,
       fields: [PROJECT_FIELD, WORKTREE_FIELD],
       example: {
@@ -5785,7 +5732,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         worktreeId: 'worktree-1',
       },
       keywords: ['start page', 'open on start', 'project home'],
-      requiredFeatureFlag: CLIENT_FEATURE_FLAGS.canopyDesktopStartPage.key,
     },
     {
       type: 'workspace.set_start_page',
@@ -5813,7 +5759,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         },
       ],
       keywords: ['start page', 'set as start page', 'project home', 'README'],
-      requiredFeatureFlag: CLIENT_FEATURE_FLAGS.canopyDesktopStartPage.key,
     },
     {
       type: 'workspace.read_readiness',
@@ -10854,7 +10799,7 @@ const PAGES_REQUIRING_AVAILABILITY: ReadonlySet<NavigationPage> =
     'statistics',
     'audit',
     'workers',
-    // Behind `canopy-shared-artifacts` (CAN-8018).
+    // Hosted: off in a local-only build (CAN-8018).
     'shared-artifacts',
     // The Bots list, behind the Bots Labs experiment (BOTS-08).
     'bots',
@@ -10872,13 +10817,6 @@ function projectPageAvailability(
   input: SearchAppAdvisorActionsInput,
 ): AppAdvisorActionCatalogEntry | undefined {
   if (entry.type.startsWith('agents.')) {
-    if (
-      input.featureFlags?.[
-        CLIENT_FEATURE_FLAGS.canopySharedCustomAgents.key
-      ] !== true
-    ) {
-      return undefined;
-    }
     // Only navigation depends on a page. Local and shared resource operations
     // keep their own authorization, even when Marketplace is unavailable.
     if (

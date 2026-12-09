@@ -49,7 +49,6 @@ import {
   runReplyModel,
 } from '../voice-call/provider-language-model';
 import { remoteBridgeOfCaller } from '../canopy-runtime/desktop-ipc-caller';
-import { voiceFeaturesEnabled } from './voice-features';
 
 /** The longest a voice agent model run may take before it is abandoned. */
 const MODEL_TIMEOUT_MS = 60_000;
@@ -237,7 +236,8 @@ export function sentMessageIdIn(
 export function createDesktopVoiceAgentHost(): CoreVoiceConversationHost {
   const reads = createOrchestratorChatReads('voice-mode');
   return {
-    enabled: voiceFeaturesEnabled,
+    // Desktop voice features are always on (CAN-8466).
+    enabled: () => true,
     productName: BRAND.displayName,
     async chatContext(target, reader) {
       // A phone that lost its pairing reads nothing (CAN-8781).

@@ -1,8 +1,6 @@
 import { useCallback, useState } from 'react';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { newestUsageUpdate } from '@canopy/ui-shared';
 import { useObservabilityStore } from '@/stores/observabilityStore';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import {
   refreshAccountProxyStatus,
   useAccountProxyStore,
@@ -12,14 +10,6 @@ import {
   useAiCreditsUsage,
 } from '@/hooks/useAiCreditsUsage';
 import { selectAccountProviderUsageSummaries } from './ProviderUsageCards';
-
-function harnessEnabled(
-  flag: Parameters<
-    ReturnType<typeof useFeatureFlagsStore.getState>['isEnabled']
-  >[0],
-): boolean {
-  return useFeatureFlagsStore.getState().isEnabled(flag);
-}
 
 /**
  * Read every usage group a Usage surface shows again: each provider, the
@@ -38,22 +28,13 @@ export async function refreshAllUsage(isActive: () => boolean): Promise<void> {
   const { usage, refreshProviderUsage } = useObservabilityStore.getState();
   const reads: Promise<unknown>[] = selectAccountProviderUsageSummaries(
     usage,
-    harnessEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.key),
-    harnessEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarness.key),
   ).map((provider) => refreshProviderUsage(provider.provider));
-  if (
-    usage.openCodeAccounts &&
-    harnessEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopOpenCodeHarness.key)
-  ) {
+  if (usage.openCodeAccounts) {
     reads.push(refreshProviderUsage('opencode'));
   }
   // Antigravity's plan is held only in memory, so a restart leaves it empty
   // until this read; main skips it once a plan was read this launch.
-  if (
-    harnessEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarness.key)
-  ) {
-    reads.push(refreshProviderUsage('antigravity'));
-  }
+  reads.push(refreshProviderUsage('antigravity'));
   if (useAccountProxyStore.getState().status !== null) {
     reads.push(refreshAccountProxyStatus());
   }

@@ -11,7 +11,6 @@ import {
   subscribeAmbientSecretEnvStatus,
 } from './ambient-env';
 import { getChatSecretStore, type ChatSecretScope } from './chat-secret-store';
-import { isAgentSecretRequestsEnabled } from './feature-gate';
 
 /*
  * The Secrets chip (PLAN.md §6.8, mockups §2): the chat's held secrets by
@@ -32,7 +31,6 @@ function scopeOf(request: AgentSecretsChatScope): ChatSecretScope {
 export async function listChatSecrets(
   request: AgentSecretsChatScope,
 ): Promise<AgentSecretsListResponse> {
-  if (!isAgentSecretRequestsEnabled()) return { secrets: [], ambient: 'none' };
   const scope = scopeOf(request);
   try {
     const [secrets, ambient] = await Promise.all([

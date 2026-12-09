@@ -569,7 +569,8 @@ export async function openAntigravityRuntime(input: {
   cwd: string;
   profile?: string;
   spawnProcess: ProviderProcessSpawner;
-  assertEnabled: () => void | Promise<void>;
+  /** A host's live admission check (connection preference), rerun between launch steps. */
+  assertEnabled?: () => void | Promise<void>;
   signal?: AbortSignal;
   environment?: Record<string, string>;
   owner: ProviderProcessOwner;
@@ -586,7 +587,7 @@ export async function openAntigravityRuntime(input: {
   managedRootDir?: string;
 }): Promise<AntigravityRuntime> {
   input.signal?.throwIfAborted();
-  await input.assertEnabled();
+  await input.assertEnabled?.();
   // Every native launch (turn, resume, discovery, sign-in, pipeline, CLI)
   // refuses workspace hooks and MCP servers the runtime would run unapproved.
   await assertAntigravityWorkspaceConfigurationIsolated(
@@ -602,10 +603,10 @@ export async function openAntigravityRuntime(input: {
     input.signal,
   );
   input.signal?.throwIfAborted();
-  await input.assertEnabled();
+  await input.assertEnabled?.();
   const profile = await prepareAntigravityProfile(input.profile);
   input.signal?.throwIfAborted();
-  await input.assertEnabled();
+  await input.assertEnabled?.();
   const executableIdentity = await antigravityExecutableIdentityForLaunch(
     executable,
     input.signal,

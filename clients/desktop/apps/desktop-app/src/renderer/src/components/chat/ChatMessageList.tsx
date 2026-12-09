@@ -99,6 +99,7 @@ import {
 import type {
   FocusEvent as ReactFocusEvent,
   MouseEvent as ReactMouseEvent,
+  ReactElement,
   ReactNode,
 } from 'react';
 import {
@@ -125,7 +126,7 @@ import { createPortal } from 'react-dom';
 import { useShallow } from 'zustand/shallow';
 import { WaitingDelegationsContext } from './ChatBlockRenderer';
 import {
-  DelegationTranscriptSourceContext,
+  DelegationSourcesProvider,
   resolveDelegationTranscriptSource,
 } from './delegated-agent-transcript';
 import { PinUserMessagesContext } from './pin-user-messages-context';
@@ -207,6 +208,8 @@ import {
   PANEL_CONTENT_HOST_ATTRIBUTE,
 } from '@canopy/ui-shared/panels';
 import { DesktopAgentActivitySection } from './DesktopAgentActivitySection';
+import { AgentArtifactTileHostProvider } from '@canopy/ui-app/agent-activity';
+import { PAIRED_AGENT_ARTIFACT_TILE_HOST } from './paired-agent-artifact-tile-host';
 import { WatchedRunCarryRecorder } from './useRecordWatchedRunCarry';
 import { BackgroundTrayDelegateSteps } from './BackgroundTrayDelegateSteps';
 import { backgroundTrayAgents } from './background-tray-agents';
@@ -502,25 +505,16 @@ function useIncrementalTurnGroups(
  * streaming deltas so the memoized `TurnGroupRenderer` can skip them; a chat
  * switch drops the cache.
  */
-const EMPTY_AGENT_ARTIFACT_PROJECTION: AgentArtifactProjection = {
-  byTurn: {},
-  chatInitiatedPipelineRuns: {},
-};
-
 function useAgentArtifactProjection(
   chatId: string,
   messages: ChatMessage[],
   carryByTurn: AgentArtifactCarryByTurn | undefined,
-  enabled: boolean,
 ): AgentArtifactProjection {
   const cacheRef = useRef<{
     chatId: string;
     cache: AgentArtifactProjectionCache;
   }>({ chatId, cache: createEmptyAgentArtifactProjectionCache() });
   return useMemo((): AgentArtifactProjection => {
-    if (!enabled) {
-      return EMPTY_AGENT_ARTIFACT_PROJECTION;
-    }
     if (cacheRef.current.chatId !== chatId) {
       cacheRef.current = {
         chatId,
@@ -532,7 +526,7 @@ function useAgentArtifactProjection(
       carryByTurn,
       cacheRef.current.cache,
     );
-  }, [chatId, messages, carryByTurn, enabled]);
+  }, [chatId, messages, carryByTurn]);
 }
 
 /**
@@ -1419,16 +1413,27 @@ export function ChatMessageList({
   );
   const isPairedScope =
     worktreeTarget !== null && isPairedComputerId(worktreeTarget.projectId);
+  // A chat on another computer opens only the receipts that aren't local to
+  // that computer (CAN-9383).
+  const withPairedTileHost = (node: ReactElement): ReactElement =>
+    isPairedScope ? (
+      <AgentArtifactTileHostProvider host={PAIRED_AGENT_ARTIFACT_TILE_HOST}>
+        {node}
+      </AgentArtifactTileHostProvider>
+    ) : (
+      node
+    );
   const subagentEntryActions = useSubagentEntryActionsValue(
     worktreeTarget,
     chatId,
     !readOnlyScope && !isPairedScope && worktreeTarget !== null && chatIsOpen,
   );
+  // A chat on another computer lists its receipts too, as that computer
+  // recorded them, under its own tile host (CAN-9383).
   const artifactProjection = useAgentArtifactProjection(
     chatId,
     messages,
     agentArtifactCarryByTurn,
-    !(worktreeTarget !== null && isPairedComputerId(worktreeTarget.projectId)),
   );
   const activeTurn = useMemo(
     () =>
@@ -4652,15 +4657,17 @@ export function ChatMessageList({
       {/* While a turn streams, the capability tiles it produced. Background
           work is the composer drawer's; completed turns list their tiles and
           the runs placed in them (background drawer D2 and D3). */}
-      {artifactChatTarget && pinnedTiles.length > 0 ? (
-        <DesktopAgentActivitySection
-          key={chatId}
-          artifacts={pinnedTiles}
-          variant="active"
-          ownerUserMessageId={pinnedOwnerUserMessageId}
-          chatTarget={artifactChatTarget}
-        />
-      ) : null}
+      {artifactChatTarget && pinnedTiles.length > 0
+        ? withPairedTileHost(
+            <DesktopAgentActivitySection
+              key={chatId}
+              artifacts={pinnedTiles}
+              variant="active"
+              ownerUserMessageId={pinnedOwnerUserMessageId}
+              chatTarget={artifactChatTarget}
+            />,
+          )
+        : null}
       {backgroundWorkChatKey !== null &&
         trayAgents.map((block) =>
           block.type === 'delegated_agent_call' ? (
@@ -4691,50 +4698,61 @@ export function ChatMessageList({
           >
             <ToolOutputReaderContext.Provider value={readToolOutput}>
               <ChatVisualHostProvider value={chatVisualHost}>
-                <SubagentEntryActionsContext.Provider
-                  value={subagentEntryActions}
-                >
-                  <DelegationTranscriptSourceContext.Provider
-                    value={delegationTranscriptSource}
+                {withPairedTileHost(
+                  <SubagentEntryActionsContext.Provider
+                    value={subagentEntryActions}
                   >
-                    <WaitingDelegationsContext.Provider
-                      value={waitingDelegations}
+                    <DelegationSourcesProvider
+                      value={delegationTranscriptSource}
+                      chat={{
+                        projectId: outputProjectId,
+                        worktreeId: outputWorktreeId,
+                        chatId,
+                        archivedContainerId,
+                        standaloneHistory,
+                      }}
                     >
-                      <NativeTaskStopContext.Provider
-                        value={nativeTaskStopControls}
+                      <WaitingDelegationsContext.Provider
+                        value={waitingDelegations}
                       >
-                        <ManagedDelegationStopContext.Provider
-                          value={delegationStopControls}
+                        <NativeTaskStopContext.Provider
+                          value={nativeTaskStopControls}
                         >
-                          <ChatMessageLinkActionsProvider value={linkActions}>
-                            <ChatMessageLookUpProvider value={lookUpSelection}>
-                              <DisplayedTranscriptContext.Provider
-                                value={displayedTranscript}
+                          <ManagedDelegationStopContext.Provider
+                            value={delegationStopControls}
+                          >
+                            <ChatMessageLinkActionsProvider value={linkActions}>
+                              <ChatMessageLookUpProvider
+                                value={lookUpSelection}
                               >
-                                <StreamingTranscript
-                                  id={chatId}
-                                  hasContent={messages.length > 0}
+                                <DisplayedTranscriptContext.Provider
+                                  value={displayedTranscript}
                                 >
-                                  <AgentSentRunsContextProvider
-                                    runs={agentSentRunsOfRows}
+                                  <StreamingTranscript
+                                    id={chatId}
+                                    hasContent={messages.length > 0}
                                   >
-                                    {primaryBot !== null && chatIsPrimary ? (
-                                      <ChatDetailProvider value="compact">
-                                        {messageList}
-                                      </ChatDetailProvider>
-                                    ) : (
-                                      messageList
-                                    )}
-                                  </AgentSentRunsContextProvider>
-                                </StreamingTranscript>
-                              </DisplayedTranscriptContext.Provider>
-                            </ChatMessageLookUpProvider>
-                          </ChatMessageLinkActionsProvider>
-                        </ManagedDelegationStopContext.Provider>
-                      </NativeTaskStopContext.Provider>
-                    </WaitingDelegationsContext.Provider>
-                  </DelegationTranscriptSourceContext.Provider>
-                </SubagentEntryActionsContext.Provider>
+                                    <AgentSentRunsContextProvider
+                                      runs={agentSentRunsOfRows}
+                                    >
+                                      {primaryBot !== null && chatIsPrimary ? (
+                                        <ChatDetailProvider value="compact">
+                                          {messageList}
+                                        </ChatDetailProvider>
+                                      ) : (
+                                        messageList
+                                      )}
+                                    </AgentSentRunsContextProvider>
+                                  </StreamingTranscript>
+                                </DisplayedTranscriptContext.Provider>
+                              </ChatMessageLookUpProvider>
+                            </ChatMessageLinkActionsProvider>
+                          </ManagedDelegationStopContext.Provider>
+                        </NativeTaskStopContext.Provider>
+                      </WaitingDelegationsContext.Provider>
+                    </DelegationSourcesProvider>
+                  </SubagentEntryActionsContext.Provider>,
+                )}
               </ChatVisualHostProvider>
             </ToolOutputReaderContext.Provider>
           </ChatMessageAttachmentInteractionProvider>

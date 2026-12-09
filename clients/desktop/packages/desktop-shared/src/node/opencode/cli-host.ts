@@ -14,12 +14,10 @@ import {
   type CliOpenCodeCapabilityServices,
 } from './cli-capabilities';
 import type { OpenCodeApprovalPort } from './tool-approval';
-import { openCliOpenCodeRollout, type CliOpenCodeRollout } from './cli-rollout';
 import { randomUUID } from 'node:crypto';
 import { watch, type FSWatcher } from 'node:fs';
 import { join } from 'node:path';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
 import {
   getEnhancedEnv,
@@ -60,11 +58,9 @@ export function createCliOpenCodeHost(
     async open(parentSignal) {
       const controller = new AbortController();
       const signal = AbortSignal.any([parentSignal, controller.signal]);
-      let rollout: CliOpenCodeRollout | undefined;
       let watcher: FSWatcher | undefined;
       let inference: CliOpenCodeInference | undefined;
       let validateCapabilities: (() => Promise<void>) | undefined;
-      const flag = CLIENT_FEATURE_FLAGS.canopyDesktopOpenCodeHarness;
       const assertEnabled = async (): Promise<void> => {
         signal.throwIfAborted();
         const preferences = await readHeadlessPreferences().catch(
@@ -74,12 +70,6 @@ export function createCliOpenCodeHost(
           throw new Error(
             'Connect OpenCode in Settings before running this workflow.',
           );
-        const enabled =
-          rollout?.isEnabled() ?? flag.launchDarklyDisabledDefaultValue;
-        if (enabled !== true)
-          throw new Error(
-            'OpenCode is unavailable under the current rollout policy.',
-          );
         signal.throwIfAborted();
       };
       const close = async (): Promise<void> => {
@@ -87,13 +77,8 @@ export function createCliOpenCodeHost(
         active = undefined;
         watcher?.close();
         await inference?.close();
-        await rollout?.close();
       };
       try {
-        await assertEnabled();
-        rollout = await openCliOpenCodeRollout(signal, () =>
-          controller.abort(),
-        );
         await assertEnabled();
         watcher = watch(
           getCanopyDataDir(),

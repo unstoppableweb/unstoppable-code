@@ -36,9 +36,7 @@ import type {
   ResourceContextDecision,
   ResourceContextInput,
 } from '@canopy/execution-engine/lib/resource-context-policy';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { serializeWorkspaceContext } from '@canopy/protocol/workspace-context';
-import { getFeatureFlagService } from '../feature-flags';
 import {
   recordedOwnershipChange,
   type WorkspaceOwnershipChange,
@@ -58,11 +56,10 @@ import {
   isGlobalPipelineAutomationAction,
   resolveAutomationPipelineTarget,
 } from '@canopy/desktop-shared/lib/automation-pipeline-target';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 export function backgroundExecutionContextEnabled(): boolean {
-  return getFeatureFlagService().isEnabled(
-    CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-  );
+  return organizationProjectsAvailable();
 }
 
 export async function captureBackgroundExecutionContext(): Promise<
@@ -337,7 +334,7 @@ async function decideBackgroundAccess(
         return { allow: false, reason: 'context-mismatch' };
       target = resolved.target;
     }
-    // Defer the heavy local policy/observability graph until a flagged dispatch.
+    // Defer the heavy local policy/observability graph until an organization-aware dispatch.
     const { getResourceContextPolicyService } =
       await import('./resource-context-policy-service');
     const decide = async (

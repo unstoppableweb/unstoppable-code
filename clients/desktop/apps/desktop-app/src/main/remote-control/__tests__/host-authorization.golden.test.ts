@@ -38,6 +38,7 @@ import {
 import { scrubHostPaths } from '../host/browser-host-paths';
 import type { RemoteControlTelemetryEvent } from '@canopy/desktop-instrumentation/pairing';
 import { sign } from 'node:crypto';
+import { qualifyId } from '@canopy/protocol/authority-qualified-id';
 import log from 'electron-log/main.js';
 import {
   chmod,
@@ -269,6 +270,11 @@ import type * as ChatStateIpcModule from '../../ipc/chat-state';
 import type * as PendingRequestsModule from '../../mcp/pending-requests';
 import type * as ChatStateFixtureModule from '../../__tests__/helpers/chat-state-service-fixture';
 import { RemoteHostSession } from '../host/host-session';
+import * as pairedWindowChat from '../host/paired-window-chat';
+import {
+  ChatSecretStore,
+  setChatSecretStoreForTests,
+} from '../../agent-secrets/chat-secret-store';
 import { createRemoteCoreAccess } from '../host/remote-core-access';
 import { InMemoryRelayHub } from './in-memory-relay';
 import { createTestDevice, openControlSession } from './session-pair';
@@ -580,6 +586,22 @@ interface Host {
 }
 
 const cleanups: Array<() => Promise<void> | void> = [];
+
+// A host without file owners (Windows) doesn't announce backgroundOutput
+// (CAN-8752); every case here expects one that does, unless it stubs
+// `process.getuid` itself.
+const hostGetuid = Object.getOwnPropertyDescriptor(process, 'getuid');
+beforeAll(() => {
+  if (typeof process.getuid !== 'function')
+    Object.defineProperty(process, 'getuid', {
+      value: (): number => 501,
+      configurable: true,
+    });
+});
+afterAll(() => {
+  if (hostGetuid) Object.defineProperty(process, 'getuid', hostGetuid);
+  else Reflect.deleteProperty(process, 'getuid');
+});
 
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
@@ -1488,6 +1510,17 @@ describe('controller profiles', () => {
           },
         ]),
       ).toBe('remote_channel_unavailable');
+      // CAN-9555: migrating a legacy task creates a Bot and archives the task
+      // as this computer's person too.
+      expect(
+        await invokeCodeWith(rpc, IPC_CHANNELS.botsMigrateLegacyTask, [
+          {
+            taskId: 'task-1',
+            handoffText: 'Handoff.',
+            bot: { name: 'Remote Bot', description: null, pins: [] },
+          },
+        ]),
+      ).toBe('remote_channel_unavailable');
       // Refused before the bridge: no Bot is created and no home is written.
       expect(host.bridge.invokes).toEqual([]);
     },
@@ -2008,9 +2041,37 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       read: { ...delegateRead, limit: 100 },
       reply: { ok: true, items: [], hasMore: false },
     },
+    {
+      what: "a workflow agent's transcript (CAN-9286)",
+      channel: IPC_CHANNELS.activityReadChatWorkflowAgentTranscript,
+      read: {
+        projectId: 'shop',
+        worktreeId: 'release',
+        chatId: 'chat-1',
+        runId: 'wf_abc123',
+        agentId: 'a1',
+      },
+      reply: { lines: [] },
+    },
+    {
+      what: "a background process's output (CAN-8752)",
+      channel: IPC_CHANNELS.activityReadTaskOutput,
+      read: {
+        projectId: 'shop',
+        worktreeId: 'release',
+        chatId: 'chat-1',
+        taskId: 'task-1',
+      },
+      reply: { status: 'ok', lines: ['done'], truncated: false, done: true },
+    },
   ])(
     'hands a paired window none of $what once its pairing starts to be removed, however small the reply',
     async ({ channel: readChannel, read, reply }) => {
+      // The chat stays a live tab throughout (CAN-9286, CAN-8752).
+      const live = jest
+        .spyOn(pairedWindowChat, 'requestNamesLiveChat')
+        .mockResolvedValue(true);
+      cleanups.push(() => live.mockRestore());
       const hub = new Hub();
       const desktop = addController(hub, 'desktop');
       const held: Array<() => void> = [];
@@ -2069,6 +2130,263 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       }
     },
   );
+
+  it("hands a paired window a background process's output with its agent secret values replaced, and none once its chat closes during the screening (CAN-8752)", async () => {
+    // The chat's live tabs: it closes while the output is screened.
+    let open = true;
+    const live = jest
+      .spyOn(pairedWindowChat, 'requestNamesLiveChat')
+      .mockImplementation(() => Promise.resolve(open));
+    cleanups.push(() => live.mockRestore());
+    const dir = await mkdtemp(join(tmpdir(), 'rc-task-output-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const values = new ChatSecretStore({
+      filePath: (): string => join(dir, 'chat-secrets.json'),
+      auditFilePath: (): string => join(dir, 'audit.jsonl'),
+      encryption: {
+        available: (): boolean => true,
+        encrypt: (text: string): Buffer => Buffer.from(text, 'utf8'),
+        decrypt: (ciphertext: Buffer): string => ciphertext.toString('utf8'),
+      },
+    });
+    setChatSecretStoreForTests(values);
+    cleanups.push(() => setChatSecretStoreForTests(null));
+    await values.put(
+      { projectId: 'shop', worktreeId: 'release', chatId: 'chat-1' },
+      { API_TOKEN: 'canary-task-output-value' },
+    );
+    const output = {
+      status: 'ok',
+      lines: ['deploy token canary-task-output-value'],
+      nextOffset: 38,
+      reset: false,
+      truncated: false,
+      done: true,
+    };
+    const hub = new Hub();
+    const desktop = addController(hub, 'desktop');
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(desktop)] },
+      invokeResultFor: (channel) =>
+        channel === IPC_CHANNELS.activityReadTaskOutput ? output : 'ok',
+    });
+    const { rpc } = await control(host, desktop);
+    await hello(rpc, { version: VERSION, controller: oneWindow });
+    const read = {
+      projectId: 'shop',
+      worktreeId: 'release',
+      chatId: 'chat-1',
+      taskId: 'task-1',
+    };
+    await expect(
+      rpc.request(REMOTE_METHODS.invoke, {
+        channel: IPC_CHANNELS.activityReadTaskOutput,
+        args: [read],
+      }),
+    ).resolves.toEqual({
+      ...output,
+      lines: ['deploy token [secret:API_TOKEN]'],
+    });
+    expect(live).toHaveBeenCalledWith(read);
+    // Archived once the handler's own checks passed: nothing is handed over.
+    open = false;
+    await expect(
+      rpc.request(REMOTE_METHODS.invoke, {
+        channel: IPC_CHANNELS.activityReadTaskOutput,
+        args: [read],
+      }),
+    ).resolves.toEqual({ status: 'not_found' });
+  });
+
+  it('hands a paired window no output or workflow transcript of a chat whose values were forgotten, as one archived then restored (CAN-9622)', async () => {
+    const live = jest
+      .spyOn(pairedWindowChat, 'requestNamesLiveChat')
+      .mockResolvedValue(true);
+    cleanups.push(() => live.mockRestore());
+    const dir = await mkdtemp(join(tmpdir(), 'rc-forgotten-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const values = new ChatSecretStore({
+      filePath: (): string => join(dir, 'chat-secrets.json'),
+      auditFilePath: (): string => join(dir, 'audit.jsonl'),
+      encryption: {
+        available: (): boolean => true,
+        encrypt: (text: string): Buffer => Buffer.from(text, 'utf8'),
+        decrypt: (ciphertext: Buffer): string => ciphertext.toString('utf8'),
+      },
+    });
+    setChatSecretStoreForTests(values);
+    cleanups.push(() => setChatSecretStoreForTests(null));
+    const chat = { projectId: 'shop', worktreeId: 'release', chatId: 'chat-1' };
+    await values.put(chat, { API_TOKEN: 'canary-forgotten-value' });
+    const output = {
+      status: 'ok',
+      lines: ['deploy token canary-forgotten-value'],
+      nextOffset: 36,
+      reset: false,
+      truncated: false,
+      done: true,
+    };
+    const transcript = { lines: ['token canary-forgotten-value'] };
+    const hub = new Hub();
+    const desktop = addController(hub, 'desktop');
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(desktop)] },
+      invokeResultFor: (channel) =>
+        channel === IPC_CHANNELS.activityReadTaskOutput
+          ? output
+          : channel === IPC_CHANNELS.activityReadChatWorkflowAgentTranscript
+            ? transcript
+            : 'ok',
+    });
+    const { rpc } = await control(host, desktop);
+    await hello(rpc, { version: VERSION, controller: oneWindow });
+    const readOutput = (): Promise<unknown> =>
+      rpc.request(REMOTE_METHODS.invoke, {
+        channel: IPC_CHANNELS.activityReadTaskOutput,
+        args: [{ ...chat, taskId: 'task-1' }],
+      });
+    const readTranscript = (): Promise<unknown> =>
+      rpc.request(REMOTE_METHODS.invoke, {
+        channel: IPC_CHANNELS.activityReadChatWorkflowAgentTranscript,
+        args: [{ ...chat, runId: 'wf_abc123', agentId: 'a1' }],
+      });
+    await expect(readOutput()).resolves.toEqual({
+      ...output,
+      lines: ['deploy token [secret:API_TOKEN]'],
+    });
+    await expect(readTranscript()).resolves.toEqual({
+      lines: ['token [secret:API_TOKEN]'],
+    });
+    // Archived: its values go. Restored, it is a live tab again, but what
+    // it printed can no longer be redacted, so nothing is handed over.
+    await values.endChat(chat);
+    await expect(readOutput()).resolves.toEqual({ status: 'not_found' });
+    await expect(readTranscript()).resolves.toEqual({ lines: [] });
+  });
+
+  it("screens the output a paired window's Activity dialog reads, as it sends it: secret values replaced, and none once the chat's values are forgotten (CAN-8752)", async () => {
+    const live = jest
+      .spyOn(pairedWindowChat, 'requestNamesLiveChat')
+      .mockResolvedValue(true);
+    cleanups.push(() => live.mockRestore());
+    const dir = await mkdtemp(join(tmpdir(), 'rc-dialog-output-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const values = new ChatSecretStore({
+      filePath: (): string => join(dir, 'chat-secrets.json'),
+      auditFilePath: (): string => join(dir, 'audit.jsonl'),
+      encryption: {
+        available: (): boolean => true,
+        encrypt: (text: string): Buffer => Buffer.from(text, 'utf8'),
+        decrypt: (ciphertext: Buffer): string => ciphertext.toString('utf8'),
+      },
+    });
+    setChatSecretStoreForTests(values);
+    cleanups.push(() => setChatSecretStoreForTests(null));
+    const chat = { projectId: 'shop', worktreeId: 'release', chatId: 'chat-1' };
+    await values.put(chat, { API_TOKEN: 'canary-dialog-output-value' });
+    const hub = new Hub();
+    const desktop = addController(hub, 'desktop');
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(desktop)] },
+      invokeResultFor: (channel) =>
+        channel === IPC_CHANNELS.activityReadTaskOutput
+          ? {
+              status: 'ok',
+              lines: ['deploy token canary-dialog-output-value'],
+              nextOffset: 40,
+              reset: false,
+              truncated: false,
+              done: true,
+            }
+          : 'ok',
+    });
+    const { rpc } = await control(host, desktop);
+    await hello(rpc, { version: VERSION, controller: oneWindow });
+    // The window's own paired backend, its calls sent over this session.
+    const sent: unknown[] = [];
+    const state = {
+      status: 'connected',
+      version: {},
+      capabilities: ['backgroundOutput'],
+    };
+    const api: unknown = {
+      hold: () => Promise.resolve({ holdId: 'hold-1', state }),
+      release: () => Promise.resolve(),
+      invoke: (_device: string, channel: string, args: unknown[]) => {
+        if (channel === IPC_CHANNELS.activityReadTaskOutput) sent.push(args[0]);
+        return rpc.request(REMOTE_METHODS.invoke, { channel, args });
+      },
+      send: () => undefined,
+      getState: () => Promise.resolve(state),
+      update: () => Promise.resolve(),
+      localProjectFacts: () => Promise.resolve({}),
+      onUpdate: () => () => undefined,
+      onStateChanged: () => () => undefined,
+    };
+    const { createPairedComputerChatBackendCore } =
+      await import('../../../renderer/src/stores/chat/paired-computer/paired-computer-chat-backend');
+    const seam =
+      await import('../../../renderer/src/stores/chat/paired-computer/background-output-seam');
+    const core = createPairedComputerChatBackendCore({
+      getApi: () => api as never,
+    });
+    seam.setPairedBackgroundOutputSource((target, taskId) =>
+      core.readTaskOutput(target, taskId),
+    );
+    cleanups.push(() => seam.setPairedBackgroundOutputSource(null));
+    const device = 'Mb8kQz3Vh2xN0pRt5LwY7a';
+    const paired = (id: string): string =>
+      qualifyId({ kind: 'paired-computer', deviceId: device }, id);
+    const dialogRead = (): Promise<unknown> =>
+      seam.readPairedBackgroundOutput(
+        {
+          projectId: paired('shop'),
+          worktreeId: paired('release'),
+          chatId: paired('chat-1'),
+        },
+        ['task-1', 'receipt-1'],
+      );
+    await expect(dialogRead()).resolves.toEqual({
+      lines: ['deploy token [secret:API_TOKEN]'],
+      truncated: false,
+    });
+    expect(sent).toEqual([{ ...chat, taskId: 'task-1' }]);
+    // Archived: its values go, so neither id hands anything over, and the
+    // dialog drops what it showed.
+    await values.endChat(chat);
+    await expect(dialogRead()).resolves.toEqual({
+      lines: [],
+      truncated: false,
+      unavailable: true,
+    });
+    expect(sent.slice(1)).toEqual([
+      { ...chat, taskId: 'task-1' },
+      { ...chat, taskId: 'receipt-1' },
+    ]);
+  });
+
+  it("doesn't announce background output from a host without file owners, as on Windows, whose reads would all be refused (CAN-8752)", async () => {
+    // Stubbed both ways, so the case holds on any host, Windows included.
+    const getuid = Object.getOwnPropertyDescriptor(process, 'getuid');
+    const withGetuid = async (
+      value: (() => number) | undefined,
+    ): Promise<readonly string[] | undefined> => {
+      Object.defineProperty(process, 'getuid', { value, configurable: true });
+      return (await oneWindowSession({})).answer.features?.oneWindow
+        ?.capabilities;
+    };
+    try {
+      expect(await withGetuid(() => 501)).toContain('backgroundOutput');
+      expect(await withGetuid(undefined)).toEqual(
+        ONE_WINDOW_CAPABILITIES.filter(
+          (capability) => capability !== 'backgroundOutput',
+        ),
+      );
+    } finally {
+      if (getuid) Object.defineProperty(process, 'getuid', getuid);
+      else Reflect.deleteProperty(process, 'getuid');
+    }
+  });
 
   it('keeps main reading every daemon terminal only for a classic desktop session, the one that gets terminal:output (CAN-9033)', async () => {
     // A classic desktop session forwards terminal:output; this computer's
@@ -4137,6 +4455,8 @@ describe('one-window desktop controllers (CAN-7758)', () => {
       ...ONE_WINDOW_CAPABILITY_CHANNELS.chatVisuals,
       // And a chat's saved image (CAN-9186).
       ...ONE_WINDOW_CAPABILITY_CHANNELS.images,
+      // And a background process's output, by its task's ids (CAN-8752).
+      ...ONE_WINDOW_CAPABILITY_CHANNELS.backgroundOutput,
       // A paired task's Summary Refresh, a write (CAN-8903).
       ...ONE_WINDOW_CAPABILITY_CHANNELS.summaryRefresh,
     ];
@@ -5116,6 +5436,101 @@ describe('browser controller channels', () => {
       );
     expect(await invokeCodeWith(rpc, channel, [read])).toBe('ok');
     expect(host.bridge.invokeArgs).toEqual([[read]]);
+  });
+
+  it("advertises a workflow agent's transcript read to a paired browser, by the chat's ids, a run id and an agent id only (CAN-9286)", async () => {
+    const hub = new Hub();
+    const browser = addController(hub, 'browser');
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(browser, 'browser')] },
+    });
+    const { rpc } = await control(host, browser);
+    const answer = await hello(rpc, {
+      version: VERSION,
+      controller: { kind: 'browser', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    expect(answer.features).toMatchObject({
+      chatWorkflowAgentTranscripts: true,
+    });
+    const channel = IPC_CHANNELS.activityReadChatWorkflowAgentTranscript;
+    // The web client reads it through its workflow card (CAN-9286 C2).
+    expect(BROWSER_CONTROLLER_CHANNELS).toContain(channel);
+    expect(MOBILE_CONTROLLER_CHANNELS).not.toContain(channel);
+    expect(HOSTED_CONTROLLER_CHANNELS).not.toContain(channel);
+    const read = {
+      projectId: 'project-one',
+      worktreeId: 'worktree-one',
+      chatId: 'chat-one',
+      runId: 'wf_abc123',
+      agentId: 'agent-1',
+    };
+    // No path and nothing beyond the ids: the computer finds the run in the
+    // chat's own launch receipt, and the agent's file only inside it.
+    for (const refused of [
+      [{ ...read, transcriptDir: '/Users/me/.canopy/workflows/wf_abc123' }],
+      [{ ...read, agentId: '../agent-1' }],
+      [{ ...read, agentId: 'a/1' }],
+      [{ ...read, runId: 'run-1' }],
+      [{ ...read, chatId: '../chat' }],
+      [
+        {
+          projectId: 'project-one',
+          worktreeId: 'worktree-one',
+          chatId: 'chat-one',
+          runId: 'wf_abc123',
+        },
+      ],
+      [read, read],
+    ])
+      expect(await invokeCodeWith(rpc, channel, refused)).toBe(
+        ARGUMENTS_REFUSED_CODE,
+      );
+    expect(await invokeCodeWith(rpc, channel, [read])).toBe('ok');
+    expect(host.bridge.invokeArgs).toEqual([[read]]);
+  });
+
+  it("advertises a plan approval's revision guard to a paired browser and passes the guarded approval through (CAN-9483)", async () => {
+    const hub = new Hub();
+    const browser = addController(hub, 'browser');
+    const host = await createHost(hub, {
+      settings: { pairedControllers: [pinned(browser, 'browser')] },
+    });
+    const { rpc } = await control(host, browser);
+    const answer = await hello(rpc, {
+      version: VERSION,
+      controller: { kind: 'browser', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    // The web sends the guard only to a computer that announces it: an older
+    // one refuses the unknown key, and with it the whole approval.
+    expect(answer.features).toMatchObject({ planApprovalRevision: true });
+    const approval = [
+      {
+        schemaVersion: 1,
+        commandId: 'browser-approval',
+        projectId: 'proj',
+        worktreeId: 'wt',
+        command: {
+          type: 'chat.patch_tab_settings',
+          tabId: 'chat',
+          patch: {
+            pendingPlanExit: null,
+            pendingPlanExitRequestId: null,
+            planMode: false,
+            proposalMode: 'optional',
+            trackedPlanReviewStatus: 'approved',
+            hasOutstandingProposal: false,
+          },
+          expectedPendingPlanExitRequestId: 'request-1',
+          expectedTrackedPlanRevision: { planId: 'plan-1', revisionNumber: 1 },
+        },
+      },
+    ];
+    // Unchanged, so the chat service can answer conflict when the chat now
+    // links another revision (CAN-9448) and the review stays pending.
+    expect(await invokeCodeWith(rpc, IPC_CHANNELS.chatCommand, approval)).toBe(
+      'ok',
+    );
+    expect(host.bridge.invokeArgs).toEqual([approval]);
   });
 
   it('serves script review to browsers only, and never the found push or a terminal', async () => {
@@ -15420,6 +15835,17 @@ describe("a paired window's delegated agent transcript reads (CAN-9185)", () => 
         if (tabsFail) throw new Error('EIO: /home/host/chat-storage/tabs');
         return (await backend.state()).tabsFile;
       },
+      // Registered child streams: delegate del-1's generation 1 only.
+      hasRegisteredChildStream: (
+        _scope: unknown,
+        target: {
+          readonly delegationId: string;
+          readonly runGeneration: number;
+        },
+      ): Promise<boolean> =>
+        Promise.resolve(
+          target.delegationId === 'del-1' && target.runGeneration === 1,
+        ),
       // Swapping the service in and out disposes the one it replaces.
       disposeTurnHandoff: (): void => undefined,
     };
@@ -15507,6 +15933,20 @@ describe("a paired window's delegated agent transcript reads (CAN-9185)", () => 
         { ...read('chat-a'), worktreeId: 'phantom' },
       ])
         expect(await page(paired, request)).toEqual(unavailable);
+      expect(coreReads).toHaveLength(2);
+      // A generation with no registered stream, or another delegate, reads
+      // nothing either: it never reaches the legacy reader's whole-parent
+      // scan (CAN-9561).
+      for (const stale of [
+        { delegationId: 'del-1', runGeneration: 2 },
+        { delegationId: 'del-9', runGeneration: 1 },
+      ])
+        expect(
+          await page(paired, {
+            ...read('chat-a'),
+            target: { kind: 'delegation', chatId: 'chat-a', ...stale },
+          }),
+        ).toEqual(unavailable);
       expect(coreReads).toHaveLength(2);
       // A chat archived while its read runs reads nothing either: the read
       // ran, and the check after it refuses the reply.

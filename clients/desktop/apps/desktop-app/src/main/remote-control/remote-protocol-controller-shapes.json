@@ -1,12 +1,13 @@
 {
-  "protocolVersion": 31,
+  "protocolVersion": 32,
   "channels": {
     "account-proxy:changed": "2e8db8fcd60cb113370e6cb7f0f1c87a",
     "account-proxy:status": "a8b33fb1d3df772b5182cbcb77e4b2fc",
     "activity:changed-files": "f5f4e261375e64864693aed419596105",
     "activity:file-diff": "22b5c8032700130fca3ec1f5144191c0",
-    "activity:list-live-bg-tasks": "26417d6e462f0ebee14389e542d589d7",
-    "activity:live-bg-tasks-changed": "4a72b49c4746dd7753e6759a45901475",
+    "activity:list-live-bg-tasks": "b41d601c2f0d0811db392a8e64634a0c",
+    "activity:live-bg-tasks-changed": "81904870100ad41d092d6695d6de94bb",
+    "activity:read-chat-workflow-agent-transcript": "d7883abd0ea613b3fb9d58d039e85b29",
     "activity:read-chat-workflow-run": "8b2dc223bf4b95831c2e5974fc08d6c2",
     "activity:stop-bg-process": "e707e50253d2d7a33a594ef0d5977ef2",
     "antigravity-runtime:cancel": "ed3f4e9c7ceaefb2d01241be6f7c614a",
@@ -41,7 +42,7 @@
     "chat:cancel": "c58fe62e00cb82b567c81d8028dcd164",
     "chat:command": "310847f0eb73cf9e86ffb7f2ead22734",
     "chat:event": "98c6f0df241b2d8b3a291c1b42eb0c0f",
-    "chat:get-state": "dee5e291fdccf22cb99e2926c10d75cc",
+    "chat:get-state": "09841c3b305a400865fea2b07ee5116c",
     "chat:get-transcript-page": "7e1c111e85a6b029520863df776ff6f4",
     "chat:queue-cancel": "3dc9775b61a06dccfe4782a505486c54",
     "chat:queue-edit": "c22c0e2847bb9448733246e541f23071",
@@ -57,7 +58,7 @@
     "chat:send-message": "7a19ca9f76d74d4096a038a723d31df1",
     "chat:set-interest": "ed3f4e9c7ceaefb2d01241be6f7c614a",
     "chat:set-state-scopes": "ed3f4e9c7ceaefb2d01241be6f7c614a",
-    "chat:state-changed": "873433ffe38109f3910be4c48aebdf22",
+    "chat:state-changed": "5eab5a7a93dc446793f03b80c45c6435",
     "claude-mods:get": "b9dfb904b13996cec92989e4333b66ac",
     "claude-mods:surface-command": "ed3f4e9c7ceaefb2d01241be6f7c614a",
     "claude-mods:surface-push": "801db58eccad7202170dea67a4822b4c",
@@ -87,7 +88,7 @@
     "cursor-connection:disconnect": "f4cac6475bf68c7f6ff16d2c25d36e6f",
     "cursor-connection:progress": "fea4faaef296c25c063ef98f61b09bc6",
     "cursor-connection:status": "29ab33360bcf7cd35dce445ec11a9dd5",
-    "desktop:session-snapshot": "a6f1549af616b646c59697dde94aeeff",
+    "desktop:session-snapshot": "8388a4353e4661e319c5f412790a3f17",
     "desktop:session-snapshot-invalidate": "f4cac6475bf68c7f6ff16d2c25d36e6f",
     "desktop:session-snapshot-stale": "3279b2989130ee7aeea331eebc0201da",
     "editor:list-invocables": "278f49d0a9a1e4f4f105824923cbe6e3",
@@ -131,7 +132,7 @@
     "managed-delegation:stop-all": "44df5e80b489eafbc5fe38ed43e9b630",
     "managed-delegation:tree": "a464b43777c56182e7a3ac1d0b028573",
     "mcp-servers:load-index": "c23ec8d0dc1e23225f6a8ae60f7248df",
-    "model-registry:get": "b3280f610ef4cbb781c373eeeab9f00c",
+    "model-registry:get": "1ffaaec23b500931efb7b4c38b201f61",
     "observability:event": "f290ab553268ea476b8a1e0e8aa775dc",
     "observability:load-snapshot": "f66c831e6dfdb5921ddc58a84f7c84b6",
     "observability:refresh-usage": "8cd0f769a2469e434525d20c16cce597",
@@ -284,13 +285,13 @@
       },
       "activity:list-live-bg-tasks": {
         "capability": "activityReads",
-        "shape": "26417d6e462f0ebee14389e542d589d7",
-        "fingerprint": "cd4ca15a74a3605d872ee33bc0b3c167"
+        "shape": "b41d601c2f0d0811db392a8e64634a0c",
+        "fingerprint": "c45f4f2927abadba805b3a50be090bd0"
       },
       "activity:live-bg-tasks-changed": {
         "capability": "activityReads",
-        "shape": "4a72b49c4746dd7753e6759a45901475",
-        "fingerprint": "d50c24165cf06d14d89b107a59f8d592"
+        "shape": "81904870100ad41d092d6695d6de94bb",
+        "fingerprint": "554bf8a54aeaa2d6e82ac4b6199968f1"
       },
       "activity:read-chat-workflow-agent-transcript": {
         "capability": "workflowAgentTranscripts",
@@ -301,6 +302,11 @@
         "capability": "workflowRuns",
         "shape": "8b2dc223bf4b95831c2e5974fc08d6c2",
         "fingerprint": "6045a245160fb16d75b9dc2c31eb37c2"
+      },
+      "activity:read-task-output": {
+        "capability": "backgroundOutput",
+        "shape": "8d6380c00f4303b33fc24812eb11cb37",
+        "fingerprint": "b098cbf84ef585ca9b572eeaa2487955"
       },
       "approval:auto-resolved": {
         "capability": "approvals",
@@ -380,8 +386,8 @@
       },
       "chat:get-state": {
         "capability": "chats",
-        "shape": "dee5e291fdccf22cb99e2926c10d75cc",
-        "fingerprint": "50903d52043b64a7fdb7c798ecc0c4e5"
+        "shape": "09841c3b305a400865fea2b07ee5116c",
+        "fingerprint": "e751240c63c63dab1bb4563a131a2d38"
       },
       "chat:get-transcript-page": {
         "capability": "chats",
@@ -390,8 +396,8 @@
       },
       "chat:load-tabs": {
         "capability": "chats",
-        "shape": "09b0e7fbc6d5014085b2e0885bface67",
-        "fingerprint": "f07d102a3d9c61a5d7516441f5c7f1ad"
+        "shape": "226dba6ea8617e467b4b505ca1fd221f",
+        "fingerprint": "acb0dca06002f617f32dca2c7e0b2443"
       },
       "chat:model-change": {
         "capability": "settings",
@@ -441,8 +447,8 @@
       },
       "chat:read-image-block": {
         "capability": "images",
-        "shape": "edd0d6ef0dd1ebcf0419de9235debb73",
-        "fingerprint": "db432d0ef0e80d4893845e7fe3dd805f"
+        "shape": "18297a191dcc01c94a294c022b907776",
+        "fingerprint": "d9e05b124f3833dce7ccce6d72a8c7a1"
       },
       "chat:read-tool-output": {
         "capability": "toolOutput",
@@ -466,13 +472,13 @@
       },
       "chat:state-changed": {
         "capability": "chats",
-        "shape": "873433ffe38109f3910be4c48aebdf22",
-        "fingerprint": "22c2c0f224935fe49b32da470b9e98e2"
+        "shape": "5eab5a7a93dc446793f03b80c45c6435",
+        "fingerprint": "ce1cf36889e747870a77051af7af87aa"
       },
       "desktop:session-snapshot": {
         "capability": "sidebar",
-        "shape": "a6f1549af616b646c59697dde94aeeff",
-        "fingerprint": "6e1732d1f79071a6d4594275c88881bf"
+        "shape": "8388a4353e4661e319c5f412790a3f17",
+        "fingerprint": "12ef0a6447b2ca040772748e3e4b78df"
       },
       "desktop:session-snapshot-stale": {
         "capability": "sidebar",
@@ -511,8 +517,8 @@
       },
       "model-registry:get": {
         "capability": "composer",
-        "shape": "b3280f610ef4cbb781c373eeeab9f00c",
-        "fingerprint": "d64f31c1bd95704512690d829f4ba841"
+        "shape": "1ffaaec23b500931efb7b4c38b201f61",
+        "fingerprint": "76f83e39e8dc0594f01b574b42fe2afe"
       },
       "plugin-catalog:list": {
         "capability": "pluginCatalog",
@@ -541,8 +547,8 @@
       },
       "terminal:task-kill": {
         "capability": "terminal",
-        "shape": "7601862f7528d1e05ac21818f923af7b",
-        "fingerprint": "6fc1153cd211d6bc7dded59b453bf112"
+        "shape": "aae29138e0836285b6f2287e3827babb",
+        "fingerprint": "84ca05d55db5eaebf914995fde5424b2"
       },
       "terminal:task-list": {
         "capability": "terminal",
@@ -660,8 +666,8 @@
           "schemaVersion",
           "worktreeId"
         ],
-        "shape": "d2962e0d083fb4049d44d21f950a06af",
-        "fingerprint": "c76132ab14a053684172fc54f2d84f66"
+        "shape": "fcb15d700270580cc9bcf8b7ba2ef933",
+        "fingerprint": "92d9378fdf2edbd41ba754a9d42ea30b"
       },
       "chat:command#chat.dismiss_attention": {
         "capability": "readState",
@@ -886,39 +892,59 @@
         "reason": "Optional antigravityVerification metadata on existing text blocks. Older controllers ignore the unknown optional field and retain the existing error text; older hosts omit it. Requests and required fields are unchanged."
       },
       {
-        "channel": "chat:get-state",
-        "fingerprint": "50903d52043b64a7fdb7c798ecc0c4e5",
-        "reason": "Optional antigravityVerification metadata on existing text blocks. Older controllers ignore the unknown optional field and retain the existing error text; older hosts omit it. Requests and required fields are unchanged. CAN-8244 adds the optional questionOwner field to pending question replies. Older controllers ignore it and the host still checks the owner when settling the question. CAN-8826 adds a host-only optional queuedPlanImplementation: true to the send request type. Main sets it when it admits a tracked plan's Execute, so the queued dispatch reads the live chat for that send's path and skips the read for others. The host strips it from every chat channel before it reaches a controller (remote-control/host/controller-host-only.ts), and every ingress rejects it (agent-messaging/untrusted-input.ts). Controllers never see or send it. Requests and required fields are unchanged; no protocol bump."
-      },
-      {
-        "channel": "chat:load-tabs",
-        "fingerprint": "f07d102a3d9c61a5d7516441f5c7f1ad",
-        "reason": "Optional antigravityVerification metadata on existing text blocks. Older controllers ignore the unknown optional field and retain the existing error text; older hosts omit it. Requests and required fields are unchanged. CAN-8244 adds the optional questionOwner field to pending question replies. Older controllers ignore it and the host still checks the owner when settling the question. CAN-8826 adds a host-only optional queuedPlanImplementation: true to the send request type. Main sets it when it admits a tracked plan's Execute, so the queued dispatch reads the live chat for that send's path and skips the read for others. The host strips it from every chat channel before it reaches a controller (remote-control/host/controller-host-only.ts), and every ingress rejects it (agent-messaging/untrusted-input.ts). Controllers never see or send it. Requests and required fields are unchanged; no protocol bump."
-      },
-      {
-        "channel": "chat:state-changed",
-        "fingerprint": "22c2c0f224935fe49b32da470b9e98e2",
-        "reason": "Optional antigravityVerification metadata on existing text blocks. Older controllers ignore the unknown optional field and retain the existing error text; older hosts omit it. Requests and required fields are unchanged. CAN-8244 adds the optional questionOwner field to pending question replies. Older controllers ignore it and the host still checks the owner when settling the question. CAN-8826 adds a host-only optional queuedPlanImplementation: true to the send request type. Main sets it when it admits a tracked plan's Execute, so the queued dispatch reads the live chat for that send's path and skips the read for others. The host strips it from every chat channel before it reaches a controller (remote-control/host/controller-host-only.ts), and every ingress rejects it (agent-messaging/untrusted-input.ts). Controllers never see or send it. Requests and required fields are unchanged; no protocol bump."
-      },
-      {
-        "channel": "chat:command#chat.create_tab",
-        "fingerprint": "c76132ab14a053684172fc54f2d84f66",
-        "reason": "Optional antigravityVerification metadata on existing text blocks. Older controllers ignore the unknown optional field and retain the existing error text; older hosts omit it. Requests and required fields are unchanged. Additive (CAN-8937): a turn summary on a transcript page, and each of its continuations, gains an optional recoveredFailed, how many of outcomes.failed a later call of the same kind in the turn succeeded. An older client ignores the key and shows the plain error count; a newer one keeps it only when it is a positive safe integer no larger than outcomes.failed. Requests and required fields are unchanged. CAN-8826 adds a host-only optional queuedPlanImplementation: true to the send request type. Main sets it when it admits a tracked plan's Execute, so the queued dispatch reads the live chat for that send's path and skips the read for others. The host strips it from every chat channel before it reaches a controller (remote-control/host/controller-host-only.ts), and every ingress rejects it (agent-messaging/untrusted-input.ts). Controllers never see or send it. Requests and required fields are unchanged; no protocol bump."
-      },
-      {
         "channel": "model-registry:get",
-        "fingerprint": "d64f31c1bd95704512690d829f4ba841",
-        "reason": "Additive (CAN-9002, personal webhook workflows): the feature flag map gains the optional canopy-desktop-webhook-workflows key. A computer or controller on an older release ignores a key it doesn't know; requests and existing keys are unchanged."
+        "fingerprint": "76f83e39e8dc0594f01b574b42fe2afe",
+        "reason": "Protocol 32 retires rolled-out flag keys from CLIENT_FEATURE_FLAGS, which narrows the optional featureFlag field and the feature flag map. No model entry has ever set featureFlag (neither the package model config nor the web catalog), so no reply carried a removed key there; an older computer or controller ignores flag map keys it no longer receives. Requests are unchanged."
       },
       {
         "channel": "desktop:session-snapshot",
-        "fingerprint": "6e1732d1f79071a6d4594275c88881bf",
-        "reason": "Workflow inputs add optional hint-picker metadata. Older desktop controllers ignore the hint and continue using text inputs; request values and required reply fields are unchanged. Additive (CAN-9201): chat parts gain seven origin-marker kinds (hook_start, automation_start, terminal_sync_warning, revert, rebase_resolution, pull_request_workflow, safety_denial), and a turn group gains an optional leadingMessageIds, the markers saved before the chat's first prompt. Older web controllers drop part kinds they don't know and ignore the unknown field, so they show the chat without the markers, as before; older desktops rebuild paired data from their allowlists and ignore both. Requests and required fields are unchanged."
+        "fingerprint": "12ef0a6447b2ca040772748e3e4b78df",
+        "reason": "CAN-9518 adds optional operationTrackingLost: true to BackgroundServiceStatus. Older paired desktops ignore it; an older host never sends it. Request and required reply fields are unchanged."
       },
       {
         "channel": "chat:command#chat.patch_tab_settings",
         "fingerprint": "d1af535931f6643fb3eac5e0c37c710e",
         "reason": "CAN-9448 adds an optional expectedTrackedPlanRevision guard that only this computer's own windows send to their own main. A one-window controller never sends it (the one-window key allowlist refuses it), so no older host receives it; CAN-9483 adds it for browsers behind a host capability."
+      },
+      {
+        "channel": "terminal:task-kill",
+        "fingerprint": "84ca05d55db5eaebf914995fde5424b2",
+        "reason": "Compatible (CAN-9478): the host answers a kill only once its queued close ran, so the handler returns a promise of the same empty reply. A close that never ran is refused with external.service_unavailable. A kill could already be refused (offline, input.not_accepted), and every controller release from 29 up handles this refusal the same way. Requests and the reply value are unchanged."
+      },
+      {
+        "channel": "activity:list-live-bg-tasks",
+        "fingerprint": "c45f4f2927abadba805b3a50be090bd0",
+        "reason": "CAN-9441: an optional `runId` on a live task, a `wf_` run id from its launch receipt. Older controllers keep only the fields they know, so they ignore it."
+      },
+      {
+        "channel": "activity:live-bg-tasks-changed",
+        "fingerprint": "554bf8a54aeaa2d6e82ac4b6199968f1",
+        "reason": "CAN-9441: an optional `runId` on a live task, a `wf_` run id from its launch receipt. Older controllers keep only the fields they know, so they ignore it."
+      },
+      {
+        "channel": "chat:get-state",
+        "fingerprint": "e751240c63c63dab1bb4563a131a2d38",
+        "reason": "CAN-8967 adds one optional string, queueId, to ChatInputAttempt in a tab's inputDelivery ledger: the host queue row a steer's claim took, which only the host reads to keep that copy out of its own queue. No required field, union or request changes. Deployed controllers ignore it: isInputLedger type-checks only the attempt keys it lists, so an older validator still accepts the ledger; the paired desktop view and the web rebuild attempts from named fields and drop it; an older host never sends it."
+      },
+      {
+        "channel": "chat:load-tabs",
+        "fingerprint": "acb0dca06002f617f32dca2c7e0b2443",
+        "reason": "CAN-8967 adds one optional string, queueId, to ChatInputAttempt in a tab's inputDelivery ledger: the host queue row a steer's claim took, which only the host reads to keep that copy out of its own queue. No required field, union or request changes. Deployed controllers ignore it: isInputLedger type-checks only the attempt keys it lists, so an older validator still accepts the ledger; the paired desktop view and the web rebuild attempts from named fields and drop it; an older host never sends it."
+      },
+      {
+        "channel": "chat:state-changed",
+        "fingerprint": "ce1cf36889e747870a77051af7af87aa",
+        "reason": "CAN-8967 adds one optional string, queueId, to ChatInputAttempt in a tab's inputDelivery ledger: the host queue row a steer's claim took, which only the host reads to keep that copy out of its own queue. No required field, union or request changes. Deployed controllers ignore it: isInputLedger type-checks only the attempt keys it lists, so an older validator still accepts the ledger; the paired desktop view and the web rebuild attempts from named fields and drop it; an older host never sends it."
+      },
+      {
+        "channel": "chat:command#chat.create_tab",
+        "fingerprint": "92d9378fdf2edbd41ba754a9d42ea30b",
+        "reason": "CAN-8967 adds one optional string, queueId, to ChatInputAttempt in a tab's inputDelivery ledger: the host queue row a steer's claim took, which only the host reads to keep that copy out of its own queue. No required field, union or request changes. Deployed controllers ignore it: isInputLedger type-checks only the attempt keys it lists, so an older validator still accepts the ledger; the paired desktop view and the web rebuild attempts from named fields and drop it; an older host never sends it."
+      },
+      {
+        "channel": "chat:read-image-block",
+        "fingerprint": "d9e05b124f3833dce7ccce6d72a8c7a1",
+        "reason": "CAN-9639: a read the host's read limit turns away answers `{ busy: true }` instead of null. An older controller reads any reply without a string `dataUrl` as no image and shows the block as unavailable, as it did for null, so it ignores the busy answer."
       }
     ]
   },

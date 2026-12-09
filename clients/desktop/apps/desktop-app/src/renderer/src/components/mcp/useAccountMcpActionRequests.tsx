@@ -7,7 +7,6 @@ import {
   type JSX,
 } from 'react';
 import type { CuratedMcpServerEntry } from '@canopy/protocol/mcp-catalog';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type {
   AccountMcpConnection,
   McpServerIndexEntry,
@@ -26,7 +25,7 @@ import {
   isAccountMcpActionEventDetail,
   type AccountMcpActionEventDetail,
 } from '@/lib/accountMcpEvents';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import { useCloudAccountAvailable } from '@/lib/cloud-account';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useSidebarPageHandoffStore } from '@/stores/sidebarPageHandoffStore';
 import {
@@ -144,14 +143,13 @@ export function useAccountMcpActionRequests({
   openCloudEditor: (connection: AccountMcpConnection) => void;
   clearSurfaceError?: () => void;
 }): AccountMcpActionRequests {
-  const flagEnabled = useFeatureFlagsStore((state): boolean =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopySharedMcpAccountConnections.key),
-  );
-  const enabled = flagEnabled && accountConnectionsAvailable === true;
+  const cloudAccountAvailable = useCloudAccountAvailable();
+  const enabled = cloudAccountAvailable && accountConnectionsAvailable === true;
   // A failed inventory read blocks new requests, but does not end accepted
   // work or discard credentials already entered under this account.
   const canObserve =
-    flagEnabled && accountConnectionsUnavailableReason !== 'sign-in-required';
+    cloudAccountAvailable &&
+    accountConnectionsUnavailableReason !== 'sign-in-required';
   const signIn = useAccountMcpSignIn(refresh, { enabled });
   const promotion = useMcpPromotion(signIn.actions, refresh);
 
@@ -396,7 +394,8 @@ export function useAccountMcpActionRequests({
       settingsOpen: navigation.settingsOpen,
       coversMainShell: useSidebarPageHandoffStore.getState().coversMainShell,
     });
-    if (!flagEnabled || !foreground || !mcpSurfaceInForeground) return;
+    if (!cloudAccountAvailable || !foreground || !mcpSurfaceInForeground)
+      return;
     if (accountConnectionsAvailable === false) {
       refuse(detail, unavailableMessage);
       return;
@@ -541,7 +540,7 @@ export function useAccountMcpActionRequests({
 
   useCurrentUiStateReporter(
     'mcp.accountConnections.plugins',
-    flagEnabled && visible
+    cloudAccountAvailable && visible
       ? {
           available: accountConnectionsAvailable === true,
           loading,

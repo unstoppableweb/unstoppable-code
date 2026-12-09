@@ -10,7 +10,6 @@ import { waitForChatScopeLive } from '@/stores/chat/slices/revisioned';
 import { chatScopeKey } from '@/stores/chat/revisioned-sync';
 import { useBrowserStore } from '@/stores/browserStore';
 import { getWorkspaceLayoutMode } from '@/stores/workspaceLayoutModeStore';
-import { isCanopyDesktopStartPageEnabled } from '@/hooks/useCanopyDesktopStartPageEnabled';
 import { openFileInBrowserPanel } from '@/lib/openFileInBrowserPanel';
 import { requestBrowserPanel } from '@/lib/browserPanelActivation';
 import { normalizeInAppBrowserInput } from '@/lib/browserUrl';
@@ -190,7 +189,6 @@ export async function maybeOpenStartPage(
   const { projectId, worktreeId } = splitWorktreeKey(worktreeKey);
   if (
     !createdLayout ||
-    !isCanopyDesktopStartPageEnabled() ||
     isBotProjectId(projectId) ||
     projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID ||
     isWebCoreScope(projectId) ||

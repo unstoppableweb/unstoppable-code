@@ -11,13 +11,14 @@ import type { InstalledItemUninstallTarget } from '@canopy/protocol/installed-it
 import { withIpcErrorMessage } from '@/lib/ipcErrorMessage';
 import { uninstallDesktopInstalledItem } from '@/lib/desktopMcpSignIn';
 import { SKILLS_CHANGED_EVENT } from '@/lib/skillsChanged';
-import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import {
+  organizationProjectsAvailable,
+  useCanopyOrgProjectsEnabled,
+} from '@/hooks/useCanopyOrgProjectsEnabled';
 import {
   useWorkspaceContext,
   useWorkspaceContextStore,
 } from '@/stores/workspaceContextStore';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 
 // Stable across renders: the page memoizes its entries on this state.
@@ -25,9 +26,7 @@ const LOADING: InstalledItemSnapshotState = { kind: 'loading' };
 
 function assertCurrentSource(sourceKey: string): void {
   const current = useWorkspaceContextStore.getState();
-  const scoped = useFeatureFlagsStore
-    .getState()
-    .isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key);
+  const scoped = organizationProjectsAvailable();
   if (
     current.pendingSwitches > 0 ||
     JSON.stringify([

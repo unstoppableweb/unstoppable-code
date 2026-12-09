@@ -1,6 +1,5 @@
 import { classifyResourceOwner } from '@canopy/execution-engine/lib/resource-context';
 import type { ResourceContextInput } from '@canopy/execution-engine/lib/resource-context-policy';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import {
   parseWorkspaceContext,
   type WorkspaceContext,
@@ -18,14 +17,12 @@ import type {
   ListSharedPipelinesRequest,
   SharedPipelineSummary,
 } from '@canopy/execution-engine/types/pipeline';
-import { getFeatureFlagService } from '../feature-flags';
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
 import { getResourceContextPolicyService } from '../services/resource-context-policy-service';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 export function pipelineResourceContextEnabled(): boolean {
-  return getFeatureFlagService().isEnabled(
-    CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-  );
+  return organizationProjectsAvailable();
 }
 
 export async function pipelineContextSnapshot(): Promise<string> {
@@ -71,10 +68,83 @@ export function isPipelineContextDenial(error: unknown): error is Error {
   );
 }
 
+type PipelineContextTarget = NonNullable<ResourceContextInput['target']>;
+
+/**
+ * Resolves the workspace target a pipeline context check reads. A check reads
+ * one per call; a caller checking many workflows against one project shares
+ * one resolver, so the target is read once for the batch.
+ */
+export type PipelineContextTargetResolver = (
+  projectId: string,
+  context: WorkspaceContext,
+  executionContext: string | undefined,
+) => Promise<PipelineContextTarget>;
+
+async function resolvePipelineContextTarget(
+  projectId: string,
+  context: WorkspaceContext,
+  executionContext: string | undefined,
+): Promise<PipelineContextTarget> {
+  // Defer the sidebar/catalog graph until target authorization.
+  const { resolveWorkspaceTarget, WorkspaceTargetResolutionError } =
+    await import('../services/workspace-target');
+  try {
+    let persistedTarget:
+      | {
+          workspaceOwner: WorkspaceContext;
+          linkedPersonalCandidate: boolean;
+        }
+      | undefined;
+    if (executionContext !== undefined) {
+      const { resolveBackgroundWorkspaceTarget } =
+        await import('../services/background-execution-context');
+      persistedTarget = await resolveBackgroundWorkspaceTarget(projectId);
+    }
+    return await resolveWorkspaceTarget(projectId, {
+      ...persistedTarget,
+      ...(context.kind === 'organization'
+        ? { organizationId: context.organizationId }
+        : {}),
+    });
+  } catch (error) {
+    if (error instanceof WorkspaceTargetResolutionError)
+      throw new Error(`Workflow unavailable (${error.reason})`);
+    if (executionContext !== undefined)
+      throw new Error('Workflow unavailable (unknown-provenance)');
+    throw error;
+  }
+}
+
+/**
+ * One resolver for a batch of checks: each distinct project, context and
+ * execution context is resolved once, and every check in the batch shares
+ * that result or its refusal. Listing a project's workflows used to resolve
+ * the same target once per stored workflow, each a full workspace discovery
+ * (2026-12-07). Keep a resolver to one batch: it never sees later changes.
+ */
+export function createPipelineContextTargetResolver(): PipelineContextTargetResolver {
+  const targets = new Map<string, Promise<PipelineContextTarget>>();
+  return (projectId, context, executionContext) => {
+    const key = JSON.stringify([projectId, context, executionContext ?? null]);
+    let target = targets.get(key);
+    if (!target) {
+      target = resolvePipelineContextTarget(
+        projectId,
+        context,
+        executionContext,
+      );
+      targets.set(key, target);
+    }
+    return target;
+  };
+}
+
 export async function assertPipelineContext(
   resource: ResourceContextInput['resource'],
   projectId?: string,
   executionContext?: string,
+  resolveTarget: PipelineContextTargetResolver = resolvePipelineContextTarget,
 ): Promise<void> {
   if (!pipelineResourceContextEnabled()) return;
   if (classifyResourceOwner(resource.owner, { strict: true }) === 'unknown')
@@ -87,37 +157,9 @@ export async function assertPipelineContext(
     throw new Error('Workflow unavailable (unsupported-target)');
   const context =
     parsedExecutionContext ?? getWorkspaceContextService().getState().context;
-  let target: ResourceContextInput['target'];
-  if (projectId) {
-    // Defer the sidebar/catalog graph until target authorization.
-    const { resolveWorkspaceTarget, WorkspaceTargetResolutionError } =
-      await import('../services/workspace-target');
-    try {
-      let persistedTarget:
-        | {
-            workspaceOwner: WorkspaceContext;
-            linkedPersonalCandidate: boolean;
-          }
-        | undefined;
-      if (executionContext !== undefined) {
-        const { resolveBackgroundWorkspaceTarget } =
-          await import('../services/background-execution-context');
-        persistedTarget = await resolveBackgroundWorkspaceTarget(projectId);
-      }
-      target = await resolveWorkspaceTarget(projectId, {
-        ...persistedTarget,
-        ...(context.kind === 'organization'
-          ? { organizationId: context.organizationId }
-          : {}),
-      });
-    } catch (error) {
-      if (error instanceof WorkspaceTargetResolutionError)
-        throw new Error(`Workflow unavailable (${error.reason})`);
-      if (executionContext !== undefined)
-        throw new Error('Workflow unavailable (unknown-provenance)');
-      throw error;
-    }
-  }
+  const target = projectId
+    ? await resolveTarget(projectId, context, executionContext)
+    : undefined;
   const decision = await getResourceContextPolicyService().decide({
     resource,
     ...(target ? { target } : {}),

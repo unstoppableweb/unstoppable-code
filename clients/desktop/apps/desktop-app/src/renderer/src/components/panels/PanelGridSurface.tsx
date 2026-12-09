@@ -12,7 +12,6 @@ import {
   cloudTaskArchiveFailure,
 } from '@/cloud-chats/archive-cloud-task';
 import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
-import { useCanopyDesktopStartPageEnabled } from '@/hooks/useCanopyDesktopStartPageEnabled';
 import { useExportSessionAction } from '@/hooks/useExportSessionAction';
 import { useShareRunAction } from '@/hooks/useShareRunAction';
 import { dispatchBrowserViewBoundsInvalidated } from '@/lib/browserViewBounds';
@@ -321,7 +320,6 @@ export function PanelGridSurface({
   const readOnlyRunAllowed = access.mode === 'read-only' && access.runAllowed;
   const fileActionsFirst = useNavigationMode() === 'work';
   const canRevealFile = isLocalFileActionAvailable('showInFinder');
-  const startPageEnabled = useCanopyDesktopStartPageEnabled();
   const projectType = useProjectsStore(
     (state) => state.projects.find((project) => project.id === projectId)?.type,
   );
@@ -437,7 +435,7 @@ export function PanelGridSurface({
     [readOnly, rootChatId, rootChatTabKept, worktreeId],
   );
   useEffect(() => {
-    if (!startPageEnabled || readOnly || !scopeHasLocalFiles) return;
+    if (readOnly || !scopeHasLocalFiles) return;
     let canceled = false;
     void Promise.all([
       window.api.getFileTreeRoots({ projectId, worktreeId }),
@@ -463,14 +461,7 @@ export function PanelGridSurface({
     return (): void => {
       canceled = true;
     };
-  }, [
-    projectId,
-    readOnly,
-    scopeHasLocalFiles,
-    startPageEnabled,
-    worktreeId,
-    worktreeKey,
-  ]);
+  }, [projectId, readOnly, scopeHasLocalFiles, worktreeId, worktreeKey]);
 
   const startPageForTab = useCallback(
     (tab: PanelTabModel): ProjectStartPage | null => {
@@ -832,7 +823,6 @@ export function PanelGridSurface({
         const trailing = renderPanelTabTrailing(tab);
         const candidate = startPageForTab(tab);
         const isStartPage =
-          startPageEnabled &&
           candidate !== null &&
           startPagesEqual(candidate, resolvedStartPage?.startPage);
 
@@ -855,33 +845,31 @@ export function PanelGridSurface({
           </>
         );
       },
-      getStartPageMenuState:
-        startPageEnabled && !readOnly
-          ? (tab): { isStartPage: boolean } | null => {
-              const candidate = startPageForTab(tab);
-              return candidate
-                ? {
-                    isStartPage: startPagesEqual(
-                      candidate,
-                      resolvedStartPage?.startPage,
-                    ),
-                  }
-                : null;
-            }
-          : undefined,
-      onToggleStartPage:
-        startPageEnabled && !readOnly
-          ? (tab): void => {
-              const candidate = startPageForTab(tab);
-              if (!candidate) return;
-              void saveStartPageFromAction(
-                projectId,
-                startPagesEqual(candidate, resolvedStartPage?.startPage)
-                  ? null
-                  : candidate,
-              );
-            }
-          : undefined,
+      getStartPageMenuState: !readOnly
+        ? (tab): { isStartPage: boolean } | null => {
+            const candidate = startPageForTab(tab);
+            return candidate
+              ? {
+                  isStartPage: startPagesEqual(
+                    candidate,
+                    resolvedStartPage?.startPage,
+                  ),
+                }
+              : null;
+          }
+        : undefined,
+      onToggleStartPage: !readOnly
+        ? (tab): void => {
+            const candidate = startPageForTab(tab);
+            if (!candidate) return;
+            void saveStartPageFromAction(
+              projectId,
+              startPagesEqual(candidate, resolvedStartPage?.startPage)
+                ? null
+                : candidate,
+            );
+          }
+        : undefined,
       // A published chat is part of the share: closing its tab would archive
       // it, which is a write the read-only scope refuses. File tabs the
       // recipient opened share the chat panel kind and stay closable; main
@@ -1076,7 +1064,6 @@ export function PanelGridSurface({
       keepsBotPrimaryTab,
       withBotPrimaryTabKept,
       withRootChatTabKept,
-      startPageEnabled,
       startPageForTab,
       worktreeId,
       worktreeKey,

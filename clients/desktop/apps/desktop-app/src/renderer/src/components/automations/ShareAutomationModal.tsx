@@ -17,7 +17,6 @@ import {
   installedPackageWorkflowActivity,
   sharedAutomationActivity,
 } from '@/lib/workflows/stored-automation-activity';
-import { useSharedAutomationsWorkflowFormEnabled } from '@/hooks/useSharedAutomationsWorkflowFormEnabled';
 import { unwrapShareOperationResult } from '@/lib/sharing/share-operation-result';
 import { modelPresetErrorMessage } from '@/lib/modelPresetErrors';
 import { Notice } from '@canopy/ui-shared';
@@ -209,17 +208,16 @@ export function ShareAutomationModal({
   // CAN-6455: behind the flag, a packaged install shares the workflow it runs,
   // with the installed package rebuilt for that workflow, once the server
   // takes the v6 documents a workflow's global target needs.
-  const workflowFormEnabled = useSharedAutomationsWorkflowFormEnabled();
   const serverAcceptsPipelineTarget =
     cloudAccount?.capabilities.includes(
       SHARED_AUTOMATION_PIPELINE_TARGET_CAPABILITY,
     ) === true;
   const installedWorkflow = useMemo(
     () =>
-      workflowFormEnabled && serverAcceptsPipelineTarget
+      serverAcceptsPipelineTarget
         ? installedPackageWorkflowActivity(listed)
         : null,
-    [listed, serverAcceptsPipelineTarget, workflowFormEnabled],
+    [listed, serverAcceptsPipelineTarget],
   );
   const activity = installedWorkflow ?? chatProjection;
   useCurrentUiStateReporter('sharing.automationDialog', {
@@ -1000,11 +998,10 @@ export function ShareAutomationModal({
         outgoing = rebuilt.document;
       }
 
-      // CAN-6455: behind the flag, a chat document without a package shares
+      // CAN-6455: a chat document without a package shares
       // as its workflow when the shared converter accepts it, once the server
       // takes v6 documents; otherwise the chat form, as before.
       if (
-        workflowFormEnabled &&
         serverAcceptsPipelineTarget &&
         outgoing.action.type !== 'worktree_pipeline' &&
         outgoing.capabilityPackage === undefined
@@ -1148,7 +1145,6 @@ export function ShareAutomationModal({
       remoteDetail,
       remoteMissing,
       serverAcceptsPipelineTarget,
-      workflowFormEnabled,
     ],
   );
 

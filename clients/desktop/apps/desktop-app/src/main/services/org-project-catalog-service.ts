@@ -1,5 +1,3 @@
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { getFeatureFlagService } from '../feature-flags';
 import { mkdir, readFile, rm } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import type {
@@ -42,6 +40,7 @@ import {
   detachedWorkCallback,
   trackDetachedWork,
 } from '@canopy/desktop-shared/node/lib/detached-work';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 export type { DesktopOrgProjectCatalogSnapshot } from '@canopy/desktop-shared/types';
 
@@ -211,24 +210,15 @@ export function createOrgProjectCatalogService(): OrgProjectCatalogService {
   let accountGeneration = 0;
   let deviceId: string | null = null;
   let unsubscribeAccount: (() => void) | null = null;
-  let unsubscribeFlags: (() => void) | null = null;
-  let rolloutEnabled = isRolloutEnabled();
-  let rolloutGeneration = 0;
   let unsubscribeContext: (() => void) | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
   let initialized: Promise<void> | null = null;
   let accountAdoptions: Promise<void> = Promise.resolve();
 
-  function isRolloutEnabled(): boolean {
-    return getFeatureFlagService().isEnabled(
-      CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-    );
-  }
-
   function syncPolling(): void {
     if (timer) clearInterval(timer);
     timer = null;
-    if (!isRolloutEnabled()) return;
+    if (!organizationProjectsAvailable()) return;
     timer = setInterval(
       detachedWorkCallback(() =>
         refresh(getWorkspaceContextService().getState().context),
@@ -401,7 +391,6 @@ export function createOrgProjectCatalogService(): OrgProjectCatalogService {
   async function fetchCatalog(
     context: WorkspaceContext,
     etag: string | null,
-    isCurrent: () => boolean,
   ): Promise<
     | {
         kind: 'fresh';
@@ -411,7 +400,6 @@ export function createOrgProjectCatalogService(): OrgProjectCatalogService {
     | { kind: 'not-modified' }
   > {
     const credentials = await getCanopyCloudCredentials();
-    if (!isCurrent()) return { kind: 'not-modified' };
     if (!credentials.capabilities.includes(ORG_PROJECTS_CAPABILITY)) {
       throw new CanopyCloudClientError(
         'unsupported-capability',
@@ -441,7 +429,6 @@ export function createOrgProjectCatalogService(): OrgProjectCatalogService {
     let pages = 1;
     const cursors = new Set<string>();
     while (cursor !== null) {
-      if (!isCurrent()) return { kind: 'not-modified' };
       if (cursors.has(cursor)) {
         throw new CanopyCloudClientError(
           'invalid-response',
@@ -487,16 +474,12 @@ export function createOrgProjectCatalogService(): OrgProjectCatalogService {
    */
   async function refreshRepositories(
     context: WorkspaceContext,
-    isCurrent: () => boolean,
   ): Promise<RepositoriesRefreshResult> {
     if (context.kind !== 'organization') return null;
     try {
       const credentials = await getCanopyCloudCredentials();
       // The catalog fetch reports a missing capability itself.
-      if (
-        !isCurrent() ||
-        !credentials.capabilities.includes(ORG_PROJECTS_CAPABILITY)
-      )
+      if (!credentials.capabilities.includes(ORG_PROJECTS_CAPABILITY))
         return null;
       const answer = await requestCanopyCloudJson<unknown>(
         '/api/v1/projects/repositories/refresh',
@@ -548,8 +531,8 @@ export function createOrgProjectCatalogService(): OrgProjectCatalogService {
     context: WorkspaceContext,
     options: OrgProjectCatalogRefreshOptions,
   ): Promise<DesktopOrgProjectCatalogSnapshot> {
-    if (!isRolloutEnabled()) return emptySnapshot(context, 'unavailable');
-    const flagGeneration = rolloutGeneration;
+    if (!organizationProjectsAvailable())
+      return emptySnapshot(context, 'unavailable');
     if (!accountId && accountReadDegraded) {
       accountAdoptions = accountAdoptions
         .then(async (): Promise<void> => {
@@ -578,23 +561,13 @@ export function createOrgProjectCatalogService(): OrgProjectCatalogService {
     try {
       const repositoriesRefresh =
         options.repositories === true
-          ? await refreshRepositories(
-              context,
-              (): boolean =>
-                isRolloutEnabled() && flagGeneration === rolloutGeneration,
-            )
+          ? await refreshRepositories(context)
           : null;
       const result = await fetchCatalog(
         context,
         options.force || options.repositories ? null : (current?.etag ?? null),
-        (): boolean =>
-          isRolloutEnabled() && flagGeneration === rolloutGeneration,
       );
-      if (
-        !isRolloutEnabled() ||
-        flagGeneration !== rolloutGeneration ||
-        generation !== accountGeneration
-      )
+      if (generation !== accountGeneration)
         return emptySnapshot(context, 'unavailable');
       if (requestGeneration !== requestGenerations.get(key))
         return settledSnapshot(key, context);
@@ -616,8 +589,6 @@ export function createOrgProjectCatalogService(): OrgProjectCatalogService {
       const etag =
         result.kind === 'fresh' ? result.etag : (current?.etag ?? null);
       const isCurrent = (): boolean =>
-        isRolloutEnabled() &&
-        flagGeneration === rolloutGeneration &&
         generation === accountGeneration &&
         requestGeneration === requestGenerations.get(key);
       // Hold the context's queue through persistence so writes cannot overtake.
@@ -643,21 +614,13 @@ export function createOrgProjectCatalogService(): OrgProjectCatalogService {
       } finally {
         if (commitQueues.get(key) === settled) commitQueues.delete(key);
       }
-      if (
-        !isRolloutEnabled() ||
-        flagGeneration !== rolloutGeneration ||
-        generation !== accountGeneration
-      )
+      if (generation !== accountGeneration)
         return emptySnapshot(context, 'unavailable');
       if (requestGeneration !== requestGenerations.get(key))
         return settledSnapshot(key, context);
       return snapshot;
     } catch (error) {
-      if (
-        !isRolloutEnabled() ||
-        flagGeneration !== rolloutGeneration ||
-        generation !== accountGeneration
-      )
+      if (generation !== accountGeneration)
         return emptySnapshot(context, 'unavailable');
       if (requestGeneration !== requestGenerations.get(key))
         return settledSnapshot(key, context);
@@ -682,7 +645,7 @@ export function createOrgProjectCatalogService(): OrgProjectCatalogService {
     context: WorkspaceContext,
     options: OrgProjectCatalogRefreshOptions = {},
   ): Promise<DesktopOrgProjectCatalogSnapshot> {
-    if (!isRolloutEnabled())
+    if (!organizationProjectsAvailable())
       return Promise.resolve(emptySnapshot(context, 'unavailable'));
     const key = entryKey(context);
     const current = entries.get(key);
@@ -707,8 +670,8 @@ export function createOrgProjectCatalogService(): OrgProjectCatalogService {
   async function list(
     context: WorkspaceContext,
   ): Promise<DesktopOrgProjectCatalogSnapshot> {
-    if (!isRolloutEnabled()) return emptySnapshot(context, 'unavailable');
-    const flagGeneration = rolloutGeneration;
+    if (!organizationProjectsAvailable())
+      return emptySnapshot(context, 'unavailable');
     const id = accountId;
     const generation = accountGeneration;
     const key = entryKey(context, id);
@@ -722,22 +685,14 @@ export function createOrgProjectCatalogService(): OrgProjectCatalogService {
       } catch (error) {
         unavailable = classifyError(error) === 'unavailable';
       }
-      if (
-        !isRolloutEnabled() ||
-        flagGeneration !== rolloutGeneration ||
-        generation !== accountGeneration
-      )
+      if (generation !== accountGeneration)
         return emptySnapshot(context, 'unavailable');
       if (unavailable) return clearUnavailable(id, context);
     }
     let current = entries.get(key);
     if (!current?.snapshot) {
       const cached = await readCached(id, context);
-      if (
-        !isRolloutEnabled() ||
-        flagGeneration !== rolloutGeneration ||
-        generation !== accountGeneration
-      )
+      if (generation !== accountGeneration)
         return emptySnapshot(context, 'unavailable');
       // An answer that landed during the read is newer than the file.
       const landed = entries.get(key);
@@ -803,18 +758,6 @@ export function createOrgProjectCatalogService(): OrgProjectCatalogService {
     }
   }
 
-  function handleRolloutChange(): void {
-    const next = isRolloutEnabled();
-    if (next === rolloutEnabled) return;
-    rolloutEnabled = next;
-    rolloutGeneration += 1;
-    // Detach obsolete requests so re-enable can start a fresh refresh.
-    entries.forEach((entry): void => {
-      entry.inFlight = null;
-    });
-    syncPolling();
-  }
-
   return {
     initialize(): Promise<void> {
       initialized ??= (async (): Promise<void> => {
@@ -842,16 +785,14 @@ export function createOrgProjectCatalogService(): OrgProjectCatalogService {
         unsubscribeContext = getWorkspaceContextService().subscribe((state) => {
           trackDetachedWork(() => refresh(state.context));
         });
-        unsubscribeFlags =
-          getFeatureFlagService().onSnapshotChanged(handleRolloutChange);
-        handleRolloutChange();
         syncPolling();
       })();
       return initialized;
     },
     list,
     peek(context): DesktopOrgProjectCatalogSnapshot | null {
-      if (!isRolloutEnabled()) return emptySnapshot(context, 'unavailable');
+      if (!organizationProjectsAvailable())
+        return emptySnapshot(context, 'unavailable');
       return entries.get(entryKey(context))?.snapshot ?? null;
     },
     refresh,
@@ -860,11 +801,9 @@ export function createOrgProjectCatalogService(): OrgProjectCatalogService {
       projectId,
       preference,
     ): Promise<DesktopOrgProjectCatalogSnapshot> {
-      if (!isRolloutEnabled()) return emptySnapshot(context, 'unavailable');
-      const flagGeneration = rolloutGeneration;
-      const credentials = await getCanopyCloudCredentials();
-      if (!isRolloutEnabled() || flagGeneration !== rolloutGeneration)
+      if (!organizationProjectsAvailable())
         return emptySnapshot(context, 'unavailable');
+      const credentials = await getCanopyCloudCredentials();
       await requestCanopyCloudJson<unknown>(
         `/api/v1/projects/${encodeURIComponent(projectId)}/preference`,
         {
@@ -887,7 +826,6 @@ export function createOrgProjectCatalogService(): OrgProjectCatalogService {
     dispose(): void {
       unsubscribeAccount?.();
       unsubscribeContext?.();
-      unsubscribeFlags?.();
       if (timer) clearInterval(timer);
       listeners.clear();
       entries.clear();

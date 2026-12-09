@@ -1,6 +1,4 @@
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useModelCatalogStore } from '@/stores/modelCatalogStore';
-import { isCursorHarnessReleased } from '@/lib/cursor-settings';
 import { useCursorChatAvailable } from './useCursorChatAvailable';
 
 /**
@@ -15,11 +13,10 @@ export function useCursorHarnessState(enabled: boolean): {
   const modelGatewayEnforced = useModelCatalogStore(
     (state) => state.modelGatewayEnforced,
   );
-  const cursorReleased = useFeatureFlagsStore(isCursorHarnessReleased);
   const cursorRuntimeAvailable = useCursorChatAvailable(enabled);
   const cursorAvailable = cursorRuntimeAvailable && !modelGatewayEnforced;
   return {
     cursorAvailable,
-    showCursor: cursorAvailable || (cursorReleased && !modelGatewayEnforced),
+    showCursor: !modelGatewayEnforced,
   };
 }

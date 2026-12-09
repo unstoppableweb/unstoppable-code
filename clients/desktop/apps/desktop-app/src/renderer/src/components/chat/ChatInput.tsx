@@ -769,8 +769,13 @@ import {
   readUsageLimitResumeInterruption,
   readUsageLimitResumeRecord,
   usageLimitResumeClickReply,
+  isSameUsageLimitClickDecision,
+  useUsageLimitClickMount,
   isSameUsageLimitNotice,
+  keepsShownUsageLimitInterruption,
   usageLimitNoticeResume,
+  sendUsageLimitResume,
+  usageLimitResumeQueuesBehindTurn,
   usageLimitResumeReadReply,
   type UsageLimitNoticeIdentity,
 } from '@/lib/usageLimitResumePlan';
@@ -780,6 +785,7 @@ import type { UsageLimitResumeInterruption } from '@canopy/desktop-shared/types'
 import type { BillingLane } from '@canopy/desktop-shared/lib/default-model-lane';
 import type { StuckAgentCheckResult } from '@canopy/ui-shared/components';
 import { checkChatStatus } from './check-chat-status';
+import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
 
 interface PipelinePluginCollectionContext {
   preferences: Record<string, PipelinePluginCollectionPreference>;
@@ -3608,9 +3614,6 @@ function ChatInputContent({
   );
   const agentSecrets =
     webCoreProjectId === undefined ? localAgentSecrets : cloudAgentSecrets;
-  const agentSecretRequestsEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopySharedAgentSecretRequests.key),
-  );
   // The chat's sandbox as the web core reports it (CAN-6766): null for a
   // local chat, or before the web core has said.
   const cloudSandboxState = useCloudSandboxState(
@@ -5112,7 +5115,6 @@ function ChatInputContent({
     usageLimitBanner !== null && sessionChatTarget !== null
       ? usageLimitNoticeResume({
           target: sessionChatTarget,
-          provider: usageLimitBanner.provider,
           terminalBacked: isTerminalBackedInterfaceMode(
             getEffectiveClaudeChatInterfaceMode(tab?.interfaceMode),
           ),
@@ -5121,6 +5123,11 @@ function ChatInputContent({
         })
       : null;
   const canScheduleUsageLimitResume = usageLimitNoticeOffer?.resume === true;
+  const usageLimitNoticeOfferRef = useRef(usageLimitNoticeOffer);
+  usageLimitNoticeOfferRef.current = usageLimitNoticeOffer;
+  // A Resume click acts only from the composer it was pressed in (CAN-8555
+  // I3): the refs above keep their last values after an unmount.
+  const usageLimitClickMountRef = useUsageLimitClickMount();
 
   const findResumeAutomation = useCallback(
     (
@@ -5195,6 +5202,13 @@ function ChatInputContent({
   );
   usageLimitResumeInterruptionReadingRef.current =
     usageLimitResumeInterruptionReading;
+  // The chat, provider and notice the shown interruption was read for, so a
+  // running turn keeps it where Resume queues behind the turn (CAN-8555).
+  const usageLimitShownReadRef = useRef<{
+    chatKey: string;
+    provider: string;
+    notice: UsageLimitNoticeIdentity | undefined;
+  } | null>(null);
   // Read again when the chat's turn ends (CAN-8413): the notice can show
   // before main records its interruption, which main does before the turn
   // that hit the limit ends.
@@ -5202,11 +5216,38 @@ function ChatInputContent({
   const usageLimitTurnIdleRef = useRef(usageLimitTurnIdle);
   usageLimitTurnIdleRef.current = usageLimitTurnIdle;
   useEffect(() => {
+    const provider = usageLimitBanner?.provider;
+    // While an Orchestrator or Bot chat's turn runs, main's read leaves its
+    // record out, but its Resume still sends, queued behind the turn: the
+    // notice keeps the interruption its read showed for this same notice,
+    // and main checks it again at the send (CAN-8555).
+    if (
+      sessionChatTarget !== null &&
+      provider !== undefined &&
+      keepsShownUsageLimitInterruption({
+        queuesBehindTurn: usageLimitResumeQueuesBehindTurn(
+          sessionChatTarget,
+          usageLimitNoticeOfferRef.current,
+        ),
+        turnIdle: usageLimitTurnIdle,
+        chatKey: chatBannerKey(sessionChatTarget),
+        provider,
+        notice:
+          bannerTarget === null
+            ? undefined
+            : useAiCreditsBannerStore.getState().usageLimitByChat[
+                chatBannerKey(bannerTarget)
+              ],
+        lastRead: usageLimitShownReadRef.current,
+      })
+    ) {
+      return;
+    }
+    usageLimitShownReadRef.current = null;
     setScheduleResumeError(null);
     setScheduleResumeStatus(null);
     setUsageLimitResumeInterruption(undefined);
     setUsageLimitResumeInterruptionReading(false);
-    const provider = usageLimitBanner?.provider;
     if (
       !canScheduleUsageLimitResume ||
       sessionChatTarget === null ||
@@ -5230,6 +5271,11 @@ function ChatInputContent({
         if (cancelled) return;
         setUsageLimitResumeInterruptionReading(false);
         setUsageLimitResumeInterruption(record?.interruption);
+        usageLimitShownReadRef.current = {
+          chatKey: chatBannerKey(sessionChatTarget),
+          provider,
+          notice: readForNotice,
+        };
         // The notice learns its reset from main's live event, which a
         // composer mounted later or after a restart never saw (CAN-8413).
         // Main's record keeps it, so show a reset still ahead.
@@ -5513,9 +5559,7 @@ function ChatInputContent({
     !isAppAdvisorComposer &&
     providerAvailability.antigravity.nativeAuth;
   const recoveryWorkOwner = creditsAvailability.workOwner;
-  const orgProjectsEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key),
-  );
+  const orgProjectsEnabled = useCanopyOrgProjectsEnabled();
   const antigravityRecoveryModel = useMemo((): ChatModel | undefined => {
     if (!hasBannerTarget || !antigravityRecoveryAvailable) return undefined;
     const models = nativeSendableModels('antigravity', {
@@ -5980,18 +6024,28 @@ function ChatInputContent({
     if (provider !== 'claude' && provider !== 'codex') return;
     const identity = usageLimitResumeIdentityRef.current;
     const bannerKey = chatBannerKey(sessionChatTarget);
-    // The notice this click acts on, by its interrupted turn (CAN-8555 I3).
+    // The notice this click acts on, by its interrupted turn, and what it
+    // offered when pressed (CAN-8555 I3).
     const clickedNotice: UsageLimitNoticeIdentity | undefined =
       useAiCreditsBannerStore.getState().usageLimitByChat[bannerKey];
-    // Checked after every await: this composer still shows this chat's
-    // notice, so a late reply never clears or speaks for a newer
-    // interruption (CAN-8555 I3).
+    const clickedOffer = usageLimitNoticeOfferRef.current;
+    const clickedMount = usageLimitClickMountRef.current;
+    // Checked after every await: this composer is still mounted and still
+    // shows this chat's notice with the same offer, so a late reply never
+    // clears or speaks for a newer interruption, a mode or provider change
+    // never turns a click that offered guidance into a send, and an unmounted
+    // composer sends and sets nothing (CAN-8555 I3).
     const stillCurrent = (): boolean =>
       identity !== null &&
       usageLimitResumeIdentityRef.current === identity &&
-      isSameUsageLimitNotice(
-        useAiCreditsBannerStore.getState().usageLimitByChat[bannerKey],
-        clickedNotice,
+      isSameUsageLimitClickDecision(
+        {
+          notice:
+            useAiCreditsBannerStore.getState().usageLimitByChat[bannerKey],
+          offer: usageLimitNoticeOfferRef.current,
+          mount: usageLimitClickMountRef.current,
+        },
+        { notice: clickedNotice, offer: clickedOffer, mount: clickedMount },
       );
     // The click acts only on the interruption the notice showed when it was
     // pressed (CAN-8413). Both record reads must still find that one; a
@@ -6008,8 +6062,16 @@ function ChatInputContent({
       chatId: sessionChatTarget.chatId,
     };
     let creating = false;
-    // False once a read stops the click: busy while the chat's turn runs,
-    // which hides the record, or replaced by a newer interruption.
+    // An Orchestrator or Bot chat's Resume queues behind a running turn
+    // (CAN-8555), so a running turn, which hides the record from the read,
+    // doesn't stop it: it sends the interruption the notice showed, and main
+    // decides to start, queue or refuse it.
+    const queuesBehindTurn = usageLimitResumeQueuesBehindTurn(
+      target,
+      clickedOffer,
+    );
+    // False once a read stops the click: busy while a worktree chat's turn
+    // runs, which hides the record, or replaced by a newer interruption.
     const readStillShown = (
       read: UsageLimitResumeInterruption | undefined,
     ): boolean => {
@@ -6017,24 +6079,27 @@ function ChatInputContent({
         shown,
         read,
         !usageLimitTurnIdleRef.current,
+        queuesBehindTurn,
+        clickedNotice,
       );
       if (reply === 'current') return true;
       if (reply === 'busy')
         setScheduleResumeStatus(USAGE_LIMIT_RESUME_COPY.busy);
       else {
-        // Show the current one, so a deliberate second click acts on it.
+        // Show the current one, so a deliberate second click acts on it
+        // once its own notice shows; under this notice it stays stale.
         setUsageLimitResumeInterruption(read);
         setScheduleResumeError(USAGE_LIMIT_RESUME_COPY.scheduleFailed);
       }
       return false;
     };
     try {
-      const interruption = await readUsageLimitResumeInterruption(
-        provider,
-        target,
-      );
+      const read = await readUsageLimitResumeInterruption(provider, target);
       if (!stillCurrent()) return;
-      if (!readStillShown(interruption)) return;
+      if (!readStillShown(read)) return;
+      // The read hid a running chat's record only where the click queues
+      // behind the turn, so the shown interruption stands for it.
+      const interruption = read ?? shown;
       // A failed read is not evidence of anything, so it never stands in
       // for the cached usage.
       const usage = await refreshProviderUsageSnapshot(provider).catch(
@@ -6059,15 +6124,18 @@ function ChatInputContent({
           .resetsAt,
         now: Date.now(),
       });
-      // An Orchestrator or Bot chat has no usage resume yet (CAN-8413), so
-      // Resume sends and schedules nothing and says only what the app
-      // confirmed: the account is clear, a known reset is still ahead, or it
-      // couldn't confirm the reset.
+      // An Orchestrator or Bot chat resumes only at once (CAN-8555): with
+      // usage read clear it goes on to the send below; otherwise Resume
+      // sends and schedules nothing and says only what the app confirmed: a
+      // known reset is still ahead, or it couldn't confirm the reset.
+      // A terminal-interface chat takes its prompt in the terminal, so its
+      // Resume only asks for a message; every other harness sends (CAN-8555).
       const reply = usageLimitResumeClickReply(
         target,
         plan,
         (usageLimitBannerRef.current ?? usageLimitBanner).resetsAt,
         Date.now(),
+        clickedOffer?.needsSend === true,
       );
       if (reply) {
         const resetLabel =
@@ -6095,19 +6163,23 @@ function ChatInputContent({
       if (plan.kind === 'resume') {
         if (!interruption) return;
         // The trusted resume entry derives the prompt, records it as sent
-        // automatically, and checks usage again before it sends.
-        const response = await window.api.resumeUsageLimitedChats({
-          targets: [target],
-          requireClearUsageFor: interruption,
+        // automatically, and checks usage again before it sends. It is an
+        // ordinary send: it starts now or queues behind a running turn, and
+        // only the notice this click answered clears (CAN-8555).
+        const sent = await sendUsageLimitResume({
+          target,
+          interruption,
+          resume: (request) => window.api.resumeUsageLimitedChats(request),
+          clearPressedNotice: () =>
+            clearResumedChatUsageLimitBanner(target, clickedNotice),
+          stillCurrent,
         });
-        if (response.resumedCount !== 1) {
-          if (stillCurrent()) {
-            setScheduleResumeError(USAGE_LIMIT_RESUME_COPY.resumeFailed);
-          }
-          return;
+        if (sent.kind === 'refused') {
+          // Nothing was sent, and the notice stays with its guidance.
+          if (sent.reply.kind === 'status')
+            setScheduleResumeStatus(sent.reply.text);
+          else setScheduleResumeError(sent.reply.text);
         }
-        // Only the notice this click answered: a newer one stays (CAN-8555).
-        clearResumedChatUsageLimitBanner(target, clickedNotice);
         return;
       }
       const runAt = plan.runAt;
@@ -6179,6 +6251,7 @@ function ChatInputContent({
     findResumeAutomation,
     refreshProviderUsageSnapshot,
     usageLimitBanner,
+    usageLimitClickMountRef,
     sessionChatTarget,
     useChatStore,
   ]);
@@ -10929,9 +11002,8 @@ function ChatInputContent({
           end={
             <>
               <AgentSecretsComposerControl
-                // Its pending revokes, notice and open list belong to one chat
-                // while the feature is on; turning it off closes them.
-                key={`${approvalModeTarget?.chatId ?? ''}:${String(agentSecretRequestsEnabled)}`}
+                // Its pending revokes, notice and open list belong to one chat.
+                key={approvalModeTarget?.chatId ?? ''}
                 secrets={agentSecrets}
                 agentName={agentSecretsAgentName}
               />

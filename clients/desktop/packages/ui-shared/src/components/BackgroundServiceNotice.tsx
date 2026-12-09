@@ -15,6 +15,10 @@ import {
   SETTINGS_HELD_NOTICE_DISMISS_LABEL,
   SETTINGS_HELD_NOTICE_MESSAGE,
   SETTINGS_HELD_NOTICE_TITLE,
+  OPERATION_TRACKING_LOST_MESSAGE,
+  OPERATION_TRACKING_LOST_NOTICE_DISMISS_LABEL,
+  OPERATION_TRACKING_LOST_NOTICE_MESSAGE,
+  OPERATION_TRACKING_LOST_NOTICE_TITLE,
   backgroundServiceDiagnostics,
   backgroundServiceNoticeCopy,
 } from '../lib/background-service-copy';
@@ -56,6 +60,7 @@ export interface BackgroundServiceNoticeProps {
  * diagnostics. A closed notice stays closed until the service is reached
  * and lost again. Settings changes kept for the service (CAN-8237) add a
  * line to an outage, or show on their own while the service is reached.
+ * Operation tracking recovery (CAN-9518) does the same.
  */
 export function BackgroundServiceNotice(
   props: BackgroundServiceNoticeProps,
@@ -65,6 +70,7 @@ export function BackgroundServiceNotice(
       <BackgroundServiceUnavailableNotice {...props} />
       <StartupBackupNotice {...props} />
       <SettingsHeldNotice {...props} />
+      <OperationTrackingLostNotice {...props} />
     </>
   );
 }
@@ -154,6 +160,56 @@ function SettingsHeldNotice({
       }
     >
       <p>{SETTINGS_HELD_NOTICE_MESSAGE}</p>
+    </ToastCardNotice>
+  );
+}
+
+// Outlasts a quick re-registration so a brief flap never shows the notice.
+const OPERATION_TRACKING_LOST_NOTICE_DELAY_MS = 3_000;
+
+/**
+ * Reached, or reconnecting, while the operation ledger's event stream
+ * recovers on its own (CAN-9518): scheduled automations and new runs may not
+ * start until it does. The delay measures the advisory, not the transport,
+ * so a stream that is still stabilizing can show it after a quick reconnect.
+ */
+function OperationTrackingLostNotice({
+  status,
+  recovery,
+  onRetry,
+  writeClipboard,
+}: BackgroundServiceNoticeProps): JSX.Element | null {
+  const [closed, setClosed] = useState(false);
+  const lost = status?.operationTrackingLost === true;
+  const waiting = useDelayedFlag(lost, OPERATION_TRACKING_LOST_NOTICE_DELAY_MS);
+  // Restored: the next loss is a new episode and shows again.
+  if (!lost && closed) setClosed(false);
+  // An outage says it in its own notice, beside its own controls.
+  if (closed || !waiting || status?.state === 'unavailable') return null;
+  return (
+    <ToastCardNotice
+      intent="attention"
+      title={OPERATION_TRACKING_LOST_NOTICE_TITLE}
+      onDismiss={() => setClosed(true)}
+      dismissLabel={OPERATION_TRACKING_LOST_NOTICE_DISMISS_LABEL}
+      data-testid="operation-tracking-lost-notice"
+      actions={
+        <CopyButton
+          value={backgroundServiceDiagnostics({
+            status,
+            recovery,
+            place: onRetry === undefined ? 'remote-control' : 'this-computer',
+          })}
+          label={BACKGROUND_SERVICE_COPY_DIAGNOSTICS_LABEL}
+          variant="secondary"
+          // The toast\'s 32px action row, like the `NoticeButton`s beside it.
+          size="md"
+          dataTestId="operation-tracking-lost-notice-copy-diagnostics"
+          {...(writeClipboard === undefined ? {} : { write: writeClipboard })}
+        />
+      }
+    >
+      <p>{OPERATION_TRACKING_LOST_NOTICE_MESSAGE}</p>
     </ToastCardNotice>
   );
 }
@@ -278,6 +334,11 @@ function BackgroundServiceUnavailableNotice({
       {status.settingsHeld ? (
         <p data-testid="background-service-notice-settings-held">
           {SETTINGS_HELD_MESSAGE}
+        </p>
+      ) : null}
+      {status.operationTrackingLost ? (
+        <p data-testid="background-service-notice-operation-tracking-lost">
+          {OPERATION_TRACKING_LOST_MESSAGE}
         </p>
       ) : null}
     </ToastCardNotice>

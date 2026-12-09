@@ -15,7 +15,6 @@ import {
   type ChatSecretScope,
   type ChatSecretSummary,
 } from './chat-secret-store';
-import { isAgentSecretRequestsEnabled } from './feature-gate';
 
 /*
  * Full-access ambient env (PLAN.md §7, CONTRACTS.md §5, unit U3): in Full
@@ -251,7 +250,7 @@ async function ambientValues(
 }
 
 function wanted(getApprovalMode: () => ApprovalMode): boolean {
-  return getApprovalMode() === 'full-access' && isAgentSecretRequestsEnabled();
+  return getApprovalMode() === 'full-access';
 }
 
 // Claude --------------------------------------------------------------------

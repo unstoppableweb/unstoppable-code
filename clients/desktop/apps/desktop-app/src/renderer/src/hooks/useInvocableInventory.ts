@@ -1,12 +1,14 @@
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type {
   InvocableInventoryEntry,
   InvocableInventoryProvider,
   ListInvocableInventoryResponse,
 } from '@canopy/desktop-shared/types';
 import { useCallback, useEffect, useSyncExternalStore } from 'react';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
+import {
+  organizationProjectsAvailable,
+  useCanopyOrgProjectsEnabled,
+} from '@/hooks/useCanopyOrgProjectsEnabled';
 
 export interface UseInvocableInventoryResult {
   /** Cached invocable-inventory rows for the effective provider. */
@@ -125,9 +127,7 @@ function endLoading(cache: InventoryCacheEntry): void {
 }
 
 function getWorkspaceGeneration(): WorkspaceGeneration {
-  const enabled = useFeatureFlagsStore
-    .getState()
-    .isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key);
+  const enabled = organizationProjectsAvailable();
   return {
     enabled,
     generation: enabled
@@ -368,9 +368,7 @@ function reloadCache(provider: InventoryProviderKey): Promise<void> {
 export function useInvocableInventory(
   providerType: InvocableInventoryProvider | null | undefined,
 ): UseInvocableInventoryResult {
-  const contextEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key),
-  );
+  const contextEnabled = useCanopyOrgProjectsEnabled();
   const contextGeneration = useWorkspaceContextStore((state) =>
     contextEnabled ? state.appliedGeneration : 0,
   );

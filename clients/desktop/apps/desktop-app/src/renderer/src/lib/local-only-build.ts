@@ -29,3 +29,25 @@ export function isSelfHostBuild(): boolean {
 export function isEgressGuardedBuild(): boolean {
   return isLocalOnlyBuild() || isSelfHostBuild();
 }
+
+/**
+ * Organization projects are stored with the hosted organization, so a
+ * local-only build offers none; self-host and hosted builds do. The desktop
+ * client's `orgProjects` capability states the same rule. Desktop stores read
+ * this predicate directly because some evaluate it while building their
+ * initial state, before the client adapter module has initialized.
+ */
+export function organizationProjectsAvailableInBuild(): boolean {
+  return !isLocalOnlyBuild();
+}
+
+/**
+ * A hosted cloud account exists only outside a local-only build. The desktop
+ * client's `cloudAccount` capability is off exactly when this is false: the
+ * client applies its local-only overrides on `isLocalOnlyBuild()`. Feature
+ * code reads the capability; only stores read this, so they stay off the
+ * client adapter.
+ */
+export function cloudAccountAvailableInBuild(): boolean {
+  return !isLocalOnlyBuild();
+}

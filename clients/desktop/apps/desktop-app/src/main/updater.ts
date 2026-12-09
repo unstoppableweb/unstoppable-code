@@ -9,7 +9,6 @@ import {
   detectLinuxInstallSource,
   probeLinuxInstallSource,
   installedLinuxPackageArchitecture,
-  PACMAN_UPDATE_COMMAND,
   type LinuxPackageArchitecture,
   type LinuxInstallRoots,
   type PackageManagedLinuxInstallSource,
@@ -21,7 +20,10 @@ import {
   watchPacmanRegistration,
   type InstalledPackageWatch,
 } from './updater/linux-installed-package';
-import { systemUpdaterAvailable } from './updater/linux-system-updater';
+import type { InstalledUpdateNotifier } from './updater/installed-update-notification';
+import { notePacmanInstallConfirmed } from './updater/linux-package-status';
+import { pacmanUpdateInfo } from './updater/pacman-update-info';
+import { availableSystemUpdater } from './updater/linux-system-updater';
 import {
   verifiedLinuxRelease,
   verifiedLinuxMetadata,
@@ -141,6 +143,10 @@ type BeforeInstallUpdate = () => Promise<void>;
 interface UpdaterOptions {
   isWorkflowDirty: () => boolean;
   linuxRoots?: { dpkgDir?: string; pacmanDir?: string; execPath?: string };
+  installedUpdateNotifier?: Pick<
+    InstalledUpdateNotifier,
+    'onObserved' | 'onDetected' | 'onBaselineRestored' | 'dispose'
+  >;
   isPackageTransactionRunning?: () => boolean;
   /** Host supplies the routed terminal port without loading the PTY graph here. */
   startPackageTransactionTracking?: (
@@ -172,6 +178,7 @@ let updaterActive = false;
 let isWorkflowDirty: () => boolean = () => false;
 let isPackageTransactionRunning: () => boolean = () => false;
 let linuxRoots: UpdaterOptions['linuxRoots'];
+let installedUpdateNotifier: UpdaterOptions['installedUpdateNotifier'];
 let linuxInstalledPackageWatch: InstalledPackageWatch | null = null;
 let linuxInstalledPackageWatchStart: Promise<void> | null = null;
 let stopLinuxInstalledPackageRegistration: (() => void) | null = null;
@@ -718,19 +725,11 @@ async function linuxUpdateInfo(
   release: VerifiedLinuxRelease,
   source: PackageManagedLinuxInstallSource,
 ): Promise<UpdateInfoData> {
-  if (source.kind === 'pacman')
-    return {
-      version: release.version,
-      packageManagerUpdate: {
-        guidance: linuxUpdateCopy(BRAND, RELEASE_FLAVOR).packageManager,
-        command: PACMAN_UPDATE_COMMAND,
-      },
-    };
+  if (source.kind === 'pacman') return pacmanUpdateInfo(release.version);
+  const systemUpdater = await availableSystemUpdater();
   return {
     version: release.version,
-    ...((await systemUpdaterAvailable()) && {
-      systemUpdater: 'update-manager' as const,
-    }),
+    ...(systemUpdater === 'update-manager' && { systemUpdater }),
     manualDownload: {
       url: release.url,
       guidance: linuxUpdateCopy(BRAND, RELEASE_FLAVOR).verification,
@@ -744,6 +743,14 @@ function hasLinuxInstalledUpdate(state: UpdateState = updateState): boolean {
   return (
     hostPlatformOperatingSystem() === 'linux' &&
     state.info?.installedByPackageManager === true
+  );
+}
+
+export function isInstalledUpdateRelaunchReady(): boolean {
+  return (
+    hasLinuxInstalledUpdate() &&
+    updateState.phase === 'downloaded' &&
+    linuxInstalledPackageWatch?.isRelaunchReady() === true
   );
 }
 
@@ -791,6 +798,7 @@ async function startLinuxInstalledPackageWatch(): Promise<void> {
   stopLinuxInstalledPackageRegistration?.();
   stopLinuxInstalledPackageRegistration = null;
   if (source.kind !== 'deb' && source.kind !== 'pacman') return;
+  if (source.kind === 'pacman') notePacmanInstallConfirmed(source);
   const backend =
     source.kind === 'deb'
       ? createDpkgBackend({
@@ -808,11 +816,16 @@ async function startLinuxInstalledPackageWatch(): Promise<void> {
       backend.transactionProcessNames,
       maybeRunDeferredInstall,
     ) ?? null;
+  let notificationCandidate: {
+    rawVersion: string;
+    version: string;
+  } | null = null;
   linuxInstalledPackageWatch = watchInstalledPackage({
     backend,
     runningVersion: app.getVersion(),
     onInstalledChange(rawVersion): void {
       if (generation !== updaterGeneration) return;
+      installedUpdateNotifier?.onObserved(rawVersion);
       const wasSuspended =
         hasLinuxInstalledUpdate() && updateState.phase === 'idle';
       const info: UpdateInfoData = {
@@ -828,6 +841,7 @@ async function startLinuxInstalledPackageWatch(): Promise<void> {
         },
         { type: 'downloaded', info },
       );
+      notificationCandidate = { rawVersion, version: info.version };
       // The renderer's downloaded event cannot carry pending across a
       // suspended snapshot with info. Restore its queued badge explicitly.
       if (wasSuspended && updateState.installPending)
@@ -838,6 +852,7 @@ async function startLinuxInstalledPackageWatch(): Promise<void> {
         return;
       setInstallPending(false);
       setState({ phase: 'idle' });
+      installedUpdateNotifier?.onBaselineRestored();
       // Existing cancellation event also invalidates the renderer's installed
       // prompt. Send after idle (even if never queued) so getState sees reset.
       sendToRenderer({ type: 'install-pending', pending: false });
@@ -847,6 +862,8 @@ async function startLinuxInstalledPackageWatch(): Promise<void> {
     },
     onReadinessChange(result): void {
       if (generation !== updaterGeneration) return;
+      const candidate = notificationCandidate;
+      if (result !== 'installed-changed') notificationCandidate = null;
       if (
         result !== 'installed-changed' &&
         hasLinuxInstalledUpdate() &&
@@ -862,6 +879,14 @@ async function startLinuxInstalledPackageWatch(): Promise<void> {
         // As on baseline restoration, invalidate the old renderer prompt.
         // Main/core retain pending intent in the authoritative idle snapshot.
         sendToRenderer({ type: 'install-pending', pending: false });
+      }
+      // Keep the candidate for unchanged rechecks: a pending preference read
+      // may have deferred its decision while package readiness was unsettled.
+      if (candidate !== null && isInstalledUpdateRelaunchReady()) {
+        void installedUpdateNotifier?.onDetected(
+          candidate.rawVersion,
+          candidate.version,
+        );
       }
       maybeRunDeferredInstall();
     },
@@ -1475,6 +1500,7 @@ export function startUpdater(
   isPackageTransactionRunning =
     options?.isPackageTransactionRunning ?? ((): boolean => false);
   linuxRoots = options?.linuxRoots;
+  installedUpdateNotifier = options?.installedUpdateNotifier;
   startPackageTransactionTracking = options?.startPackageTransactionTracking;
   void ensureLinuxInstalledPackageWatch();
   if (unsubscribeChatSessionActivity === null) {
@@ -1489,6 +1515,8 @@ export function startUpdater(
 export function stopUpdater(): void {
   updaterActive = false;
   updaterGeneration += 1;
+  installedUpdateNotifier?.dispose();
+  installedUpdateNotifier = undefined;
   stopLinuxInstalledPackageRegistration?.();
   stopLinuxInstalledPackageRegistration = null;
   linuxInstalledPackageWatch?.dispose();

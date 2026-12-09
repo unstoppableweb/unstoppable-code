@@ -1,9 +1,6 @@
 import { checkArchiveSchedules } from '@/lib/archive-schedule-warning';
 import { useDesktopAutoDeleteAttention } from '@/components/worktree/useDesktopAutoDeleteAttention';
-import {
-  DesktopBotsProjectGlyph,
-  DesktopBotsProjectUnpinMenuItems,
-} from '@/components/bots/DesktopBotsProjectGlyph';
+import { DesktopBotsProjectUnpinMenuItems } from '@/components/bots/DesktopBotsProjectUnpinMenuItems';
 import { DesktopAutoDeleteAttention } from '@/components/worktree/DesktopAutoDeleteAttention';
 import { inlineFailureText } from '@/lib/inline-app-error';
 import {
@@ -57,7 +54,6 @@ import {
   selectCoworkWorkspaceFromSidebar,
 } from '@/lib/openCoworkWorkEntryFromSidebar';
 import { reportRendererConsoleError } from '@/lib/renderer-error-logging';
-import { useCanopyDesktopPrSplitEnabled } from '@/hooks/useCanopyDesktopPrSplitEnabled';
 import { useSplitPrGatingPreferences } from '@/hooks/useSplitPrPreferences';
 import { useActivityStore } from '@/stores/activityStore';
 import {
@@ -1835,7 +1831,6 @@ export function DesktopSharedSidebarHost({
   const archivedProjectId = useArchivedContainersStore(
     (state) => state.viewer?.workspaceId ?? state.overview?.workspaceId,
   );
-  const splitPrFeatureEnabled = useCanopyDesktopPrSplitEnabled();
   const { splitPrEnabled, splitPrThresholdLines } =
     useSplitPrGatingPreferences();
   // Split PR eligibility and blockers read the live PR status, as the legacy
@@ -1914,7 +1909,7 @@ export function DesktopSharedSidebarHost({
       // Desktop keeps both transitions: Delete retains the container for the
       // retention window, Archive locks it until the user deletes it.
       worktreeRetention: 'archive-or-delete',
-      worktreeSplitPr: splitPrFeatureEnabled,
+      worktreeSplitPr: true,
       worktreeBranchGrouping: model.branchGroupingEnabled,
       worktreeRepositoryAttachment: true,
       workspaceMoveToOrganization,
@@ -1922,7 +1917,6 @@ export function DesktopSharedSidebarHost({
     [
       client.capabilities,
       model.branchGroupingEnabled,
-      splitPrFeatureEnabled,
       workspaceMoveToOrganization,
     ],
   );
@@ -3394,14 +3388,6 @@ export function DesktopSharedSidebarHost({
             />
           ) : null;
         }}
-        // The first Bot pinned to a project replaces its icon (CAN-8938);
-        // the project's menu unpins each Bot.
-        renderWorkspaceIcon={(workspaceId, fallback) => (
-          <DesktopBotsProjectGlyph
-            projectId={workspaceId}
-            fallback={fallback}
-          />
-        )}
         archivedCount={(workspaceId) =>
           desktopArchivedCount(model.sortedProjects, workspaceId)
         }

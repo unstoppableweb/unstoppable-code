@@ -99,6 +99,9 @@ import {
   setPairedWorkflowRunSource,
 } from './workflow-run-seam';
 import { setPairedToolOutputSource } from './tool-output-seam';
+import { setPairedBackgroundOutputSource } from './background-output-seam';
+import { setPairedImageSource } from './image-seam';
+import { setPairedDelegationPageReads } from './delegation-page-seam';
 import {
   deliverPairedPrStatusPush,
   setPairedPullRequestRefresher,
@@ -685,7 +688,17 @@ function getCore(): PairedComputerChatBackendCore {
   setPairedWorkflowAgentTranscriptSource((chat, runId, agentId) =>
     created.readChatWorkflowAgentTranscript(chat, runId, agentId),
   );
+  // Its background tasks' output, read there by ids (CAN-8752).
+  setPairedBackgroundOutputSource((chat, taskId) =>
+    created.readTaskOutput(chat, taskId),
+  );
+  // Its delegated agents' child transcripts (CAN-9185).
+  setPairedDelegationPageReads(created.delegationPageReads);
   // A paired tool result's full output, read there by ids (CAN-9186).
+  // A paired chat's saved image, read there by ids (CAN-9186).
+  setPairedImageSource((chat, messageId, blockOrdinal) =>
+    created.readImageBlock(chat, messageId, blockOrdinal),
+  );
   setPairedToolOutputSource({
     read: (chat, request) => created.readToolOutput(chat, request),
     cancel: (chat, requestId) => created.cancelToolOutput(chat, requestId),

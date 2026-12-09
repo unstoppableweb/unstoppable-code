@@ -14,8 +14,10 @@ import type {
  * rule). While that session is live it follows
  * `worker.codeGraph.buildQueue.events` on its connection. A daemon that does
  * not serve the stream (an older build) refuses it, and that connection is
- * not asked again; neither is one whose stream ended. With no stream the
- * daemon queue is null and the merged view shows Electron main's alone.
+ * not asked again. A stream that ended (the daemon stops a lease's streams
+ * when the lease ends) is not reopened on that connection until a lease is
+ * next active, when `reattach()` runs (CAN-9281). With no stream the daemon
+ * queue is null and the merged view shows Electron main's alone.
  */
 
 /** The stream and queue controls the source uses, on a daemon session's connection. */
@@ -52,18 +54,26 @@ export interface DaemonCodeGraphQueueSource {
   /** Takes a queue an instruction answered with, ahead of the stream. */
   note(queue: WorkerCodeGraphBuildQueue): void;
   subscribe(listener: () => void): () => void;
+  /** Opens again once a lease is active: forgets ended streams, then ensures. */
+  reattach(): void;
+  /** Calls `reattach()` on each lease activation until `close()`; once only. */
+  followLeases(subscribe: (listener: () => void) => () => void): void;
+  /** Stops following leases first, then detaches for good. */
   close(): void;
 }
 
 export function createDaemonCodeGraphQueueSource(): DaemonCodeGraphQueueSource {
   const sessions = new Set<DaemonCodeGraphQueueSession>();
   const listeners = new Set<() => void>();
-  // Connections whose daemon refused or ended the stream.
-  const settled = new WeakSet<QueueClient>();
+  // Connections whose daemon refused the stream, for the connection's life.
+  const refused = new WeakSet<QueueClient>();
+  // Connections whose stream ended, until a lease is next active.
+  let ended = new WeakSet<QueueClient>();
   let attached: { client: QueueClient; close(): void } | null = null;
   let opening: QueueClient | null = null;
   let queue: WorkerCodeGraphBuildQueue | null = null;
   let closed = false;
+  let unfollow: (() => void) | null = null;
 
   const notify = (): void => {
     for (const listener of Array.from(listeners)) {
@@ -93,7 +103,9 @@ export function createDaemonCodeGraphQueueSource(): DaemonCodeGraphQueueSource {
       }
       if (state !== 'active') return null;
       const { client } = session;
-      return client.signal.aborted || settled.has(client) ? null : client;
+      return client.signal.aborted || refused.has(client) || ended.has(client)
+        ? null
+        : client;
     } catch {
       sessions.delete(session);
       return null;
@@ -143,13 +155,13 @@ export function createDaemonCodeGraphQueueSource(): DaemonCodeGraphQueueSource {
               take(frame.item.queue);
               return;
             }
-            settled.add(client);
+            ended.add(client);
             detach(client);
           });
         },
         () => {
           opening = null;
-          if (!client.signal.aborted) settled.add(client);
+          if (!client.signal.aborted) refused.add(client);
           ensure();
         },
       );
@@ -169,6 +181,12 @@ export function createDaemonCodeGraphQueueSource(): DaemonCodeGraphQueueSource {
     }
   }
 
+  const reattach = (): void => {
+    if (closed) return;
+    ended = new WeakSet<QueueClient>();
+    ensure();
+  };
+
   return {
     observe(session): void {
       if (closed) return;
@@ -187,7 +205,14 @@ export function createDaemonCodeGraphQueueSource(): DaemonCodeGraphQueueSource {
         listeners.delete(listener);
       };
     },
+    reattach,
+    followLeases(subscribe): void {
+      if (closed || unfollow) return;
+      unfollow = subscribe(() => reattach());
+    },
     close(): void {
+      unfollow?.();
+      unfollow = null;
       closed = true;
       sessions.clear();
       const current = attached;

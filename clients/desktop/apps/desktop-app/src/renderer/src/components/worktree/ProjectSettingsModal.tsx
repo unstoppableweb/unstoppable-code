@@ -153,13 +153,11 @@ import {
 import { WorkspacePlanDetectionSection } from './WorkspacePlanDetectionSection';
 import { CodeGraphSummaryPanel } from './CodeGraphSummaryPanel';
 import { useNavigationStore } from '@/stores/navigationStore';
-import { useCodeGraphExperimentEnabled } from '@/hooks/useCodeGraphExperimentEnabled';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { WorkspaceReadinessRecommendations } from './WorkspaceReadinessRecommendations';
 import { resolveWorkspaceReadinessWorktreeId } from '@/lib/workspaceReadinessLauncher';
 import { worktreeNameForId } from '@/lib/worktreeNameForId';
 import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
-import { useCanopyDesktopStartPageEnabled } from '@/hooks/useCanopyDesktopStartPageEnabled';
 import { CodeStartPageSettings } from '../settings/start-page/CodeStartPageSettings';
 import type { StartPageSettingsIntent } from '@/stores/navigationStore';
 import { usePrivateMemoryDraft } from '@/hooks/usePrivateMemoryDraft';
@@ -511,8 +509,6 @@ export function ProjectSettingsModal({
         }
       : null,
   );
-  const codeGraphExperimentEnabled = useCodeGraphExperimentEnabled();
-  const startPageEnabled = useCanopyDesktopStartPageEnabled();
   const privateMemory = usePrivateMemoryDraft(project);
   const resetPrivateMemory = privateMemory.reset;
 
@@ -520,19 +516,16 @@ export function ProjectSettingsModal({
   const visiblePages = useMemo(
     (): ProjectSettingsNavItem<ProjectSettingsPageId>[] =>
       PAGE_ORDER.filter(
-        (page) =>
-          (page !== 'start-page' || startPageEnabled) &&
-          (page !== 'code-graph' || codeGraphExperimentEnabled) &&
-          (page !== 'shared-setup' || showsSharedSetup),
+        (page) => page !== 'shared-setup' || showsSharedSetup,
       ).map((page) => ({
         id: page,
         label: PAGE_COPY[page].label,
         icon: PAGE_ICONS[page],
       })),
-    [codeGraphExperimentEnabled, showsSharedSetup, startPageEnabled],
+    [showsSharedSetup],
   );
 
-  // A flag turned off at runtime moves the user off its page.
+  // A page hidden at runtime moves the user off it.
   useEffect(() => {
     if (!visiblePages.some((page) => page.id === activePage)) {
       setActivePage('general');
@@ -2713,40 +2706,36 @@ export function ProjectSettingsModal({
         onManageEnvironments={() => closeThenOpenSettings('environment', false)}
       />
     ),
-    'start-page': () =>
-      startPageEnabled ? (
-        <CodeStartPageSettings
-          layout="settings"
-          project={project}
-          initialWorktreeId={driftWorktreeId}
-          initialMode={startPageIntent?.mode}
-          prefill={startPageIntent?.prefill}
-          onSaveStateChange={reportStartPageSave}
-          onRegisterFlush={registerStartPageFlush}
-          onUnsavedChange={setStartPageUnsaved}
-        />
-      ) : null,
-    'code-graph': () =>
-      codeGraphExperimentEnabled ? (
-        <CodeGraphSummaryPanel
-          layout="rows"
-          advisorContext={{
-            scope: 'workspace-shadow',
+    'start-page': () => (
+      <CodeStartPageSettings
+        layout="settings"
+        project={project}
+        initialWorktreeId={driftWorktreeId}
+        initialMode={startPageIntent?.mode}
+        prefill={startPageIntent?.prefill}
+        onSaveStateChange={reportStartPageSave}
+        onRegisterFlush={registerStartPageFlush}
+        onUnsavedChange={setStartPageUnsaved}
+      />
+    ),
+    'code-graph': () => (
+      <CodeGraphSummaryPanel
+        layout="rows"
+        advisorContext={{
+          scope: 'workspace-shadow',
+          workspaceId: project.id,
+        }}
+        load={(): ReturnType<typeof window.api.codeGraphGetWorkspaceSummary> =>
+          window.api.codeGraphGetWorkspaceSummary({
             workspaceId: project.id,
-          }}
-          load={(): ReturnType<
-            typeof window.api.codeGraphGetWorkspaceSummary
-          > =>
-            window.api.codeGraphGetWorkspaceSummary({
-              workspaceId: project.id,
-            })
-          }
-          build={(): ReturnType<typeof window.api.codeGraphBuildWorkspace> =>
-            window.api.codeGraphBuildWorkspace({ workspaceId: project.id })
-          }
-          onOpenSettings={(): void => closeThenOpenSettings('code-graph', true)}
-        />
-      ) : null,
+          })
+        }
+        build={(): ReturnType<typeof window.api.codeGraphBuildWorkspace> =>
+          window.api.codeGraphBuildWorkspace({ workspaceId: project.id })
+        }
+        onOpenSettings={(): void => closeThenOpenSettings('code-graph', true)}
+      />
+    ),
   };
 
   const drillInCopy: {

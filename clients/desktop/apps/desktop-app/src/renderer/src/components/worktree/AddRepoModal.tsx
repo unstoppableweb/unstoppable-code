@@ -128,8 +128,6 @@ import {
 } from '@canopy/ui-shared';
 import { saveWorkspacePrivateMemory } from '@/lib/privateMemory';
 import { useOrgProjectsStore, useOrgProjectsStoreApi } from '@canopy/app-state';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { openOrgProject } from '@/lib/openOrgProjectDeepLink';
 import {
   resolveOrgFolderConflict,
@@ -139,6 +137,7 @@ import {
   OrgFolderConflictNotice,
   type OrgFolderConflictShown,
 } from './OrgFolderConflictNotice';
+import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
 
 /** `catalog` is the organization's own option; Personal never offers it. */
 type AddWorkspaceMode = 'catalog' | 'cloud' | 'existing' | 'remote' | 'create';
@@ -691,9 +690,7 @@ function AddRepoModalDraft({
   const conflictCatalogError = useOrgProjectsStore(
     (store) => store.errors[conflictCatalogKey],
   );
-  const conflictFeatureEnabled = useFeatureFlagsStore((store) =>
-    store.isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key),
-  );
+  const conflictFeatureEnabled = useCanopyOrgProjectsEnabled();
   // A settled notice is also a disclosure surface. Keep its names, action and
   // Advisor identity tied to current access while no submission is running.
   const conflictResolution = useMemo((): OrgFolderConflictShown => {
@@ -1841,7 +1838,7 @@ function AddRepoModalDraft({
 
   // The create-time nudge (hybrid model): the member's organization that
   // holds this repository, other than the scope being added to. Advisory:
-  // the flag off (no scoping context), a failure or an ambiguous answer
+  // no organization projects (no scoping context), a failure or an ambiguous answer
   // adds exactly as before.
   const findRepositoryOwner = async (
     request: OrgRepositoryOwnerRequest,

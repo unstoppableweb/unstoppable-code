@@ -2346,9 +2346,18 @@ const selfHostBuild =
       __CANOPY_E2E__ &&
       process.env.CANOPY_E2E_SELF_HOST === '1'));
 
+// E2E only: `CANOPY_E2E_GUEST_MODE=off` keeps guest mode off, the suite's
+// baseline from when a feature flag gated it. Folded away in production
+// bundles, where guest mode follows the `cloudAccount` capability alone.
+const e2eGuestModeOff =
+  typeof __CANOPY_E2E__ === 'boolean' &&
+  __CANOPY_E2E__ &&
+  process.env.CANOPY_E2E_GUEST_MODE === 'off';
+
 const canopyApi: CanopyApi = {
   localOnlyBuild,
   selfHostBuild,
+  e2eGuestModeOff,
   reloadWindow: () => ipcRenderer.invoke(IPC_CHANNELS.appWindowReload),
   restartApp: () => ipcRenderer.invoke(IPC_CHANNELS.appWindowRestart),
   waitForWorkspaceStartup: () =>
@@ -4672,6 +4681,8 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.updateCancelScheduled),
     openSystemUpdater: () =>
       ipcRenderer.invoke(IPC_CHANNELS.updateOpenSystemUpdater),
+    getLinuxPackageStatus: () =>
+      ipcRenderer.invoke(IPC_CHANNELS.updateGetLinuxPackageStatus),
     reportBusyState: (busy: boolean) =>
       ipcRenderer.invoke(IPC_CHANNELS.updateReportBusy, busy),
     getAppVersion: () => ipcRenderer.invoke(IPC_CHANNELS.updateGetVersion),
@@ -6555,6 +6566,8 @@ const canopyApi: CanopyApi = {
       };
     },
     create: (request) => ipcRenderer.invoke(IPC_CHANNELS.botsCreate, request),
+    migrateLegacyTask: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botsMigrateLegacyTask, request),
     edit: (request) => ipcRenderer.invoke(IPC_CHANNELS.botsEdit, request),
     delete: (request) => ipcRenderer.invoke(IPC_CHANNELS.botsDelete, request),
     loadSettings: (request) =>

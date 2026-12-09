@@ -15,6 +15,7 @@ import type {
   CanopyCapabilities,
   ChatTabSettings,
   CommandMap,
+  ChatWorkflowAgentTranscriptRead,
   CommandName,
   DomainEventMap,
   DomainEventName,
@@ -3013,7 +3014,7 @@ const planExitState =
     tabsFile: { tabs: [tab] },
     runtimeByChatId: {},
   });
-const PLAN_DECISION = chatEnvelope(WORKTREE, {
+const PLAN_DECISION_COMMAND = {
   type: 'chat.patch_tab_settings',
   tabId: 'chat-1',
   patch: {
@@ -3025,7 +3026,8 @@ const PLAN_DECISION = chatEnvelope(WORKTREE, {
     hasOutstandingProposal: false,
   },
   expectedPendingPlanExitRequestId: 'request-1',
-});
+};
+const PLAN_DECISION = chatEnvelope(WORKTREE, PLAN_DECISION_COMMAND);
 // Bound to what the approval read: its revision, the plan's source and a
 // pending review, checked under the plan's lock (CAN-8678).
 const PLAN_REVIEW_SYNC = call(C.trackedPlansUpdate, {
@@ -7836,6 +7838,105 @@ describe('portable CanopyClient adapter (golden)', () => {
     expect(harness().client.workflowRuns).toBeUndefined();
   });
 
+  // CAN-9286: a run agent's transcript by the chat's ids, the run id and the
+  // agent's id, only from a computer that announces it. A reply with
+  // anything but string lines fails, so the card keeps the agent's preview.
+  test("workflowAgentTranscripts reads a run agent's lines by ids only", async () => {
+    let announced = false;
+    const context = harness(
+      {
+        [C.activityReadChatWorkflowAgentTranscript]: () => ({
+          lines: ['{"type":"user"}'],
+          truncated: false,
+        }),
+      },
+      {
+        chatWorkflowRunsSupported: () => true,
+        chatWorkflowAgentTranscriptsSupported: () => announced,
+      },
+    );
+    const agents = context.client.workflowRuns?.agentTranscripts;
+    if (agents === undefined) throw new Error('missing agentTranscripts');
+    const scope = {
+      workspaceId: 'project-1',
+      worktreeId: 'task-1',
+      chatId: 'chat-1',
+    };
+    // Read at call time: nothing is sent before the session announces it.
+    expect(agents.supports(scope)).toBe(false);
+    await expect(agents.read(scope, 'wf_1', 'agent-1')).resolves.toEqual({
+      kind: 'unsupported',
+    });
+    expect(context.fake.calls).toEqual([]);
+    announced = true;
+    await expect(agents.read(scope, 'wf_1', 'agent-1')).resolves.toEqual({
+      kind: 'transcript',
+      lines: ['{"type":"user"}'],
+    });
+    expect(context.fake.calls).toEqual([
+      call(C.activityReadChatWorkflowAgentTranscript, {
+        projectId: 'project-1',
+        worktreeId: 'task-1',
+        chatId: 'chat-1',
+        runId: 'wf_1',
+        agentId: 'agent-1',
+      }),
+    ]);
+    expectWithinManifest(
+      REMOTE_MEMBER_CHANNELS.workflowAgentTranscripts,
+      context.fake.calls.map((entry) => entry.channel),
+      [],
+    );
+    observe(
+      observedInvokes,
+      'member:workflowAgentTranscripts',
+      context.fake.calls.map((entry) => entry.channel),
+    );
+    const replying = (
+      reply: unknown,
+    ): Promise<ChatWorkflowAgentTranscriptRead> | undefined =>
+      harness(
+        { [C.activityReadChatWorkflowAgentTranscript]: () => reply },
+        {
+          chatWorkflowRunsSupported: () => true,
+          chatWorkflowAgentTranscriptsSupported: () => true,
+        },
+      ).client.workflowRuns?.agentTranscripts?.read(scope, 'wf_1', 'agent-1');
+    // Lines that aren't all strings, or no lines, fail closed.
+    await expect(replying({ lines: ['ok', 1] })).resolves.toEqual({
+      kind: 'failed',
+    });
+    await expect(replying({ lines: 'ok' })).resolves.toEqual({
+      kind: 'failed',
+    });
+    await expect(replying(null)).resolves.toEqual({ kind: 'failed' });
+    const older = harness(
+      {
+        [C.activityReadChatWorkflowAgentTranscript]: () => {
+          throw Object.assign(new Error('unavailable'), {
+            code: CHANNEL_UNAVAILABLE_CODE,
+          });
+        },
+      },
+      {
+        chatWorkflowRunsSupported: () => true,
+        chatWorkflowAgentTranscriptsSupported: () => true,
+      },
+    );
+    await expect(
+      older.client.workflowRuns?.agentTranscripts?.read(
+        scope,
+        'wf_1',
+        'agent-1',
+      ),
+    ).resolves.toEqual({ kind: 'unsupported' });
+    // Without the announcement port the run read has no agent member.
+    expect(
+      harness({}, { chatWorkflowRunsSupported: () => true }).client.workflowRuns
+        ?.agentTranscripts,
+    ).toBeUndefined();
+  });
+
   // CAN-8620: voice calls over the phone's call protocol, only with the
   // capability and the session's announcement port, every reply validated,
   // and the computer's events delivered only when they parse.
@@ -8530,6 +8631,43 @@ describe('portable CanopyClient adapter (golden)', () => {
     const channels = context.fake.calls.map(({ channel }) => channel);
     expect(channels).not.toContain(C.trackedPlansUpdate);
     expect(channels).not.toContain(C.trackedPlansDelete);
+  });
+
+  test('binds a plan approval to the reviewed revision only for a computer that announces it (CAN-9483)', async () => {
+    let supported = true;
+    const context = harness(
+      {
+        [C.chatGetState]: planExitState(PENDING_PLAN_TAB),
+        // The computer now links another revision, so it refuses the close.
+        [C.chatCommand]: () => ({ commandId: 'c', outcome: 'conflict' }),
+      },
+      { planApprovalRevisionSupported: () => supported },
+    );
+    const approve = (): Promise<unknown> =>
+      context.client.command('chat.resolvePlanExit', {
+        ...CHAT,
+        approval: PLAN_APPROVAL,
+      });
+    const guarded = chatEnvelope(WORKTREE, {
+      ...PLAN_DECISION_COMMAND,
+      expectedTrackedPlanRevision: { planId: 'plan-1', revisionNumber: 2 },
+    });
+    // A conflict ends it: no plan write and no implementation send, so the
+    // review stays pending for the revision the chat links.
+    await expect(approve()).resolves.toEqual({ outcome: 'conflict' });
+    expect(context.fake.calls).toEqual([
+      call(C.chatGetState, WORKTREE),
+      guarded,
+    ]);
+    // A computer without the feature gets today's command; the key would
+    // make it refuse the whole approval.
+    supported = false;
+    context.fake.calls.length = 0;
+    await expect(approve()).resolves.toEqual({ outcome: 'conflict' });
+    expect(context.fake.calls).toEqual([
+      call(C.chatGetState, WORKTREE),
+      PLAN_DECISION,
+    ]);
   });
 
   test('bots sends archive only to a computer that announced it, and keeps its refusal (CAN-8299)', async () => {

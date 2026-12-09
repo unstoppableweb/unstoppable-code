@@ -17,8 +17,9 @@ import {
   WORK_ENTRY_AUTO_DELETE_SETTLE_MS,
   formatWorkEntryAutoDeleteWaitingFor,
   type WorkEntryAutoDeleteArm,
+  type WorkEntryAutoDeleteBranchOption,
+  type WorkEntryAutoDeleteMode,
   type WorkEntryAutoDeleteTeardown,
-  type WorkEntryAutoDeleteUnmergedBranch,
   type WorkEntryAutoDeleteWorkspaceSnapshot,
   type WorkEntryAutoDeleteRowState,
   type WorkEntryAutoDeleteDisarmRequest,
@@ -62,7 +63,7 @@ import {
   readAutoArchiveBranches,
 } from '../auto-archive-branches';
 import { resolveWorkspaceReferenceRepoPath } from '../workspace-reference-repo';
-import { validateId } from '../validation';
+import { IdentifierValidationError, validateId } from '../validation';
 import { sendToAllWindows } from '../window-send';
 import { subscribeTrackedScriptsChanged } from '../script-runner';
 import { subscribeActiveHookRunsChanged } from '../hook-runner';
@@ -77,6 +78,7 @@ import {
   emitAutoArchiveNotification,
   shouldTouchAutoArchiveTargetsForTerminalEvent,
   type AutoArchiveCandidate,
+  type WorkspaceTargetRemovalOutcome,
   type WorkspaceTargetRemovalPolicy,
 } from '../auto-archive';
 import {
@@ -106,7 +108,9 @@ export interface ArmWorkEntryAutoDeleteInput {
   enabled: boolean;
   archive?: boolean;
   teardown?: WorkEntryAutoDeleteTeardown;
-  unmergedLocalBranchDelete?: WorkEntryAutoDeleteUnmergedBranch;
+  unmergedLocalBranchDelete?: WorkEntryAutoDeleteBranchOption;
+  /** The tool call's; once aborted, the call stores nothing and removes nothing. */
+  signal?: AbortSignal;
 }
 export interface WorkEntryAutoDeleteToolResult {
   ok: boolean;
@@ -115,8 +119,11 @@ export interface WorkEntryAutoDeleteToolResult {
 
 const idleSince = new Map<string, number>();
 const armedKeys = new Set<string>();
-/** Targets whose removal is in progress; projected, never persisted. */
-const removingKeys = new Set<string>();
+/**
+ * Targets whose removal is in progress, by mode; projected, never persisted.
+ * An agent's immediate removal has no stored arm, so this is the only row.
+ */
+const removingKeys = new Map<string, WorkEntryAutoDeleteMode>();
 let requestEvaluation: (() => void) | undefined;
 /** Custom Bot arms the sweeper last skipped; logged once until they pass. */
 const refusedBotKeys = new Set<string>();
@@ -145,6 +152,78 @@ async function readAttention(
 function validateTarget(request: WorkEntryAutoDeleteDisarmRequest): void {
   validateId(request.workspaceId, 'workspaceId');
   validateId(request.targetId, 'targetId');
+}
+
+/**
+ * Why an agent-supplied target cannot name an item, as refusal text. Agent IDs
+ * are input, so a malformed one is a refusal, never an internal error.
+ */
+function invalidTargetReason(
+  target: WorkEntryAutoDeleteDisarmRequest,
+): string | undefined {
+  try {
+    validateTarget(target);
+    return undefined;
+  } catch (error) {
+    if (!(error instanceof IdentifierValidationError)) throw error;
+    return 'projectId and worktreeId must be the IDs that projects.list and projects.list_tasks return, in lowercase letters, digits and hyphens';
+  }
+}
+
+interface RemovalOptions {
+  workspaceId: string;
+  targetId: string;
+  mode: WorkEntryAutoDeleteMode;
+  teardown?: WorkEntryAutoDeleteTeardown;
+  unmergedLocalBranchDelete?: WorkEntryAutoDeleteBranchOption;
+}
+
+/** The arm an agent's options describe; `keep` is stored as a kept answer. */
+async function buildArm(
+  options: RemovalOptions,
+  candidate: AutoArchiveCandidate,
+  armedBy: WorkEntryAutoDeleteArm['armedBy'],
+): Promise<WorkEntryAutoDeleteArm> {
+  const keep = options.unmergedLocalBranchDelete === 'keep';
+  const forceBranchPins =
+    options.unmergedLocalBranchDelete === 'force' &&
+    (candidate.surface === 'single-repo' || candidate.surface === 'multi-repo')
+      ? (
+          await readAutoArchiveBranches(
+            options.workspaceId,
+            options.targetId,
+            candidate.surface,
+            candidate.worktree,
+          )
+        ).flatMap(({ repoId, branchName }) =>
+          branchName === undefined ? [] : [{ repoId, branchName }],
+        )
+      : undefined;
+  return {
+    targetId: candidate.targetId,
+    targetKind: candidate.worktree ? 'worktree' : 'work-entry',
+    mode: options.mode,
+    teardown: options.teardown ?? DEFAULT_WORK_ENTRY_AUTO_DELETE_TEARDOWN,
+    unmergedLocalBranchDelete:
+      options.unmergedLocalBranchDelete === 'keep' ||
+      options.unmergedLocalBranchDelete === undefined
+        ? DEFAULT_WORK_ENTRY_AUTO_DELETE_UNMERGED_BRANCH
+        : options.unmergedLocalBranchDelete,
+    ...(keep ? { branchAnswer: 'keep-branch' as const } : {}),
+    state: 'armed',
+    armedAt: new Date().toISOString(),
+    forceBranchPins,
+    armedBy,
+    identity: {
+      createdAt: candidate.createdAt,
+      ...(candidate.worktree
+        ? {
+            branchName: candidate.worktree.branchName,
+            uuid: candidate.worktree.uuid,
+          }
+        : {}),
+    },
+  };
 }
 
 async function candidateFor(
@@ -392,6 +471,11 @@ async function snapshot(
     };
   }
   if (retained.length !== arms.length) await writeArms(workspaceId, retained);
+  for (const [key, mode] of removingKeys) {
+    const [keyWorkspaceId, targetId] = key.split('\0');
+    if (keyWorkspaceId === workspaceId && targetId && !targets[targetId])
+      targets[targetId] = { mode, state: 'armed', removing: true };
+  }
   return {
     workspaceId,
     targets,
@@ -448,16 +532,21 @@ async function readArms(
   return next;
 }
 
+/**
+ * A cancelled `signal` commits nothing: the write checks it right before its
+ * rename, and the in-memory state and broadcast follow only a written file.
+ */
 async function replaceArm(
   workspaceId: string,
   arm: WorkEntryAutoDeleteArm | undefined,
   targetId: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   const arms = (await readArms(workspaceId)).filter(
     (row) => row.targetId !== targetId,
   );
   if (arm) arms.push(arm);
-  await writeArms(workspaceId, arms);
+  await writeArms(workspaceId, arms, signal);
   const key = keyOf(workspaceId, targetId);
   idleSince.delete(key);
   if (arm) armedKeys.add(key);
@@ -492,7 +581,9 @@ export async function setWorkEntryAutoDeleteFromAgent(
   input: ArmWorkEntryAutoDeleteInput,
 ): Promise<WorkEntryAutoDeleteToolResult> {
   return withArmWriter(async () => {
-    validateTarget(input);
+    const invalid = invalidTargetReason(input);
+    if (invalid)
+      return { ok: false, message: `Auto-delete was not armed: ${invalid}.` };
     validateId(input.chatId, 'chatId');
     if (
       input.targetId === BOT_PRIMARY_SCOPE_ID &&
@@ -536,7 +627,8 @@ export async function setWorkEntryAutoDeleteFromAgent(
     // An agent may name the worktree by its old ID; arms are keyed by its UUID.
     const targetId = candidate.targetId;
     if (!input.enabled) {
-      await replaceArm(input.workspaceId, undefined, targetId);
+      input.signal?.throwIfAborted();
+      await replaceArm(input.workspaceId, undefined, targetId, input.signal);
       return {
         ok: true,
         message: `Auto-delete is off for ${describe(candidate)}.`,
@@ -557,45 +649,57 @@ export async function setWorkEntryAutoDeleteFromAgent(
     const previous = (await readArms(input.workspaceId)).find(
       (arm) => arm.targetId === targetId,
     );
-    const forceBranchPins =
-      input.unmergedLocalBranchDelete === 'force' &&
-      (candidate.surface === 'single-repo' ||
-        candidate.surface === 'multi-repo')
-        ? (
-            await readAutoArchiveBranches(
-              input.workspaceId,
-              input.targetId,
-              candidate.surface,
-              candidate.worktree,
-            )
-          ).flatMap(({ repoId, branchName }) =>
-            branchName === undefined ? [] : [{ repoId, branchName }],
-          )
-        : undefined;
-    const arm: WorkEntryAutoDeleteArm = {
-      targetId,
-      targetKind: candidate.worktree ? 'worktree' : 'work-entry',
-      mode: input.archive ? 'archive' : 'delete',
-      teardown: input.teardown ?? DEFAULT_WORK_ENTRY_AUTO_DELETE_TEARDOWN,
-      unmergedLocalBranchDelete:
-        input.unmergedLocalBranchDelete ??
-        DEFAULT_WORK_ENTRY_AUTO_DELETE_UNMERGED_BRANCH,
-      state: 'armed',
-      armedAt: new Date().toISOString(),
-      forceBranchPins,
-      armedBy: { chatId: input.chatId, ...crossScope },
-      identity: {
-        createdAt: candidate.createdAt,
-        ...(candidate.worktree
-          ? {
-              branchName: candidate.worktree.branchName,
-              uuid: candidate.worktree.uuid,
-            }
-          : {}),
+    const arm = await buildArm(
+      {
+        ...input,
+        mode: input.archive ? 'archive' : 'delete',
       },
-    };
-    await replaceArm(input.workspaceId, arm, targetId);
-    const waiting = await waitingFor(candidate);
+      candidate,
+      { chatId: input.chatId, ...crossScope },
+    );
+    let waiting: string | undefined;
+    let busyUnknown = false;
+    try {
+      waiting = await waitingFor(candidate);
+    } catch (error) {
+      // Unknown is not idle: store the arm and let the scheduler read again.
+      logMainProcessWarn('Could not read whether the target is busy', error);
+      busyUnknown = true;
+    }
+    input.signal?.throwIfAborted();
+    const onArm =
+      waiting || busyUnknown
+        ? undefined
+        : await removeIdleTargetOnArm(
+            input.workspaceId,
+            candidate,
+            arm,
+            input.signal,
+          );
+    if (onArm?.kind === 'refused')
+      return {
+        ok: false,
+        message: `Auto-${arm.mode} for ${describe(candidate)} was not armed: ${onArm.message} Nothing was changed${previous ? ' and its earlier arm is unchanged' : ''}. To remove it anyway, call again with unmergedLocalBranchDelete: "keep" to keep the local branch or "force" to delete it.`,
+      };
+    // Until removal starts, a cancel still commits nothing (CAN-9654); a
+    // removal that started keeps its result whatever the caller does.
+    const writeSignal = onArm?.removalStarted ? undefined : input.signal;
+    if (onArm && onArm.kind !== 'armed') {
+      // Also publishes the end of the removing row when nothing was armed.
+      await replaceArm(input.workspaceId, undefined, targetId, writeSignal);
+      return onArm.kind === 'removed'
+        ? { ok: true, message: onArm.message }
+        : {
+            ok: false,
+            message: `Auto-${arm.mode} for ${describe(candidate)} did not run: ${onArm.message} It is not armed.`,
+          };
+    }
+    await replaceArm(
+      input.workspaceId,
+      onArm?.arm ?? arm,
+      targetId,
+      writeSignal,
+    );
     const state = previous
       ? await getChatStateService().getCompatibilityTabs(
           armedByScope(input.workspaceId, previous),
@@ -609,12 +713,224 @@ export async function setWorkEntryAutoDeleteFromAgent(
       candidate.worktree &&
       input.unmergedLocalBranchDelete !== undefined &&
       !(await readPreferencesFile()).deleteBranchOnArchive;
+    // Idle targets were attempted above; the attempt's note names the question.
+    const question = waiting
+      ? await branchQuestionPreview(input.workspaceId, arm, candidate)
+      : undefined;
     requestEvaluation?.();
     return {
       ok: true,
-      message: `Auto-${arm.mode === 'archive' ? 'archive' : 'delete'} is armed for ${describe(candidate)}. It will ${arm.mode} when no agents, workflows, or background work are active for 15 seconds.${waiting ? ` Waiting for: ${waiting}.` : ''}${previous ? ` Replaced the ${previous.mode} arm from chat “${previousTitle}”.` : ''}${noEffect ? ' unmergedLocalBranchDelete has no effect because Delete fully merged branches on archive is off; local branches will be kept.' : ''}`,
+      message: `Auto-${arm.mode === 'archive' ? 'archive' : 'delete'} is armed for ${describe(candidate)}. It will ${arm.mode} when no agents, workflows, or background work are active for 15 seconds.${waiting ? ` Waiting for: ${waiting}.` : ''}${busyUnknown ? ' Whether it is busy could not be read, so it was not removed now; it will be checked again.' : ''}${onArm?.note ? ` ${onArm.note}` : ''}${question ? ` It will then wait for the user to answer in the sidebar: ${question}. To decide now, call again with unmergedLocalBranchDelete: "keep" or "force".` : ''}${previous ? ` Replaced the ${previous.mode} arm from chat “${previousTitle}”.` : ''}${noEffect ? ' unmergedLocalBranchDelete has no effect because Delete fully merged branches on archive is off; local branches will be kept.' : ''}`,
     };
   });
+}
+
+/**
+ * The branch question this arm will stop at, read now so the arming agent
+ * learns it at once. Best effort: a Git read that fails leaves it to removal.
+ */
+async function branchQuestionPreview(
+  workspaceId: string,
+  arm: WorkEntryAutoDeleteArm,
+  candidate: AutoArchiveCandidate,
+): Promise<string | undefined> {
+  if (
+    arm.unmergedLocalBranchDelete !== 'ask' ||
+    arm.branchAnswer !== undefined ||
+    (candidate.surface !== 'single-repo' && candidate.surface !== 'multi-repo')
+  )
+    return undefined;
+  try {
+    const branch = await branchPolicy(
+      arm,
+      await readAutoArchiveBranches(
+        workspaceId,
+        arm.targetId,
+        candidate.surface,
+        candidate.worktree,
+      ),
+    );
+    return branch.kind === 'ask'
+      ? unmergedBranchText(branch.unmerged)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** What arming an already idle target did at once. */
+type RemovalOnArm =
+  /** Removed; nothing stays armed. */
+  | { kind: 'removed'; message: string }
+  /** Not removed and not armed: the target is gone or removal failed. */
+  | { kind: 'ended'; message: string }
+  /** Refused before removal, for a reason a retry repeats; arms unchanged. */
+  | { kind: 'refused'; message: string }
+  /** Stays armed as `arm`; `note` says what it waits for. */
+  | { kind: 'armed'; arm: WorkEntryAutoDeleteArm; note?: string };
+
+/**
+ * Arming a target that is idle right now removes it at once, through the
+ * same attempt the sweeper makes after its settle window, so the arming agent
+ * learns the outcome in the tool result instead of from a later report. Busy,
+ * recovery and branch-question outcomes keep the arm; a branch question is
+ * stored as awaiting the user's answer, which the result names. An unmerged
+ * branch under `unmergedLocalBranchDelete: "error"` is refused instead.
+ */
+async function removeIdleTargetOnArm(
+  workspaceId: string,
+  candidate: AutoArchiveCandidate,
+  arm: WorkEntryAutoDeleteArm,
+  signal: AbortSignal | undefined,
+): Promise<RemovalOnArm & { removalStarted: boolean }> {
+  const removal = { started: false };
+  const result = await attemptRemovalOnArm(
+    workspaceId,
+    candidate,
+    arm,
+    removal,
+    signal,
+  );
+  // A cancelled call stores nothing and removes nothing, whatever the attempt
+  // found. The caller writes its result with no await after this check. Only
+  // a removal already started runs on and reports, like a sidebar Archive.
+  if (!removal.started) signal?.throwIfAborted();
+  return { ...result, removalStarted: removal.started };
+}
+
+async function attemptRemovalOnArm(
+  workspaceId: string,
+  candidate: AutoArchiveCandidate,
+  arm: WorkEntryAutoDeleteArm,
+  removal: { started: boolean },
+  signal: AbortSignal | undefined,
+): Promise<RemovalOnArm> {
+  const key = keyOf(workspaceId, arm.targetId);
+  if (await botArmRefused(workspaceId, key)) return { kind: 'armed', arm };
+  try {
+    return await withWorkspaceTargetAutoArchiveLease(
+      workspaceId,
+      arm.targetId,
+      async (): Promise<RemovalOnArm> => {
+        const current = await candidateFor(
+          workspaceId,
+          arm.targetId,
+          arm.identity,
+        );
+        if (!current || !sameIdentity(current, arm))
+          return { kind: 'ended', message: 'the work entry no longer exists' };
+        const attempt = await attemptRemoval(
+          current,
+          arm,
+          () => true,
+          () => {
+            removal.started = true;
+          },
+          signal,
+        );
+        if (attempt.kind === 'busy')
+          return {
+            kind: 'armed',
+            arm,
+            note: attempt.waiting
+              ? `Waiting for: ${attempt.reason}.`
+              : `It is not removable yet: ${attempt.reason}.`,
+          };
+        if (attempt.kind === 'obsolete')
+          return { kind: 'ended', message: 'there is nothing left to remove' };
+        if (attempt.kind === 'branch-question')
+          return {
+            kind: 'armed',
+            arm: {
+              ...arm,
+              state: 'awaiting-branch-confirmation',
+              unmergedBranches: [
+                ...new Set(
+                  attempt.unmerged.map(({ branchName }) => branchName),
+                ),
+              ],
+              branchAnswer: undefined,
+              confirmationId: randomUUID(),
+              branchConfirmation: attempt.unmerged,
+            },
+            note: `It is idle but now waits for the user to answer in the sidebar: ${unmergedBranchText(attempt.unmerged)}. To decide without them, call again with unmergedLocalBranchDelete: "keep" to keep the local branch or "force" to delete it.`,
+          };
+        const outcome = attempt.outcome;
+        if (outcome.status === 'attention')
+          return {
+            kind: 'armed',
+            arm,
+            note: formatWorktreeRecoveryReason(outcome.recovery),
+          };
+        if (outcome.status === 'obsolete')
+          return {
+            kind: 'armed',
+            arm,
+            note: 'It changed while it was being removed and will be checked again.',
+          };
+        emitAutoArchiveNotification({
+          ...notificationCandidate(current),
+          trigger: 'agent',
+          mode: arm.mode,
+          status: 'success',
+          warnings: outcome.warnings,
+        });
+        return {
+          kind: 'removed',
+          message:
+            arm.mode === 'archive'
+              ? `It was idle, so ${describe(current)} was archived now. It stays in Archived until the user deletes it.`
+              : `It was idle, so ${describe(current)} was deleted now. It can be restored for the retention window.`,
+        };
+      },
+    );
+  } catch (error) {
+    if (
+      error instanceof WorkspaceTargetAutoArchiveExcludedError ||
+      error instanceof LiveDelegationsError
+    )
+      return {
+        kind: 'armed',
+        arm,
+        note: 'Work started in it while it was being checked.',
+      };
+    if (error instanceof AutoDeleteInspectionError) {
+      logMainProcessWarn('Could not inspect Auto Delete recovery', error);
+      return { kind: 'armed', arm };
+    }
+    // "error" stops removal by request, and every retry would stop the same
+    // way, so it is a refusal rather than an arm kept for the sweeper.
+    if (error instanceof UnmergedBranchRefusedError && !removal.started)
+      return { kind: 'refused', message: `${error.message}.` };
+    // Before any await: the account fence dates the failure by occurredAt.
+    const appError = autoArchiveAppError(error);
+    const teardownFailed =
+      error instanceof Error && error.name === 'AutoArchiveTeardownFailedError';
+    const text = `${autoArchiveFailureMessage(error)}${
+      appError ? ` (${appError.code})` : ''
+    }. ${
+      removal.started && !teardownFailed
+        ? 'Removal did not complete. Inspect the worktree and its recovery state before retrying.'
+        : 'Nothing was changed.'
+    }${teardownFailed && arm.teardown === 'error' ? ' Use teardown: "force" to continue without a failing teardown script.' : ''}`;
+    // Any other failure before removal started changed nothing, so it ends
+    // no arm: the arm stays for the sweeper.
+    if (!removal.started)
+      return {
+        kind: 'armed',
+        arm,
+        note: `It could not be removed now: ${text}`,
+      };
+    emitAutoArchiveNotification({
+      ...notificationCandidate(candidate),
+      trigger: 'agent',
+      mode: arm.mode,
+      status: 'failure',
+      error: text,
+      appError,
+    });
+    return { kind: 'ended', message: text };
+  }
 }
 
 export async function listWorkEntryAutoDeleteSnapshots(): Promise<
@@ -747,10 +1063,21 @@ async function branchPolicy(
   )
     return { kind: 'confirmed', forceBranches: unmerged };
   if (arm.unmergedLocalBranchDelete === 'error')
-    throw new Error(
+    throw new UnmergedBranchRefusedError(unmerged);
+  return { kind: 'ask', unmerged };
+}
+
+/**
+ * `unmergedLocalBranchDelete: "error"` stopping removal at an unmerged local
+ * branch. It repeats on every retry until the branch or the option changes.
+ */
+class UnmergedBranchRefusedError extends Error {
+  constructor(unmerged: { branchName: string }[]) {
+    super(
       `branch ${unmerged.map(({ branchName }) => `“${branchName}”`).join(', ')} is not fully merged and unmergedLocalBranchDelete is error`,
     );
-  return { kind: 'ask', unmerged };
+    this.name = 'UnmergedBranchRefusedError';
+  }
 }
 
 /**
@@ -780,6 +1107,112 @@ async function botArmRefused(
       );
     }
     return true;
+  }
+}
+
+/**
+ * The tool call that arms this target again from the arming chat. A chat
+ * outside the target armed it by name; SetWorkEntryAutoDelete there would arm
+ * that chat's own work entry instead.
+ */
+function retryCall(workspaceId: string, arm: WorkEntryAutoDeleteArm): string {
+  return arm.armedBy.projectId === undefined
+    ? 'SetWorkEntryAutoDelete'
+    : `SetProjectWorkEntryAutoDelete with projectId “${workspaceId}” and worktreeId “${arm.targetId}”`;
+}
+
+function unmergedBranchText(
+  unmerged: readonly { branchName: string }[],
+): string {
+  const names = [...new Set(unmerged.map(({ branchName }) => branchName))];
+  return `local branch ${names.map((name) => `“${name}”`).join(', ')} ${names.length === 1 ? 'is' : 'are'} not fully merged, and Delete fully merged branches on archive is on`;
+}
+
+type RemovalAttempt =
+  /** Not idle (`waiting`) or not removable right now; nothing changed. */
+  | { kind: 'busy'; reason: string; waiting: boolean }
+  /** Its recovery record says there is nothing left to remove. */
+  | { kind: 'obsolete' }
+  | {
+      kind: 'branch-question';
+      unmerged: { repoId: string; branchName: string }[];
+    }
+  /** An earlier removal needs recovery first; nothing was started. */
+  | { kind: 'recovery'; outcome: WorkspaceTargetRemovalOutcome }
+  | { kind: 'removal'; outcome: WorkspaceTargetRemovalOutcome };
+
+/**
+ * One removal attempt on a target admitted under its auto-archive lease, with
+ * the identity already matched: the busy, repair, recovery and branch checks,
+ * then the shared removal the sidebar's Archive and Delete use. The arm
+ * sweeper and the direct agent action both come through here, so they refuse
+ * alike. A recurring automation throws.
+ */
+async function attemptRemoval(
+  current: AutoArchiveCandidate,
+  arm: WorkEntryAutoDeleteArm,
+  stillIdle: () => boolean,
+  onRemovalStart: () => void,
+  signal?: AbortSignal,
+): Promise<RemovalAttempt> {
+  const recurring = await recurringAutomation(current);
+  if (recurring) throw new Error(recurring);
+  const unavailable = await unavailableReason(current, true);
+  if (unavailable) return { kind: 'busy', reason: unavailable, waiting: false };
+  const waiting = await waitingFor(current);
+  if (waiting) return { kind: 'busy', reason: waiting, waiting: true };
+  let confirmedBranches:
+    | Awaited<ReturnType<typeof readAutoArchiveBranches>>
+    | undefined;
+  if (current.surface === 'single-repo' || current.surface === 'multi-repo') {
+    const { recovery, obsolete, recoveringQuarantine } =
+      await inspectAutoDeleteRecovery(current, arm.mode);
+    if (obsolete) return { kind: 'obsolete' };
+    if (
+      recovery &&
+      ((!recovery.actions.retry.eligible &&
+        !recovery.actions.finishArchive.eligible) ||
+        (current.recoveryOnly && !recovery.actions.finishArchive.eligible))
+    )
+      return {
+        kind: 'recovery',
+        outcome: await recordCurrentAutoDeleteAttention(current, arm.mode),
+      };
+    if (!recoveringQuarantine && !recovery?.actions.finishArchive.eligible)
+      confirmedBranches = await readAutoArchiveBranches(
+        current.workspaceId,
+        arm.targetId,
+        current.surface,
+        current.worktree,
+      );
+  }
+  const branch = await branchPolicy(arm, confirmedBranches ?? []);
+  if (branch.kind === 'ask')
+    return { kind: 'branch-question', unmerged: branch.unmerged };
+  // Git reads can await long enough for a new activity admission.
+  const late = stillIdle() ? await waitingFor(current) : 'new activity';
+  if (late) return { kind: 'busy', reason: late, waiting: true };
+  // The row leaves the sidebar early in removal; let a host showing the item
+  // navigate away now instead of at completion. Its snapshot is read first so
+  // nothing awaits between the cancel check and the removal.
+  const key = keyOf(current.workspaceId, arm.targetId);
+  removingKeys.set(key, arm.mode);
+  try {
+    const removing = await snapshot(current.workspaceId);
+    // A cancelled call stops here, before removal; it published nothing.
+    signal?.throwIfAborted();
+    onRemovalStart();
+    sendToAllWindows(IPC_CHANNELS.workEntryAutoDeleteChanged, removing);
+    return {
+      kind: 'removal',
+      outcome: await removeWorkspaceTarget(
+        current,
+        { mode: arm.mode, teardown: arm.teardown, branch, confirmedBranches },
+        'agent',
+      ),
+    };
+  } finally {
+    removingKeys.delete(key);
   }
 }
 
@@ -825,103 +1258,58 @@ async function evaluate(
           throw new WorkspaceTargetAutoArchiveExcludedError(
             'The target identity changed',
           );
-        const recurring = await recurringAutomation(current);
-        if (recurring) throw new Error(recurring);
-        if (
-          (await unavailableReason(current, true)) ||
-          (await waitingFor(current))
-        ) {
+        const attempt = await attemptRemoval(
+          current,
+          arm,
+          () => idleSince.get(key) === since,
+          () => {
+            removalStarted = true;
+          },
+        );
+        if (attempt.kind === 'busy') {
           idleSince.delete(key);
           return;
         }
-        let confirmedBranches:
-          | Awaited<ReturnType<typeof readAutoArchiveBranches>>
-          | undefined;
-        if (
-          current.surface === 'single-repo' ||
-          current.surface === 'multi-repo'
-        ) {
-          const { recovery, obsolete, recoveringQuarantine } =
-            await inspectAutoDeleteRecovery(current, arm.mode);
-          if (obsolete) {
-            await replaceArm(workspaceId, undefined, arm.targetId);
-            return;
-          }
-          if (
-            recovery &&
-            ((!recovery.actions.retry.eligible &&
-              !recovery.actions.finishArchive.eligible) ||
-              (current.recoveryOnly &&
-                !recovery.actions.finishArchive.eligible))
-          ) {
-            idleSince.delete(key);
-            const outcome = await recordCurrentAutoDeleteAttention(
-              current,
-              arm.mode,
-            );
-            if (outcome.status === 'attention' && outcome.fresh) {
-              await report(
-                workspaceId,
-                arm,
-                formatWorktreeRecoveryReason(outcome.recovery),
-              );
-            }
-            return;
-          }
-          if (
-            !recoveringQuarantine &&
-            !recovery?.actions.finishArchive.eligible
-          )
-            confirmedBranches = await readAutoArchiveBranches(
-              workspaceId,
-              arm.targetId,
-              current.surface,
-              current.worktree,
-            );
+        if (attempt.kind === 'obsolete') {
+          await replaceArm(workspaceId, undefined, arm.targetId);
+          return;
         }
-        const branch = await branchPolicy(arm, confirmedBranches ?? []);
-        if (branch.kind === 'ask') {
+        if (attempt.kind === 'branch-question') {
           await replaceArm(
             workspaceId,
             {
               ...arm,
               state: 'awaiting-branch-confirmation',
               unmergedBranches: [
-                ...new Set(branch.unmerged.map(({ branchName }) => branchName)),
+                ...new Set(
+                  attempt.unmerged.map(({ branchName }) => branchName),
+                ),
               ],
               branchAnswer: undefined,
               confirmationId: randomUUID(),
-              branchConfirmation: branch.unmerged,
+              branchConfirmation: attempt.unmerged,
             },
             arm.targetId,
           );
-          return;
-        }
-        // Git reads can await long enough for a new activity admission.
-        if (idleSince.get(key) !== since || (await waitingFor(current))) {
-          idleSince.delete(key);
-          return;
-        }
-        removalStarted = true;
-        // The row leaves the sidebar early in removal; let a host showing
-        // the item navigate away now instead of at completion.
-        removingKeys.add(key);
-        let result: Awaited<ReturnType<typeof removeWorkspaceTarget>>;
-        try {
-          await broadcast(workspaceId);
-          result = await removeWorkspaceTarget(
-            current,
-            {
-              mode: arm.mode,
-              teardown: arm.teardown,
-              branch,
-              confirmedBranches,
-            },
-            'agent',
+          // An agent that armed it would otherwise read "armed" as done.
+          await report(
+            workspaceId,
+            arm,
+            `Auto-${arm.mode} for ${describe(current)} is waiting for the user: ${unmergedBranchText(attempt.unmerged)}. The user answers in the sidebar row. To decide without them, call ${retryCall(workspaceId, arm)} again with unmergedLocalBranchDelete: "keep" to keep the local branch or "force" to delete it.`,
           );
-        } finally {
-          removingKeys.delete(key);
+          return;
         }
+        if (attempt.kind === 'recovery') {
+          idleSince.delete(key);
+          if (attempt.outcome.status === 'attention' && attempt.outcome.fresh)
+            await report(
+              workspaceId,
+              arm,
+              formatWorktreeRecoveryReason(attempt.outcome.recovery),
+            );
+          return;
+        }
+        const result = attempt.outcome;
         if (result.status === 'attention') {
           idleSince.delete(key);
           // Keep the arm and its initiating chat; attention is not completion.
@@ -976,12 +1364,7 @@ async function evaluate(
       removalStarted && !teardownFailed
         ? 'Removal did not complete. Inspect the worktree and its recovery state before retrying.'
         : 'Nothing was changed.';
-    // A chat outside the target armed it by name; SetWorkEntryAutoDelete there
-    // would arm that chat's own work entry instead.
-    const retry =
-      arm.armedBy.projectId === undefined
-        ? 'SetWorkEntryAutoDelete'
-        : `SetProjectWorkEntryAutoDelete with projectId “${workspaceId}” and worktreeId “${arm.targetId}”`;
+    const retry = retryCall(workspaceId, arm);
     const text = `Auto-delete for ${candidate ? describe(candidate) : `work entry “${arm.targetId}”`} did not run: ${detail}. ${recovery} Auto-delete is now off. Fix the problem and call ${retry} again${teardownFailed && arm.teardown === 'error' ? ', or use teardown: "force" to continue without a failing teardown script' : ''}.`;
     await report(workspaceId, arm, text);
     if (candidate)

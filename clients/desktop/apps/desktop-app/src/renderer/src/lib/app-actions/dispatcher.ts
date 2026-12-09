@@ -87,6 +87,10 @@ import {
   type AccountMcpActionEventDetail,
 } from '../accountMcpEvents';
 import { dispatchCursorSettingsAction } from '@/lib/cursor-settings-actions';
+import {
+  openLinkWorktreeChat,
+  type LinkWorktreeChatPorts,
+} from '@/lib/app-actions/link-worktree-chat';
 import { resetLayoutToDefault } from '@/lib/panels/persistence-bridge';
 import {
   openPipelineExecutionPanel,
@@ -98,7 +102,7 @@ import {
   browserReadTargetFailure,
   decodeBrowserReadTargetError,
 } from '@canopy/desktop-shared/browser/read-target-error';
-import { isCanopyDesktopStartPageEnabled } from '@/hooks/useCanopyDesktopStartPageEnabled';
+import { organizationProjectsAvailable } from '@/hooks/useCanopyOrgProjectsEnabled';
 import { saveStartPageFromAction } from '@/lib/start-page/save-start-page';
 import type {
   BrowserElementSnapshot,
@@ -194,6 +198,7 @@ import { getLockedHarness } from '@/lib/chatProviderLock';
 import { backgroundProcessKindForTaskType } from '@canopy/desktop-shared/lib/background-work';
 import { requestBackgroundTaskStop } from '@canopy/app-state';
 import { ipcCanopyClient } from '@/client/ipc-canopy-client';
+import { allowsCloudAccount } from '@canopy/app-core';
 import { readClaudeModSurface } from '@canopy/ui-app';
 import { openModPanePanel } from '@/lib/panels/mod-pane-panel-sync';
 import { useClaudeTerminalStore } from '@/stores/claudeTerminalStore';
@@ -620,8 +625,8 @@ const NAVIGATION_PAGES = new Set([
   // The global Ledger Feed (phase 14). Reachable only while
   // `canopy-ledger-enabled` is on; see the gate where the action runs.
   'feed',
-  // Shared artifacts (CAN-8018). Reachable only while
-  // `canopy-shared-artifacts` is on; see the page gate.
+  // Shared artifacts (CAN-8018). Reachable only where a cloud account is
+  // available; see the page gate.
   'shared-artifacts',
   // The Bots list (BOTS-08). Reachable only while the Bots Labs experiment
   // is on; see the page gate.
@@ -773,12 +778,6 @@ const CLOUD_NAME = `${brandText.appName} Cloud`;
 
 const SHARED_CONTAINERS_DISABLED_MESSAGE =
   'Shared containers are not available.';
-
-function isDesktopPrSplitEnabled(): boolean {
-  return useFeatureFlagsStore
-    .getState()
-    .isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopPrSplit.key);
-}
 
 function isSharedContainerRecipientEnabled(): boolean {
   return useFeatureFlagsStore
@@ -6967,19 +6966,9 @@ function openAgentEditorResult(
 
 /**
  * Why the Marketplace Agents tab cannot open, or `null` when it can
- * (CAN-4266): agents must be switched on and the Marketplace available.
+ * (CAN-4266): the Marketplace must be available.
  */
 function agentsMarketplaceUnavailable(): AppAdvisorActionError | null {
-  if (
-    !useFeatureFlagsStore
-      .getState()
-      .isEnabled(CLIENT_FEATURE_FLAGS.canopySharedCustomAgents.key)
-  ) {
-    return {
-      code: 'surface_unavailable',
-      message: 'Agents are not available.',
-    };
-  }
   const availability = getPageAvailability('plugins');
   return availability.available ? null : pageUnavailableError(availability);
 }
@@ -9836,35 +9825,75 @@ function orgProjectSetupStartResult(progress: OrgProjectSetupProgress): {
   };
 }
 
-// The catalog entry's requiredFeatureFlag governs discovery, not dispatch, so
-// a skill suggestion action learned while the flag was on is refused after
-// it turns off (CAN-385).
-function skillSuggestionsAvailable(): boolean {
-  return useFeatureFlagsStore
-    .getState()
-    .isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopSkillSuggestions.key);
+/** Creates a chat tab in a worktree and returns its id. */
+function createWorktreeChatTab(scope: {
+  projectId: string;
+  worktreeId: string;
+}): string | undefined {
+  useChatStore.getState().createTab(scope);
+  const worktreeChat =
+    useChatStore.getState().worktreeChats[
+      worktreeKey(scope.projectId, scope.worktreeId)
+    ];
+  const chatId = worktreeChat?.activeTabId;
+  const createdTab = chatId
+    ? worktreeChat?.tabs.find((tab) => tab.id === chatId)
+    : undefined;
+  return createdTab && createdTab.kind !== 'file' ? chatId : undefined;
 }
 
-function skillSuggestionsUnavailable(): {
-  ok: false;
-  error: AppAdvisorActionError;
-} {
-  return {
-    ok: false,
-    error: {
-      code: 'surface_unavailable',
-      message: 'Skill suggestions are not available.',
-    },
-  };
+/** Sends a new chat tab's first message; rejects when it was not delivered. */
+async function sendFirstChatMessage(
+  target: { projectId: string; worktreeId: string; chatId: string },
+  message: string,
+): Promise<void> {
+  const tab = useChatStore
+    .getState()
+    .worktreeChats[
+      worktreeKey(target.projectId, target.worktreeId)
+    ]?.tabs.find((candidate) => candidate.id === target.chatId);
+  if ((tab?.interfaceMode ?? 'canopy') === 'claude-code') {
+    await useChatStore
+      .getState()
+      .ensureClaudeTerminal(target.chatId, target, undefined, message);
+    return;
+  }
+  await useChatStore
+    .getState()
+    .sendMessage(message, undefined, target, undefined, {
+      throwOnDispatchFailure: true,
+    });
 }
+
+const linkWorktreeChatPorts: LinkWorktreeChatPorts = {
+  lockError: (scope) => refuseIfSplitLocked(scope.projectId, scope.worktreeId),
+  select: (scope) =>
+    useChatStore.getState().selectWorktree(scope.projectId, scope.worktreeId),
+  load: async ({ projectId, worktreeId }) => {
+    const chats = useChatStore.getState();
+    const revisioned = await chats.hydrateChatScopeRevisioned(
+      projectId,
+      worktreeId,
+    );
+    if (revisioned !== 'unavailable') return revisioned === 'installed';
+    await useChatStore.getState().loadTabsForTarget(projectId, worktreeId);
+    return Boolean(
+      useChatStore.getState().worktreeChats[worktreeKey(projectId, worktreeId)],
+    );
+  },
+  createTab: createWorktreeChatTab,
+  send: sendFirstChatMessage,
+};
 
 /**
- * Whether a project this request creates opens (CAN-8701). A project an agent
- * creates (the Orchestrator or any Bot) only joins the project list: the
- * person stays on the page they were on, the composer keeps its project and
- * the reply reports the new project. A request the window makes itself still
- * opens it, as the Add project dialog does. `source` is set by the trusted
- * caller (the runtime bridge sets 'assistant'), never by the action payload.
+ * Whether a project this request creates opens (CAN-8701), and whether a
+ * worktree it creates is selected when the action does not say (CAN-9531).
+ * A project or worktree an agent creates (the Orchestrator or any Bot) only
+ * joins its list: the person stays on the page, worktree and chat they were
+ * on, the composer keeps its project and the reply reports the new item. A
+ * request the window makes itself still opens it, as the Add project dialog
+ * does. `source` is set by the trusted caller (the runtime bridge sets
+ * 'assistant'), never by the action payload.
  */
 function createdProjectOpens(request: AppAdvisorActionRequest): boolean {
   return request.source === 'ui';
@@ -9884,14 +9913,9 @@ async function createOrgCoworkProjectFromAdvisor(
   result?: AppAdvisorJson;
   error?: AppAdvisorActionError;
 }> {
-  // The catalog entry's requiredFeatureFlag governs discovery, not dispatch:
-  // an action type learned while the feature was on must not still create a
-  // project after it is turned off.
-  if (
-    !useFeatureFlagsStore
-      .getState()
-      .isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key)
-  ) {
+  // Dispatch re-checks the capability: a local-only build has no
+  // organization projects.
+  if (!organizationProjectsAvailable()) {
     return {
       ok: false,
       error: {
@@ -10015,11 +10039,7 @@ async function createOrgCodeProjectFromAdvisor(
 }> {
   // Discovery is gated by the catalog entry; dispatch re-checks, as the
   // Cowork create does.
-  if (
-    !useFeatureFlagsStore
-      .getState()
-      .isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key)
-  ) {
+  if (!organizationProjectsAvailable()) {
     return {
       ok: false,
       error: {
@@ -10285,12 +10305,8 @@ async function createMultiRepoProjectFromAdvisor(
     return created({ workspaceId }, workspaceId, '');
   }
 
-  // Dispatch re-checks the flag, as the other organization creates do.
-  if (
-    !useFeatureFlagsStore
-      .getState()
-      .isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key)
-  )
+  // Dispatch re-checks the capability, as the other organization creates do.
+  if (!organizationProjectsAvailable())
     return unavailable('Organization projects are not available.');
   const organizationId = context.organizationId;
   const organizationName =
@@ -10746,20 +10762,6 @@ async function routeAction(
         };
       }
       const requestedTab = action.tab ?? 'details';
-      if (
-        requestedTab === 'code-graph' &&
-        !useFeatureFlagsStore
-          .getState()
-          .isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopWorkspaceCodeGraph.key)
-      ) {
-        return {
-          ok: false,
-          error: {
-            code: 'surface_unavailable',
-            message: 'Code Graph is not available.',
-          },
-        };
-      }
       const tabIsUnavailable =
         (workspace.type === 'cowork' &&
           requestedTab !== 'details' &&
@@ -10785,19 +10787,6 @@ async function routeAction(
       return { ok: true };
     }
     case 'navigation.open_code_graph': {
-      if (
-        !useFeatureFlagsStore
-          .getState()
-          .isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopWorkspaceCodeGraph.key)
-      ) {
-        return {
-          ok: false,
-          error: {
-            code: 'surface_unavailable',
-            message: 'Code Graph is not available.',
-          },
-        };
-      }
       const workspace = useProjectsStore
         .getState()
         .projects.find(
@@ -10838,16 +10827,6 @@ async function routeAction(
           };
     case 'cursor.connection':
     case 'cursor.approval_check': {
-      if (
-        !useFeatureFlagsStore
-          .getState()
-          .isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.key)
-      ) {
-        return {
-          ok: false,
-          error: { code: 'execution_failed', message: 'Cursor is disabled.' },
-        };
-      }
       useNavigationStore.getState().openSettings('account');
       const accepted = await dispatchCursorSettingsAction(action);
       return accepted
@@ -10862,11 +10841,7 @@ async function routeAction(
           };
     }
     case 'workspace_context.switch': {
-      if (
-        !useFeatureFlagsStore
-          .getState()
-          .isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key)
-      ) {
+      if (!organizationProjectsAvailable()) {
         return {
           ok: false,
           error: {
@@ -10943,11 +10918,7 @@ async function routeAction(
     case 'remote_control.open_computer':
       return dispatchRemoteControlAction(action);
     case 'settings.personalCatalog.set': {
-      if (
-        !useFeatureFlagsStore
-          .getState()
-          .isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key)
-      ) {
+      if (!organizationProjectsAvailable()) {
         return {
           ok: false,
           error: {
@@ -11178,7 +11149,6 @@ async function routeAction(
       );
       return { ok: true };
     case 'skill_suggestions.open':
-      if (!skillSuggestionsAvailable()) return skillSuggestionsUnavailable();
       useSkillSuggestionStore.getState().setModalOpen(true);
       return { ok: true };
     case 'skills.list':
@@ -11266,6 +11236,17 @@ async function routeAction(
     case 'mcp.account_disconnect':
     case 'mcp.account_promote':
     case 'mcp.account_edit': {
+      // Dispatch re-checks the capability: MCP account connections are
+      // hosted, so a local-only build has none.
+      if (!allowsCloudAccount(ipcCanopyClient.capabilities)) {
+        return {
+          ok: false,
+          error: {
+            code: 'surface_unavailable',
+            message: 'MCP account connections are not available.',
+          },
+        };
+      }
       let handled = false;
       let refusal: string | undefined;
       const operations = {
@@ -11329,14 +11310,9 @@ async function routeAction(
       };
     }
     case 'workspace.add_org_project': {
-      // The catalog entry's requiredFeatureFlag governs discovery, not
-      // dispatch: an action type learned while the feature was on must not
-      // still write a preference after it is turned off.
-      if (
-        !useFeatureFlagsStore
-          .getState()
-          .isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key)
-      ) {
+      // Dispatch re-checks the capability: a local-only build has no
+      // organization projects.
+      if (!organizationProjectsAvailable()) {
         return {
           ok: false,
           error: {
@@ -11571,6 +11547,7 @@ async function routeAction(
         .createWorktree(destination.workspaceId, {
           suppressStartPage: true,
           select: false,
+          background: !createdProjectOpens(request),
           ...linkCreateOptions,
         });
       if (!created)
@@ -11586,66 +11563,23 @@ async function routeAction(
             retryable: true,
           },
         };
-      const receipt = {
-        workspaceId: destination.workspaceId,
-        worktreeId: created.id,
-      };
-      if (signal?.aborted || homeLinkScopeKey() !== scope)
-        return {
-          ok: false,
-          result: receipt,
-          error: {
-            code: 'execution_failed',
-            message:
-              'Creation cancelled after the worktree was registered. The worktree remains available.',
-            retryable: false,
-          },
-        };
-      try {
-        const opened = await routeAction(
-          {
-            ...request,
-            action: {
-              type: 'worktree-chat.open_tab',
-              projectId: destination.workspaceId,
-              worktreeId: created.id,
-              ...(action.prompt
-                ? {
-                    initialMessage: homeLinkPromptWithIssueContext(
-                      action.prompt,
-                      resolution.plan.linearIssue,
-                    ),
-                  }
-                : {}),
-            },
-          },
-          originChatTabId,
-          signal,
-          requestId,
-        );
-        return {
-          ...opened,
-          result: {
-            ...receipt,
-            ...(opened.result &&
-            typeof opened.result === 'object' &&
-            !Array.isArray(opened.result)
-              ? opened.result
-              : {}),
-          },
-        };
-      } catch {
-        return {
-          ok: false,
-          result: receipt,
-          error: {
-            code: 'execution_failed',
-            message:
-              'Created the worktree, but couldn’t deliver the prompt. Open its chat to retry.',
-            retryable: false,
-          },
-        };
-      }
+      return openLinkWorktreeChat(
+        {
+          scope: { projectId: destination.workspaceId, worktreeId: created.id },
+          ...(action.prompt
+            ? {
+                initialMessage: homeLinkPromptWithIssueContext(
+                  action.prompt,
+                  resolution.plan.linearIssue,
+                ),
+              }
+            : {}),
+          foreground: createdProjectOpens(request),
+          stillAdmitted: () =>
+            signal?.aborted !== true && homeLinkScopeKey() === scope,
+        },
+        linkWorktreeChatPorts,
+      );
     }
     case 'worktree.create_from': {
       await ensureProjectsHydrated();
@@ -11673,11 +11607,11 @@ async function routeAction(
           },
         };
       }
-      const previousSelection = useChatStore.getState().selectedWorktree;
       const created = await useProjectsStore
         .getState()
         .createWorktree(action.workspaceId, {
           suppressStartPage: true,
+          background: !(action.select ?? createdProjectOpens(request)),
           ...resolved.createOptions,
           ...(action.baseBranch ? { baseBranch: action.baseBranch } : {}),
         });
@@ -11698,18 +11632,6 @@ async function routeAction(
             retryable: pendingRepair === null,
           },
         };
-      }
-      if (action.select === false) {
-        if (previousSelection) {
-          useChatStore
-            .getState()
-            .selectWorktree(
-              previousSelection.projectId,
-              previousSelection.worktreeId,
-            );
-        } else {
-          useChatStore.getState().deselectWorktree();
-        }
       }
       return {
         ok: true,
@@ -12592,15 +12514,6 @@ async function routeAction(
       };
     }
     case 'github.split_pr': {
-      if (!isDesktopPrSplitEnabled()) {
-        return {
-          ok: false,
-          error: {
-            code: 'surface_unavailable',
-            message: 'Split PR is not available right now.',
-          },
-        };
-      }
       await ensureProjectsHydrated();
       const workspace = getGitWorkspaceOrError(action.projectId);
       if ('error' in workspace) {
@@ -12962,16 +12875,6 @@ async function routeAction(
       };
     }
     case 'workspace.set_start_page': {
-      if (!isCanopyDesktopStartPageEnabled()) {
-        return {
-          ok: false,
-          error: {
-            code: 'surface_unavailable',
-            message: 'Project start pages are not available.',
-            retryable: false,
-          },
-        };
-      }
       await ensureProjectsHydrated();
       const workspace = getWorkspaceOrError(action.workspaceId);
       if ('error' in workspace) return { ok: false, error: workspace.error };
@@ -13416,17 +13319,12 @@ async function routeAction(
         });
         return { ok: true, result: { chatId: action.chatId } };
       }
-      useChatStore.getState().createTab({
+      const scope = {
         projectId: action.projectId,
         worktreeId: action.worktreeId,
-      });
-      const key = worktreeKey(action.projectId, action.worktreeId);
-      const worktreeChat = useChatStore.getState().worktreeChats[key];
-      const chatId = worktreeChat?.activeTabId;
-      const createdTab = chatId
-        ? worktreeChat?.tabs.find((tab) => tab.id === chatId)
-        : undefined;
-      if (!chatId || !createdTab || createdTab.kind === 'file') {
+      };
+      const chatId = createWorktreeChatTab(scope);
+      if (!chatId) {
         return {
           ok: false,
           error: {
@@ -13436,24 +13334,8 @@ async function routeAction(
         };
       }
       const initialMessage = action.initialMessage;
-      if (initialMessage?.trim()) {
-        const target = {
-          projectId: action.projectId,
-          worktreeId: action.worktreeId,
-          chatId,
-        };
-        if ((createdTab.interfaceMode ?? 'canopy') === 'claude-code') {
-          await useChatStore
-            .getState()
-            .ensureClaudeTerminal(chatId, target, undefined, initialMessage);
-        } else {
-          await useChatStore
-            .getState()
-            .sendMessage(initialMessage, undefined, target, undefined, {
-              throwOnDispatchFailure: true,
-            });
-        }
-      }
+      if (initialMessage?.trim())
+        await sendFirstChatMessage({ ...scope, chatId }, initialMessage);
       return { ok: true, result: { chatId } };
     }
     case 'worktree-chat.list_background_processes': {
@@ -15173,36 +15055,6 @@ async function routeAction(
         },
       };
     case 'panel.add_tab': {
-      if (
-        action.kind === 'usage' &&
-        action.variant === 'copilot' &&
-        !useFeatureFlagsStore
-          .getState()
-          .isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarness.key)
-      ) {
-        return {
-          ok: false,
-          error: {
-            code: 'surface_unavailable',
-            message: 'GitHub Copilot usage is not available.',
-          },
-        };
-      }
-      if (
-        action.kind === 'usage' &&
-        action.variant === 'cursor' &&
-        !useFeatureFlagsStore
-          .getState()
-          .isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.key)
-      ) {
-        return {
-          ok: false,
-          error: {
-            code: 'surface_unavailable',
-            message: 'Cursor usage is not available.',
-          },
-        };
-      }
       if (
         action.kind === 'ledger' &&
         !useFeatureFlagsStore

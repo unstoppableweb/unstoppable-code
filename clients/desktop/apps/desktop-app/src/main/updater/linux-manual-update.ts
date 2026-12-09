@@ -35,9 +35,6 @@ export interface LinuxInstallRoots {
   execPath?: string;
 }
 
-/** Repository installs update through the system package manager only. */
-export const PACMAN_UPDATE_COMMAND = 'sudo pacman -Syu';
-
 const DPKG_ARCHITECTURE_TIMEOUT_MS = 5_000;
 
 /** dpkg architecture names map onto the Node/Electron target names. */

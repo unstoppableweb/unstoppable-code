@@ -1,12 +1,10 @@
 import { join, resolve } from 'node:path';
 import { realpath } from 'node:fs/promises';
 import type { OrgProjectSummary } from '@canopy/protocol/org-projects';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type {
   OrgRepositoryOwnerLookup,
   OrgRepositoryOwnerRequest,
 } from '@canopy/desktop-shared/types';
-import { getFeatureFlagService } from '../feature-flags';
 import { ORG_PROJECTS_CAPABILITY_V1 } from '../services/org-project-auto-conversion';
 import { getOrgProjectCatalogService } from '../services/org-project-catalog-service';
 import { getCanopyCloudCredentials } from './canopy-cloud-account-store';
@@ -23,6 +21,7 @@ import {
   type OrganizationCatalog,
 } from './org-project-relationships';
 import { getWorkspaceContextService } from './workspace-context-service';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 /**
  * The create-time nudge of the hybrid organization-project model: before the
@@ -31,7 +30,7 @@ import { getWorkspaceContextService } from './workspace-context-service';
  * there instead. Projects are never moved between scopes automatically after
  * the one-time migration; this only advises.
  *
- * The answer is advisory and fails open: a flag that is off, a missing
+ * The answer is advisory and fails open: organization projects off, a missing
  * capability or account, an unknown catalog, an ambiguous match, any error,
  * and a lookup that runs past its time box all answer `none`, and the dialog
  * adds exactly as it did before.
@@ -43,7 +42,7 @@ const NONE: OrgRepositoryOwnerLookup = { kind: 'none' };
 export const ORG_REPOSITORY_OWNER_TIMEOUT_MS = 3_000;
 
 export interface OrgRepositoryOwnerLookupDeps {
-  /** The organization-projects rollout flag. */
+  /** Whether this build has organization projects. */
   enabled(): boolean;
   access(): Promise<{
     readonly accountId: string | null;
@@ -176,10 +175,7 @@ let finder: OrgRepositoryOwnerFinder | undefined;
 
 export function getOrgRepositoryOwnerLookup(): OrgRepositoryOwnerFinder {
   finder ??= createOrgRepositoryOwnerLookup({
-    enabled: (): boolean =>
-      getFeatureFlagService().isEnabled(
-        CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-      ),
+    enabled: (): boolean => organizationProjectsAvailable(),
     access: async () => {
       const organizations = getWorkspaceContextService()
         .getState()

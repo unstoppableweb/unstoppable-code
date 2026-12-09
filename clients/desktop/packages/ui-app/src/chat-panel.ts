@@ -5,6 +5,7 @@ export {
   type ChatComposerHostControls,
   type ChatTranscriptHostControls,
 } from './code/ChatPanel';
+export { ChatTranscriptSkeleton } from './code/ChatTranscriptSkeleton';
 export { QueuedEditComposerSlot } from './code/composer/QueuedEditComposerSlot';
 export {
   ClaudeConnectorNotice,

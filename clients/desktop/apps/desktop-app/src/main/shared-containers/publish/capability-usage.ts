@@ -281,10 +281,9 @@ export interface CollectSharedContainerCapabilityUsageInput {
   /** Repository-relative paths actually present in this revision's snapshot, per repository; used for snapshot-aware exclusions. Absent for Cowork. */
   snapshotPaths?: SharedContainerSnapshotPathIndex;
   /**
-   * Publish automations in workflow form
-   * (`canopy-desktop-shared-automations-workflow-form`, CAN-6455): a
-   * converted chat automation is collected by the container its chat action
-   * targets, and the flag is part of {@link SharedContainerCapabilityUsage.sourceVersion}.
+   * Publish automations in workflow form (CAN-6455): a converted chat
+   * automation is collected by the container its chat action targets, and
+   * the choice is part of {@link SharedContainerCapabilityUsage.sourceVersion}.
    */
   workflowForm?: boolean;
   signal?: AbortSignal;

@@ -40,7 +40,6 @@ import {
   type PipelineDefinitionUpsertParams,
   type PipelineDefinitionUpsertResult,
 } from '@canopy/protocol/canopy-core';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type {
   PipelinePackageManifestV1,
   WorkflowHistoryView,
@@ -70,7 +69,6 @@ import {
   getPipelinePluginPreferencesFilePath,
   savePipelinePluginCollectionPreferences,
 } from '@canopy/execution-engine/node/pipelines/plugin-collection-store';
-import { getFeatureFlagService } from '../../feature-flags';
 import { readPreferencesFile } from '../../lib/preferences-store';
 import {
   getTriggerInputDefs,
@@ -7336,18 +7334,7 @@ describe('packaged installs shared as their workflow (CAN-6455)', () => {
 
   afterAll(() => restoreFetch?.());
 
-  it('shares a packaged install as its workflow through automations:capability-package:commit only with the flag on (CAN-6455)', async () => {
-    const flags = getFeatureFlagService();
-    const isEnabled = flags.isEnabled.bind(flags);
-    let workflowForm = false;
-    const flag = jest
-      .spyOn(flags, 'isEnabled')
-      .mockImplementation((key) =>
-        key ===
-        CLIENT_FEATURE_FLAGS.canopyDesktopSharedAutomationsWorkflowForm.key
-          ? workflowForm
-          : isEnabled(key),
-      );
+  it('shares a packaged install as its workflow through automations:capability-package:commit (CAN-6455)', async () => {
     const packageRef = { version: 1 as const, digest: installedDigest };
     let automationId = '';
     let workflowId = '';
@@ -7419,13 +7406,8 @@ describe('packaged installs shared as their workflow (CAN-6455)', () => {
         return { result, uploads: prepared.length };
       };
 
-      // Flag off: no workflow share, and nothing reaches the cloud.
-      const off = await commit({ reboundWorkflow: workflow });
-      expect(off).toMatchObject({ result: { ok: false }, uploads: 0 });
-
-      workflowForm = true;
-      // Flag on: the installed files, bound to the workflow's send step and
-      // keyed to its YAML, published as a new package.
+      // The installed files, bound to the workflow's send step and keyed to
+      // its YAML, published as a new package.
       const on = await commit({ reboundWorkflow: workflow });
       expect(on.result.ok).toBe(true);
       expect(prepared).toHaveLength(1);
@@ -7460,7 +7442,6 @@ describe('packaged installs shared as their workflow (CAN-6455)', () => {
       });
       expect(prepared).toEqual([installed]);
     } finally {
-      flag.mockRestore();
       if (automationId)
         await invokeIpc(IPC_CHANNELS.automationsDelete, { id: automationId });
       if (workflowId) deleteStoredPipeline(workflowId);

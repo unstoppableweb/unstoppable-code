@@ -133,6 +133,8 @@ function shareInstallDescription(
   switch (snapshot.entity) {
     case 'agent':
       return undefined;
+    case 'bot':
+      return snapshot.bot.description ?? undefined;
     case 'skill': {
       if (snapshot.description) {
         return markdownDescriptionToPlainText(snapshot.description);
@@ -165,6 +167,8 @@ function snapshotName(
       return snapshot.automation.name;
     case 'agent':
       return snapshot.agent.name;
+    case 'bot':
+      return snapshot.bot.name;
     case 'workspace':
       return snapshot.template.name;
     case 'collection':

@@ -3,7 +3,7 @@
 // only evaluator: it drives the real FeatureFlagService through each
 // LaunchDarkly state (unconfigured, configured but unavailable, live, a later
 // outage, local-only), the real feature-flags:* handlers with values a client
-// forges, and the real guest-mode gate in disconnectCanopyCloudAccount. Only
+// forges, and the real guest session fallback in disconnectCanopyCloudAccount. Only
 // the LaunchDarkly SDK, the targeting context, the guest mint and IPC
 // registration are replaced. Each mode's defaults are pinned in this
 // suite's snapshot, so changing one is a deliberate re-record, and the suite
@@ -118,7 +118,9 @@ jest.mock('../canopy-cloud/guest-auth', () => ({
   mintGuest: (): unknown => mintGuest(),
 }));
 
-const GUEST = CLIENT_FEATURE_FLAGS.canopyGuestModeEnabled.key;
+// A core-served flag that is on without LaunchDarkly and off while it is
+// unavailable (it replaced the retired guest-mode flag here).
+const SAMPLE_FLAG = CLIENT_FEATURE_FLAGS.canopySharedPhoneVoiceCalls.key;
 const DISABLED_DEFAULTS = getClientFeatureFlagDefaults('launchdarkly_disabled');
 const UNAVAILABLE_DEFAULTS =
   CLIENT_FEATURE_FLAG_LAUNCHDARKLY_ENABLED_UNAVAILABLE_DEFAULTS;
@@ -216,7 +218,9 @@ describe('FeatureFlagService states', () => {
     expect(snapshot.error).toBeNull();
     expect(snapshot.values).toEqual(DISABLED_DEFAULTS);
     expect(snapshot.values).toMatchSnapshot('LaunchDarkly-disabled defaults');
-    expect(service.isEnabled(GUEST)).toBe(DISABLED_DEFAULTS[GUEST] === true);
+    expect(service.isEnabled(SAMPLE_FLAG)).toBe(
+      DISABLED_DEFAULTS[SAMPLE_FLAG] === true,
+    );
     expect(diagnostics).toEqual([]);
     await service.dispose();
   });
@@ -237,7 +241,9 @@ describe('FeatureFlagService states', () => {
     expect(snapshot.values).toMatchSnapshot(
       'configured-but-unavailable fallbacks',
     );
-    expect(service.isEnabled(GUEST)).toBe(UNAVAILABLE_DEFAULTS[GUEST] === true);
+    expect(service.isEnabled(SAMPLE_FLAG)).toBe(
+      UNAVAILABLE_DEFAULTS[SAMPLE_FLAG] === true,
+    );
     expect(diagnostics).toEqual([
       expect.objectContaining({
         kind: 'feature_flags_unavailable',
@@ -248,7 +254,7 @@ describe('FeatureFlagService states', () => {
     ]);
 
     ld.start = 'ok';
-    ld.values = { [GUEST]: !UNAVAILABLE_DEFAULTS[GUEST] };
+    ld.values = { [SAMPLE_FLAG]: !UNAVAILABLE_DEFAULTS[SAMPLE_FLAG] };
     await jest.advanceTimersByTimeAsync(16_499);
     await settle();
     expect(ld.starts).toBe(1);
@@ -260,7 +266,9 @@ describe('FeatureFlagService states', () => {
     expect(service.getSnapshot()).toEqual(
       expect.objectContaining({ status: 'ready', error: null }),
     );
-    expect(service.isEnabled(GUEST)).toBe(!UNAVAILABLE_DEFAULTS[GUEST]);
+    expect(service.isEnabled(SAMPLE_FLAG)).toBe(
+      !UNAVAILABLE_DEFAULTS[SAMPLE_FLAG],
+    );
     expect(diagnostics.at(-1)).toEqual(
       expect.objectContaining({
         kind: 'feature_flags_recovered',
@@ -273,9 +281,9 @@ describe('FeatureFlagService states', () => {
 
   it('projects live values and replaces wrongly typed ones with their fallback', async () => {
     configureLaunchDarkly(true);
-    ld.values = { [GUEST]: !UNAVAILABLE_DEFAULTS[GUEST] };
+    ld.values = { [SAMPLE_FLAG]: !UNAVAILABLE_DEFAULTS[SAMPLE_FLAG] };
     const wrongTypeKey = BOOLEAN_KEYS.filter(isCoreFeatureFlagKey).find(
-      (key) => key !== GUEST,
+      (key) => key !== SAMPLE_FLAG,
     );
     if (!wrongTypeKey) throw new Error('No second boolean flag');
     ld.values[wrongTypeKey] = 'yes';
@@ -284,7 +292,9 @@ describe('FeatureFlagService states', () => {
 
     expect(snapshot.status).toBe('ready');
     expect(snapshot.initialized).toBe(true);
-    expect(snapshot.values[GUEST]).toBe(!UNAVAILABLE_DEFAULTS[GUEST]);
+    expect(snapshot.values[SAMPLE_FLAG]).toBe(
+      !UNAVAILABLE_DEFAULTS[SAMPLE_FLAG],
+    );
     expect(snapshot.values[wrongTypeKey]).toBe(
       UNAVAILABLE_DEFAULTS[wrongTypeKey],
     );
@@ -297,11 +307,12 @@ describe('FeatureFlagService states', () => {
     // A live value unlike both defaults, so a reset to either is visible.
     const distinctKey = BOOLEAN_KEYS.find(
       (key) =>
-        key !== GUEST && DISABLED_DEFAULTS[key] === UNAVAILABLE_DEFAULTS[key],
+        key !== SAMPLE_FLAG &&
+        DISABLED_DEFAULTS[key] === UNAVAILABLE_DEFAULTS[key],
     );
     if (!distinctKey) throw new Error('No flag with equal defaults');
     ld.values = {
-      [GUEST]: !UNAVAILABLE_DEFAULTS[GUEST],
+      [SAMPLE_FLAG]: !UNAVAILABLE_DEFAULTS[SAMPLE_FLAG],
       [distinctKey]: !UNAVAILABLE_DEFAULTS[distinctKey],
     };
     const { service, diagnostics } = newService();
@@ -381,7 +392,9 @@ describe('client input never reaches main evaluation', () => {
         values: UNAVAILABLE_DEFAULTS,
       }),
     );
-    expect(service.isEnabled(GUEST)).toBe(UNAVAILABLE_DEFAULTS[GUEST] === true);
+    expect(service.isEnabled(SAMPLE_FLAG)).toBe(
+      UNAVAILABLE_DEFAULTS[SAMPLE_FLAG] === true,
+    );
     // Every refresh broadcast, in order, is main's own snapshot at that step;
     // the renderer applies each one, so intermediate pushes count too.
     for (const { channel } of pushed) {
@@ -402,7 +415,7 @@ describe('client input never reaches main evaluation', () => {
   });
 });
 
-describe('the guest-mode gate in Electron main', () => {
+describe('the guest session restored after a disconnect in Electron main', () => {
   const guestAccount = { authMode: 'guest', credentialSource: 'guest' };
 
   async function disconnectWith(
@@ -435,20 +448,17 @@ describe('the guest-mode gate in Electron main', () => {
     return { minted: mintGuest.mock.calls.length, account };
   }
 
-  it('stays closed when LaunchDarkly is configured but unavailable, whatever the client believes', async () => {
-    expect(UNAVAILABLE_DEFAULTS[GUEST]).toBe(false);
-    const { toPublicCanopyCloudAccountState } =
-      await import('../lib/canopy-cloud-account-store');
-    expect(await disconnectWith(true)).toEqual({
-      minted: 0,
-      account: toPublicCanopyCloudAccountState(null),
-    });
-  });
-
-  it('opens on the unconfigured default and restores a guest session', async () => {
-    expect(DISABLED_DEFAULTS[GUEST]).toBe(true);
-    const result = await disconnectWith(false);
-    expect(result.minted).toBe(1);
-    expect(result.account).toBe(guestAccount);
-  });
+  // No flag gates the fallback any more (the guest-mode flag was retired); a
+  // local-only build is refused at the cloud chokepoint the mint goes through.
+  it.each([
+    ['unconfigured', false],
+    ['configured but unavailable', true],
+  ])(
+    'restores a guest session with LaunchDarkly %s',
+    async (_label, configured) => {
+      const result = await disconnectWith(configured);
+      expect(result.minted).toBe(1);
+      expect(result.account).toBe(guestAccount);
+    },
+  );
 });

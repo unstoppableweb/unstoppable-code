@@ -25,13 +25,21 @@ import { APP_ADVISOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
 import { ChatEventInterestFilter } from '../../ipc/chat-event-interest';
 import { shouldDropObservabilityEvent } from '../../ipc/observability-event-interest';
 import { getObservabilityService } from '../../observability';
-import type { RemotePushSummary } from '@canopy/execution-engine/types/observability';
+import type {
+  RemotePushSummary,
+  RemoteRequestSummary,
+} from '@canopy/execution-engine/types/observability';
 import {
   learnControllerBotMemoryPush,
   projectControllerBotMemoryPush,
   projectControllerBotMemoryResult,
   type ControllerBotMemoryReads,
 } from './controller-bot-memory';
+import {
+  secretSafeAgentTranscript,
+  secretSafeTaskOutput,
+} from './agent-transcript-secrets';
+import { requestNamesLiveChat } from './paired-window-chat';
 import { projectControllerHostOnly } from './controller-host-only';
 import type { RemoteSurface } from '@canopy/desktop-shared/remote-control/surfaces';
 import { describeLegacyControllerRefusal } from '../protocol-version';
@@ -133,6 +141,7 @@ import {
 import type { MainWindowPushSource } from './main-window-pushes';
 import { createPushForwarder, type PushForwarder } from './push-forwarder';
 import { RemotePushSummaryAccumulator } from './push-summary';
+import { RemoteRequestSummaryAccumulator } from './request-summary';
 import type { RemoteCoreAccess } from './remote-core-access';
 import type { RemoteUploadStore } from './uploads';
 import {
@@ -400,6 +409,24 @@ export class RemoteHostSession {
   private readonly chatEventInterestFilter = new ChatEventInterestFilter();
   private readonly signInText = new BrowserSignInTextScrubber();
   private closed = false;
+  /** What this controller's requests cost this computer (2026-12-07). */
+  private readonly requestSummary = new RemoteRequestSummaryAccumulator(
+    (summary: RemoteRequestSummary) => {
+      try {
+        const memory = process.memoryUsage();
+        getObservabilityService().recordAppDiagnostic({
+          version: 1,
+          timestamp: new Date().toISOString(),
+          kind: 'remote_request_summary',
+          remoteRequestSummary: summary,
+          mainHeapUsedBytes: memory.heapUsed,
+          mainRssBytes: memory.rss,
+        });
+      } catch {
+        // A best-effort local diagnostic cannot hold a remote session open.
+      }
+    },
+  );
   private readonly pushSummary = new RemotePushSummaryAccumulator(
     () => this.startedBridges.get('main')?.getChatInterest(),
     (summary) => {
@@ -433,6 +460,11 @@ export class RemoteHostSession {
       } catch {
         // A best-effort local diagnostic cannot hold a remote session open.
       }
+    },
+    // The request summary reports with the push summary's windows.
+    ({ closing, recorded }) => {
+      if (closing) this.requestSummary.close({ keepLastWindow: recorded });
+      else this.requestSummary.flushWindow();
     },
   );
   private compatible = false;
@@ -485,7 +517,9 @@ export class RemoteHostSession {
     this.urlWritebacks = new ControllerUrlWritebacks(options.storedStartPages);
     this.rpc = new RpcPeer(options.session, {
       onRequest: (method: string, params: unknown): Promise<unknown> =>
-        this.handleRequest(method, params),
+        this.requestSummary.time(method, params, () =>
+          this.handleRequest(method, params),
+        ),
       onEvent: (name: string, payload: unknown): void =>
         this.handleEvent(name, payload),
     });
@@ -1150,10 +1184,34 @@ export class RemoteHostSession {
             this.options.session.grant,
           ),
         );
-        const result =
+        const projected =
           this.options.kind === 'browser'
             ? projectBrowserResult(channel, urlResult)
             : urlResult;
+        // A workflow agent's transcript, and a background process's output
+        // (CAN-8752), also leave without their agent secret values, once
+        // their Bot memory is out (CAN-9286); none of a chat whose values
+        // were forgotten (CAN-9622).
+        // A one-window session's chat closed during the screening wait
+        // hands over nothing either.
+        const stillServed = (): Promise<boolean> =>
+          this.oneWindow
+            ? requestNamesLiveChat(args[0])
+            : Promise.resolve(true);
+        const result =
+          channel === IPC_CHANNELS.activityReadChatWorkflowAgentTranscript
+            ? await secretSafeAgentTranscript(
+                projected,
+                stillServed,
+                args[0] ?? null,
+              )
+            : channel === IPC_CHANNELS.activityReadTaskOutput
+              ? await secretSafeTaskOutput(
+                  projected,
+                  stillServed,
+                  args[0] ?? null,
+                )
+              : projected;
         if (
           channel === IPC_CHANNELS.chatReadAttachmentPreview &&
           carriesPictureBytes(result)
@@ -1175,13 +1233,17 @@ export class RemoteHostSession {
           channel === IPC_CHANNELS.chatReadDelegationContent ||
           channel === IPC_CHANNELS.chatReadDelegationBlocks ||
           channel === IPC_CHANNELS.managedDelegationTranscript ||
-          channel === IPC_CHANNELS.managedDelegationTranscriptPage
+          channel === IPC_CHANNELS.managedDelegationTranscriptPage ||
+          channel === IPC_CHANNELS.activityReadChatWorkflowAgentTranscript ||
+          channel === IPC_CHANNELS.activityReadTaskOutput
         ) {
           // A chat visual's bytes (CAN-9383), a tool result's full output
-          // page (CAN-9497), a chat's saved image (CAN-9186) and a delegated
-          // agent's transcript (CAN-9185) are revocable as a picture's are:
-          // once this session's pairing started to be removed, none is
-          // handed over, and one waiting to be sealed is dropped.
+          // page (CAN-9497), a chat's saved image (CAN-9186), a delegated
+          // agent's transcript (CAN-9185), a workflow agent's transcript
+          // (CAN-9286) and a background process's output (CAN-8752) are
+          // revocable as a picture's are: once this session's
+          // pairing started to be removed, none is handed over, and one
+          // waiting to be sealed is dropped.
           if (this.attachmentPreviewsStopped)
             throw new RemoteChannelUnavailableError(channel);
           this.carriedAttachmentPreview = true;
@@ -1554,7 +1616,12 @@ export class RemoteHostSession {
       features: {
         ...HOST_FEATURES,
         ...(this.options.kind === 'browser'
-          ? { archiveScheduleImpact: true, chatWorkflowRuns: true }
+          ? {
+              archiveScheduleImpact: true,
+              chatWorkflowRuns: true,
+              chatWorkflowAgentTranscripts: true,
+              planApprovalRevision: true,
+            }
           : {}),
         ...(this.options.secretRequests &&
         servesSecretRequests(this.options.kind)
@@ -1616,7 +1683,15 @@ export class RemoteHostSession {
       hello.clock = this.clock.read();
     }
     if (this.oneWindow && hello.features)
-      hello.features.oneWindow = { capabilities: [...ONE_WINDOW_CAPABILITIES] };
+      hello.features.oneWindow = {
+        // Without file owners, as on Windows, every background output read
+        // is refused, so the host doesn't offer it (CAN-8752).
+        capabilities: ONE_WINDOW_CAPABILITIES.filter(
+          (capability) =>
+            capability !== 'backgroundOutput' ||
+            typeof process.getuid === 'function',
+        ),
+      };
     if (!this.compatible) {
       // Desktop and browser (CAN-7437) controllers may agree the exact
       // catalogue; hosted agents and mobile keep the legacy short names.

@@ -63,9 +63,6 @@ export interface DesktopVoiceFeaturesDeps {
   readonly voiceCall: VoiceCallApi;
   /** This computer's microphones; injected in tests. */
   listMicrophones?(): Promise<readonly MediaDeviceInfo[]>;
-  /** The voice flag now, and its changes. */
-  enabled(): boolean;
-  subscribeEnabled(listener: () => void): () => void;
   loadPreferences(): Promise<PreferencesData>;
   savePreferences(patch: Partial<PreferencesData>): Promise<unknown>;
   newSessionId(): string;
@@ -260,8 +257,10 @@ export function createDesktopVoiceFeatures(
   };
 
   return {
-    enabled: () => deps.enabled(),
-    subscribeEnabled: (listener) => deps.subscribeEnabled(listener),
+    // Voice features are always on; the contract keeps the switch so web
+    // and older hosts can still report them off.
+    enabled: () => true,
+    subscribeEnabled: () => () => undefined,
     readAloud: {
       snapshot: () => snapshot,
       subscribe(listener) {
@@ -364,7 +363,7 @@ export function createDesktopVoiceFeatures(
 
 /**
  * Desktop's `client.voiceMode` (CAN-8620): the voice features' session,
- * offered while the voice flag is on and this computer can run voice mode
+ * offered while voice features are on and this computer can run voice mode
  * (`available`: not on Linux yet). Each composer still decides which of its
  * chats offer it.
  */

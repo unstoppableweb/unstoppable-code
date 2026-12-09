@@ -58,21 +58,9 @@ async function checkHarness(
  * access are known to the renderer, which sends its own list too.
  */
 export async function confirmSetUpHarnesses(): Promise<ConfirmedSetUpHarnesses> {
-  const [
-    cursorFlag,
-    cursorModule,
-    copilotFlag,
-    copilot,
-    opencodeFlag,
-    opencode,
-    auth,
-    supplied,
-  ] = await Promise.all([
-    import('../cursor/feature-flag'),
+  const [cursorModule, copilot, opencode, auth, supplied] = await Promise.all([
     import('../cursor/runtime-availability'),
-    import('../copilot/feature-flag'),
     import('../copilot/connection'),
-    import('../opencode/feature-flag'),
     import('../opencode/connection'),
     import('../auth/provider-auth-state'),
     import('../agents/user-supplied-credential'),
@@ -97,15 +85,12 @@ export async function confirmSetUpHarnesses(): Promise<ConfirmedSetUpHarnesses> 
         auth.getCachedCodexAuthStatusObserved('mcp-harness-install'),
       ),
       // The status probes themselves, not the availability helpers that turn
-      // a failed probe into "not set up": a failure must stay pending. A
-      // harness switched off by its flag is not set up.
+      // a failed probe into "not set up": a failure must stay pending.
       checkHarness(async () => {
-        if (!cursorFlag.isCursorHarnessEnabled()) return false;
         const status = await cursorModule.probeCursorRuntimeStatus();
         return status.supported && status.enabled && status.installed;
       }),
       checkHarness(async () => {
-        if (!copilotFlag.isCopilotHarnessEnabled()) return false;
         const status = await copilot.copilotConnectionStatus();
         return (
           status.supported &&
@@ -115,7 +100,6 @@ export async function confirmSetUpHarnesses(): Promise<ConfirmedSetUpHarnesses> 
         );
       }),
       checkHarness(async () => {
-        if (!opencodeFlag.isOpenCodeHarnessEnabled()) return false;
         const status = await opencode.opencodeConnectionStatus();
         return status.supported && status.installed && status.enabled;
       }),

@@ -527,6 +527,10 @@ export async function countArchivedContainerExecutions(
 }
 
 /** Atomically publishes a staged capture. This is the archive commit point. */
+// The sidebar's presentation count (`countCommittedContainersCached`) treats
+// a container whose manifest it has seen as committed until a purge forgets
+// it: never remove this manifest without its directory except through a
+// purge.
 export async function commitArchivedContainer(
   manifest: ArchivedContainerManifest,
 ): Promise<void> {
@@ -711,7 +715,8 @@ export async function countArchivedContainers(
   { waitForMutation = true }: { waitForMutation?: boolean } = {},
 ): Promise<number> {
   validateId(projectId, 'projectId');
-  if (waitForMutation) await waitForWorkspaceMutation(projectId);
+  if (!waitForMutation) return countCommittedContainersCached(projectId);
+  await waitForWorkspaceMutation(projectId);
   let count = 0;
   for (const entry of await safeReadDir(
     getArchivedContainersRootDir(projectId),
@@ -726,6 +731,81 @@ export async function countArchivedContainers(
     }
   }
   return count;
+}
+
+interface CommittedContainerCount {
+  /** The archive root's identity when `committed` was listed. */
+  rootIdentity: string;
+  /** Containers seen committed; a committed manifest is never removed alone. */
+  committed: Set<string>;
+}
+const committedContainerCounts = new Map<string, CommittedContainerCount>();
+/** Bumped by each forget, so a count that overlapped it is not kept. */
+const committedContainerCountGenerations = new Map<string, number>();
+
+/** Forget a workspace's cached presentation count (a purge may have run). */
+function forgetCommittedContainerCount(projectId: string): void {
+  committedContainerCounts.delete(projectId);
+  committedContainerCountGenerations.set(
+    projectId,
+    (committedContainerCountGenerations.get(projectId) ?? 0) + 1,
+  );
+}
+
+/**
+ * The presentation count (`waitForMutation: false`) without re-checking every
+ * committed container on each sidebar read. The archive root is still listed
+ * on every read (one `readdir`), so an added or removed container directory
+ * shows at once however coarse the volume's timestamps. A container seen
+ * committed is not probed again: a committed manifest is only ever removed
+ * with its directory, by a purge, which forgets this cache. Directories not
+ * yet seen committed are probed each read, so a commit shows on the next one.
+ * A changed root identity (a recreated root) starts over. Sidebar discovery
+ * used to probe every container on every read, one `access` per archived
+ * worktree (2026-12-07).
+ */
+async function countCommittedContainersCached(
+  projectId: string,
+): Promise<number> {
+  const root = getArchivedContainersRootDir(projectId);
+  const generation = committedContainerCountGenerations.get(projectId) ?? 0;
+  let rootIdentity: string;
+  try {
+    const stats = await stat(root, { bigint: true });
+    rootIdentity = `${stats.dev}:${stats.ino}:${stats.birthtimeNs}`;
+  } catch {
+    // No archive root (none yet, or the workspace is gone): keep nothing.
+    committedContainerCounts.delete(projectId);
+    return 0;
+  }
+  const previous = committedContainerCounts.get(projectId);
+  const known =
+    previous?.rootIdentity === rootIdentity ? previous.committed : undefined;
+  const committed = new Set<string>();
+  for (const entry of await safeReadDir(root)) {
+    if (!entry.isDirectory()) continue;
+    try {
+      validateId(entry.name, 'containerId');
+    } catch {
+      continue;
+    }
+    if (known?.has(entry.name)) {
+      committed.add(entry.name);
+      continue;
+    }
+    try {
+      await access(getArchivedContainerManifestPath(projectId, entry.name));
+      committed.add(entry.name);
+    } catch {
+      // Manifest-less (uncommitted/janitor-pending) directories are invisible.
+    }
+  }
+  // A purge that ran meanwhile may have left a directory without its
+  // manifest: keep nothing from this count.
+  if ((committedContainerCountGenerations.get(projectId) ?? 0) === generation)
+    committedContainerCounts.set(projectId, { rootIdentity, committed });
+  else committedContainerCounts.delete(projectId);
+  return committed.size;
 }
 
 function assertContainerPath(
@@ -1021,6 +1101,27 @@ interface ArchivedContainerDiscardPurge {
 }
 
 async function purgeArchivedContainerWithoutOperationLock(
+  projectId: string,
+  containerId: string,
+  options?: {
+    onlyIfDeleted?: boolean;
+    preserveLegacyChats?: boolean;
+    discard?: ArchivedContainerDiscardPurge;
+  },
+): Promise<boolean> {
+  // A purge that stops partway can leave a directory without its manifest.
+  try {
+    return await purgeArchivedContainerDirectory(
+      projectId,
+      containerId,
+      options,
+    );
+  } finally {
+    forgetCommittedContainerCount(projectId);
+  }
+}
+
+async function purgeArchivedContainerDirectory(
   projectId: string,
   containerId: string,
   options?: {

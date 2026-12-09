@@ -16,7 +16,6 @@ import {
   curatedMcpProviderOnly,
   type CuratedMcpServerEntry,
 } from '@canopy/protocol/mcp-catalog';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type { AccountMcpClientSetup } from '@canopy/protocol/mcp-servers';
 import { flattenMcpServerRows } from '@canopy/desktop-shared/lib/mcp-server-rows';
 import { getMcpHttpAuthDefault } from '@canopy/execution-engine/lib/mcp-http-auth';
@@ -65,7 +64,7 @@ import {
   type McpServerConfigurationSummary,
 } from '@canopy/ui-app/capability';
 import { formatDateOrEmpty } from '@canopy/ui-shared/lib/format-date';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import { useCloudAccountAvailable } from '@/lib/cloud-account';
 import { AccountMcpDetails } from '../mcp/AccountMcpControls';
 import {
   useAccountMcpActions,
@@ -447,9 +446,7 @@ function AppMcpConnectionDetail({
     desktopOnly && givenAccountConnection?.status !== 'DISCONNECTED'
       ? givenAccountConnection
       : undefined;
-  const accountConnectionsEnabled = useFeatureFlagsStore((state): boolean =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopySharedMcpAccountConnections.key),
-  );
+  const accountConnectionsEnabled = useCloudAccountAvailable();
   const accountActions = useAccountMcpActions(onServersChanged);
   const [accountSetup, setAccountSetup] = useState<AccountSetupRequest | null>(
     null,

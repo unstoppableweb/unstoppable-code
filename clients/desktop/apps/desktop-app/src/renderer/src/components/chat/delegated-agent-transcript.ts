@@ -1,4 +1,12 @@
-import { createContext, useContext, useEffect, useMemo } from 'react';
+import {
+  createContext,
+  createElement,
+  useContext,
+  useEffect,
+  useMemo,
+  type ReactElement,
+  type ReactNode,
+} from 'react';
 import { delegationChildMessages } from '@canopy/agent-transcript';
 import { DELEGATION_TRANSCRIPT_CHAT_LOG } from '@canopy/protocol/delegation';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
@@ -62,6 +70,61 @@ export function resolveDelegationTranscriptSource(params: {
   };
 }
 
+/**
+ * A paired chat's delegate reads (CAN-9185): only its delegate cards read
+ * that computer's pages, so every other block keeps no source for it. An
+ * archived or history chat reads none.
+ */
+export const PairedDelegationReadSourceContext =
+  createContext<TranscriptReadSource | null>(null);
+
+function resolvePairedDelegationReadSource({
+  projectId,
+  worktreeId,
+  chatId,
+}: {
+  readonly projectId?: string;
+  readonly worktreeId?: string;
+  readonly chatId?: string;
+}): TranscriptReadSource | null {
+  if (!projectId || !worktreeId || !chatId) return null;
+  return isPairedDelegationSource({ projectId, worktreeId, chatId })
+    ? { scope: { workspaceId: projectId, worktreeId, chatId } }
+    : null;
+}
+
+/** The rendered chat's delegate sources: its own, and a paired chat's. */
+export function DelegationSourcesProvider({
+  value,
+  chat,
+  children,
+}: {
+  readonly value: DelegationTranscriptSource | null;
+  readonly chat: Parameters<typeof resolveDelegationTranscriptSource>[0];
+  readonly children: ReactNode;
+}): ReactElement {
+  const { projectId, worktreeId, chatId } = chat;
+  // An archived or history chat's delegates never cross.
+  const archived =
+    chat.archivedContainerId !== undefined || chat.standaloneHistory === true;
+  const paired = useMemo(
+    () =>
+      archived
+        ? null
+        : resolvePairedDelegationReadSource({ projectId, worktreeId, chatId }),
+    [archived, projectId, worktreeId, chatId],
+  );
+  return createElement(
+    DelegationTranscriptSourceContext.Provider,
+    { value },
+    createElement(
+      PairedDelegationReadSourceContext.Provider,
+      { value: paired },
+      children,
+    ),
+  );
+}
+
 /** The shared transcript readers' form of the rendered chat. */
 export function transcriptReadSource(
   source: DelegationTranscriptSource,
@@ -89,9 +152,11 @@ export function useDelegationStreamHint(
   block: DelegatedAgentDisplayBlock,
 ): { epoch: number; streamRevision: number } | undefined {
   const source = useContext(DelegationTranscriptSourceContext);
-  const projectId = source?.projectId;
-  const worktreeId = source?.worktreeId;
-  const chatId = source?.chatId;
+  // A paired chat's commits carry its delegates' stream revisions too.
+  const paired = useContext(PairedDelegationReadSourceContext)?.scope;
+  const projectId = source?.projectId ?? paired?.workspaceId;
+  const worktreeId = source?.worktreeId ?? paired?.worktreeId;
+  const chatId = source?.chatId ?? paired?.chatId;
   // Only a stream card reads child pages, so only it subscribes to hints.
   const streamBacked = isStreamBackedDelegation(block.transcriptStore);
   const selector = useMemo(

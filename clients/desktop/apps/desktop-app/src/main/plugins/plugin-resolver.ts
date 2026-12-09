@@ -32,7 +32,7 @@ import {
 } from '@canopy/protocol/installed-items';
 import { assertStoredSkillContext } from '../skills/skill-install-context';
 import {
-  accountMcpConnectionsEnabled,
+  accountMcpConnectionsAvailable,
   loadAccountMcpRefConnections,
 } from '../mcp/account-catalog';
 import {
@@ -1216,7 +1216,7 @@ export async function resolveEffectivePluginSelectionRefs(
         // Missing/invalid resources retain the existing missing-selection path.
       }
     }
-    if (enabled === undefined && accountMcpConnectionsEnabled()) {
+    if (enabled === undefined && accountMcpConnectionsAvailable()) {
       accountConnections ??= await loadAccountMcpRefConnections();
       // The account the session would load (CAN-6226): its own, else the
       // default when none carries its config id; unattended, the only
@@ -2977,7 +2977,7 @@ async function resolveStandaloneMcpServers(
       : await readStandaloneMcpServerFile(ref.serverId);
     context.standaloneDeviceRefs.set(ref.serverId, serverFile !== undefined);
     if (!serverFile) {
-      if (!accountMcpConnectionsEnabled()) {
+      if (!accountMcpConnectionsAvailable()) {
         warnings.push(
           accountOnly
             ? 'Account MCP connections are unavailable.'
@@ -3433,7 +3433,7 @@ async function bindCuratedPluginMcpMember(args: {
   // unreadable list or an ambiguous key fails closed rather than binding a
   // grant the account card does not know.
   if (
-    accountMcpConnectionsEnabled() &&
+    accountMcpConnectionsAvailable() &&
     !(await loadSharedDesktopOnlyCuratedKeys(context)).has(curatedKey)
   ) {
     const connections = await loadSharedAccountMcpConnections(context);
@@ -3547,7 +3547,7 @@ async function bindConnectorPluginMcpMember(args: {
   | { kind: 'shared' | 'skipped' | 'fallback' }
 > {
   const { plugin, serverName, options, context } = args;
-  if (!accountMcpConnectionsEnabled()) return { kind: 'fallback' };
+  if (!accountMcpConnectionsAvailable()) return { kind: 'fallback' };
   const directRefs = await cloudAccountMcpRefs(
     context.selections.mcpServerRefs ?? [],
     context.standaloneDeviceRefs,
@@ -3824,7 +3824,7 @@ async function resolvePluginMcpServers(
       // pick may cover is left out rather than run on its own sign-in.
       if (connectorMember?.kind === 'catalog-unavailable') {
         if (
-          accountMcpConnectionsEnabled() &&
+          accountMcpConnectionsAvailable() &&
           (
             await cloudAccountMcpRefs(
               context.selections.mcpServerRefs ?? [],
@@ -4285,7 +4285,7 @@ export async function isSelectedAgentMcpAvailable(ref: {
       // The account catalog may own the reference instead of a device file.
     }
   }
-  if (!accountMcpConnectionsEnabled()) return false;
+  if (!accountMcpConnectionsAvailable()) return false;
   const connections = await loadAccountMcpRefConnections();
   const config = accountMcpConnectionForRef(ref, connections ?? []);
   return config !== undefined && config.enabled !== false;

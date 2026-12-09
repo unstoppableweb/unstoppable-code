@@ -18,8 +18,6 @@ import {
   type OrgProjectRepository,
   type CreateSharedMultiRepoOrgProjectResponse,
 } from '@canopy/protocol/org-projects';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { getFeatureFlagService } from '../feature-flags';
 import { getCanopyCloudCredentials } from '../lib/canopy-cloud-account-store';
 import { requestCanopyCloudJson } from '../canopy-cloud/client';
 import { getDesktopOAuthClientDeviceId } from '../canopy-cloud/oauth-login';
@@ -36,6 +34,7 @@ import { resolveOrgProjectSetupDestination } from '../lib/org-project-setup-dest
 import { getOrgSharedMultiRepoCreationsDir } from '../lib/paths';
 import { writeFileAtomically } from '../lib/atomic-file';
 import { logMainProcessError } from '../lib/main-process-logging';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 function repoIdentity(repository: OrgProjectRepository): string {
   return `${repository.host}/${repository.providerRepoId ?? `${repository.owner}/${repository.name}`}`.toLowerCase();
@@ -290,9 +289,7 @@ export async function prepareDesktopSharedMultiRepo(
     canCreate:
       (membership?.role === 'OWNER' || membership?.role === 'ADMIN') &&
       credentials.capabilities.includes(SHARED_MULTI_REPO_HOSTED_CAPABILITY) &&
-      getFeatureFlagService().isEnabled(
-        CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-      ),
+      organizationProjectsAvailable(),
   };
 }
 async function currentCredentials(

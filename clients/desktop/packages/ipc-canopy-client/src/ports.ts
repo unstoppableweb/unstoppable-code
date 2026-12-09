@@ -192,6 +192,16 @@ export interface IpcCanopyClientPorts {
    */
   readonly chatWorkflowRunsSupported?: () => boolean;
   /**
+   * Whether it also announced a workflow agent's transcript read
+   * (`features.chatWorkflowAgentTranscripts`, CAN-9286), read at call time.
+   */
+  readonly chatWorkflowAgentTranscriptsSupported?: () => boolean;
+  /**
+   * Whether the computer's open session takes a plan approval's revision
+   * guard (`features.planApprovalRevision`, CAN-9483), read at call time.
+   */
+  readonly planApprovalRevisionSupported?: () => boolean;
+  /**
    * Whether the computer's open session announced voice calls
    * (`features.voiceCall`, CAN-8620), read at call time. With the port and
    * the `voiceCalls` capability, the client serves `voiceCalls`; without

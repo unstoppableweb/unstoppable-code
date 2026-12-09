@@ -77,15 +77,7 @@ async function countQueuedRows(window) {
 }
 
 test('desktop preload avoids renderer vm and still exposes the IPC bridge', async () => {
-  // The launcher seeds flags from their fail-closed defaults; the device AI
-  // gateway contract below needs its flag on, as unconfigured builds have it.
-  const { electronApp, userDataDir } = await launchCanopy({
-    env: {
-      CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
-        'canopy-ai-gateway-settings-enabled': true,
-      }),
-    },
-  });
+  const { electronApp, userDataDir } = await launchCanopy();
 
   try {
     const window = await electronApp.firstWindow();

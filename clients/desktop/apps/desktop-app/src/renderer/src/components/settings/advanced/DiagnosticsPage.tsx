@@ -1,6 +1,5 @@
 import { type JSX, type ReactNode, useId } from 'react';
 import { ToggleSwitch } from '@canopy/ui-shared/components';
-import { useCodeGraphExperimentEnabled } from '@/hooks/useCodeGraphExperimentEnabled';
 import { brandText } from '@/lib/brand';
 import { CodeGraphGenerationQueue } from '../CodeGraphGenerationQueue';
 import { MemoryReportRow } from '../MemoryDiagnosticsRows';
@@ -39,7 +38,6 @@ export function DiagnosticsPage({
   children,
 }: DiagnosticsPageProps): JSX.Element {
   const memoryDiagnosticsId = useId();
-  const codeGraphEnabled = useCodeGraphExperimentEnabled();
   return (
     <SettingsPage
       title="Diagnostics"
@@ -86,7 +84,7 @@ export function DiagnosticsPage({
         </SettingsGroup>
       </SettingsSection>
 
-      {codeGraphEnabled && <CodeGraphGenerationQueue />}
+      <CodeGraphGenerationQueue />
       {children}
     </SettingsPage>
   );

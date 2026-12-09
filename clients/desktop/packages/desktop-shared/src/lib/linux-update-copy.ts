@@ -1,10 +1,43 @@
 import type { DesktopBrandRuntime } from '@canopy/protocol/brand';
 
+export const INSTALLED_UPDATE_NOTIFICATION_ID_PREFIX =
+  'linux-installed-update:';
+/** CAN-8474: discard cached credentials, then run without refreshing them. */
+export function protectedSudo(command: string): string {
+  return `sudo -k && sudo -k ${command}`;
+}
+
+export const PACMAN_UPDATE_COMMAND = protectedSudo('pacman -Syu');
+
 export function linuxUpdateCopy(
   brand: Pick<DesktopBrandRuntime, 'displayName'> &
     Partial<Pick<DesktopBrandRuntime, 'id' | 'cliName'>>,
   flavor?: string,
 ): {
+  pacman: {
+    command: string;
+    introduction: string;
+    packages: string;
+    alternativesIntroduction: string;
+    pamacTitle: string;
+    pamacDescription: string;
+    pamacAction: string;
+    pamacUnavailable: string;
+    pamacPassword: string;
+    terminalTitle: string;
+    terminalDescription: string;
+    terminalPassword: string;
+    channel: {
+      repositoryIntroduction: (channel: string) => string;
+      backToStableIntroduction: string;
+      downgradeWarning: string;
+      reason: { internal: string; rc: string };
+      switchCommand: (channel: string) => string;
+      downgradeCommand: string;
+    } | null;
+    keyring: { missing: string; command: string; trustHint: string };
+    staleLock: { message: (since: string) => string; link: string };
+  } | null;
   apt: {
     command: string;
     introduction: string;
@@ -34,6 +67,8 @@ export function linuxUpdateCopy(
   openInTerminalUnavailable: string;
   terminalTitle: string;
   installed: {
+    notificationTitle: string;
+    notificationBody: string;
     label: string;
     title: string;
     status: (version: string) => string;
@@ -60,6 +95,60 @@ export function linuxUpdateCopy(
       : null;
   return {
     apt,
+    pacman:
+      brand.id === 'unstoppable-code' && brand.cliName
+        ? {
+            command: PACMAN_UPDATE_COMMAND,
+            // Arch requires full-system upgrades; a package-only update is unsafe.
+            introduction: `Update ${brand.displayName} with the rest of your system. Arch Linux doesn't support updating one package alone. Run in your terminal:`,
+            packages: `This updates ${brand.cliName}-desktop and ${brand.cliName}-keyring with your other packages.`,
+            alternativesIntroduction: `Update ${brand.displayName} in one of these ways:`,
+            pamacTitle: 'Pamac',
+            pamacDescription: 'Installs it with your other updates.',
+            pamacAction: 'Open Pamac',
+            pamacUnavailable:
+              "Couldn't open Pamac. Use the terminal or copy the command.",
+            pamacPassword:
+              'Pamac may ask for your password; the app itself never does.',
+            terminalTitle: 'Terminal',
+            terminalDescription:
+              "Updates the whole system. Arch Linux doesn't support updating one package alone. Run:",
+            terminalPassword:
+              "Press Enter, then enter your password at the sudo prompt if asked. The app doesn't ask for your password.",
+            channel:
+              flavor === 'internal' || flavor === 'rc'
+                ? {
+                    repositoryIntroduction: (channel: string): string =>
+                      `This build is from the ${channel} repository:`,
+                    backToStableIntroduction:
+                      'To go back to stable, point the repository at stable, then update with -Syuu:',
+                    downgradeWarning:
+                      '-Syuu also downgrades any other package that is newer than its repository version. Read the list pacman shows before you confirm.',
+                    reason: {
+                      internal:
+                        'Internal versions are numbered above every stable version.',
+                      rc: 'You need -Syuu when this release candidate is newer than the latest stable release.',
+                    },
+                    switchCommand: (channel: string): string =>
+                      protectedSudo(
+                        `sed -i 's#/arch/${brand.cliName}/${channel}/#/arch/${brand.cliName}/stable/#' /etc/pacman.conf`,
+                      ),
+                    downgradeCommand: protectedSudo('pacman -Syuu'),
+                  }
+                : null,
+            keyring: {
+              missing: `The ${brand.cliName}-keyring package or its files are missing, so pacman can't check new signing keys. Run:`,
+              command: protectedSudo(`pacman -Syu ${brand.cliName}-keyring`),
+              trustHint:
+                'If pacman reports an unknown or untrusted signature, trust the signing key again as described in Install on Arch Linux.',
+            },
+            staleLock: {
+              message: (since: string): string =>
+                `pacman's database has been locked since ${since}. If you aren't updating with pacman or Pamac, follow "Database lock left behind" in Install on Arch Linux before doing anything else.`,
+              link: 'Install on Arch Linux',
+            },
+          }
+        : null,
     downloadLabel: apt ? 'Reinstall Linux package' : 'Download Linux update',
     // Sidebar tooltip only; manual-download verification belongs in Settings.
     downloadTooltip: 'Opens the official release site',
@@ -93,6 +182,9 @@ export function linuxUpdateCopy(
       'Open a local project to use the built-in terminal, or copy the command.',
     terminalTitle: `Update ${brand.displayName}`,
     installed: {
+      // Native notification titles omit the period; bodies use a complete sentence.
+      notificationTitle: `${brand.displayName} was updated`,
+      notificationBody: 'Relaunch to finish.',
       label: 'Relaunch to finish',
       title: 'Update installed, relaunch to finish.',
       status: (version: string): string =>

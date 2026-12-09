@@ -14,7 +14,11 @@ import {
   type AppAdvisorPipelineRunAction,
   type PipelineRunAction,
 } from '@canopy/agent-actions';
-import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  isBotId,
+  isBotProjectId,
+  projectIdForBotId,
+} from '@canopy/protocol/chat-targets';
 import { validateId } from '../lib/validation';
 import { startSplitAgentSchema } from '../canopy-tools/definitions';
 import {
@@ -118,11 +122,16 @@ function invalidArguments(
 async function executeSetProjectWorkEntryAutoDelete(
   rawArgs: unknown,
   runtime: AppAdvisorToolRuntime,
+  context: AppAdvisorToolContext | undefined,
 ): Promise<CanopyInjectedToolTextResult> {
   const parsed =
     appAdvisorSetProjectWorkEntryAutoDeleteSchema.safeParse(rawArgs);
   if (!parsed.success) return invalidArguments('SetProjectWorkEntryAutoDelete');
-  const { projectId, worktreeId, ...options } = parsed.data;
+  const { projectId: requestedProjectId, worktreeId, ...options } = parsed.data;
+  // Agents learn Bots by their public ID (app_advisor); arms use the project ID.
+  const projectId = isBotId(requestedProjectId)
+    ? projectIdForBotId(requestedProjectId)
+    : requestedProjectId;
   const chat = runtime.worktreeWatcherRuntime;
   if (!chat)
     return {
@@ -147,6 +156,7 @@ async function executeSetProjectWorkEntryAutoDelete(
     chatId: chat.chatId,
     chatScope: { projectId: chat.projectId, worktreeId: chat.worktreeId },
     ...options,
+    ...(context?.signal ? { signal: context.signal } : {}),
   });
   return { text: result.message, isError: !result.ok };
 }
@@ -585,7 +595,7 @@ async function runAppAdvisorTool(
   }
 
   if (canonicalKey === 'set_project_work_entry_auto_delete')
-    return executeSetProjectWorkEntryAutoDelete(rawArgs, runtime);
+    return executeSetProjectWorkEntryAutoDelete(rawArgs, runtime, context);
 
   if (
     canonicalKey === 'search_deferred_tools' ||

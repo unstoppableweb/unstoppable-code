@@ -114,7 +114,6 @@ import {
   type OwnedChatProjector,
 } from '../automations/owned-chat-projection';
 import { installedPackageWorkflowActivity } from '@canopy/desktop-shared/lib/stored-automation-activity';
-import { isSharedAutomationsWorkflowFormEnabled } from '../automations/shared-workflow-form-flag';
 import { createWebCoreCloudScheduleRemote } from '../automations/cloud-schedule-remote';
 import { DESKTOP_CLOUD_SCHEDULE_HOST } from '../automations/cloud-schedule-host';
 import {
@@ -1018,11 +1017,6 @@ export function registerAutomationsHandlers(
       if ('reboundWorkflow' in request) {
         // CAN-6455: a packaged install shared as its workflow. The workflow
         // comes from the saved automation, as the renderer lists it.
-        if (!isSharedAutomationsWorkflowFormEnabled())
-          throw new ShareOperationError(
-            'unavailable',
-            'Sharing this automation as a workflow is turned off.',
-          );
         const { activities } = await service.list();
         const saved = activities.find(
           (activity) => activity.id === request.localAutomationId,

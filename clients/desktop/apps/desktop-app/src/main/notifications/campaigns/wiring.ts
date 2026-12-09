@@ -1,9 +1,8 @@
 import { powerMonitor, type BrowserWindow } from 'electron';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type { ActivationCampaignNavigateEvent } from '@canopy/desktop-shared/types';
 import { isPromotionalCategoryEnabled } from '@canopy/desktop-shared/lib/promotional-notifications';
-import { getFeatureFlagService } from '../../feature-flags/service';
+import { activationJourneyAvailable } from '../../local-only/hosted-features';
 import { readPreferencesFile } from '../../lib/preferences-store';
 import { recordActivationCampaignTelemetry } from '../../lib/desktop-telemetry';
 import { showOsNotification } from '../../ipc/os-notifications';
@@ -89,10 +88,8 @@ function buildDeps(
             },
       );
     },
-    isCampaignFlagEnabled: () =>
-      getFeatureFlagService().isEnabled(
-        CLIENT_FEATURE_FLAGS.canopyActivationJourneyEnabled.key,
-      ),
+    // Campaigns are served by the hosted app: off in a local-only build.
+    isCampaignFlagEnabled: activationJourneyAvailable,
     readNotificationPreferences:
       async (): Promise<ActivationNotificationPreferences> => {
         const preferences = await readPreferencesFile();

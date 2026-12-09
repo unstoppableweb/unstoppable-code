@@ -8,7 +8,6 @@ import {
   type JSX,
   type ReactNode,
 } from 'react';
-import { useAccountProxyPageAvailable } from '@/stores/accountProxyStore';
 import { useAutomationScope } from '@/hooks/useAutomationScope';
 import type {
   ChatSearchCatalogEntry,
@@ -43,7 +42,6 @@ import {
 import { usePipelineList } from '@/hooks/usePipelineList';
 import { useMarketplaceList } from '@/hooks/useMarketplaceList';
 import { useSkillList } from '@/hooks/useSkillList';
-import { useCodeGraphExperimentEnabled } from '@/hooks/useCodeGraphExperimentEnabled';
 import { getVisibleNavItems } from '@/components/settings/SettingsNav';
 import { useHostedSettingsAvailable } from '@/components/settings/hosted/hosted-settings-availability';
 import { useIsPageAvailable } from '@/lib/navigation/page-availability';
@@ -81,6 +79,7 @@ import { usePaletteAccountFacts } from './usePaletteAccountFacts';
 import { shownTaskProjectId } from '@/lib/panels/paired-computer-support';
 import { useContextScopedWorkspaces } from '@/hooks/useContextScopedWorkspaces';
 import { BOT_HISTORY_SEARCH_PLACEHOLDER } from '@/lib/bots/bot-history';
+import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
 
 interface CommandPaletteProps {
   initialQuery: string;
@@ -188,17 +187,11 @@ export function CommandPalette({
     (state) => state.mappingsVersion,
   );
   // Agent items open in the Marketplace Agents tab (CAN-4266), so they
-  // follow the Agents flag and the Marketplace's availability.
-  const sharedCustomAgentsEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopySharedCustomAgents.key),
-  );
-  const agentsAvailable =
-    useIsPageAvailable('plugins') && sharedCustomAgentsEnabled;
+  // follow the Marketplace's availability.
+  const agentsAvailable = useIsPageAvailable('plugins');
   const auditPageAvailable = useIsPageAvailable('audit');
   const statisticsPageAvailable = useIsPageAvailable('statistics');
-  const orgProjectsEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key),
-  );
+  const orgProjectsEnabled = useCanopyOrgProjectsEnabled();
   const workspaceContext = useWorkspaceContextStore(
     useShallow((store) => ({
       context: store.state.context,
@@ -211,7 +204,6 @@ export function CommandPalette({
     workspaceContext.context.kind === 'personal'
       ? 'personal'
       : `org:${workspaceContext.context.organizationId}`;
-  const codeGraphEnabled = useCodeGraphExperimentEnabled();
   const { pipelines } = usePipelineList();
   const { cache: marketplaceCache } = useMarketplaceList();
   const { skills } = useSkillList();
@@ -347,13 +339,10 @@ export function CommandPalette({
     accountFacts.personalOrganizationId,
   ]);
 
-  const accountProxyAvailable = useAccountProxyPageAvailable();
   const settingSections = useMemo(() => {
     const sections: SettingsSectionEntry[] = getVisibleNavItems(
       window.platform,
       true,
-      codeGraphEnabled,
-      accountProxyAvailable,
       false,
       { hostedLayout },
     ).map((item) => ({
@@ -366,7 +355,7 @@ export function CommandPalette({
       sections.push({ key: 'notifications', label: 'Notifications' });
     }
     return sections;
-  }, [codeGraphEnabled, accountProxyAvailable, hostedLayout]);
+  }, [hostedLayout]);
 
   // The hosted account pages, with the rail's flag gating (Integrations is
   // always listed on desktop), and the Organizations list. A page whose name

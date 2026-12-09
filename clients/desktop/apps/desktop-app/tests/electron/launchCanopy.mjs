@@ -147,51 +147,20 @@ const defaultViewportSize = { width: 1400, height: 900 };
 //   E2E override snapshot is seeded from enabled-unavailable defaults where the
 //   gate is enforced. Disable it for the whole suite; the gate spec re-enables
 //   it explicitly via `options.env`.
-// - `canopy-desktop-pr-split`: not-configured default is `true` but the
-//   enabled-unavailable default is `false`. Pin it `true` so Split PR entry
-//   points stay present by default; specs can drive it off explicitly.
 // - `canopy-desktop-claude-tui-workers`: not-configured default is `true` but
 //   the enabled-unavailable default is `false`. Pin it `true` so Claude Workers
 //   settings/page automation keeps the pre-flag baseline by default.
 // - `canopy-desktop-claude-tui-chats`: not-configured default is `true` but
 //   the enabled-unavailable default is `false`. Pin it `true` so Claude Code
 //   chat mode automation keeps the pre-flag baseline by default.
-// - `canopy-shared-custom-agents`: not-configured default is `true` but the
-//   enabled-unavailable default is `false`. Pin it `true` so the Agents page
-//   and command-palette entry stay present by default.
-// - `canopy-desktop-workspace-code-graph`: not-configured default is `true` but
-//   the enabled-unavailable default is `false`. Pin it `true` so code-graph
-//   tools remain available to E2E live turns that exercise the default product
-//   surface.
 // - `canopy-shared-auto-model-routing`: not-configured default is `true` but
 //   the enabled-unavailable default is `false`. Pin it `true` so Auto-routing
 //   specs exercise the ordinary no-LaunchDarkly desktop baseline.
-// - `canopy-desktop-account-proxy`: not-configured default is `true` but the
-//   enabled-unavailable default is `false`. Pin it `true` so the account
-//   proxy specs can reach the Experiments opt-in;
-//   the per-user preference still hides every surface until a spec opts in.
-// - `canopy-shared-space-notification-settings`: not-configured default is
-//   `true` but the enabled-unavailable default is `false`. Pin it `true` so
-//   the per-space notification choices appear as they do without
-//   LaunchDarkly.
 // - `canopy-desktop-chat-visuals`: not-configured default is `true` but the
 //   enabled-unavailable default is `false`. Pin it `true` so live turns offer
 //   ShowVisual and PreviewVisual as they do without LaunchDarkly.
-// - `canopy-desktop-skill-suggestions`: not-configured default is `true` but
-//   the enabled-unavailable default is `false`. Pin it `true` so the
-//   suggestion banner and Settings section keep the no-LaunchDarkly baseline.
-// - `canopy-desktop-external-agents-menu`: not-configured default is `true`
-//   but the enabled-unavailable default is `false`. Pin it `true` so signed-in
-//   account menus show the External agents row as they do without
-//   LaunchDarkly; its spec drives it off explicitly.
 const DEFAULT_E2E_CLIENT_FEATURE_FLAGS = {
   'canopy-desktop-labs-early-access': 'offered',
-  // Terminals stay in the app; terminal acceptance opts in through Labs.
-  'canopy-desktop-labs-daemon-terminals': 'offered',
-  'canopy-desktop-labs-daemon-code-graph': 'offered',
-  // The app defaults it `on` (CAN-8876). Pin `offered` so specs keep the
-  // floating Orchestrator panel; orchestrator-docked-page.spec.mjs opts in.
-  'canopy-desktop-labs-orchestrator-page': 'offered',
   // The Labs page experiments are `offered` (off until switched on) in
   // production (CAN-3678). Pin them `on` so specs that drive these pages keep
   // them without per-spec seeding; labs-pages.spec.mjs sets them back to
@@ -204,20 +173,10 @@ const DEFAULT_E2E_CLIENT_FEATURE_FLAGS = {
   'canopy-desktop-posthog-session-replay-sample-rate': 100,
   'canopy-desktop-posthog-autocapture-enabled': true,
   'canopy-cloud-sign-in-required': false,
-  'canopy-desktop-pr-split': true,
-  'canopy-desktop-cursor-harness': true,
-  'canopy-desktop-antigravity-harness': true,
-  'canopy-desktop-opencode-harness': true,
   'canopy-desktop-claude-tui-workers': true,
   'canopy-desktop-claude-tui-chats': true,
-  'canopy-shared-custom-agents': true,
-  'canopy-desktop-workspace-code-graph': true,
   'canopy-shared-auto-model-routing': true,
-  'canopy-shared-space-notification-settings': true,
   'canopy-desktop-chat-visuals': true,
-  'canopy-desktop-account-proxy': true,
-  'canopy-desktop-skill-suggestions': true,
-  'canopy-desktop-external-agents-menu': true,
   // Unconfigured default (CAN-7604): Slack requests to the Orchestrator.
   'canopy-desktop-slack-orchestrator-requests': true,
   // On by default since 2026-11-29. Pinned off so specs keep the consent
@@ -1973,6 +1932,78 @@ function assertLaunchDataRootsBeforeMutation(userDataDir, extraEnv = {}) {
   assertUsableE2eUserDataFallback(primaryDataDir, fallbackDataDir);
 }
 
+/**
+ * A Linux desktop launches only in the harness's private session (its
+ * CANOPY_LINUX_UI_SESSION_ROOT runtime dir and its own D-Bus), so its
+ * gnome-libsecret vault never writes into the user's real keyring (CAN-9625).
+ * Run harness scripts through scripts/run-linux-ui-command.mjs.
+ */
+export function assertPrivateLinuxSession(
+  env,
+  uid = process.getuid?.(),
+  session = env,
+) {
+  const real = `/run/user/${uid}`;
+  const under = (target) => `${target}/`.startsWith(`${real}/`);
+  // Refused as written first, so the user's runtime dir is never even stat'ed,
+  // then resolved as the kernel resolves it; one that won't resolve is refused.
+  const inReal = (target) => {
+    if (!target || under(path.resolve(target))) return true;
+    try {
+      return under(realpathSync.native(target));
+    } catch {
+      return true;
+    }
+  };
+  // One unix endpoint naming its socket, decoded as D-Bus does; a fallback
+  // endpoint, a dir/tmpdir/runtime lookup or another transport is refused.
+  const privateBus = (address = '') => {
+    const match = /^unix:((?:[a-z]+=[^,;]*)(?:,[a-z]+=[^,;]*)*)$/.exec(address);
+    if (!match) return false;
+    let params;
+    try {
+      params = Object.fromEntries(
+        match[1].split(',').map((pair) => {
+          const [key, value] = pair.split(/=(.*)/s);
+          return [key, decodeURIComponent(value)];
+        }),
+      );
+    } catch {
+      return false;
+    }
+    const keys = Object.keys(params).filter((key) => key !== 'guid');
+    if (keys.length !== 1) return false;
+    if (keys[0] === 'abstract') return params.abstract !== '';
+    return (
+      keys[0] === 'path' && path.isAbsolute(params.path) && !inReal(params.path)
+    );
+  };
+  // The harness runs in its session root's own runtime dir; a launch may still
+  // give the app another private one (a fixture's), checked above.
+  const ownRuntime = () => {
+    const root = session.CANOPY_LINUX_UI_SESSION_ROOT;
+    if (!root || inReal(root) || inReal(session.XDG_RUNTIME_DIR)) return false;
+    try {
+      return (
+        realpathSync.native(session.XDG_RUNTIME_DIR) ===
+        path.join(realpathSync.native(root), 'runtime')
+      );
+    } catch {
+      return false;
+    }
+  };
+  // Cheapest first: a /run/user path is refused before anything is resolved.
+  if (
+    inReal(env.XDG_RUNTIME_DIR) ||
+    !privateBus(env.DBUS_SESSION_BUS_ADDRESS) ||
+    !privateBus(session.DBUS_SESSION_BUS_ADDRESS) ||
+    !ownRuntime()
+  )
+    throw new Error(
+      `Linux desktop launches need a private D-Bus session and XDG_RUNTIME_DIR, never ${real}. Run the harness through \`node scripts/run-linux-ui-command.mjs -- <command>\`.`,
+    );
+}
+
 export function buildElectronEnv(
   userDataDir,
   extraEnv = {},
@@ -2013,6 +2044,11 @@ export function buildElectronEnv(
     CANOPY_E2E_CLAUDE_USAGE_FRESHNESS_MS: '0',
     CANOPY_GITHUB_API_BASE_URL: mockBaseUrl,
     CANOPY_LINEAR_API_BASE_URL: `${mockBaseUrl}/graphql`,
+    // Guest mode follows the `cloudAccount` capability since the
+    // `canopy-guest-mode-enabled` flag was retired (protocol 32). Keep the
+    // suite's flag-era baseline, where it was off and no guest was minted at
+    // launch; specs that exercise guest mode set it `on`.
+    CANOPY_E2E_GUEST_MODE: 'off',
     ...extraEnv,
     // Provider CLIs persist global config, project trust, marketplace clones,
     // and atomic-write staging files outside Electron's userData directory by
@@ -2614,6 +2650,13 @@ function seedPreferencesColorMode(
  * ordinary launches force the BrowserWindow to remain hidden.
  */
 export function launchCanopy(options = {}) {
+  // Before anything is seeded, so a refused launch leaves the profile alone.
+  if (process.platform === 'linux')
+    assertPrivateLinuxSession(
+      { ...process.env, ...options.env },
+      undefined,
+      process.env,
+    );
   return measureE2eHarnessOperation(
     'launch-canopy',
     launchMeasurementDetails(options),

@@ -4,10 +4,12 @@ import {
   NAVIGATION_PAGE_MAP,
   type NavigationPage,
 } from '@canopy/desktop-shared/types';
+import { allowsCloudAccount } from '@canopy/app-core';
 import {
   CLIENT_FEATURE_FLAGS,
   type ClientFeatureFlagKey,
 } from '@canopy/protocol/feature-flags';
+import { ipcCanopyClient } from '@/client/ipc-canopy-client';
 import { getDevPageDef } from '@/components/pages/dev-pages';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import {
@@ -30,8 +32,9 @@ import {
 export const NAVIGATION_FALLBACK_PAGE = 'home' satisfies NavigationPage;
 
 /**
- * Why a page is unavailable. `experiment` means a Labs experiment that owns
- * the page is off (Settings → Labs).
+ * Why a page is unavailable. `feature-flag` means a client feature flag or a
+ * host capability gate is closed. `experiment` means a Labs experiment that
+ * owns the page is off (Settings → Labs).
  */
 export type PageUnavailableReason = 'feature-flag' | 'dev-only' | 'experiment';
 
@@ -47,40 +50,45 @@ export type PageAvailability =
   | { readonly available: true; readonly page: NavigationPage }
   | PageUnavailable;
 
-interface FeatureFlagPageGate {
+interface PageGate {
   readonly label: string;
-  readonly flag: ClientFeatureFlagKey;
+  readonly open: () => boolean;
+}
+
+function flagGateOpen(flag: ClientFeatureFlagKey): () => boolean {
+  return () => useFeatureFlagsStore.getState().isEnabled(flag);
 }
 
 /**
- * Pages behind a client feature flag. Read through the flag store's
- * `isEnabled`, so the unconfigured and configured-but-unavailable defaults
- * stay whatever the flag declares.
+ * Pages behind a client feature flag or a host capability. Flags are read
+ * through the flag store's `isEnabled`, so the unconfigured and
+ * configured-but-unavailable defaults stay whatever the flag declares.
+ * Capabilities are fixed for the window's lifetime.
  */
-const FEATURE_FLAG_PAGE_GATES: Partial<
-  Record<NavigationPage, FeatureFlagPageGate>
-> = {
+const PAGE_GATES: Partial<Record<NavigationPage, PageGate>> = {
   workers: {
     label: 'Claude workers',
-    flag: CLIENT_FEATURE_FLAGS.canopyDesktopClaudeTuiWorkers.key,
+    open: flagGateOpen(CLIENT_FEATURE_FLAGS.canopyDesktopClaudeTuiWorkers.key),
   },
   feed: {
     label: 'Feed',
-    flag: CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.key,
+    open: flagGateOpen(CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.key),
   },
+  // Shared artifacts are hosted: a local-only build has no cloud account.
   'shared-artifacts': {
     label: 'Artifacts',
-    flag: CLIENT_FEATURE_FLAGS.canopySharedArtifacts.key,
+    open: () => allowsCloudAccount(ipcCanopyClient.capabilities),
   },
 };
 
 /**
- * Whether `page`'s client feature flag, if it has one, is on. Settings uses it
- * to leave out a page experiment whose page the flag would still refuse.
+ * Whether `page`'s feature flag or capability gate, if it has one, is open.
+ * Settings uses it to leave out a page experiment whose page the gate would
+ * still refuse.
  */
 export function isPageFeatureFlagGateOpen(page: NavigationPage): boolean {
-  const flagGate = FEATURE_FLAG_PAGE_GATES[page];
-  return !flagGate || useFeatureFlagsStore.getState().isEnabled(flagGate.flag);
+  const gate = PAGE_GATES[page];
+  return !gate || gate.open();
 }
 
 /** Compatibility aliases are valid navigation payloads but not pages to list. */
@@ -92,12 +100,12 @@ const COMPATIBILITY_ALIAS_PAGES: ReadonlySet<NavigationPage> =
   ]);
 
 export function getPageAvailability(page: NavigationPage): PageAvailability {
-  const flagGate = FEATURE_FLAG_PAGE_GATES[page];
-  if (flagGate && !isPageFeatureFlagGateOpen(page)) {
+  const gate = PAGE_GATES[page];
+  if (gate && !gate.open()) {
     return {
       available: false,
       page,
-      label: flagGate.label,
+      label: gate.label,
       reason: 'feature-flag',
     };
   }

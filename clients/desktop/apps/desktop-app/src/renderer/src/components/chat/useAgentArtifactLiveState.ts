@@ -1,5 +1,3 @@
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import {
   localArtifactAvailability,
@@ -13,6 +11,10 @@ import type {
 import type { ScheduledActivityRun } from '@canopy/desktop-shared/types';
 import { useAgentsStore } from '@/stores/agentsStore';
 import { useAutomationsStore } from '@/stores/automationsStore';
+import {
+  organizationProjectsAvailable,
+  useCanopyOrgProjectsEnabled,
+} from '@/hooks/useCanopyOrgProjectsEnabled';
 
 type Availability = NonNullable<CapabilityTileLiveState['availability']>;
 
@@ -106,9 +108,7 @@ export function readAgentArtifactAvailability(
   return agentAvailability(
     localAgentIdentity(receipt),
     useAgentsStore.getState(),
-    !useFeatureFlagsStore
-      .getState()
-      .isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key) &&
+    !organizationProjectsAvailable() &&
       useAgentsStore.getState().inventoryComplete &&
       useAgentsStore.getState().inventoryGeneration ===
         useWorkspaceContextStore.getState().appliedGeneration,
@@ -162,9 +162,7 @@ function matchingRun(
 export function useAgentArtifactLiveState(
   receipt: CapabilityTileReceipt,
 ): CapabilityTileLiveState {
-  const contextEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key),
-  );
+  const contextEnabled = useCanopyOrgProjectsEnabled();
   const generation = useWorkspaceContextStore(
     (state) => state.appliedGeneration,
   );

@@ -28,10 +28,12 @@ import type { DesktopIpcCallerResolver } from './file-tree';
 import type { ChatScopeKey } from '../services/chat-state-contracts';
 import { isChatScopeDeletingError } from '../services/chat-scope-lifecycle';
 import { isDeepStrictEqual } from 'node:util';
-import type {
-  CoreChatContentReadParams,
-  CoreChatTranscriptBlocksPageParams,
-  CoreChatTranscriptPageParams,
+import {
+  TranscriptTargetSchema,
+  type CoreChatContentReadParams,
+  type CoreChatTranscriptBlocksPageParams,
+  type CoreChatTranscriptPageParams,
+  type TranscriptTarget,
 } from '@canopy/protocol/canopy-core';
 import {
   RemoteControlDelegationBlocksRequestSchema,
@@ -105,7 +107,8 @@ import {
   prepareOneWindowCreateTab,
 } from '../remote-control/host/remote-chat-create';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
-import { isPersistedChatTab, readChatTabsFile } from '../lib/chat-tabs-reader';
+import { isPersistedChatTab } from '../lib/chat-tabs-reader';
+import { chatClosedForPairedWindow } from '../remote-control/host/paired-window-chat';
 import { validateId, validateMessageAnchorId } from '../lib/validation';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import {
@@ -3200,15 +3203,24 @@ function delegationCoreRead(
 }
 
 /** The chat a delegate read names, or null when it names none (CAN-9185). */
-function delegationReadChat(
-  value: unknown,
-): { projectId: string; worktreeId: string; chatId: string } | null {
+function delegationReadChat(value: unknown): {
+  projectId: string;
+  worktreeId: string;
+  chatId: string;
+  stream: TranscriptTarget | null;
+} | null {
   if (!isRecord(value)) return null;
   const { projectId, worktreeId, chatId } = value;
+  const stream = TranscriptTargetSchema.safeParse(value.target);
   return typeof projectId === 'string' &&
     typeof worktreeId === 'string' &&
     typeof chatId === 'string'
-    ? { projectId, worktreeId, chatId }
+    ? {
+        projectId,
+        worktreeId,
+        chatId,
+        stream: stream.success ? stream.data : null,
+      }
     : null;
 }
 
@@ -3307,23 +3319,6 @@ async function botTabCreateAdmission(
       }
     },
   };
-}
-
-/**
- * Whether a paired window's read names a chat that isn't a live tab of its
- * task, such as one archived (CAN-9186, CAN-9383). Readers check it before
- * and after the read, so an archive in between is refused too.
- */
-async function chatClosedForPairedWindow(
-  sender: { id: number },
-  scope: { projectId: string; worktreeId: string; chatId: string },
-): Promise<boolean> {
-  return (
-    remoteBridgeIsOneWindow(sender) &&
-    !(await readChatTabsFile(scope.projectId, scope.worktreeId)).tabs.some(
-      (tab) => tab.id === scope.chatId,
-    )
-  );
 }
 
 /**
@@ -3591,15 +3586,14 @@ export function registerChatStateHandlers(
         const allowed = (): Promise<boolean> =>
           chat === null
             ? Promise.resolve(!remoteBridgeIsOneWindow(event.sender))
-            : pairedDelegationReadAllowed(event.sender, chat).catch(
-                (error: unknown) => {
-                  logMainProcessError(
-                    '[chat-state] delegate read check',
-                    error,
-                  );
-                  return false;
-                },
-              );
+            : pairedDelegationReadAllowed(
+                event.sender,
+                chat,
+                chat.stream,
+              ).catch((error: unknown) => {
+                logMainProcessError('[chat-state] delegate read check', error);
+                return false;
+              });
         if (!(await allowed())) return { ok: false, reason: 'unavailable' };
         const reply = await serveChatDelegationRead(kind, value, (request) => {
           switch (request.operation) {

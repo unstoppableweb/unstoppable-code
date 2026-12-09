@@ -22,7 +22,6 @@ import {
 } from '../canopy-tools/prompting';
 import type { LedgerChatToolsSession } from '../canopy-tools/ledger-tools-runtime';
 import { isAntigravityConnectionEnabled } from './connection';
-import { assertAntigravityHarnessEnabled } from './feature-flag';
 
 export interface AntigravityAppTools {
   servers: McpServer[];
@@ -104,7 +103,6 @@ export async function openAntigravityAppTools(input: {
     server: string = names.main,
   ): Promise<boolean> => {
     if (!available()) return false;
-    assertAntigravityHarnessEnabled();
     if (!(await isAntigravityConnectionEnabled()) || !available()) return false;
     const outcome = await authorizeCursorMcpTool(
       { server, tool, args },
@@ -122,7 +120,6 @@ export async function openAntigravityAppTools(input: {
     if (outcome.stopTurn) input.stopTurn();
     if (!available() || outcome.decision !== 'allow' || outcome.stopTurn)
       return false;
-    assertAntigravityHarnessEnabled();
     return (await isAntigravityConnectionEnabled()) && available();
   };
   try {

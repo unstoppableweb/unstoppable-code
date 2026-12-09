@@ -77,9 +77,14 @@ export async function guardArmsFile(workspaceId: string): Promise<void> {
   ]);
 }
 
+/**
+ * A cancelled `signal` stops the write right before the file is installed,
+ * and before each rename retry, leaving the stored arms as they were.
+ */
 export async function writeArms(
   workspaceId: string,
   arms: readonly WorkEntryAutoDeleteArm[],
+  signal?: AbortSignal,
 ): Promise<void> {
   const path = getWorkspaceWorkEntryAutoDeleteFilePath(workspaceId);
   // A refusal leaves the stored arms as they were.
@@ -88,6 +93,14 @@ export async function writeArms(
   await writeFileAtomically(
     path,
     `${JSON.stringify({ version: 1, arms }, null, 2)}\n`,
+    signal
+      ? {
+          beforeInstall: (): Promise<void> => {
+            signal.throwIfAborted();
+            return Promise.resolve();
+          },
+        }
+      : undefined,
   );
 }
 

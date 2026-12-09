@@ -6,7 +6,6 @@ import {
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { classifyResourceOwner } from '@canopy/execution-engine/lib/resource-context';
 import type { ResourceContextInput } from '@canopy/execution-engine/lib/resource-context-policy';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import {
   LanePartitioned,
   composeLanePages,
@@ -20,34 +19,21 @@ import type {
   ListSharedAgentsRequest,
   SharedAgentSummary,
 } from '@canopy/execution-engine/types/agent-models';
-import { getFeatureFlagService } from '../feature-flags';
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 export function agentResourceContextEnabled(): boolean {
-  return getFeatureFlagService().isEnabled(
-    CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-  );
+  return organizationProjectsAvailable();
 }
 
 /**
- * Whether organization projects are known to be off: a settled verdict
- * (flags ready, or not configured), not the default served while flags load
- * or after a failed start. Organization Agent copies are removed then
- * (CAN-6237, phase 10a), since Agents are no longer kept to their context.
+ * Whether organization projects are off in this build (local-only). The
+ * build profile is fixed for the process, so the verdict is always settled.
+ * Organization Agent copies are removed then (CAN-6237, phase 10a), since
+ * Agents are no longer kept to their context.
  */
 export function agentResourceContextSettledOff(): boolean {
-  const snapshot = getFeatureFlagService().getSnapshot();
-  return (
-    (snapshot.status === 'ready' || snapshot.status === 'not_configured') &&
-    snapshot.values[CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key] !== true
-  );
-}
-
-/** Calls `listener` whenever the feature flags change. */
-export function onAgentResourceContextFlagChanged(
-  listener: () => void,
-): () => void {
-  return getFeatureFlagService().onSnapshotChanged(listener);
+  return !organizationProjectsAvailable();
 }
 
 export async function agentContextSnapshot(): Promise<string> {
@@ -73,7 +59,7 @@ export async function agentContextAllowed(
   resource: ResourceContextInput['resource'],
 ): Promise<boolean> {
   if (!agentResourceContextEnabled()) return true;
-  // Defer the policy service and its account/observability graph until the flag is enabled.
+  // Defer the policy service and its account/observability graph until organization projects need it.
   const { getResourceContextPolicyService } =
     await import('../services/resource-context-policy-service');
   const decision = await getResourceContextPolicyService().decide({
@@ -114,7 +100,7 @@ export async function assertAgentContext(
       throw error;
     }
   }
-  // Defer the policy service and its account/observability graph until the flag is enabled.
+  // Defer the policy service and its account/observability graph until organization projects need it.
   const { getResourceContextPolicyService } =
     await import('../services/resource-context-policy-service');
   const decision = await getResourceContextPolicyService().decide({

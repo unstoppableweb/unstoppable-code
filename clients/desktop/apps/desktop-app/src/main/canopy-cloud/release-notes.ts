@@ -1,11 +1,10 @@
 import { createReleaseNotesReader } from '@canopy/app-core/release-notes';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import {
   RELEASE_NOTES_API_PATH,
   parseReleaseVersion,
   type ReleaseNotesEntry,
 } from '@canopy/protocol/release-notes';
-import { getFeatureFlagService } from '../feature-flags';
+import { releaseNotesAvailable } from '../local-only/hosted-features';
 import { getCanopyCloudBaseUrl } from './config';
 import {
   CanopyCloudClientError,
@@ -28,20 +27,19 @@ async function readContext(): Promise<{
   }
 }
 
-/** Credentials stay in main; the server independently evaluates this viewer. */
+/**
+ * Credentials stay in main; the server independently evaluates this viewer
+ * (its active-user checks). A local-only build has no hosted release notes,
+ * so it answers "no notes" without a request.
+ */
 export async function loadCloudReleaseNotes(
   value: unknown,
 ): Promise<readonly ReleaseNotesEntry[] | null> {
-  const enabled = (): boolean =>
-    getFeatureFlagService().isEnabled(
-      CLIENT_FEATURE_FLAGS.canopySharedReleaseNotesEnabled.key,
-    );
-  if (!enabled()) return [];
+  if (!releaseNotesAvailable()) return [];
   const version = typeof value === 'string' ? parseReleaseVersion(value) : null;
   if (!version || version.rc !== null) return [];
   try {
     const context = await readContext();
-    if (!enabled()) return [];
     const url = new URL(RELEASE_NOTES_API_PATH, context.baseUrl);
     url.searchParams.set('version', version.normalized);
     // A fresh bounded reader avoids sharing cached results across accounts.
@@ -60,7 +58,6 @@ export async function loadCloudReleaseNotes(
     const feed = await read(url.href);
     const current = await readContext();
     if (
-      !enabled() ||
       current.baseUrl !== context.baseUrl ||
       current.apiKey !== context.apiKey
     )

@@ -580,6 +580,7 @@ class PortableIpcCanopyClient implements CanopyClient {
       this.workflowRuns = createChannelWorkflowRunClient(
         channels,
         ports.chatWorkflowRunsSupported,
+        ports.chatWorkflowAgentTranscriptsSupported,
       );
     if (
       ports.capabilities.voiceCalls === true &&
@@ -685,6 +686,9 @@ class PortableIpcCanopyClient implements CanopyClient {
         ? { uploadFile: ports.uploadFile }
         : {}),
       ...(ports.plans !== undefined ? { plans: ports.plans } : {}),
+      ...(ports.planApprovalRevisionSupported !== undefined
+        ? { planApprovalRevisionSupported: ports.planApprovalRevisionSupported }
+        : {}),
       ...(ports.botsSupport !== undefined
         ? { botsSupport: ports.botsSupport }
         : {}),

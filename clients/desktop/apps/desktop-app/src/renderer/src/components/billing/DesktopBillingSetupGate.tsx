@@ -9,7 +9,6 @@ import {
   type RefObject,
 } from 'react';
 import type { BillingReadinessSourceId } from '@canopy/app-state/provider-choice';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { isOllamaSupportedOnPlatform } from '@canopy/desktop-shared/platform-capabilities';
 import {
   BILLING_SETUP_GATE_INTRO,
@@ -51,7 +50,6 @@ import {
   getRendererModelPolicy,
   subscribeRendererModelFacts,
 } from '@/stores/modelPolicyRuntime';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 
 type MoreProviderId = Extract<
@@ -97,23 +95,11 @@ const MORE_PROVIDERS: readonly MoreProvider[] = [
 
 /** Which of the Settings-only providers this build offers. */
 function useOfferedMoreProviders(): readonly MoreProvider[] {
-  const cursor = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.key),
-  );
-  const copilot = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarness.key),
-  );
-  const opencode = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopOpenCodeHarness.key),
-  );
-  const antigravity = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarness.key),
-  );
   const offered: Readonly<Record<MoreProviderId, boolean>> = {
-    cursor,
-    copilot,
-    opencode,
-    antigravity: antigravity && isAntigravityPlatform(),
+    cursor: true,
+    copilot: true,
+    opencode: true,
+    antigravity: isAntigravityPlatform(),
   };
   return MORE_PROVIDERS.filter((provider) => offered[provider.id]);
 }

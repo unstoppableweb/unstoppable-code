@@ -21,7 +21,6 @@ import { readChatTabsFileForIndex } from '../../lib/chat-tabs-reader';
 import { listTrackedFiles } from '../../lib/git';
 import { logMainProcessWarn } from '../../lib/main-process-logging';
 import { ShareStageError } from '../../sharing/share-operation-result';
-import { isSharedAutomationsWorkflowFormEnabled } from '../../automations/shared-workflow-form-flag';
 import type { CodePublishInventory } from '../publish/code-inventory';
 import type { CoworkPublishInventory } from '../publish/inventory';
 import type { SharedContainerSnapshotPathIndex } from '../publish/capability-usage';
@@ -120,7 +119,7 @@ const DEFAULT_DEPENDENCIES: SharedContainerCapabilityPackagePreparationDependenc
       analyzeSharedContainerCapabilityPackage(input, undefined, options),
     cache: getSharedContainerCapabilityPackageAnalysisCache(),
     readScopeKey: readSharedContainerCapabilityPackageScopeKey,
-    workflowForm: isSharedAutomationsWorkflowFormEnabled,
+    workflowForm: () => true,
     commitUpload: async (manifest, readBlob, getWindow, beforeCommit) => {
       const { commitCapabilityPackageUpload } =
         await import('../../pipelines/pipeline-package-service');

@@ -37,7 +37,6 @@ import { createMcpToolArgumentClassifier } from '../opencode/schema-validation';
 import { resolveEffectiveChatPluginContext } from '../plugins/global-plugin-overlay';
 import { resolvePlugins } from '../plugins/plugin-resolver';
 import { antigravityProfileDirectory } from './runtime';
-import { assertAntigravityHarnessEnabled } from './feature-flag';
 import { isAntigravityConnectionEnabled } from './connection';
 import { getAntigravityConnectionGeneration } from './connection-generation';
 import { AntigravityExternalToolSchemas } from './external-mcp-schemas';
@@ -217,7 +216,6 @@ export async function openAntigravityExtensions(input: {
     if (!available() || callSignal.aborted || !permitted()) return false;
     const callAbort =
       callSignal === signal ? signal : AbortSignal.any([signal, callSignal]);
-    assertAntigravityHarnessEnabled();
     if (!(await isAntigravityConnectionEnabled()) || !available()) return false;
     // The wrapper accepts arbitrary arguments. Approve the underlying tool's input.
     const checked = await schemas.check(server, tool, args, callAbort);
@@ -246,7 +244,6 @@ export async function openAntigravityExtensions(input: {
     // A list refreshed during approval: check again under the current schema.
     const decided = await schemas.confirm(checked.entry, args, callAbort);
     if (!decided.ok) return { refusal: decided.refusal };
-    assertAntigravityHarnessEnabled();
     if (
       !(await isAntigravityConnectionEnabled()) ||
       !available() ||
@@ -282,7 +279,6 @@ export async function openAntigravityExtensions(input: {
   ): Promise<McpToolCallTranslation> => {
     const usable = (): boolean => !!server && available() && permitted();
     if (!usable()) throw new Error('The selected MCP route is unavailable.');
-    assertAntigravityHarnessEnabled();
     // Consent as read below; any later change moves the generation.
     const generation = getAntigravityConnectionGeneration();
     if (!(await isAntigravityConnectionEnabled()) || !server || !usable())
@@ -312,7 +308,6 @@ export async function openAntigravityExtensions(input: {
     if (call.preflight) {
       if (!server || !available() || !permitted())
         throw new Error('The selected MCP route is unavailable.');
-      assertAntigravityHarnessEnabled();
       // Consent as read below; any later change moves the generation.
       const generation = getAntigravityConnectionGeneration();
       if (

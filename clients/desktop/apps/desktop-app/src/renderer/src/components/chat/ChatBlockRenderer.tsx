@@ -3,6 +3,7 @@ import { ImageThumbnail } from '@canopy/ui-shared/components';
 import { InlineCode } from '@canopy/ui-shared/components';
 import {
   DelegationTranscriptSourceContext,
+  PairedDelegationReadSourceContext,
   transcriptReadSource,
   useDelegatedAgentTranscript,
   useDelegationStreamHint,
@@ -96,6 +97,8 @@ import { TurnTimer } from './TurnTimer';
 import type { DisplayBlock } from './types';
 import { HookInfoBanner } from './HookInfoBanner';
 import { useExpandedRunInterest } from '@/lib/chat-interest';
+import { useScopeCapabilities } from '@/hooks/useScopeCapabilities';
+import { pairedDelegateCardSource } from './paired-delegate-read-source';
 import { useRemoteImagesAllowed } from '@/lib/remote-image';
 import { isAskUserQuestionToolName } from '@/lib/canopy-tool-aliases';
 import { findAskUserQuestionRecordState } from './ask-user-pending-match';
@@ -156,8 +159,19 @@ import {
   type LinearCandidates,
   type LinearDecoration,
 } from './referencePreviewDecoration';
-import { isSafeCodexInlineImage } from '@canopy/agent-transcript/lib/codex-tool-images';
+import {
+  isSafeCodexInlineImage,
+  PAIRED_SAVED_IMAGE_MAX_CHARS,
+} from '@canopy/agent-transcript/lib/codex-tool-images';
+import { subscribePairedAccountConfirmed } from '@/stores/chat/paired-computer/account-generation';
 import { useServedFullOutputRef } from './use-served-full-output-ref';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
+import { usePairedImageReads } from '@/components/activity/usePairedActivityReads';
+import {
+  PAIRED_IMAGE_BUSY,
+  pairedImageSource,
+} from '@/stores/chat/paired-computer/image-seam';
+import { pairedImageBlockOrdinal } from '@/stores/chat/paired-computer/translate';
 import { AuthRecoveryCard } from './AuthRecoveryCard';
 import { CanopyProxyErrorNotice } from './CanopyProxyErrorNotice';
 import { CanopyProxyErrorSummary } from '@canopy/ui-shared/components';
@@ -239,7 +253,7 @@ function isAbsoluteLocalImageSource(source: string): boolean {
 // `//host/...` and `\\host\...` resolve against the renderer's `file:` or
 // custom-scheme origin, never the web, and on Windows reach SMB. No source of
 // that shape is a loadable chat image, so it never becomes a request.
-function isNetworkPathImageSource(source: string): boolean {
+export function isNetworkPathImageSource(source: string): boolean {
   return /^[\\/]{2}/.test(source.trimStart());
 }
 
@@ -318,16 +332,34 @@ interface ChatImageBlockProps {
   path: string;
   dataUrl?: string;
   alt: string;
+  /** A paired image's chat and message, read from that computer (CAN-9186). */
+  originChatTabId?: string;
+  originMessageId?: string;
 }
 
 const ChatImageBlock = memo(function ChatImageBlock({
   path,
   dataUrl,
   alt,
+  originChatTabId,
+  originMessageId,
 }: ChatImageBlockProps): JSX.Element {
   const target = useContext(ChatMarkdownFileTargetContext);
   const isPairedScope = target !== null && isPairedComputerId(target.projectId);
+  const pairedImagesServed =
+    usePairedImageReads(target?.projectId ?? '') === 'served';
   const [src, setSrc] = useState<string | null | undefined>();
+  // A read fenced by an account check is tried again once it's confirmed.
+  const [accountConfirmations, setAccountConfirmations] = useState(0);
+  useEffect(
+    () =>
+      isPairedScope
+        ? subscribePairedAccountConfirmed(() =>
+            setAccountConfirmations((count) => count + 1),
+          )
+        : undefined,
+    [isPairedScope],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -335,6 +367,58 @@ const ChatImageBlock = memo(function ChatImageBlock({
     if (dataUrl !== undefined) {
       setSrc(isSafeCodexInlineImage(dataUrl) ? dataUrl : null);
       return;
+    }
+    // A paired saved image is read from that computer by ids (CAN-9186).
+    const ordinal = pairedImageBlockOrdinal(path);
+    const source = pairedImageSource();
+    if (
+      isPairedScope &&
+      target !== null &&
+      ordinal !== undefined &&
+      pairedImagesServed &&
+      source !== null &&
+      originChatTabId !== undefined &&
+      originMessageId !== undefined
+    ) {
+      // A read the paired computer turned away as busy is asked again while
+      // the block is shown: after 1, 2, 4 and 8 s, then it stays unavailable.
+      // Each new read starts with the full count (CAN-9639).
+      let retry: ReturnType<typeof setTimeout> | undefined;
+      let busyRetries = 0;
+      const read = (): void => {
+        void source(
+          {
+            projectId: target.projectId,
+            worktreeId: target.worktreeId,
+            chatId: originChatTabId,
+          },
+          originMessageId,
+          ordinal,
+        )
+          .then((answer) => {
+            if (cancelled) return;
+            if (answer === PAIRED_IMAGE_BUSY && busyRetries < 4) {
+              retry = setTimeout(read, 1000 * 2 ** busyRetries);
+              busyRetries += 1;
+              return;
+            }
+            setSrc(
+              typeof answer === 'string' &&
+                isSafeCodexInlineImage(answer, PAIRED_SAVED_IMAGE_MAX_CHARS)
+                ? answer
+                : null,
+            );
+          })
+          .catch((error: unknown) => {
+            reportClientAppError(error);
+            if (!cancelled) setSrc(null);
+          });
+      };
+      read();
+      return (): void => {
+        cancelled = true;
+        clearTimeout(retry);
+      };
     }
     if (isPairedScope || path.trim() === '') {
       setSrc(null);
@@ -367,7 +451,16 @@ const ChatImageBlock = memo(function ChatImageBlock({
     return (): void => {
       cancelled = true;
     };
-  }, [path, dataUrl, isPairedScope]);
+  }, [
+    path,
+    dataUrl,
+    isPairedScope,
+    target,
+    pairedImagesServed,
+    originChatTabId,
+    originMessageId,
+    accountConfirmations,
+  ]);
 
   if (src === undefined) {
     return (
@@ -969,11 +1062,24 @@ const DelegatedAgentCallCard = memo(function DelegatedAgentCallCard({
   const block = useDelegatedAgentTranscript(committed);
   const hint = useDelegationStreamHint(block);
   const source = useContext(DelegationTranscriptSourceContext);
+  const pairedSource = useContext(PairedDelegationReadSourceContext);
   const chatTarget = useContext(ChatMarkdownFileTargetContext);
-  // A paired chat's card shows as that computer committed it; its messages
-  // aren't read from here yet (CAN-9185).
+  // A paired chat's card shows as that computer committed it, and reads its
+  // messages there where that computer serves them (CAN-9185).
+  const pairedReads =
+    useScopeCapabilities({ projectId: pairedSource?.scope.workspaceId ?? '' })
+      .delegationTranscriptReads === true;
+  const readSource = source
+    ? transcriptReadSource(source)
+    : pairedDelegateCardSource(
+        pairedSource,
+        pairedReads,
+        block.transcriptStore,
+      );
   const pairedNotice =
-    chatTarget !== null && isPairedComputerId(chatTarget.projectId)
+    chatTarget !== null &&
+    isPairedComputerId(chatTarget.projectId) &&
+    readSource === null
       ? 'Its messages are on the other computer.'
       : undefined;
   const [expanded, setExpanded] = useState(false);
@@ -1065,7 +1171,7 @@ const DelegatedAgentCallCard = memo(function DelegatedAgentCallCard({
         stopControls?.withLiveDescendants.has(delegationId) ?? false
       }
       waitingOnParent={waitingDelegations.has(delegationId)}
-      {...(source ? { source: transcriptReadSource(source) } : {})}
+      {...(readSource ? { source: readSource } : {})}
       hint={pagesHint}
       renderRows={(entries, shown) =>
         renderDelegationChildRows(entries, block, renderSubBlock, shown)
@@ -1425,6 +1531,8 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
           path={block.path}
           dataUrl={block.dataUrl}
           alt={block.alt}
+          originChatTabId={originChatTabId}
+          originMessageId={originMessageId}
         />
       );
 

@@ -8,6 +8,12 @@ import { SIDEBAR_ITEM_GROUP_COLORS } from '../../sidebar-values';
 export const BOT_NAME_MAX_LENGTH = 40;
 /** One line; a newline is refused rather than trimmed. */
 export const BOT_DESCRIPTION_MAX_LENGTH = 200;
+/**
+ * Longest Bot instructions, in characters: the Bot settings editor's and the
+ * New Bot dialog's limit (CAN-7410), so a chat change can't save more, and
+ * the limit a shared Bot document carries (CAN-9523).
+ */
+export const BOT_INSTRUCTIONS_MAX_LENGTH = 200_000;
 
 /**
  * The same rule as `isBotId` in `@canopy/protocol/chat-targets`: the default

@@ -1908,14 +1908,11 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
         expect(repeat).toEqual({ ...first, requestId: 'request-toolu_1' });
         expect(await readWorkspaceWorktrees(SINGLE)).toHaveLength(1);
         expect(mockSetupStarts).toHaveLength(1);
-        // Each answer selects the worktree, the replay included.
         const [row] = await readWorkspaceWorktrees(SINGLE);
         expect(first).toMatchObject({ result: { worktreeId: row?.uuid } });
         expect(row?.trackedBaseBranch).toBe('develop');
-        expect(selected).toEqual([
-          [SINGLE, row?.uuid],
-          [SINGLE, row?.uuid],
-        ]);
+        // CAN-9531: without select the person's view stays where it was.
+        expect(selected).toEqual([]);
 
         const other = await dispatchAdvisorWorktreeAction(
           action,
@@ -1924,6 +1921,41 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
         );
         expect(other).toMatchObject({ ok: true });
         expect(await readWorkspaceWorktrees(SINGLE)).toHaveLength(2);
+        expect(selected).toEqual([]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'CAN-9531: select: true selects the worktree on each answer, the replay included',
+      async () => {
+        const action = {
+          type: 'worktree.create',
+          workspaceId: SINGLE,
+          baseBranch: 'develop',
+          select: true,
+        } as const;
+        const first = await dispatchAdvisorWorktreeAction(
+          action,
+          advisorHost(),
+          call('toolu_select'),
+        );
+        expect(first).toMatchObject({ ok: true });
+        await settleDetachedWork();
+        const repeat = await dispatchAdvisorWorktreeAction(
+          action,
+          advisorHost(),
+          call('toolu_select'),
+        );
+        expect(repeat).toEqual(first);
+        expect(await readWorkspaceWorktrees(SINGLE)).toHaveLength(1);
+        expect(mockSetupStarts).toHaveLength(1);
+        const [row] = await readWorkspaceWorktrees(SINGLE);
+        expect(first).toMatchObject({ result: { worktreeId: row?.uuid } });
+        expect(selected).toEqual([
+          [SINGLE, row?.uuid],
+          [SINGLE, row?.uuid],
+        ]);
       },
       TEST_TIMEOUT_MS,
     );

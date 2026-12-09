@@ -24,7 +24,7 @@ import {
   type WorkspaceContext,
 } from '@canopy/protocol/workspace-context';
 import {
-  accountMcpConnectionsEnabled,
+  accountMcpConnectionsAvailable,
   mergeAccountMcpInventory,
   withAccountMcpInventory,
 } from '../mcp/account-catalog';
@@ -2892,7 +2892,7 @@ export function registerMcpServerHandlers(
       );
   };
   const assertAccountEnabled = (): void => {
-    if (!accountMcpConnectionsEnabled())
+    if (!accountMcpConnectionsAvailable())
       throw new Error('Account MCP connections are unavailable.');
   };
   // Account rows are addressed by server key (`github`, `custom:<uuid>`);
@@ -2905,7 +2905,7 @@ export function registerMcpServerHandlers(
     const legacyId = legacyAccountMcpConnectionId(serverId);
     const custom = isCustomAccountMcpServerKey(serverId);
     if (legacyId !== undefined || custom) assertAccountEnabled();
-    else if (!accountMcpConnectionsEnabled()) return undefined;
+    else if (!accountMcpConnectionsAvailable()) return undefined;
     if (legacyId !== undefined) {
       validateId(legacyId, 'MCP account connection id');
       const connection = await getAccountMcpConnection(legacyId);

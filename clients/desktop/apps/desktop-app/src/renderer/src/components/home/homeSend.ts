@@ -14,8 +14,6 @@ import {
   type InlineFailure,
 } from '@/lib/inline-app-error';
 import { notifyAcceptedWorktreeTurn } from '../onboarding-tips/homeSendEvents';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { isCursorModel } from '@canopy/execution-engine/lib/cursor-models';
 import type {
   AttachmentMeta,
@@ -657,12 +655,6 @@ export function resolveTaskReadyLaunchTarget(
 
 /** Cheap main-process status read; a failure fails closed like the picker. */
 async function isCursorRuntimeAvailable(): Promise<boolean> {
-  if (
-    !useFeatureFlagsStore
-      .getState()
-      .isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.key)
-  )
-    return false;
   try {
     const status = await window.api.cursorConnection?.status();
     return Boolean(status?.supported && status.enabled && status.installed);
@@ -1716,11 +1708,8 @@ async function prepareHomeModelSubmission(
       isSending: false,
       sendErrorMissingFolder: null,
       sendError: {
-        error: useFeatureFlagsStore
-          .getState()
-          .isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.key)
-          ? 'Connect Cursor in Settings to send with Cursor, or choose another model.'
-          : 'This Cursor model is unavailable. Choose another Cursor model and try again.',
+        error:
+          'Connect Cursor in Settings to send with Cursor, or choose another model.',
       },
     });
     return null;

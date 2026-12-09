@@ -2,7 +2,6 @@ import {
   isOrgProjectPlaceholder,
   type OrgProjectDeepLinkOpenEvent,
 } from '@canopy/protocol/org-projects';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type {
   OrgProjectRelationship,
   OrgProjectLinksDecideRequest,
@@ -10,10 +9,14 @@ import type {
   OrgProjectLinksUnknownReason,
   SidebarItem,
 } from '@canopy/desktop-shared/types';
-import { getFeatureFlagService } from '../feature-flags';
 import { getCanopyCloudCredentials } from '../lib/canopy-cloud-account-store';
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
-import { readAllSidebarItems } from '../lib/sidebar-items';
+import {
+  readSharedSidebarItems,
+  sidebarReadIsShareable,
+} from '../lib/shared-sidebar-items-read';
+import { getDataDir } from '../lib/paths';
+import { createFreshCoalescer } from '../lib/coalesce-fresh';
 import { getRemoteUrlStrict } from '../lib/git';
 import {
   computeRelationships,
@@ -24,18 +27,18 @@ import {
   dismissOrgProjectLink,
 } from '../lib/org-project-links';
 import { getOrgProjectCatalogService } from './org-project-catalog-service';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 function enabled(): boolean {
-  return getFeatureFlagService().isEnabled(
-    CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-  );
+  return organizationProjectsAvailable();
 }
 interface LocalRelationships {
   accountId: string;
   organizationId: string;
   revision: number;
   epoch: number;
-  items: SidebarItem[];
+  /** Shared with other callers of the same run: read-only. */
+  items: readonly Readonly<SidebarItem>[];
   relationships: OrgProjectRelationship[];
 }
 export type OrgProjectRelationshipResolution =
@@ -60,7 +63,27 @@ function current(
     )
   );
 }
-async function resolveRelationships(
+const coalesceResolution = createFreshCoalescer<LocalRelationshipResolution>();
+
+/**
+ * Concurrent resolutions for one organization share a run, and every caller
+ * still gets one that started after its request (`createFreshCoalescer`).
+ * Each run reads every workspace and asks Git for each Personal repository's
+ * remote; a burst of workflow checks used to run it once per check
+ * (2026-12-07). Only callers outside any W5 view or commit scope share, per
+ * data root, since the run's discovery depends on those. Callers must not
+ * mutate the shared result.
+ */
+function resolveRelationships(
+  organizationId: string,
+): Promise<LocalRelationshipResolution> {
+  if (!sidebarReadIsShareable()) return readRelationships(organizationId);
+  return coalesceResolution(`${getDataDir()}\0${organizationId}`, () =>
+    readRelationships(organizationId),
+  );
+}
+
+async function readRelationships(
   organizationId: string,
 ): Promise<LocalRelationshipResolution> {
   if (enabled() === false) return { status: 'ineligible' };
@@ -107,9 +130,9 @@ async function resolveRelationships(
     return { status: 'unknown', reason: 'catalog-unavailable' };
   if (current(guard) === false)
     return { status: 'unknown', reason: 'context-changed' };
-  let items: SidebarItem[];
+  let items: readonly Readonly<SidebarItem>[];
   try {
-    ({ items } = await readAllSidebarItems());
+    ({ items } = await readSharedSidebarItems());
   } catch {
     return { status: 'unknown', reason: 'inventory-unavailable' };
   }

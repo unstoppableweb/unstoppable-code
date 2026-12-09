@@ -4,7 +4,6 @@ import {
   withProviderConnectionAttempt,
 } from '../lib/provider-connection-events';
 import type { CopilotAccountUsage } from '@canopy/desktop-shared/types/copilot-connection';
-import { getFeatureFlagService } from '../feature-flags';
 import { notifyCopilotUsageChanged } from './usage-events';
 import { buildDelegationCursorEnvironment } from '@canopy/desktop-shared/node/delegation/environment';
 import { withoutStepStartupInjection } from '@canopy/desktop-shared/node/provider-process/step-environment';
@@ -62,10 +61,6 @@ import {
   readPreferencesFileDetailed,
   updatePreferencesFile,
 } from '../lib/preferences-store';
-import {
-  assertCopilotHarnessEnabled,
-  isCopilotHarnessEnabled,
-} from './feature-flag';
 import { CopilotRuntimeInstaller } from './runtime-installer';
 import {
   beginCopilotAvailabilityProbe,
@@ -135,15 +130,6 @@ export function recoverCopilotAtStartup(): Promise<void> {
 let activeSetup:
   | { token: symbol; abort: AbortController; done: Promise<void> }
   | undefined;
-let observingRollout = false;
-function observeRollout(): void {
-  if (observingRollout) return;
-  observingRollout = true;
-  getFeatureFlagService().onSnapshotChanged(() => {
-    if (!isCopilotHarnessEnabled())
-      void revokeCopilotRuntimes().catch(() => undefined);
-  });
-}
 const live = new Set<{ abort: AbortController; done: Promise<void> }>();
 let cachedModels:
   | {
@@ -375,7 +361,6 @@ export async function copilotConnectionStatus(options?: {
       epoch === observationGeneration &&
       !shutDown &&
       !activeSetup &&
-      isCopilotHarnessEnabled() &&
       preferences.copilotEnabled === true &&
       account !== null;
     cache(!!artifact && installed && enabled);
@@ -437,13 +422,11 @@ async function openCopilotRuntime(
   setupGrant?: CopilotGrant,
 ): Promise<OpenedCopilotRecipient> {
   assertCopilotAdmissionOpen();
-  assertCopilotHarnessEnabled();
   const verifiedInstaller = installer();
   if (activeSetup && activeSetup.token !== setupToken)
     throw new Error(
       'Copilot account setup is in progress. Try again when it finishes.',
     );
-  observeRollout();
   const epoch = generation;
   const abort = new AbortController();
   const signal = AbortSignal.any([options.signal, abort.signal]);
@@ -494,7 +477,6 @@ async function openCopilotRuntime(
       : await source?.binding();
     if (!binding) throw new Error('Copilot runtime is unavailable.');
     assertCopilotAdmissionOpen();
-    assertCopilotHarnessEnabled();
     if (epoch !== generation)
       throw new Error('Copilot connection changed. Try again.');
     const baseEnvironment = getEnhancedEnv({
@@ -653,7 +635,6 @@ async function openCopilotRuntime(
 }
 
 export function assertCopilotConnectionGeneration(expected: number): void {
-  assertCopilotHarnessEnabled();
   if (expected !== generation)
     throw new Error('Copilot connection was revoked.');
 }
@@ -744,7 +725,6 @@ async function connectCopilotImpl(
   progress: (status: CopilotConnectionStatus) => void,
   changeAccount = false,
 ): Promise<CopilotConnectionStatus> {
-  assertCopilotHarnessEnabled();
   installer();
   if (activeSetup)
     throw new Error('Copilot account setup is already in progress.');
@@ -946,7 +926,6 @@ export async function listCopilotModels(
   signal: AbortSignal,
 ): Promise<CopilotModelEntry[]> {
   signal.throwIfAborted();
-  assertCopilotHarnessEnabled();
   const deliveryGeneration = generation;
   const status = await copilotConnectionStatus();
   signal.throwIfAborted();
@@ -1148,7 +1127,6 @@ export async function authorizeCopilotDevice(
   signal: AbortSignal,
   progress: (status: CopilotConnectionStatus) => void,
 ): Promise<CopilotGrant & { version: 1 }> {
-  assertCopilotHarnessEnabled();
   return authorizeCopilotSetup({
     flow: deviceFlowOptions(),
     signal,

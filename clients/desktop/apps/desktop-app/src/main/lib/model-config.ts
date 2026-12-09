@@ -28,7 +28,6 @@ import {
 import { initOrgGatewayModelAliases } from '@canopy/execution-engine/lib/gateway-model-availability';
 import { getAntigravityModelEntries } from '@canopy/execution-engine/model-catalog';
 import { isAntigravityModel } from '@canopy/execution-engine/lib/antigravity-models';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { isCursorModel } from '@canopy/execution-engine/lib/cursor-models';
 import {
   antigravityChildAdmission,
@@ -56,17 +55,14 @@ function authoritativeCursorModels(): readonly AuthoritativeConfiguredModel[] {
       rawModelId: 'default[]',
       label: 'Cursor default',
     });
-  const enabled =
-    cachedFeatureFlags[CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.key] ===
-    true;
   return entries.map((entry) =>
     Object.freeze({
       id: entry.id,
       label: entry.label,
       modelSource: 'cursor-managed',
       defaultHarness: 'cursor',
-      enabled,
-      selectable: enabled,
+      enabled: true,
+      selectable: true,
       supportedThinkingLevels: Object.freeze([
         ...(entry.supportedThinkingLevels ?? []),
       ]),
@@ -75,17 +71,14 @@ function authoritativeCursorModels(): readonly AuthoritativeConfiguredModel[] {
 }
 
 function authoritativeCopilotModels(): readonly AuthoritativeConfiguredModel[] {
-  const enabled =
-    cachedFeatureFlags[CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarness.key] ===
-    true;
   return getCopilotModelEntries().map((entry) =>
     Object.freeze({
       id: entry.id,
       label: entry.label,
       modelSource: 'copilot-managed',
       defaultHarness: 'copilot',
-      enabled,
-      selectable: enabled,
+      enabled: true,
+      selectable: true,
       supportedThinkingLevels: Object.freeze([
         ...entry.supportedThinkingLevels,
       ]),

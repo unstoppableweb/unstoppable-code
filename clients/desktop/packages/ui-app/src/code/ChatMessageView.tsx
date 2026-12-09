@@ -687,6 +687,55 @@ function ChatMessageViewImpl({
     );
   }
 
+  // A host marks the first part written after the text (CAN-9614), and the
+  // text renders there, in the order the agent wrote them.
+  const textAt = normalizedParts.findIndex((part) => part.followsText === true);
+  const split = message.text && textAt >= 0 ? textAt : normalizedParts.length;
+  const partsGroup = (from: number, to: number): ReactNode =>
+    to > from ? (
+      // Clean steps sit 4px apart and 12px from text, as on desktop.
+      <div data-testid="chat-message-parts" className="flex flex-col gap-1">
+        {normalizedParts.slice(from, to).map((part, j) => {
+          const i = from + j;
+          return (
+            // Stable occurrence keys survive same-message result folding.
+            <Fragment
+              key={`${part.kind}-${remoteControlToolPartOccurrence(part)?.id ?? i}`}
+            >
+              {i > 0 &&
+                (part.kind === 'text') !==
+                  (normalizedParts[i - 1]?.kind === 'text') && (
+                  <div aria-hidden="true" className="h-1" />
+                )}
+              <ChatPartView
+                part={part}
+                messageId={message.messageId}
+                appIcon={appIcon}
+                turnTimerStampAccessory={turnTimerStampAccessory}
+                turnTimerHostTurnGap={turnTimerHostTurnGap}
+                turnTimerTrailing={turnTimerTrailing}
+                turnTimerLiveLine={turnTimerLiveLine}
+                {...(turnTimerCopyText !== undefined
+                  ? { turnTimerCopyText }
+                  : {})}
+                {...(turnTimerReadAloud != null ? { turnTimerReadAloud } : {})}
+                {...(turnTimerPlanCopy !== undefined
+                  ? { turnTimerPlanCopy }
+                  : {})}
+                live={isStreaming}
+                settled={i < normalizedParts.length - 1}
+                terminalStatus={
+                  message.status === 'failed' || message.status === 'cancelled'
+                    ? message.status
+                    : turnTimerCompletionStatus
+                }
+              />
+            </Fragment>
+          );
+        })}
+      </div>
+    ) : null;
+
   return (
     <>
       <div
@@ -711,52 +760,7 @@ function ChatMessageViewImpl({
             hasAgentPart ? 'w-full' : ''
           }`}
         >
-          {hasParts && (
-            // Clean steps sit 4px apart and 12px from text, as on desktop.
-            <div
-              data-testid="chat-message-parts"
-              className="flex flex-col gap-1"
-            >
-              {normalizedParts.map((part, i) => (
-                // Stable occurrence keys survive same-message result folding.
-                <Fragment
-                  key={`${part.kind}-${remoteControlToolPartOccurrence(part)?.id ?? i}`}
-                >
-                  {i > 0 &&
-                    (part.kind === 'text') !==
-                      (normalizedParts[i - 1]?.kind === 'text') && (
-                      <div aria-hidden="true" className="h-1" />
-                    )}
-                  <ChatPartView
-                    part={part}
-                    messageId={message.messageId}
-                    appIcon={appIcon}
-                    turnTimerStampAccessory={turnTimerStampAccessory}
-                    turnTimerHostTurnGap={turnTimerHostTurnGap}
-                    turnTimerTrailing={turnTimerTrailing}
-                    turnTimerLiveLine={turnTimerLiveLine}
-                    {...(turnTimerCopyText !== undefined
-                      ? { turnTimerCopyText }
-                      : {})}
-                    {...(turnTimerReadAloud != null
-                      ? { turnTimerReadAloud }
-                      : {})}
-                    {...(turnTimerPlanCopy !== undefined
-                      ? { turnTimerPlanCopy }
-                      : {})}
-                    live={isStreaming}
-                    settled={i < normalizedParts.length - 1}
-                    terminalStatus={
-                      message.status === 'failed' ||
-                      message.status === 'cancelled'
-                        ? message.status
-                        : turnTimerCompletionStatus
-                    }
-                  />
-                </Fragment>
-              ))}
-            </div>
-          )}
+          {partsGroup(0, split)}
           {message.text &&
             // A structured AI Credits proxy failure must never render as raw
             // JSON — the marker is a wire signal, not user-visible copy. This is
@@ -819,6 +823,7 @@ function ChatMessageViewImpl({
                 </div>
               );
             })()}
+          {partsGroup(split, normalizedParts.length)}
           {message.status === 'failed' &&
             !hasOnlyCompletedTimers &&
             parseCanopyProxyError(message.text ?? '')?.code !==

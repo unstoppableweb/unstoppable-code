@@ -235,6 +235,7 @@ export function isInputLedger(value: unknown): value is InputLedger {
             'providerTurnId',
             'itemId',
             'rootUserMessageId',
+            'queueId',
           ]) ||
           ![
             'admittedAt',

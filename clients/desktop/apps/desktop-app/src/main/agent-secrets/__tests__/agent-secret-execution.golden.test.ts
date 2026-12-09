@@ -20,6 +20,10 @@ import { createServer, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { WRITE_SECRETS_FILE_WARNING } from '@canopy/agent-actions';
+import {
+  secretSafeAgentTranscript,
+  secretSafeTaskOutput,
+} from '../../remote-control/host/agent-transcript-secrets';
 import { isAgentDelegationTranscript } from '@canopy/protocol/delegation';
 import { evaluateApproval } from '@canopy/desktop-shared/lib/approval-engine';
 import {
@@ -31,6 +35,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import type * as ResolveWorktree from '../../lib/resolve-worktree';
 import type * as ViewerRoot from '../../shared-containers/read/viewer-root';
+import type * as AtomicFile from '../../lib/atomic-file';
 import type * as SharedReader from '../../shared-containers/read/reader';
 
 type Handler = (event: unknown, request: unknown) => unknown;
@@ -86,8 +91,35 @@ jest.mock('../../lib/git-executable', () => ({
   getResolvedGitExecutableForSpawn: jest.fn(() => Promise.resolve('git')),
 }));
 
+// CAN-9622: every atomic write, with whether it was made durable.
+const mockAtomicWrites: Array<{ path: string; durable: boolean }> = [];
+const mockDirectorySyncs: string[] = [];
+// A folder whose next sync fails once.
+let mockFailNextSync: string | undefined;
+jest.mock('../../lib/atomic-file', () => {
+  const actual = jest.requireActual<typeof AtomicFile>('../../lib/atomic-file');
+  return {
+    ...actual,
+    writeFileAtomically: (
+      ...args: Parameters<typeof actual.writeFileAtomically>
+    ): ReturnType<typeof actual.writeFileAtomically> => {
+      mockAtomicWrites.push({
+        path: String(args[0]),
+        durable: args[2]?.durable === true,
+      });
+      return actual.writeFileAtomically(...args);
+    },
+    syncDirectory: (path: string): Promise<void> => {
+      mockDirectorySyncs.push(path);
+      if (path === mockFailNextSync) {
+        mockFailNextSync = undefined;
+        return Promise.reject(new Error('EIO'));
+      }
+      return actual.syncDirectory(path);
+    },
+  };
+});
 jest.mock('../feature-gate', () => ({
-  isAgentSecretRequestsEnabled: jest.fn(() => true),
   isRunWithSecretsSupported: jest.fn(() => true),
 }));
 jest.mock('../../approvals/approval-session-registry', () => ({
@@ -890,8 +922,209 @@ describe('revoked and replaced values (CONTRACTS.md §4a)', () => {
     await store.put(scope, { API_TOKEN: REPLACED_CANARY });
     await store.endChat(scope);
     expect(store.redactionGroups(scope)).toEqual([]);
-    // Nothing is left to keep, so the file goes.
+    // Nothing is left to keep, so the file goes; that its values were
+    // forgotten is kept on its own, ids and times only (CAN-9622).
     expect(existsSync(join(dir, 'store', 'chat-secrets.json'))).toBe(false);
+    expect(
+      readFileSync(join(dir, 'store', 'chat-secrets-forgotten.json'), 'utf8'),
+    ).not.toContain(REPLACED_CANARY);
+  });
+
+  it('records each chat whose values were forgotten, by expiry or its end, across a restart, and withholds its output and transcripts from another computer (CAN-9622)', async () => {
+    let now = 1_000_000;
+    const timed = storeAt('forgotten', { now: () => now });
+    setChatSecretStoreForTests(timed);
+    const ended = { ...scope, chatId: 'chat-ended' };
+    await timed.put(scope, { API_TOKEN: CANARY });
+    await timed.put(ended, { API_TOKEN: OTHER_CANARY });
+    const page = {
+      status: 'ok',
+      lines: ['deploy finished'],
+      nextOffset: 16,
+      reset: false,
+      truncated: false,
+      done: true,
+    };
+    expect(timed.valuesForgotten(scope)).toBe(false);
+    expect(await secretSafeTaskOutput(page, undefined, scope)).toEqual(page);
+    // Ended (closed or archived): its values go, and a restored chat with
+    // the same id reads nothing.
+    await timed.endChat(ended);
+    expect(timed.valuesForgotten(ended)).toBe(true);
+    expect(await secretSafeTaskOutput(page, undefined, ended)).toEqual({
+      status: 'not_found',
+    });
+    expect(
+      await secretSafeAgentTranscript({ lines: ['ok'] }, undefined, ended),
+    ).toEqual({ lines: [] });
+    // Expired: the same.
+    now += CHAT_SECRET_TTL_MS + 1;
+    await timed.sweepExpired();
+    expect(timed.valuesForgotten(scope)).toBe(true);
+    expect(await secretSafeTaskOutput(page, undefined, scope)).toEqual({
+      status: 'not_found',
+    });
+    // A chat that never held a value, or a request naming no chat.
+    const never = { ...scope, chatId: 'chat-never' };
+    expect(timed.valuesForgotten(never)).toBe(false);
+    expect(await secretSafeTaskOutput(page, undefined, never)).toEqual(page);
+    expect(await secretSafeTaskOutput(page, undefined, {})).toEqual({
+      status: 'not_found',
+    });
+    // Kept across a restart.
+    const reopened = storeAt('forgotten', { now: () => now });
+    await reopened.ensureLoaded();
+    expect(reopened.valuesForgotten(scope)).toBe(true);
+    expect(reopened.valuesForgotten(ended)).toBe(true);
+    expect(reopened.valuesForgotten(never)).toBe(false);
+  });
+
+  it("marks a chat whose value went without the sweep, and one holding a retired value past its expiry, and stays closed when its record can't be read (CAN-9622)", async () => {
+    let now = 1_000_000;
+    const timed = storeAt('forgotten-edges', { now: () => now });
+    const replaced = { ...scope, chatId: 'chat-replaced' };
+    const removed = { ...scope, chatId: 'chat-removed' };
+    const retiring = { ...scope, chatId: 'chat-retiring' };
+    await timed.put(replaced, { API_TOKEN: CANARY });
+    await timed.put(removed, { API_TOKEN: CANARY });
+    await timed.put(retiring, { API_TOKEN: CANARY });
+    now += CHAT_SECRET_TTL_MS / 2;
+    // Replaced now, so its old value is retired until its own expiry.
+    await timed.put(retiring, { API_TOKEN: REPLACED_CANARY });
+    now += CHAT_SECRET_TTL_MS / 2 + 1;
+    // Expired, then given again or revoked before the sweep: gone, unmarked.
+    await timed.put(replaced, { API_TOKEN: OTHER_CANARY });
+    await timed.remove(removed, ['API_TOKEN']);
+    expect(timed.valuesForgotten(replaced)).toBe(true);
+    expect(timed.valuesForgotten(removed)).toBe(true);
+    // Its retired value no longer redacts, though the sweep hasn't run.
+    expect(timed.valuesForgotten(retiring)).toBe(true);
+
+    // A record file that can't be read isn't overwritten by a later mark,
+    // so every chat stays withheld after a restart.
+    mkdirSync(join(dir, 'forgotten-unreadable'), { recursive: true });
+    writeFileSync(
+      join(dir, 'forgotten-unreadable', 'chat-secrets-forgotten.json'),
+      '{not json',
+    );
+    const unreadable = storeAt('forgotten-unreadable');
+    const ended = { ...scope, chatId: 'chat-ended' };
+    await unreadable.put(ended, { API_TOKEN: CANARY });
+    await unreadable.endChat(ended);
+    const reopened = storeAt('forgotten-unreadable');
+    await reopened.ensureLoaded();
+    expect(reopened.valuesForgotten({ ...scope, chatId: 'chat-never' })).toBe(
+      true,
+    );
+  });
+
+  it("fails a load the record of forgotten chats can't be read for, so no value goes unrecorded, and keeps that record versioned (CAN-9622)", async () => {
+    const first = storeAt('forgotten-transient');
+    const ending = { ...scope, chatId: 'chat-ending' };
+    const marked = { ...scope, chatId: 'chat-marked' };
+    await first.put(ending, { API_TOKEN: CANARY });
+    await first.put(marked, { API_TOKEN: CANARY });
+    await first.endChat(marked);
+    const record = join(
+      dir,
+      'forgotten-transient',
+      'chat-secrets-forgotten.json',
+    );
+    expect(JSON.parse(readFileSync(record, 'utf8'))).toMatchObject({
+      version: 1,
+      records: [{ scope: marked }],
+    });
+    // The record can't be read once (an I/O error, not its contents): the
+    // load fails and nothing is deleted until it can be.
+    let failOnce = true;
+    const flaky = new ChatSecretStore({
+      filePath: (): string =>
+        join(dir, 'forgotten-transient', 'chat-secrets.json'),
+      auditFilePath: (): string =>
+        join(dir, 'forgotten-transient', 'audit.jsonl'),
+      encryption: xorEncryption,
+      readFile: (path: string): Promise<string> => {
+        if (failOnce && path === record) {
+          failOnce = false;
+          return Promise.reject(
+            Object.assign(new Error('EIO'), { code: 'EIO' }),
+          );
+        }
+        return Promise.resolve(readFileSync(path, 'utf8'));
+      },
+    });
+    await expect(flaky.endChat(ending)).rejects.toThrow('EIO');
+    await flaky.endChat(ending);
+    const restarted = storeAt('forgotten-transient');
+    await restarted.ensureLoaded();
+    expect(restarted.valuesForgotten(ending)).toBe(true);
+    expect(restarted.valuesForgotten(marked)).toBe(true);
+    // A record in another shape (no version, or a later one) withholds all.
+    for (const [name, content] of [
+      ['forgotten-bare', JSON.stringify([{ scope: marked, at: 1 }])],
+      ['forgotten-later', JSON.stringify({ version: 2, records: [] })],
+    ] as const) {
+      mkdirSync(join(dir, name), { recursive: true });
+      writeFileSync(join(dir, name, 'chat-secrets-forgotten.json'), content);
+      const other = storeAt(name);
+      await other.ensureLoaded();
+      expect(other.valuesForgotten({ ...scope, chatId: 'chat-never' })).toBe(
+        true,
+      );
+    }
+  });
+
+  it('marks a chat holding values only in memory once a restart drops them, and writes each mark durably before a value goes (CAN-9622)', async () => {
+    const noSecureStorage = {
+      ...xorEncryption,
+      available: (): boolean => false,
+    };
+    const memoryOnly = { ...scope, chatId: 'chat-memory-only' };
+    const sessionOnly = { ...scope, chatId: 'chat-session-only' };
+    const first = storeAt('forgotten-volatile', {
+      encryption: noSecureStorage,
+    });
+    await first.put(memoryOnly, { API_TOKEN: CANARY });
+    // Readable while this app session holds them.
+    expect(first.valuesForgotten(memoryOnly)).toBe(false);
+    const second = storeAt('forgotten-volatile');
+    await second.put(sessionOnly, { API_TOKEN: CANARY }, { sessionOnly: true });
+    expect(second.valuesForgotten(sessionOnly)).toBe(false);
+    // A restart drops them: both chats count as forgotten.
+    const restarted = storeAt('forgotten-volatile');
+    await restarted.ensureLoaded();
+    expect(restarted.valuesForgotten(memoryOnly)).toBe(true);
+    expect(restarted.valuesForgotten(sessionOnly)).toBe(true);
+    // Every write of the record is durable.
+    const marks = mockAtomicWrites.filter(({ path }) =>
+      path.endsWith('chat-secrets-forgotten.json'),
+    );
+    expect(marks.length).toBeGreaterThan(0);
+    expect(marks.every(({ durable }) => durable)).toBe(true);
+    // The store's folder, made by the first mark, is flushed into its
+    // parent, so a crash can't lose the folder and the mark with it.
+    expect(mockDirectorySyncs).toContain(dir);
+  });
+
+  it('flushes the store folder into its parent on every mark, so a flush that failed once is made again (CAN-9622)', async () => {
+    const noSecureStorage = {
+      ...xorEncryption,
+      available: (): boolean => false,
+    };
+    const store = storeAt('forgotten-flush-retry', {
+      encryption: noSecureStorage,
+    });
+    const first = { ...scope, chatId: 'chat-first' };
+    const second = { ...scope, chatId: 'chat-second' };
+    // The first mark makes the folder, but its flush into the parent fails.
+    mockFailNextSync = dir;
+    await expect(store.put(first, { API_TOKEN: CANARY })).rejects.toThrow(
+      'EIO',
+    );
+    // The folder now exists; the next mark still flushes it.
+    mockDirectorySyncs.length = 0;
+    await store.put(second, { API_TOKEN: CANARY });
+    expect(mockDirectorySyncs).toContain(dir);
   });
 
   it("runs nothing while a value the chat holds or held can't be read back to hide it", async () => {
@@ -2112,6 +2345,12 @@ describe('WriteSecretsFile', () => {
     await damaged.put(scope, { API_TOKEN: 'canary-provided-again' });
     expect(damaged.isDamaged()).toBe(false);
     expect(damaged.secretFileValuesLost(file)).toBe(true);
+    // Another computer's view of a workflow agent's transcript stays withheld
+    // while a lost value could be in it, though the store is no longer
+    // damaged (CAN-9286).
+    expect(
+      await secretSafeAgentTranscript({ lines: ['deploy with a lost value'] }),
+    ).toEqual({ lines: [] });
     const again = await call('run_with_secrets', {
       command: 'true',
       env: { TOKEN: 'API_TOKEN' },
@@ -2135,6 +2374,242 @@ describe('WriteSecretsFile', () => {
       env: { TOKEN: 'API_TOKEN' },
     });
     expect(after.isError).toBeFalsy();
+  });
+
+  it("withholds a workflow agent's transcript from another computer while a recorded value is too short to redact (CAN-9286)", async () => {
+    const values = storeAt('short-values');
+    setChatSecretStoreForTests(values);
+    await values.put(scope, { API_TOKEN: 'canary-long-enough' });
+    expect(
+      await secretSafeAgentTranscript({ lines: ['token canary-long-enough'] }),
+    ).toEqual({ lines: ['token [secret:API_TOKEN]'] });
+    // The redaction can't match a value this short, so none is handed over.
+    await values.put(scope, { PIN: '123' });
+    expect(await secretSafeAgentTranscript({ lines: ['pin 123'] })).toEqual({
+      lines: [],
+    });
+    // A background process's output is withheld the same way, as not found,
+    // so the other computer reads a reply it knows (CAN-8752).
+    expect(
+      await secretSafeTaskOutput({
+        status: 'ok',
+        lines: ['pin 123'],
+        nextOffset: 8,
+        reset: false,
+        truncated: false,
+        done: true,
+      }),
+    ).toEqual({ status: 'not_found' });
+    expect(await secretSafeTaskOutput({ status: 'not_found' })).toEqual({
+      status: 'not_found',
+    });
+  });
+
+  it('withholds background output from another computer while a held value is too short to redact once the reader drops its line ending (CAN-8752)', async () => {
+    const values = storeAt('short-value-carriage-return');
+    setChatSecretStoreForTests(values);
+    // Four characters as held, three once the reader strips the '\r'.
+    await values.put(scope, { PIN: '123\r' });
+    expect(
+      await secretSafeTaskOutput({
+        status: 'ok',
+        lines: ['pin 123'],
+        nextOffset: 8,
+        reset: false,
+        truncated: false,
+        done: true,
+      }),
+    ).toEqual({ status: 'not_found' });
+  });
+
+  it('withholds a page of background output from another computer while a held value spanning lines has a line too short to redact on its own (CAN-8752)', async () => {
+    const values = storeAt('short-value-lines');
+    setChatSecretStoreForTests(values);
+    const key = [
+      '-----BEGIN TEST KEY-----',
+      'canary-key-body-long-enough',
+      'Q=',
+      '-----END TEST KEY-----',
+    ].join('\n');
+    await values.put(scope, { DEPLOY_KEY: key });
+    const page = (lines: string[]): Record<string, unknown> => ({
+      status: 'ok',
+      lines,
+      nextOffset: 64,
+      reset: false,
+      truncated: true,
+      done: false,
+    });
+    // A page starting between its lines would show its short line, and a
+    // page can't tell where it starts, so none is handed over while that
+    // value is held.
+    expect(
+      await secretSafeTaskOutput(
+        page(['Q=', '-----END TEST KEY-----', 'done']),
+      ),
+    ).toEqual({ status: 'not_found' });
+    expect(
+      await secretSafeTaskOutput(page(['key:', ...key.split('\n')])),
+    ).toEqual({ status: 'not_found' });
+    // Lines long enough to redact on their own are replaced on any page.
+    const longer = storeAt('long-value-lines');
+    setChatSecretStoreForTests(longer);
+    await longer.put(scope, { DEPLOY_KEY: key.replace('Q=', 'Qw==') });
+    expect(
+      await secretSafeTaskOutput(page(['Qw==', '-----END TEST KEY-----'])),
+    ).toEqual(page(['[secret:DEPLOY_KEY]', '[secret:DEPLOY_KEY]']));
+  });
+
+  it('redacts a value printed as line-wrapped Base64, in views, cut pages and transcripts (CAN-9638)', async () => {
+    const values = storeAt('wrapped-base64');
+    setChatSecretStoreForTests(values);
+    const value =
+      'canary-wrapped-0123456789-abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJ';
+    await values.put(scope, { API_TOKEN: value });
+    const encoded = Buffer.from(value).toString('base64');
+    const wrap = (text: string, width: number, eol = '\n'): string =>
+      (text.match(new RegExp(`.{1,${width}}`, 'g')) ?? []).join(eol);
+    const shows = (text: string): boolean =>
+      text.replace(/\r?\n/g, '').includes(encoded.slice(0, 60));
+    // `base64` wraps at 76; a prefix shifts the split anywhere; CRLF too.
+    for (const printed of [
+      `${wrap(encoded, 76)}\n`,
+      wrap(`export T=${encoded} done`, 23),
+      wrap(encoded, 64, '\r\n'),
+    ]) {
+      expect(shows(printed)).toBe(true);
+      const view = await redactSecretView(printed);
+      expect(view).toContain('[secret:API_TOKEN]');
+      expect(shows(view)).toBe(false);
+      // A diff or patch side holding it is withheld.
+      expect(await textHolds(printed)).toBe(true);
+    }
+    // Wrapped Base64 of something else stays as it is.
+    const other = wrap(
+      Buffer.from('an unrelated payload, '.repeat(8)).toString('base64'),
+      76,
+    );
+    expect(await redactSecretView(other)).toBe(other);
+    // A page cut inside the run drops it rather than show its start; a cut
+    // past the whole value shows it redacted.
+    expect(await cutView(`log:\n${wrap(encoded, 40).slice(0, 60)}`)).toBe(
+      'log:\n',
+    );
+    // A cut inside a break, CRLF or JSON-escaped, does the same.
+    expect(
+      await cutView(`log:\n${wrap(encoded, 64, '\r\n').slice(0, 65)}`),
+    ).toBe('log:\n');
+    expect(await cutView(`log: "${encoded.slice(0, 60)}\\`)).toBe('log: "');
+    expect(await cutView(`log:\n${wrap(encoded, 76)}\nQUJD`)).toBe(
+      // A run holding a value is hidden whole, a Base64 line in it too.
+      'log:\n[secret:API_TOKEN]',
+    );
+    // Another computer's view of a workflow agent's transcript: JSONL, so a
+    // wrapped value's breaks are escaped inside a JSON string.
+    const record = JSON.stringify({
+      type: 'tool_result',
+      content: wrap(encoded, 76),
+    });
+    expect(shows(record.replace(/\\n/g, ''))).toBe(true);
+    const shown = await secretSafeAgentTranscript({ lines: [record] });
+    const [line] = (shown as { lines: string[] }).lines;
+    expect(shows((line ?? '').replace(/\\n/g, ''))).toBe(false);
+    expect(JSON.parse(line ?? '')).toEqual({
+      type: 'tool_result',
+      content: '[secret:API_TOKEN]',
+    });
+    // A run after a JSON escape (`\t`, `\u0001`) is hidden from the escape's
+    // backslash, so the record still parses.
+    for (const [before, after] of [
+      ['T:\t', 'T:'],
+      ['x\u0001', 'x'],
+    ]) {
+      const escaped = JSON.stringify({ content: before + wrap(encoded, 76) });
+      const [kept] = (
+        (await secretSafeAgentTranscript({ lines: [escaped] })) as {
+          lines: string[];
+        }
+      ).lines;
+      expect(JSON.parse(kept ?? '')).toEqual({
+        content: `${after}[secret:API_TOKEN]`,
+      });
+    }
+    // A whole value spanning lines next to a page cut stays wholly hidden:
+    // the run it ends in could start a value, so it goes from its start.
+    const pem =
+      'canary-pem-head\nQUJDREVGR0hJSktMTU5PUFFSU1RV\nV1hZWjAxMjM0NTY3ODk';
+    await values.put(scope, { API_TOKEN: value, PEM_KEY: pem });
+    const page = await cutView(`key: ${pem}\nQUJDREVGR0hJSktM`);
+    expect(page).toBe('key: ');
+    // A value that a break splits next to a hidden run is hidden with it.
+    await values.put(scope, {
+      API_TOKEN: value,
+      SPLICE_KEY: 'QRSTuvwx.splice-tail',
+    });
+    expect(
+      await redactSecretView(
+        `${encoded.slice(0, 42)}\n${encoded.slice(42)}QRST\nuvwx.splice-tail\n`,
+      ),
+    ).toBe('[secret:API_TOKEN][secret:SPLICE_KEY]\n');
+    // A long unbroken Base64 run (a backtracking pattern stalled on it).
+    const long = 'QUJD'.repeat(50_000);
+    expect(await redactSecretView(`${long}\nx`)).toBe(`${long}\nx`);
+    // Text that is nearly all line breaks comes back as it is.
+    const dense = `${'\n'.repeat(100_000)}${'a\n'.repeat(50_000)}x y\nz`;
+    expect(await redactSecretView(dense)).toBe(dense);
+    expect(await textHolds(dense)).toBe(false);
+    // A key printed with `base64`: its first line (27 characters, a whole
+    // number of Base64 groups) has its own form inside the first wrapped
+    // line, and matching it alone must not split the run.
+    const key = [
+      '-----BEGIN EXAMPLE KEY-----',
+      'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7',
+      'VJTUt9Us8cKjMzEfYyjiWA4R4/M2bS1GB4t7NXp98C3SC6dVMvDu',
+      '-----END EXAMPLE KEY-----',
+    ].join('\n');
+    await values.put(scope, { API_TOKEN: value, PEM_KEY: key });
+    const printed = wrap(Buffer.from(key).toString('base64'), 76);
+    const keyShown = (text: string): boolean =>
+      text
+        .replace(/\[secret:[A-Z_]+\]/g, '\n')
+        .split(/\r?\n/)
+        .some((line) => line.length >= 8 && printed.includes(line));
+    expect(keyShown(await redactSecretView(`${printed}\n`))).toBe(false);
+    expect(keyShown(await cutView(`log:\n${printed.slice(0, 200)}`))).toBe(
+      false,
+    );
+    // A value spanning lines as printed, with a line too short to match on
+    // its own, is matched whole rather than joined into its lines.
+    await values.put(scope, { MULTI: 'abcdefghij\nxyz\nklmnopqrst' });
+    expect(await redactSecretView('see:\nabcdefghij\nxyz\nklmnopqrst\n')).toBe(
+      'see:\n[secret:MULTI]\n',
+    );
+    // A value spanning lines as printed that starts before a hidden run is
+    // hidden with it, a line too short to match on its own included.
+    const spanning = 'key = abcd\nij\nefgh';
+    await values.put(scope, { API_TOKEN: value, MULTI: spanning });
+    const beside = await redactSecretView(
+      `${spanning}\n${wrap(encoded, 76)}\n`,
+    );
+    expect(beside).toBe('[secret:MULTI][secret:API_TOKEN]\n');
+    // Nor does a backslash and `n` that a value starts inside, read as an
+    // escaped break, leave the rest of the value shown.
+    await values.put(scope, { API_TOKEN: value, N_KEY: 'nkey-value-1234' });
+    expect(
+      await redactSecretView(`${wrap(encoded, 76)}\\nkey-value-1234\n`),
+    ).toBe('[secret:N_KEY][secret:API_TOKEN]\n');
+    await values.put(scope, { API_TOKEN: value });
+    // A wrapped value past thousands of other runs is still found.
+    const runs = 'a b\n'.repeat(5_000);
+    expect(await redactSecretView(`${runs}.\n${wrap(encoded, 76)}\n`)).toBe(
+      `${runs}.\n[secret:API_TOKEN]\n`,
+    );
+    expect(await textHolds(`${runs}.\n${wrap(encoded, 76)}\n`)).toBe(true);
+    // A wrapped value is found across the chunks long text is checked in.
+    const filler = '. '.repeat(32_765);
+    expect(await redactSecretView(`${filler}\n${wrap(encoded, 76)}`)).toBe(
+      `${filler}\n[secret:API_TOKEN]`,
+    );
   });
 
   it('merges into a CRLF file without changing what it keeps', () => {

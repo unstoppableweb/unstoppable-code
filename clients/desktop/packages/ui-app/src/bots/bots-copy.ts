@@ -51,9 +51,6 @@ export const BOTS_COPY = {
   unpinFromProject: 'Unpin from this project',
   // A project's own menu: one row per Bot pinned to it (CAN-8938).
   unpinBotFromProject: (name: string): string => `Unpin ${name} Bot`,
-  // The project icon's hover names the Bot or Bots pinned to it (CAN-8938).
-  pinnedBotsLabel: (names: readonly string[]): string =>
-    `${names.join(', ')} ${names.length === 1 ? 'Bot' : 'Bots'}`,
   sectionMenuLabel: 'More actions for Bots',
   hiddenBotsSection: 'Hidden Bots',
   noHiddenBots: 'No hidden Bots',
@@ -216,6 +213,41 @@ export const NEW_BOT_FAILURE_COPY = {
   experiment_off: 'Bots are turned off in Labs.',
   offline: 'The Bot may not have been created. Try again.',
   fallback: 'The Bot wasn’t created. Try again.',
+} as const;
+
+/**
+ * Migrate into a Bot (CAN-9530): a legacy Orchestrator task moves into a new
+ * Bot of its own, whose chat starts with the task's handoff, and the task is
+ * archived.
+ */
+export const MIGRATE_TO_BOT_COPY = {
+  action: 'Migrate into a Bot',
+  title: 'Migrate into a Bot',
+  /** Follows the quoted task title, which the dialog masks for replay. */
+  bodyAfterTitle:
+    'moves into a new Bot of its own in the Bots list. The Bot’s chat starts with a handoff from this task, then the task is archived. You can restore it from Archived and deleted.',
+  moreOptions: 'More options',
+  confirm: 'Migrate',
+  migrating: 'Migrating…',
+  tryAgain: 'Try again',
+  cancel: 'Cancel',
+  failedTitle: 'Couldn’t migrate this task',
+  /** A step's outcome isn't known yet; Try again continues from it. */
+  pending: 'Still finishing. Try again to continue.',
+} as const;
+
+/**
+ * Why a migration stopped, one sentence per step it stopped at; the task
+ * stays where it is.
+ */
+export const MIGRATE_TO_BOT_FAILURE_COPY = {
+  admission: 'This task can’t be migrated right now.',
+  create: 'The Bot wasn’t created. Try again.',
+  primary: 'The Bot was created, but its chat isn’t ready. Try again.',
+  send: 'The handoff wasn’t sent to the Bot’s chat. Try again.',
+  accept: 'The Bot’s chat didn’t confirm the handoff. Try again.',
+  archive:
+    'The handoff is in the new Bot, but this task wasn’t archived. Try again, or archive it yourself.',
 } as const;
 
 /** Each kind of activity an archive stops, in the order it stops them. */

@@ -108,6 +108,8 @@ import {
 import { resolveEffectiveBaseBranchForRepo } from '../lib/worktree-base-branches';
 import { registerIpcHandler } from './register';
 import { secretSafeView } from '../agent-secrets/view-redaction';
+import { chatClosedForPairedWindow } from '../remote-control/host/paired-window-chat';
+import { remoteBridgeIsOneWindow } from '../remote-control/host/bridge-window';
 import { getSharedContainerReader } from '../shared-containers/read/reader';
 import { resolveSharedContainerViewerReadRoots } from '../shared-containers/read/viewer-root';
 import { assertWritableScope } from '../lib/read-only-scope';
@@ -1402,7 +1404,7 @@ export function registerActivityPanelHandlers(
   registerIpcHandler<
     [ActivityReadTaskOutputRequest],
     ActivityReadTaskOutputResponse
-  >(IPC_CHANNELS.activityReadTaskOutput, async (_event, request) => {
+  >(IPC_CHANNELS.activityReadTaskOutput, async (event, request) => {
     try {
       validateId(request.projectId, 'projectId');
       validateId(request.worktreeId, 'worktreeId');
@@ -1416,6 +1418,10 @@ export function registerActivityPanelHandlers(
     } catch (error) {
       throw classifyError(error, 'input.not_accepted');
     }
+    // A paired window reads only a live chat's output, as its workflow runs
+    // (CAN-9286): checked here and again once the read is done.
+    if (await chatClosedForPairedWindow(event.sender, request))
+      return { status: 'not_found' };
     const recorded = getRecordedTaskOutput(
       request.projectId,
       request.worktreeId,
@@ -1429,10 +1435,20 @@ export function registerActivityPanelHandlers(
           request.fromOffset,
           !recorded.live,
           claudeRoot ? [claudeRoot] : [],
+          remoteBridgeIsOneWindow(event.sender),
         ).catch(() => null)
       : null;
-    if (!recorded || !slice) return { status: 'not_found' };
-    const { atEnd, ...read } = slice;
+    if (
+      !recorded ||
+      !slice ||
+      (await chatClosedForPairedWindow(event.sender, request))
+    )
+      return { status: 'not_found' };
+    const { atEnd, wholeLines, ...read } = slice;
+    // A paired window's output is screened page by page, so a page cut
+    // inside a line could hold part of a value unredacted (CAN-8752).
+    if (!wholeLines && remoteBridgeIsOneWindow(event.sender))
+      return { status: 'not_found' };
     return {
       status: 'ok',
       ...read,
@@ -1494,6 +1510,9 @@ export function registerActivityPanelHandlers(
       !WORKFLOW_RUN_ID_RE.test(request.runId)
     )
       return null;
+    // A paired window reads only a live chat's runs (CAN-9286, as its tool
+    // output, CAN-9186): checked here and again once the read is done.
+    if (await chatClosedForPairedWindow(event.sender, request)) return null;
     try {
       const transcriptDir = await chatWorkflowTranscriptDir(
         runtime.dispatcher,
@@ -1515,6 +1534,17 @@ export function registerActivityPanelHandlers(
     [ActivityReadChatWorkflowRunRequest],
     WorkflowRunState | null
   >(IPC_CHANNELS.activityReadChatWorkflowRun, async (event, request) => {
+    const run = await readChatWorkflowRun(event, request);
+    return run !== null &&
+      (await chatClosedForPairedWindow(event.sender, request))
+      ? null
+      : run;
+  });
+
+  async function readChatWorkflowRun(
+    event: Parameters<DesktopIpcCallerResolver>[0],
+    request: ActivityReadChatWorkflowRunRequest,
+  ): Promise<WorkflowRunState | null> {
     const runDir = await chatWorkflowRunDir(event, request);
     if (runDir === null) return null;
     // Every read below is held inside the run's dir, or inside its
@@ -1538,7 +1568,7 @@ export function registerActivityPanelHandlers(
     } catch {
       return null;
     }
-  });
+  }
 
   registerIpcHandler<
     [ActivityReadWorkflowAgentTranscriptRequest],
@@ -1613,14 +1643,18 @@ export function registerActivityPanelHandlers(
         return { lines: [] };
       const runDir = await chatWorkflowRunDir(event, request);
       if (runDir === null) return { lines: [] };
+      let transcript: ActivityReadWorkflowAgentTranscriptResponse;
       try {
-        return await readWorkflowAgentTranscript(
+        transcript = await readWorkflowAgentTranscript(
           deriveWorkflowAgentTranscriptPath(runDir, request.agentId),
           runDir,
         );
       } catch {
         return { lines: [] };
       }
+      return (await chatClosedForPairedWindow(event.sender, request))
+        ? { lines: [] }
+        : transcript;
     },
   );
 }

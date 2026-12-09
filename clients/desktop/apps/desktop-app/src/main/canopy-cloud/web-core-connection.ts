@@ -63,8 +63,7 @@ export interface WebCoreBindingOptions {
   readonly fetch?: typeof fetch;
   /**
    * Whether this connection's requests say the window can answer an agent's
-   * secret requests (`canopy-shared-agent-secret-requests`), read per
-   * request: the web core then lets a send announce `secret_requests` to
+   * secret requests, read per request: the web core then lets a send announce `secret_requests` to
    * Agentic Core. Only the renderer's connection, which a person drives,
    * sets it; main's own sends never answer secret requests.
    */

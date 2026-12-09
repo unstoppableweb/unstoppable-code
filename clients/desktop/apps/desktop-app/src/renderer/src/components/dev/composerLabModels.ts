@@ -12,8 +12,6 @@ import {
   initModelHarnessAssignments,
 } from '@canopy/desktop-shared/types';
 import { parseAiGatewayModelCatalogResponse } from '@canopy/protocol/ai-gateway-models';
-import { getDefaultFeatureFlagSnapshot } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useModelCatalogStore } from '@/stores/modelCatalogStore';
 // A recorded hosted-model catalog (DeepSeek, Kimi, GLM, MiniMax and the
 // hosted Claude and GPT rows) from the UI automation fixtures; the lab's Vite
@@ -50,17 +48,5 @@ export function seedComposerLabModels(): void {
     aiGatewayCatalogStatus: null,
     policy: new Set<string>(),
     modelGatewayEnforced: false,
-  });
-  // Cursor released, so its harness tab shows (disconnected: connect).
-  const flags = getDefaultFeatureFlagSnapshot();
-  useFeatureFlagsStore.setState({
-    snapshot: {
-      ...flags,
-      values: {
-        ...flags.values,
-        'canopy-desktop-cursor-harness': true,
-        'canopy-desktop-cursor-harness-released': true,
-      },
-    },
   });
 }

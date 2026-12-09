@@ -76,7 +76,6 @@ import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import { deleteWorkspace } from '../lib/workspace-deletion';
 import { getCoworkWorkspaceRootDir } from '../lib/paths';
 import { validateId } from '../lib/validation';
-import { assertStartPageFeatureEnabled } from '../lib/start-page-feature-flag';
 import { recordStandaloneProjectCrudTelemetry } from '../lib/desktop-telemetry';
 import { registerIpcHandler } from './register';
 import { getObservabilityService } from '../observability';
@@ -229,9 +228,6 @@ async function updateChatProject(
   commands: Pick<ProjectedWorkspaceMetadataCommands, 'updateCoworkMetadata'> &
     Pick<ProjectedWorkspaceGuardedCommands, 'updateCoworkSettings'>,
 ): Promise<void> {
-  if (req.startPage !== undefined) {
-    assertStartPageFeatureEnabled();
-  }
   const workspaceId = resolveCoworkWorkspaceId(req.projectId);
   admitCoworkSaveRequest({ ...req, projectId: workspaceId });
   const { name, color, alwaysShow, defaultPluginSelections } = req;

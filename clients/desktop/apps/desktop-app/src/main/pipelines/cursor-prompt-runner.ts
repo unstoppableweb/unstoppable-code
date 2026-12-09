@@ -12,7 +12,6 @@ import {
   cursorBaseEnvironment,
   getManagedCursorRuntime,
 } from '../cursor/connection';
-import { isCursorHarnessEnabled } from '../cursor/feature-flag';
 import { cursorConnectionStatus } from '../cursor/runtime-status';
 import { spawnProviderProcess } from '../agent-runs/provider-process-host';
 
@@ -48,8 +47,6 @@ export async function runCursorPipelinePrompt(
       message,
     },
   });
-  if (!isCursorHarnessEnabled())
-    return failure('Cursor is not available on this device.');
   const signal = request.signal ?? new AbortController().signal;
 
   /**

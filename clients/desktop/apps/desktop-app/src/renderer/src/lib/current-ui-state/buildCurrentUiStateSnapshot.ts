@@ -38,7 +38,6 @@ import {
   PIPELINE_DETAIL_MODAL_UI_STATE_KEY,
   PIPELINE_DETAIL_PANEL_UI_STATE_KEY_PREFIX,
 } from './pipelineDetailUiState';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { parseInstalledStatusFilter } from '@canopy/ui-shared/lib/installed-item-status';
 import {
   MEMORY_SYNC_SETTINGS_UI_STATE_KEY,
@@ -55,7 +54,6 @@ import {
   useAppAdvisorStore,
 } from '@/stores/appAdvisorStore';
 import { useChatStore } from '@/stores/chatStore';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useFileLabelsStore } from '@/stores/fileLabelsStore';
 import { desktopFileSessionController } from '@/lib/file-viewer/desktop-file-session-controller';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
@@ -2991,13 +2989,8 @@ export function buildCurrentUiStateSnapshot(
     }
   }
 
-  // The share dialog reports while it is open; with agents switched off it
-  // cannot be shown, so a lingering report is dropped.
-  const agentShareModalSlice = useFeatureFlagsStore
-    .getState()
-    .isEnabled(CLIENT_FEATURE_FLAGS.canopySharedCustomAgents.key)
-    ? readObject(slices['agents.shareModal'])
-    : undefined;
+  // The share dialog reports while it is open.
+  const agentShareModalSlice = readObject(slices['agents.shareModal']);
   if (agentShareModalSlice) {
     const localAgentId = readString(agentShareModalSlice.localAgentId);
     const sharedAgentId = readString(agentShareModalSlice.sharedAgentId);

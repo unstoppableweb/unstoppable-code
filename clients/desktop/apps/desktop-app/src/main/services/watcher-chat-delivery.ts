@@ -142,7 +142,8 @@ function hasTrackedWatcherDelivery(
   );
 }
 
-function isTerminalBackedClaudeTab(tab: PersistedChatTab): boolean {
+/** A Claude chat shown in the terminal interface; Bot chats refuse these. */
+export function isTerminalBackedClaudeTab(tab: PersistedChatTab): boolean {
   const source = tab.model
     ? getModelSource(tab.model)
     : tab.providerType === 'claude' || tab.providerType === undefined

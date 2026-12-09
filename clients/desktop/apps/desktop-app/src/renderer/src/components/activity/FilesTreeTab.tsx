@@ -114,7 +114,6 @@ import {
 import { useWorkspaceIsReadOnly } from '@/lib/workspace-access';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useStartPageStore } from '@/stores/startPageStore';
-import { useCanopyDesktopStartPageEnabled } from '@/hooks/useCanopyDesktopStartPageEnabled';
 import {
   startPageFromAbsolutePath,
   startPagesEqual,
@@ -1186,7 +1185,6 @@ export function FilesTreeTab({
   const { chatFileMentions } = useScopeCapabilities({
     projectId: projectId ?? '',
   });
-  const startPageEnabled = useCanopyDesktopStartPageEnabled();
   const projectType = useProjectsStore(
     (state) => state.projects.find((project) => project.id === projectId)?.type,
   );
@@ -1196,10 +1194,10 @@ export function FilesTreeTab({
       : undefined,
   );
   useEffect(() => {
-    if (startPageEnabled && projectType && projectId && worktreeId) {
+    if (projectType && projectId && worktreeId) {
       void useStartPageStore.getState().refresh(projectId, worktreeId);
     }
-  }, [projectId, projectType, startPageEnabled, worktreeId]);
+  }, [projectId, projectType, worktreeId]);
   const [actionTarget, setActionTarget] = useState<FileTreeActionTarget | null>(
     null,
   );
@@ -3925,7 +3923,6 @@ export function FilesTreeTab({
           canMention={chatFileMentions === true}
           startPageState={((): FileTreeActionMenuProps['startPageState'] => {
             if (
-              !startPageEnabled ||
               !localFiles ||
               !projectId ||
               !projectType ||

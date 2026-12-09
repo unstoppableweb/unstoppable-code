@@ -1,5 +1,4 @@
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from './featureFlagsStore';
+import { cloudAccountAvailableInBuild } from '@/lib/local-only-build';
 import { create } from 'zustand';
 import {
   decideReleaseHighlights,
@@ -122,11 +121,12 @@ interface ReleaseHighlightsStore {
 }
 
 let nextPresentationId = 0;
-let rolloutGeneration = 0;
+/**
+ * Release notes are read from the hosted app, so a local-only build (no
+ * cloud account) never asks for them. Fixed for the window's lifetime.
+ */
 function isEnabled(): boolean {
-  return useFeatureFlagsStore
-    .getState()
-    .isEnabled(CLIENT_FEATURE_FLAGS.canopySharedReleaseNotesEnabled.key);
+  return cloudAccountAvailableInBuild();
 }
 
 /** Whether the automatic decision can still present this session. */
@@ -152,9 +152,7 @@ export const useReleaseHighlightsStore = create<ReleaseHighlightsStore>(
       version,
     ): Promise<readonly ReleaseNotesEntry[] | null> => {
       if (!isEnabled()) return [];
-      const generation = rolloutGeneration;
       const entries = await loadDesktopReleaseNotesEntries(version);
-      if (!isEnabled() || generation !== rolloutGeneration) return null;
       if (entries !== null) set({ entries });
       return entries;
     },
@@ -180,11 +178,9 @@ export const useReleaseHighlightsStore = create<ReleaseHighlightsStore>(
         automaticStatus !== 'idle'
       )
         return;
-      const generation = rolloutGeneration;
       set({ automaticStatus: 'deciding' });
 
       const currentVersion = await readAppVersion();
-      if (!isEnabled() || generation !== rolloutGeneration) return;
       if (currentVersion === null) {
         set({ automaticStatus: 'settled' });
         return;
@@ -210,7 +206,6 @@ export const useReleaseHighlightsStore = create<ReleaseHighlightsStore>(
         return;
       }
       const entries = await get().loadEntries(currentVersion);
-      if (!isEnabled() || generation !== rolloutGeneration) return;
       if (entries === null) {
         set({ automaticStatus: 'settled' });
         return;
@@ -234,12 +229,7 @@ export const useReleaseHighlightsStore = create<ReleaseHighlightsStore>(
       });
       // The origin never gates the dialog; it only adds the notes action.
       const fullNotesUrl = await resolveReleaseNotesUrl(entry);
-      if (
-        fullNotesUrl === null ||
-        !isEnabled() ||
-        generation !== rolloutGeneration
-      )
-        return;
+      if (fullNotesUrl === null) return;
       const { queued, presentation } = get();
       if (queued?.entry.version === entry.version) {
         set({ queued: { ...queued, fullNotesUrl } });
@@ -343,8 +333,7 @@ export const useReleaseHighlightsStore = create<ReleaseHighlightsStore>(
         automaticallyPresentedVersions.includes(presentation.recordVersion)
       )
         return;
-      // Preserve session history even if durable saving fails. A rollout
-      // revocation clears presentation state, but cannot make seen notes new.
+      // Preserve session history even if durable saving fails.
       set({
         automaticallyPresentedVersions: [
           ...automaticallyPresentedVersions,
@@ -407,24 +396,3 @@ export const useReleaseHighlightsStore = create<ReleaseHighlightsStore>(
 export function openReleaseHighlights(entry: ReleaseNotesEntry): void {
   useReleaseHighlightsStore.getState().openManual(entry);
 }
-
-// Revoke queued, displayed, and in-flight notes on a live flag disable.
-useFeatureFlagsStore.subscribe((state, previous) => {
-  const key = CLIENT_FEATURE_FLAGS.canopySharedReleaseNotesEnabled.key;
-  if (
-    state.snapshot.values[key] === true ||
-    previous.snapshot.values[key] !== true
-  )
-    return;
-  rolloutGeneration += 1;
-  useReleaseHighlightsStore.setState({
-    entries: [],
-    queued: null,
-    presentation: null,
-    automaticStatus: 'idle',
-    // A re-enabled rollout starts a fresh decision with fresh history.
-    automaticGate: INITIAL_AUTOMATIC_GATE,
-    automaticGeneration:
-      useReleaseHighlightsStore.getState().automaticGeneration + 1,
-  });
-});

@@ -3,11 +3,7 @@ import type {
   BotsGetLastUserMessageAction,
   BotsReadHistoryAction,
 } from '@canopy/desktop-shared/lib/bot-discovery';
-import {
-  APP_ADVISOR_WORKTREE_ID,
-  COWORK_HOME_WORKTREE_ID,
-  type CoworkWorkEntryData,
-} from '@canopy/desktop-shared/types';
+import type { CoworkWorkEntryData } from '@canopy/desktop-shared/types';
 import {
   BOT_PRIMARY_SCOPE_ID,
   isBotProjectId,
@@ -17,6 +13,7 @@ import {
   NO_PRIMARY_CHAT_MESSAGE,
   resolveBotPrimaryAddress,
 } from '../../bots/primary-chat';
+import { isBotTaskId } from '../../bots/bot-task-eligibility';
 import {
   admitBotEffect,
   captureBotEffectAdmission,
@@ -122,9 +119,7 @@ export async function requireBotAccess(
 
 /** Shared by counts, enumeration and every explicit bot target. */
 export function isBotTaskEligible(entry: CoworkWorkEntryData): boolean {
-  return (
-    entry.id !== APP_ADVISOR_WORKTREE_ID && entry.id !== COWORK_HOME_WORKTREE_ID
-  );
+  return isBotTaskId(entry.id);
 }
 
 export async function readBotEntries(

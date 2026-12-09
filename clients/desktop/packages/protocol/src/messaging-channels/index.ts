@@ -16,10 +16,7 @@
  * core is server-only.
  */
 
-import {
-  CLIENT_FEATURE_FLAGS,
-  type ClientFeatureFlagKey,
-} from '../feature-flags/index';
+import { CLIENT_FEATURE_FLAGS } from '../feature-flags/index';
 
 /** Every messaging channel, in the order settings and the sidebar list them. */
 export const MESSAGING_CHANNEL_IDS = [
@@ -144,16 +141,22 @@ export const MESSAGING_CHANNELS: Readonly<
 };
 
 /**
- * Each channel's client flag (CAN-9004): off hides the channel's row in
- * Settings → Connections and makes the computer refuse that channel's
- * hosted sends. Slack keeps the flag it shipped with (CAN-7604).
+ * The client flag of each channel that still has one (CAN-9004): off hides
+ * the channel's row in Settings → Connections and makes the computer refuse
+ * that channel's hosted sends. Slack keeps the flag it shipped with
+ * (CAN-7604). Telegram and Discord have none: they are on wherever the
+ * hosted Canopy service is, and off in a local-only build.
  */
-export const MESSAGING_CHANNEL_FLAG_KEYS = {
+type MessagingChannelFlagKey =
+  | typeof CLIENT_FEATURE_FLAGS.canopyDesktopSlackOrchestratorRequests.key
+  | typeof CLIENT_FEATURE_FLAGS.canopyDesktopWebhookOrchestratorRequests.key;
+
+export const MESSAGING_CHANNEL_FLAG_KEYS: Readonly<
+  Partial<Record<MessagingChannelId, MessagingChannelFlagKey>>
+> = {
   slack: CLIENT_FEATURE_FLAGS.canopyDesktopSlackOrchestratorRequests.key,
-  telegram: CLIENT_FEATURE_FLAGS.canopyDesktopTelegramOrchestratorRequests.key,
-  discord: CLIENT_FEATURE_FLAGS.canopyDesktopDiscordOrchestratorRequests.key,
   webhook: CLIENT_FEATURE_FLAGS.canopyDesktopWebhookOrchestratorRequests.key,
-} as const satisfies Readonly<Record<MessagingChannelId, ClientFeatureFlagKey>>;
+};
 
 export function messagingChannel(
   id: MessagingChannelId,

@@ -1,12 +1,11 @@
 import type { DesktopOrgProjectDeepLink } from '@canopy/protocol';
 import type { OrgProjectDeepLinkOpenEvent } from '@canopy/protocol/org-projects';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { getFeatureFlagService } from '../feature-flags';
 import { getCanopyCloudCredentials } from '../lib/canopy-cloud-account-store';
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
 import { readAllSidebarItems } from '../lib/sidebar-items';
 import { getOrgProjectCatalogService } from '../services/org-project-catalog-service';
 import { openOrgProjectDeepLink } from './org-project-deep-link';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 let pending: Promise<void> = Promise.resolve();
 
@@ -66,10 +65,7 @@ export function handleOrgProjectDeepLink(
         accountId: async (): Promise<string> =>
           (await getCanopyCloudCredentials()).account?.id ?? '',
         accountEpoch: (): number => getWorkspaceContextService().accountEpoch(),
-        enabled: (): boolean =>
-          getFeatureFlagService().isEnabled(
-            CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-          ),
+        enabled: (): boolean => organizationProjectsAvailable(),
         projects: async (organizationId) => {
           const snapshot = await getOrgProjectCatalogService().refresh(
             { kind: 'organization', organizationId },

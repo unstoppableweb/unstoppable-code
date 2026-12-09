@@ -5,6 +5,8 @@ import {
 import { publishAutoDeleteActivity } from '../lib/work-entry-auto-delete/activity';
 import { collectWatcherTargetKeys } from '../lib/auto-archive';
 import { z } from 'zod';
+import { parseWorkspaceContext } from '@canopy/protocol/workspace-context';
+import type { AutomationsService } from '../automations/service';
 import {
   isSavedWorktreeReference,
   worktreeIdForSavedReference,
@@ -418,9 +420,10 @@ import {
   automationDefinitionResource,
   isForeignAutomationDefinition,
 } from '../automations/activity-owner';
-import type {
-  WatcherChatDelivery,
-  WatcherChatDeliveryOutcome,
+import {
+  isTerminalBackedClaudeTab,
+  type WatcherChatDelivery,
+  type WatcherChatDeliveryOutcome,
 } from '../services/watcher-chat-delivery';
 import {
   decideAppAdvisorAccessForCaller,
@@ -1786,8 +1789,50 @@ function isCustomBotWatcherTarget(target: unknown): boolean {
   return botId !== null && botId !== APP_ADVISOR_BOT_ID && isBotId(botId);
 }
 
+/**
+ * CAN-9532: a custom Bot's chat may receive pipeline, hook and (CAN-9572)
+ * automation-run watchers; their rows are admitted for that Bot on every
+ * write and delivery re-checks it at the send. A refusal at fire or delivery
+ * time ends the row ({@link endRefusedCustomBotRow}). These stay refused: a
+ * watcher that watches a custom Bot's chat or scope (the canonical `bot_*`
+ * triggers cover that), a legacy chat watcher delivering to a custom Bot (the
+ * canonical `project_*` / `bot_*` triggers cover that), new-chat-started
+ * watchers included, and a wakeup or command watcher (CAN-9632).
+ */
 const CUSTOM_BOT_LEGACY_WATCHER_REFUSAL =
-  'Local and legacy watchers cannot target a custom Bot yet. Use a chat watcher.';
+  "This watcher can't be used with a custom Bot. To watch chats, use a project_* or bot_* chat watcher trigger.";
+
+const CUSTOM_BOT_LOCAL_WATCHER_REFUSAL =
+  "A custom Bot can't schedule wakeups or watch commands yet (CAN-9632). Ask the Orchestrator to do it.";
+
+/** Why a custom Bot's chat can't arm a watcher of `trigger`, if it can't. */
+function customBotDestinationRefusal(trigger: unknown): string | undefined {
+  if (isLegacyChatTrigger(trigger)) return CUSTOM_BOT_LEGACY_WATCHER_REFUSAL;
+  return undefined;
+}
+
+const PRIOR_PROCESS_AUTOMATION_NOTE =
+  'The app restarted. The dispatched work has completed or its saved target is no longer available. Check the saved outcome before taking further action.';
+
+/** Why a custom Bot's watcher ended without delivering (CAN-9532). */
+const CUSTOM_BOT_UNAVAILABLE_FAILURE =
+  'Bot unavailable: Bots is off, the Bot was archived or deleted, or the account changed.';
+const CUSTOM_BOT_CHAT_GONE_FAILURE =
+  'Bot chat unavailable: the chat this watcher wakes was deleted or archived.';
+
+function isLegacyChatTrigger(trigger: unknown): boolean {
+  return (
+    trigger === 'worktree_chat_completion' ||
+    trigger === 'standalone_chat_completion' ||
+    trigger === 'worktree_new_chat_started' ||
+    trigger === 'standalone_new_chat_started'
+  );
+}
+
+const CUSTOM_BOT_TERMINAL_CHAT_REFUSAL =
+  "This Bot chat uses the terminal interface, which can't receive watcher messages. Arm the watcher from a Bot chat that uses the chat interface.";
+const CUSTOM_BOT_CHAT_GONE_REFUSAL =
+  "This Bot chat was deleted or archived, so a watcher can't wake it. Arm the watcher from a Bot chat that is open.";
 
 class BotWatcherTargetUnavailableError extends ChatWatcherAccessError {
   constructor() {
@@ -1861,8 +1906,19 @@ class WatcherRowWrites {
   private readonly checks = new Map<string, readonly (() => true)[]>();
   private readonly published = new Set<string>();
   readonly refused = new Set<string>();
+  /** CAN-9532: refused custom Bot rows this write ends instead. */
+  readonly ended = new Set<string>();
+  private readonly sent = new Set<string>();
+  /** CAN-9572: the reason recorded with a refusal decided before this write. */
+  private readonly reasons = new Map<string, string>();
 
+  /** Whether this write admitted and keeps row `id` (an ended row is not). */
   has(id: string): boolean {
+    return this.checks.has(id) && !this.ended.has(id);
+  }
+
+  /** Whether this write stores row `id`: admitted, or ended. */
+  includes(id: string): boolean {
     return this.checks.has(id);
   }
 
@@ -1874,6 +1930,69 @@ class WatcherRowWrites {
     this.checks.delete(id);
     this.refused.add(id);
     return false;
+  }
+
+  /**
+   * CAN-9532: row `id` was already sent, so if its write is refused it ends
+   * as fired, not failed ({@link endRefusedCustomBotRow}).
+   */
+  noteSent(id: string): void {
+    this.sent.add(id);
+  }
+
+  /**
+   * CAN-9532: row `id`'s delivery was refused (for example its Bot chat is
+   * gone while its Bot is live), so this write ends it like a refused row
+   * ({@link endRefusedCustomBotRows}).
+   */
+  refuseDelivery(id: string): void {
+    this.refuse(id);
+  }
+
+  /**
+   * CAN-9572: row `id`'s refusal was already decided, with `reason`, so this
+   * write ends it ({@link endRefusedCustomBotRows}) and never checks its
+   * admission again: a Bot back by now can't turn it into a delivery.
+   */
+  endRecordedRefusal(id: string, reason: string): void {
+    this.reasons.set(id, reason);
+    this.refuse(id);
+  }
+
+  /**
+   * CAN-9532, the one place a refused custom Bot row write goes: the store
+   * write calls this before every publication attempt, so a refusal at
+   * `admit` and one at publication after staging end the same way, in any
+   * mutation. Each refused live custom Bot row takes its terminal transition
+   * ({@link endRefusedCustomBotRow}) and is stored without Bot admission;
+   * ending only makes it terminal and drops what it would deliver.
+   */
+  async endRefusedCustomBotRows(
+    file: AppAdvisorWatchersFile,
+    previousRows: ReadonlyMap<string, AppAdvisorWatcher>,
+  ): Promise<void> {
+    for (const id of Array.from(this.refused)) {
+      const stored = previousRows.get(id);
+      if (
+        !stored ||
+        !isCustomBotRow(stored) ||
+        COMPLETED_STATUSES.has(stored.status)
+      )
+        continue;
+      let row = file.watchers.find((watcher) => watcher.id === id);
+      if (!row) {
+        row = { ...stored };
+        file.watchers.push(row);
+      }
+      await endRefusedCustomBotRow(
+        row,
+        this.sent.has(id),
+        this.reasons.get(id),
+      );
+      this.refused.delete(id);
+      this.ended.add(id);
+      this.checks.set(id, []);
+    }
   }
 
   async admit(row: AppAdvisorWatcher, ...scopes: unknown[]): Promise<boolean> {
@@ -1890,7 +2009,7 @@ class WatcherRowWrites {
     destination: AppAdvisorWatcherDestination | undefined,
     values: readonly unknown[],
   ): Promise<boolean> {
-    if (this.refused.has(id)) return false;
+    if (this.refused.has(id) || this.ended.has(id)) return false;
     if (this.has(id)) return true;
     const checks: Array<() => true> = [];
     let resolved = false;
@@ -1976,7 +2095,7 @@ class WatcherRowWrites {
       const byId = new Map<string, unknown[]>();
       for (const row of rows) {
         const id = watcherStoreRowId(row);
-        if (id === undefined || !this.has(id) || staged.has(id)) continue;
+        if (id === undefined || !this.includes(id) || staged.has(id)) continue;
         const existing = byId.get(id);
         if (existing) existing.push(row);
         else byId.set(id, [row]);
@@ -4430,6 +4549,111 @@ async function resolveBotDestinationWorktreeId(
     destination.chatId,
   );
   return owner.entryId;
+}
+
+/**
+ * CAN-9532 (R2): why a watcher can't be armed for a custom Bot destination
+ * chat that can never take its message, if it can't. Delivery resolves the
+ * chat as {@link resolveBotDestinationWorktreeId} does, so a chat that
+ * resolution can't find (deleted or archived) is refused, and delivery
+ * refuses a Bot's terminal-backed chat (`deliverWithinScope`). Arming checks
+ * this before its asynchronous work and again at its commit write, so a
+ * chat gone meanwhile is refused too.
+ */
+async function customBotDestinationChatRefusal(
+  destination: AppAdvisorWatcherDestination,
+): Promise<string | undefined> {
+  if (!isCustomBotWatcherTarget(destination)) return undefined;
+  const worktreeId = await resolveBotDestinationWorktreeId(destination);
+  if (!worktreeId) return CUSTOM_BOT_CHAT_GONE_REFUSAL;
+  const tab = (
+    await readChatTabsFile(destination.projectId, worktreeId)
+  ).tabs.find((candidate) => candidate.id === destination.chatId);
+  return tab !== undefined && isTerminalBackedClaudeTab(tab)
+    ? CUSTOM_BOT_TERMINAL_CHAT_REFUSAL
+    : undefined;
+}
+
+/**
+ * CAN-9532: a pipeline, hook or (CAN-9572) automation-run row delivering to a
+ * custom Bot's chat. Such a row is armed only for a deliverable chat of a live,
+ * admitted Bot: when its admission is refused at fire or delivery time it
+ * ends ({@link endRefusedCustomBotRow}). Nothing of it is held or replayed.
+ * Chat watchers and GitHub rows keep their own admission retry.
+ */
+function isCustomBotRow(row: AppAdvisorWatcher): boolean {
+  return (
+    CUSTOM_BOT_ROW_TARGETS.has(row.target.kind) &&
+    isCustomBotWatcherTarget(row.destination)
+  );
+}
+
+const CUSTOM_BOT_ROW_TARGETS: ReadonlySet<string> = new Set([
+  'worktree_pipeline',
+  'worktree_hook',
+  'automation',
+]);
+
+/** Whether a custom Bot row's admission (every row write's) is refused now. */
+async function isRefusedCustomBotRow(row: AppAdvisorWatcher): Promise<boolean> {
+  if (!isCustomBotRow(row)) return false;
+  try {
+    return !(await new WatcherRowWrites().admit(row));
+  } catch {
+    return false;
+  }
+}
+
+/** Why a refused custom Bot row ended: its chat is gone, or its Bot isn't. */
+async function refusedCustomBotRowReason(
+  row: AppAdvisorWatcher,
+): Promise<string> {
+  try {
+    const botId = botIdForProjectId(row.destination.projectId);
+    if (botId && isBotsExperimentEnabled()) {
+      await ensureBotRegistryLoaded();
+      // Each throws for an archived or deleted Bot or a changed account.
+      requireBotWorkspace(botId);
+      await requireChatWatcherBotAccess(trustedRecipient(row.destination));
+      if (
+        captureLocalBotEffectAdmission(botId) &&
+        !(await resolveBotDestinationWorktreeId(row.destination))
+      )
+        return CUSTOM_BOT_CHAT_GONE_FAILURE;
+    }
+  } catch {
+    // An unreadable Bot or chat counts as unavailable.
+  }
+  return CUSTOM_BOT_UNAVAILABLE_FAILURE;
+}
+
+/**
+ * The terminal transition of a refused custom Bot row
+ * ({@link WatcherRowWrites.endRefusedCustomBotRows}): a row already sent
+ * ends as fired, any other as `delivery_failed` with the reason, and a row
+ * its mutation already made terminal keeps that status. Either way it drops
+ * what it would deliver, so no retry, Bots-on change or startup sends it. A scope cancellation marker stays, so that
+ * cancellation still removes the row.
+ */
+async function endRefusedCustomBotRow(
+  row: AppAdvisorWatcher,
+  sent: boolean,
+  recordedReason?: string,
+): Promise<void> {
+  const now = new Date().toISOString();
+  if (!COMPLETED_STATUSES.has(row.status)) {
+    row.firedAt = now;
+    if (sent) {
+      row.status = 'fired';
+      delete row.deliveryError;
+    } else {
+      row.status = 'delivery_failed';
+      row.deliveryError =
+        recordedReason ?? (await refusedCustomBotRowReason(row));
+    }
+  }
+  row.updatedAt = now;
+  delete row.pendingLocalDelivery;
 }
 
 /** Authorize arming with the context and resource graph delivery will check. */
@@ -9509,18 +9733,22 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       if (this.configured && generation === this.configurationGeneration) {
         await this.localScheduler.start();
       }
-      await this.resolvePriorProcessAutomationCorrelations(generation);
-      await this.resolveMissedAutomationRuns(generation);
-      // Preserve automation replay ordering before releasing reserved terminal evidence.
-      if (
-        pendingReservationIds.length > 0 &&
-        this.configured &&
-        generation === this.configurationGeneration
-      )
-        await this.reconcileInlineChatReservations(
-          generation,
-          pendingReservationIds,
-        );
+      try {
+        await this.resolvePriorProcessAutomationCorrelations(generation);
+        await this.resolveMissedAutomationRuns(generation);
+      } finally {
+        // Preserve automation replay ordering before releasing reserved
+        // terminal evidence; a failed automation catch-up still releases it.
+        if (
+          pendingReservationIds.length > 0 &&
+          this.configured &&
+          generation === this.configurationGeneration
+        )
+          await this.reconcileInlineChatReservations(
+            generation,
+            pendingReservationIds,
+          );
+      }
     })().catch((error) => {
       logMainProcessError('Failed to reconcile interrupted watchers:', error);
       if (generation === this.configurationGeneration)
@@ -10124,10 +10352,14 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     executionScope?: LocalWatcherScope,
     context?: { signal?: AbortSignal },
   ): Promise<AppAdvisorWatcherSummary> {
-    if (
-      [destination, executionScope].some(isCustomBotWatcherTarget) &&
-      isBotsExperimentEnabled()
-    )
+    // CAN-9532: a custom Bot's chat (a delegate of it included) can't
+    // schedule a wakeup or watch a command yet (CAN-9632).
+    if (isCustomBotWatcherTarget(destination) && isBotsExperimentEnabled())
+      throw new DiscoveryError(
+        'unsupported_action',
+        CUSTOM_BOT_LOCAL_WATCHER_REFUSAL,
+      );
+    if (isCustomBotWatcherTarget(executionScope) && isBotsExperimentEnabled())
       throw new DiscoveryError(
         'unsupported_action',
         CUSTOM_BOT_LEGACY_WATCHER_REFUSAL,
@@ -10868,19 +11100,21 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     destination: AppAdvisorWatcherDestination,
     context?: { toolUseId?: string; signal?: AbortSignal },
   ): Promise<SetupAppAdvisorWatchersResult> {
-    const rejectedIndex = input.watchers.findIndex(({ target }) =>
-      isCustomBotWatcherTarget(target),
+    const customBotDestination = isCustomBotWatcherTarget(destination);
+    const refusals = input.watchers.map(({ target, trigger }) =>
+      isCustomBotWatcherTarget(target)
+        ? CUSTOM_BOT_LEGACY_WATCHER_REFUSAL
+        : customBotDestination
+          ? customBotDestinationRefusal(trigger)
+          : undefined,
     );
-    if (
-      (isCustomBotWatcherTarget(destination) || rejectedIndex >= 0) &&
-      isBotsExperimentEnabled()
-    )
-      return {
-        ok: false,
-        error: CUSTOM_BOT_LEGACY_WATCHER_REFUSAL,
-        rejectedIndex: Math.max(0, rejectedIndex),
-      };
+    const rejectedIndex = refusals.findIndex((refusal) => refusal);
+    const refusal = refusals[rejectedIndex];
+    if (refusal && isBotsExperimentEnabled())
+      return { ok: false, error: refusal, rejectedIndex };
     await requireBotWorkspaceForProjectId(destination.projectId);
+    const chatRefusal = await customBotDestinationChatRefusal(destination);
+    if (chatRefusal) return { ok: false, error: chatRefusal, rejectedIndex: 0 };
     for (const watcher of input.watchers)
       await requireBotWorkspaceForWatcherTarget(watcher.target);
     checkRegistrationSignal(context?.signal);
@@ -11318,12 +11552,31 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
               };
           }
           if (changed) {
+            // CAN-9532 (R2): a Bot chat gone during registration is refused.
+            const commitRefusal =
+              await customBotDestinationChatRefusal(destination);
+            if (commitRefusal)
+              return { ok: false, error: commitRefusal, rejectedIndex: 0 };
             wait.phase('persistence');
             await this.writeFile(file, context?.signal, undefined, {
               rows: writes,
             });
             this.notifyChange(file.watchers);
           }
+          // CAN-9532: publication drops a row whose admission was revoked
+          // after staging (its Bot archived or deleted, or Bots turned off);
+          // report only rows that were committed. Results follow the entries.
+          const lostIndex = results.findIndex(
+            (result) =>
+              result.status === 'created' &&
+              writes.refused.has(result.watcher.id),
+          );
+          if (lostIndex >= 0)
+            return {
+              ok: false,
+              error: 'Watcher target is unavailable.',
+              rejectedIndex: lostIndex,
+            };
           wait.phase('response_projection');
           for (const result of results) {
             const row = file.watchers.find(
@@ -13986,7 +14239,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           }
         }
         if (matching.length === 0) {
-          if (withheld) {
+          // CAN-9572: the write still runs for a refused custom Bot row,
+          // which it ends (WatcherRowWrites.endRefusedCustomBotRows).
+          if (withheld || candidates.some(isCustomBotRow)) {
             await this.writeFile(file, undefined, undefined, { rows: writes });
             this.notifyChange(file.watchers);
           }
@@ -14105,7 +14360,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           }
         }
         if (watchers.length === 0) {
-          if (withheld) {
+          // CAN-9572: the write still runs for a refused custom Bot row,
+          // which it ends (WatcherRowWrites.endRefusedCustomBotRows).
+          if (withheld || candidates.some(isCustomBotRow)) {
             await this.writeFile(file, undefined, undefined, { rows: writes });
             this.notifyChange(file.watchers);
           }
@@ -14197,7 +14454,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           }
         }
         if (watchers.length === 0) {
-          if (withheld) {
+          // CAN-9572: the write still runs for a refused custom Bot row,
+          // which it ends (WatcherRowWrites.endRefusedCustomBotRows).
+          if (withheld || candidates.some(isCustomBotRow)) {
             await this.writeFile(file, undefined, undefined, { rows: writes });
             this.notifyChange(file.watchers);
           }
@@ -14278,9 +14537,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           PROCESS_STARTED_AT_MS
       )
         continue;
+      // CAN-9572: a refused custom Bot row whose work is complete ends with
+      // the refusal recorded here; one still waiting keeps waiting.
+      let complete = false;
       try {
         const writes = new WatcherRowWrites();
-        if (!(await writes.admit(watcher))) continue;
+        const admitted = await writes.admit(watcher);
+        if (!admitted && !isCustomBotRow(watcher)) continue;
         if (
           await automationCorrelationCanResume(
             watcher.runtimeState.pendingCorrelation,
@@ -14288,7 +14551,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         ) {
           // Usage/shutdown resume creates a new user message in the same provider
           // thread. The pre-restart turn id must not strand this correlation.
-          if (watcher.runtimeState.pendingCorrelation.chat?.turnUserMessageId) {
+          if (
+            admitted &&
+            watcher.runtimeState.pendingCorrelation.chat?.turnUserMessageId
+          ) {
             const runId = watcher.runtimeState.pendingCorrelation.runId;
             await this.enqueueMutation(
               async () => {
@@ -14326,8 +14592,17 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           }
           continue;
         }
+        complete = true;
         if (!this.configured || generation !== this.configurationGeneration)
           return;
+        if (!admitted) {
+          await this.endRefusedAutomationRun(
+            watcher,
+            await refusedCustomBotRowReason(watcher),
+            generation,
+          );
+          continue;
+        }
         const dispatched = await correlatedPipelineChatSend(
           watcher.runtimeState.pendingCorrelation,
         );
@@ -14336,17 +14611,72 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           return;
         await this.fireAutomationWatchersByIds(
           [watcher.id],
-          'The app restarted. The dispatched work has completed or its saved target is no longer available. Check the saved outcome before taking further action.',
+          PRIOR_PROCESS_AUTOMATION_NOTE,
           dispatched,
         );
       } catch (error) {
-        if (watcherAdmissionRefusal(error)) continue;
+        if (watcherAdmissionRefusal(error)) {
+          // CAN-9572: refused after its admission was read: the row ends
+          // with this refusal, not a later admission check.
+          if (complete && isCustomBotRow(watcher))
+            await this.endRefusedAutomationRun(
+              watcher,
+              await refusedCustomBotRowReason(watcher),
+              generation,
+            ).catch((endError: unknown) =>
+              logMainProcessError(
+                `Failed to reconcile automation watcher ${watcher.id}:`,
+                endError,
+              ),
+            );
+          continue;
+        }
         logMainProcessError(
           `Failed to reconcile automation watcher ${watcher.id}:`,
           error,
         );
       }
     }
+  }
+
+  /**
+   * CAN-9572: end a custom Bot automation row whose refusal startup recovery
+   * recorded, with that refusal's reason. The decision is final: this
+   * mutation ends the row only while it is still active on the same
+   * correlation, and never checks its admission again, so a Bot back after
+   * the decision can't turn it into a delivery.
+   */
+  private async endRefusedAutomationRun(
+    watcher: AppAdvisorWatcher,
+    reason: string,
+    generation: number,
+  ): Promise<void> {
+    if (watcher.runtimeState?.kind !== 'automation_run') return;
+    const { runId, recordedAt } = watcher.runtimeState.pendingCorrelation;
+    await this.enqueueMutation(
+      async () => {
+        if (!this.configured || generation !== this.configurationGeneration)
+          return;
+        const file = await this.readFile();
+        const current = file.watchers.find((entry) => entry.id === watcher.id);
+        if (
+          current?.status !== 'active' ||
+          current.runtimeState?.kind !== 'automation_run' ||
+          current.runtimeState.pendingCorrelation.runId !== runId ||
+          current.runtimeState.pendingCorrelation.recordedAt !== recordedAt
+        )
+          return;
+        const writes = new WatcherRowWrites();
+        writes.endRecordedRefusal(current.id, reason);
+        await this.writeFile(file, undefined, undefined, { rows: writes });
+        this.notifyChange(file.watchers);
+      },
+      undefined,
+      {
+        name: 'watcher.end_refused_automation_run',
+        scope: watcherOwnerScope(watcher.destination),
+      },
+    );
   }
 
   /**
@@ -14377,106 +14707,136 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     const { getAutomationsService } = await import('../automations/service');
     const automationsService = getAutomationsService();
     for (const watcher of pending) {
-      if (watcher.target.kind !== 'automation') continue;
-      const createdAtMs = Date.parse(watcher.createdAt);
-      if (!Number.isFinite(createdAtMs)) continue;
-      const lastObservedAtMs = Date.parse(watcher.firedAt ?? '');
-      const armedAtMs = Number.isFinite(lastObservedAtMs)
-        ? Math.max(createdAtMs, lastObservedAtMs)
-        : createdAtMs;
-      const automationId = watcher.target.automationId;
-      const archivedRuns = [];
-      let cursor: string | undefined;
-      do {
-        const page = await automationsService.listRuns({
+      if (!this.configured || generation !== this.configurationGeneration)
+        return;
+      // CAN-9572: one watcher's failed history read or replay never stops
+      // the others; startup retries it next time.
+      try {
+        await this.resolveMissedAutomationRun(watcher, automationsService);
+      } catch (error) {
+        logMainProcessError(
+          `Failed to replay a missed run for automation watcher ${watcher.id}:`,
+          error,
+        );
+      }
+    }
+  }
+
+  /** Replay the first run `watcher` missed, read in its own context. */
+  private async resolveMissedAutomationRun(
+    watcher: AppAdvisorWatcher,
+    automationsService: Pick<AutomationsService, 'listRuns'>,
+  ): Promise<void> {
+    if (watcher.target.kind !== 'automation') return;
+    const createdAtMs = Date.parse(watcher.createdAt);
+    if (!Number.isFinite(createdAtMs)) return;
+    const lastObservedAtMs = Date.parse(watcher.firedAt ?? '');
+    const armedAtMs = Number.isFinite(lastObservedAtMs)
+      ? Math.max(createdAtMs, lastObservedAtMs)
+      : createdAtMs;
+    const automationId = watcher.target.automationId;
+    // The watcher's own trusted context, bound at arming, authorizes its
+    // history read; never the current selection.
+    const callerContext =
+      watcher.executionContext === undefined
+        ? undefined
+        : parseWorkspaceContext(watcher.executionContext);
+    if (callerContext === null)
+      throw new Error('The watcher has an unreadable execution context.');
+    const archivedRuns = [];
+    let cursor: string | undefined;
+    do {
+      const page = await automationsService.listRuns(
+        {
           activityId: automationId,
           limit: 200,
           ...(cursor ? { cursor } : {}),
-        });
-        archivedRuns.push(...page.runs);
-        cursor = page.nextCursor ?? undefined;
-      } while (cursor);
-      const missedRuns = archivedRuns
-        .filter(
-          (run) =>
-            run.activityId === automationId &&
-            (run.status === 'success' ||
-              run.status === 'failure' ||
-              run.status === 'skipped' ||
-              run.status === 'canceled') &&
-            // `already_running` occurrence skips are deliberately never
-            // delivered in the live path (the in-flight run owns the
-            // watcher) — replaying one would consume the watcher with an
-            // outcome the design suppresses.
-            run.skipReason !== 'already_running' &&
-            typeof run.completedAt === 'string' &&
-            Date.parse(run.completedAt) > armedAtMs,
-        )
-        .sort(
-          (left, right) =>
-            Date.parse(left.completedAt ?? '') -
-            Date.parse(right.completedAt ?? ''),
-        );
-      const missed = missedRuns[0];
-      if (!missed) continue;
-      const executionContext = backgroundExecutionContextEnabled()
-        ? missed.executionContext
-        : undefined;
-      const status =
-        missed.status === 'success' ||
-        missed.status === 'failure' ||
-        missed.status === 'skipped' ||
-        missed.status === 'canceled'
-          ? missed.status
-          : 'failure';
-      const missedEvent: AppAdvisorAutomationRunEvent = {
-        kind: 'automation_run',
-        activityId: missed.activityId,
-        activityName: missed.activityName,
-        runId: missed.id,
-        ...(executionContext === undefined ? {} : { executionContext }),
-        manual: missed.manual,
-        status,
-        ...(missed.error ? { message: missed.error } : {}),
-        ...(missed.result ? { dispatched: { ...missed.result } } : {}),
-        completedAt: missed.completedAt ?? new Date().toISOString(),
-      };
-      const access = await this.appAdvisorPromptAccess(watcher, missedEvent);
-      if (access && !access.allowed) {
-        const latestMissed = missedRuns[missedRuns.length - 1];
-        await this.withholdAutomationRunWatcher(
-          watcher.id,
-          latestMissed?.completedAt,
-        );
-        continue;
-      }
-      // Restrict delivery to this watcher: the arm-time gate above is
-      // per-watcher, so a replayed run must never reach a watcher armed
-      // after it completed.
-      await this.handleAutomationRunEvent(missedEvent, {
-        restrictToWatcherIds: new Set([watcher.id]),
-        recoveringDispatch: true,
-        ...(missed.result &&
-        (await automationCorrelationCanResume(
-          buildAutomationRunCorrelation({
-            kind: 'automation_run',
-            activityId: missed.activityId,
-            activityName: missed.activityName,
-            runId: missed.id,
-            ...(executionContext === undefined ? {} : { executionContext }),
-            manual: missed.manual,
-            status,
-            completedAt: missed.completedAt ?? new Date().toISOString(),
-            dispatched: missed.result,
-          }) ?? {},
-        ))
-          ? {}
-          : {
-              restartRecoveryNote:
-                'The automation run completed while the watcher service was restarting. Check the saved dispatched work outcome.',
-            }),
-      });
+        },
+        callerContext,
+      );
+      archivedRuns.push(...page.runs);
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor);
+    const missedRuns = archivedRuns
+      .filter(
+        (run) =>
+          run.activityId === automationId &&
+          (run.status === 'success' ||
+            run.status === 'failure' ||
+            run.status === 'skipped' ||
+            run.status === 'canceled') &&
+          // `already_running` occurrence skips are deliberately never
+          // delivered in the live path (the in-flight run owns the
+          // watcher) — replaying one would consume the watcher with an
+          // outcome the design suppresses.
+          run.skipReason !== 'already_running' &&
+          typeof run.completedAt === 'string' &&
+          Date.parse(run.completedAt) > armedAtMs,
+      )
+      .sort(
+        (left, right) =>
+          Date.parse(left.completedAt ?? '') -
+          Date.parse(right.completedAt ?? ''),
+      );
+    const missed = missedRuns[0];
+    if (!missed) return;
+    const executionContext = backgroundExecutionContextEnabled()
+      ? missed.executionContext
+      : undefined;
+    const status =
+      missed.status === 'success' ||
+      missed.status === 'failure' ||
+      missed.status === 'skipped' ||
+      missed.status === 'canceled'
+        ? missed.status
+        : 'failure';
+    const missedEvent: AppAdvisorAutomationRunEvent = {
+      kind: 'automation_run',
+      activityId: missed.activityId,
+      activityName: missed.activityName,
+      runId: missed.id,
+      ...(executionContext === undefined ? {} : { executionContext }),
+      manual: missed.manual,
+      status,
+      ...(missed.error ? { message: missed.error } : {}),
+      ...(missed.result ? { dispatched: { ...missed.result } } : {}),
+      completedAt: missed.completedAt ?? new Date().toISOString(),
+    };
+    const access = await this.appAdvisorPromptAccess(watcher, missedEvent);
+    if (access && !access.allowed) {
+      const latestMissed = missedRuns[missedRuns.length - 1];
+      await this.withholdAutomationRunWatcher(
+        watcher.id,
+        latestMissed?.completedAt,
+      );
+      return;
     }
+    // Restrict delivery to this watcher: the arm-time gate above is
+    // per-watcher, so a replayed run must never reach a watcher armed
+    // after it completed.
+    await this.handleAutomationRunEvent(missedEvent, {
+      restrictToWatcherIds: new Set([watcher.id]),
+      recoveringDispatch: true,
+      ...(missed.result &&
+      (await automationCorrelationCanResume(
+        buildAutomationRunCorrelation({
+          kind: 'automation_run',
+          activityId: missed.activityId,
+          activityName: missed.activityName,
+          runId: missed.id,
+          ...(executionContext === undefined ? {} : { executionContext }),
+          manual: missed.manual,
+          status,
+          completedAt: missed.completedAt ?? new Date().toISOString(),
+          dispatched: missed.result,
+        }) ?? {},
+      ))
+        ? {}
+        : {
+            restartRecoveryNote:
+              'The automation run completed while the watcher service was restarting. Check the saved dispatched work outcome.',
+          }),
+    });
   }
 
   private async visibleSummaries(
@@ -14645,7 +15005,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         for (const watcher of candidates) {
           if (await writes.admit(watcher)) watchers.push(watcher);
         }
-        if (watchers.length === 0) {
+        // CAN-9532: the write still runs for a refused custom Bot row, which
+        // it ends (WatcherRowWrites.endRefusedCustomBotRows).
+        if (watchers.length === 0 && !candidates.some(isCustomBotRow)) {
           return [];
         }
         for (const watcher of watchers) {
@@ -15081,7 +15443,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       if (stableDeliveryId) throw error;
       if (!this.configured || generation !== this.configurationGeneration)
         return;
-      if (error instanceof WatcherPresenterUnavailableError) {
+      // CAN-9532: a custom Bot row refused at delivery ends with the reason,
+      // before any retry decision.
+      const refused =
+        isCustomBotRow(watcher) &&
+        (isWatcherRowRefusal(error) || (await isRefusedCustomBotRow(watcher)));
+      if (!refused && error instanceof WatcherPresenterUnavailableError) {
         if (isChatWatcher(watcher) && !priorQueueHandoff)
           this.unsubmittedChatDeliveries.add(deliveryId);
         this.presenterHeldWatcherIds.add(watcher.id);
@@ -15101,9 +15468,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         this.scheduleCanonicalDeliveryRetry();
         return;
       }
-      const message = error instanceof Error ? error.message : String(error);
-      if (decision.consume) {
-        await this.markDeliveryFailed(watcher.id, message);
+      const message = refused
+        ? await refusedCustomBotRowReason(watcher)
+        : error instanceof Error
+          ? error.message
+          : String(error);
+      if (decision.consume || refused) {
+        await this.markDeliveryFailed(watcher.id, message, refused);
       } else {
         await this.markActiveAfterDelivery(watcher.id, message);
       }
@@ -15870,9 +16241,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         const file = await this.readFile();
         const watcher = file.watchers.find((entry) => entry.id === id);
         const writes = new WatcherRowWrites();
-        if (!watcher || !(await writes.admit(watcher))) {
-          return;
-        }
+        if (!watcher) return;
+        // CAN-9532: a refused custom Bot row is still written; it was sent,
+        // so it ends as fired (WatcherRowWrites.endRefusedCustomBotRows).
+        writes.noteSent(watcher.id);
+        if (!(await writes.admit(watcher)) && !isCustomBotRow(watcher)) return;
         wait.attributeOwner(watcherOwnerScope(watcher.destination));
         const now = new Date().toISOString();
         if (isChatWatcher(watcher) && watcher.pendingLocalDelivery)
@@ -15902,9 +16275,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         const file = await this.readFile();
         const watcher = file.watchers.find((entry) => entry.id === id);
         const writes = new WatcherRowWrites();
-        if (!watcher || !(await writes.admit(watcher))) {
-          return;
-        }
+        if (!watcher) return;
+        // CAN-9532: a refused custom Bot row is still written, which ends
+        // it (WatcherRowWrites.endRefusedCustomBotRows); without an error
+        // its delivery was sent.
+        if (!deliveryError) writes.noteSent(watcher.id);
+        if (!(await writes.admit(watcher)) && !isCustomBotRow(watcher)) return;
         wait.attributeOwner(watcherOwnerScope(watcher.destination));
         const now = new Date().toISOString();
         const pending = watcher.pendingLocalDelivery;
@@ -15985,15 +16361,20 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   private async markDeliveryFailed(
     id: string,
     deliveryError: string,
+    refused = false,
   ): Promise<void> {
     await this.enqueueMutation(
       async (wait) => {
         const file = await this.readFile();
         const watcher = file.watchers.find((entry) => entry.id === id);
         const writes = new WatcherRowWrites();
-        if (!watcher || !(await writes.admit(watcher))) {
-          return;
-        }
+        if (!watcher) return;
+        // CAN-9532: a refused custom Bot row is still written, which ends
+        // it (WatcherRowWrites.endRefusedCustomBotRows); so is one whose
+        // delivery was refused while its admission holds.
+        if (!(await writes.admit(watcher)) && !isCustomBotRow(watcher)) return;
+        if (refused && isCustomBotRow(watcher))
+          writes.refuseDelivery(watcher.id);
         wait.attributeOwner(watcherOwnerScope(watcher.destination));
         const now = new Date().toISOString();
         // delivery_failed is terminal: nothing may replay its delivery later.
@@ -16368,7 +16749,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       return (
         id !== undefined &&
         removedLegacyDelegateIds.has(id) &&
-        (rowWrites?.has(id) ?? true)
+        (rowWrites?.includes(id) ?? true)
       );
     };
     const rawLegacyDelegates = (snapshot?.legacyDelegateRows ?? []).filter(
@@ -16410,9 +16791,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           (row) => [row.id, row],
         ),
       );
+      await rowWrites.endRefusedCustomBotRows(file, previousRows);
       const retainedIds = new Set(file.watchers.map(({ id }) => id));
       file.watchers = file.watchers.flatMap((row) =>
-        rowWrites.has(row.id) ? [row] : (previousRows.get(row.id) ?? []),
+        rowWrites.includes(row.id) ? [row] : (previousRows.get(row.id) ?? []),
       );
       for (const id of rowWrites.refused) {
         const row = previousRows.get(id);
@@ -16440,11 +16822,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       previousSidecar.filter(isPersistedWatcher).map((row) => row.id),
     );
     const inLegacy = (row: AppAdvisorWatcher): boolean =>
-      rowWrites && !rowWrites.has(row.id)
+      rowWrites && !rowWrites.includes(row.id)
         ? oldLegacyIds.has(row.id)
         : !isCanonicalChatWatcherTrigger(row.trigger);
     const inCanonical = (row: AppAdvisorWatcher): boolean =>
-      rowWrites && !rowWrites.has(row.id)
+      rowWrites && !rowWrites.includes(row.id)
         ? oldCanonicalIds.has(row.id)
         : isCanonicalChatWatcherTrigger(row.trigger);
     // A pending row is inert in either file, so it needs no batch witness.
@@ -16579,7 +16961,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     ];
     for (const row of lifecycleRows) {
       if (
-        (rowWrites === undefined || rowWrites.has(row.id)) &&
+        (rowWrites === undefined || rowWrites.includes(row.id)) &&
         row.chatDeliveryId &&
         receiptIds.has(row.chatDeliveryId) &&
         (recipientDelegationId(row) !== undefined ||

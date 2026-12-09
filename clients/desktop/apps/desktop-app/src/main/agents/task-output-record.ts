@@ -10,9 +10,12 @@ const MAX_RECORDS = 64;
 const MAX_RECEIPT_CHARS = 4096;
 const RECEIPT =
   /ID: ([A-Za-z0-9](?:[\w.-]*[\w-])?)\)?[^\n]*?Output is being written to:? ((?:[A-Za-z]:\\|\/)[^\n]*)/g;
-/** The provider's whole closing sentence, only where it ends the line. */
+/**
+ * The provider's closing sentence, with whatever its current wording adds
+ * after it on the line ("To check interim output, ..."), the last one taken.
+ */
 const CLOSING =
-  /^([^\n]*)\s+You will be notified (?:automatically )?when it completes\.?\s*$/;
+  /^([^\n]*)\s+You will be notified (?:automatically )?when it completes\.?(?:\s[^\n]*)?$/;
 
 /** The path: up to that sentence, or the whole line, less a final period. */
 const receiptPath = (rest: string): string =>

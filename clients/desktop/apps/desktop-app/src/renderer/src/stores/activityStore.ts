@@ -1967,6 +1967,7 @@ function liveTaskRow(
   return {
     ...restored,
     taskId: task.taskId,
+    runId: restored.runId ?? task.runId,
     lastDescription: task.phase ?? task.description,
     status: 'running',
     canStop: task.stoppable !== false,
@@ -2021,10 +2022,18 @@ function settlePairedTask(
       const revive =
         !isTerminalProcessStatus(row.status) ||
         (row.stoppedByRead === true && row.status === 'stopped');
-      if (revive && (row.status !== 'running' || row.taskId !== task.taskId)) {
+      // A row its receipt hasn't reached takes the run id this read names.
+      const runId = row.runId ?? task.runId;
+      if (
+        revive &&
+        (row.status !== 'running' ||
+          row.taskId !== task.taskId ||
+          row.runId !== runId)
+      ) {
         const revived: BackgroundProcess = {
           ...row,
           taskId: task.taskId,
+          runId,
           status: 'running',
           updatedAt: timestamp,
         };
@@ -4156,8 +4165,36 @@ registerLoadedChangedFilesRefresh(async (projectId, worktreeId, options) => {
 });
 
 setLiveBackgroundTaskPushHandler((previous, next) => {
-  // A paired computer's pushes feed only the live-task mirror (CAN-7777).
-  if (isPairedComputerId(next.projectId)) return;
+  // A paired computer's pushes feed only the live-task mirror (CAN-7777),
+  // and give a row the run id a later receipt names (CAN-9441).
+  if (isPairedComputerId(next.projectId)) {
+    const runIds = new Map(
+      next.liveTasks.flatMap((task) =>
+        task.runId === undefined ? [] : [[task.taskId, task.runId] as const],
+      ),
+    );
+    const key = worktreeKey(next.projectId, next.worktreeId);
+    const adopts = (row: BackgroundProcess): boolean =>
+      row.chatId === next.chatId &&
+      row.runId === undefined &&
+      row.taskId !== undefined &&
+      runIds.has(row.taskId);
+    useActivityStore.setState((state) => {
+      const rows = state.bgProcesses[key];
+      if (rows?.some(adopts) !== true) return state;
+      return {
+        bgProcesses: {
+          ...state.bgProcesses,
+          [key]: rows.map((row) =>
+            adopts(row) && row.taskId !== undefined
+              ? { ...row, runId: runIds.get(row.taskId) }
+              : row,
+          ),
+        },
+      };
+    });
+    return;
+  }
   useActivityStore.getState().applyLiveBackgroundTaskPush(previous, next);
 });
 

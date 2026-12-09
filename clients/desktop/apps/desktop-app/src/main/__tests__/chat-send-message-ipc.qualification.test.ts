@@ -141,6 +141,11 @@ jest.mock('../feature-flags', () => ({
     onSnapshotChanged: () => (): void => undefined,
   }),
 }));
+const mockOrganizationProjectsAvailable = jest.fn(() => true);
+jest.mock('../local-only/hosted-features', () => ({
+  ...jest.requireActual<object>('../local-only/hosted-features'),
+  organizationProjectsAvailable: () => mockOrganizationProjectsAvailable(),
+}));
 jest.mock('../ipc/register', () => ({
   registerIpcHandler: jest.fn(),
 }));
@@ -3145,9 +3150,9 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
           },
         ],
       });
-      // A local Agent outside organization projects, which this suite's
-      // flag stand-in would otherwise turn on for every flag.
-      mockCursorFlagEnabled.mockReturnValue(false);
+      // A local Agent outside organization projects (a build without them),
+      // which this suite otherwise has.
+      mockOrganizationProjectsAvailable.mockReturnValue(false);
       // The settings check lets the send through to its own Agent admission,
       // which runs after it and refuses this fixture's Agent (the suite has
       // no Agent definitions). A settings refusal answers refusedSend instead.
@@ -3206,7 +3211,7 @@ describe('chat:send-message IPC qualification (CAN-5897)', () => {
         },
       });
     } finally {
-      mockCursorFlagEnabled.mockReturnValue(true);
+      mockOrganizationProjectsAvailable.mockReturnValue(true);
       initAiGatewayModels([], []);
       initAgentModels([]);
       mockReadChatTabsFile.mockReset();

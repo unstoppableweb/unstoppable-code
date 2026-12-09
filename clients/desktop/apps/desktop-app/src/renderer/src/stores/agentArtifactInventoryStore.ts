@@ -5,9 +5,8 @@ import type {
   CapabilityTileLiveState,
   CapabilityTileReceipt,
 } from '@canopy/ui-shared/components';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from './featureFlagsStore';
 import { useWorkspaceContextStore } from './workspaceContextStore';
+import { organizationProjectsAvailable } from '@/hooks/useCanopyOrgProjectsEnabled';
 
 type Availability = NonNullable<CapabilityTileLiveState['availability']>;
 interface InventorySnapshot {
@@ -39,9 +38,7 @@ export function artifactInventoryScope(): {
   return {
     generation: useWorkspaceContextStore.getState().appliedGeneration,
     // Filtered inventories cannot prove that another context's item was deleted.
-    complete: !useFeatureFlagsStore
-      .getState()
-      .isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key),
+    complete: !organizationProjectsAvailable(),
   };
 }
 

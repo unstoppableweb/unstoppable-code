@@ -7,6 +7,7 @@ import { linuxUpdateCopy } from '@canopy/desktop-shared/lib/linux-update-copy';
 import { getCanopyReleaseFlavor } from '../lib/app-identity';
 import { detectLinuxInstallSource } from './linux-manual-update';
 
+const PAMAC_MANAGER_PATH = '/usr/bin/pamac-manager';
 const UPDATE_MANAGER_PATH = '/usr/bin/update-manager';
 const DESKTOP_SESSION_VARIABLES = [
   'DISPLAY',
@@ -36,26 +37,50 @@ function desktopSessionEnvironment(): NodeJS.ProcessEnv {
   return env;
 }
 
-export async function systemUpdaterAvailable(): Promise<boolean> {
+type SystemUpdater = 'update-manager' | 'pamac-manager';
+
+function systemUpdaterPath(updater: SystemUpdater): string {
+  return updater === 'pamac-manager' ? PAMAC_MANAGER_PATH : UPDATE_MANAGER_PATH;
+}
+
+export async function availableSystemUpdater(confirmedPacman?: {
+  packageName: string;
+  ownedPath: string;
+}): Promise<SystemUpdater | null> {
   try {
-    if (hostPlatformOperatingSystem() !== 'linux') return false;
-    if (!linuxUpdateCopy(BRAND, getCanopyReleaseFlavor()).apt) return false;
-    if ((await detectLinuxInstallSource()).kind !== 'deb') return false;
-    if (!(await stat(UPDATE_MANAGER_PATH)).isFile()) return false;
-    await access(UPDATE_MANAGER_PATH, constants.X_OK);
-    return true;
+    if (hostPlatformOperatingSystem() !== 'linux') return null;
+    const { apt, pacman } = linuxUpdateCopy(BRAND, getCanopyReleaseFlavor());
+    if (!apt && !pacman) return null;
+    // A confirmed install may still report Pamac during a database gap.
+    // The launch path does not pass confirmation: it rechecks eligibility.
+    const kind = confirmedPacman
+      ? 'pacman'
+      : (await detectLinuxInstallSource()).kind;
+    const updater =
+      kind === 'deb' && apt
+        ? 'update-manager'
+        : kind === 'pacman' && pacman
+          ? 'pamac-manager'
+          : null;
+    if (updater === null) return null;
+    const path = systemUpdaterPath(updater);
+    if (!(await stat(path)).isFile()) return null;
+    await access(path, constants.X_OK);
+    return updater;
   } catch {
-    return false;
+    return null;
   }
 }
 
 /** "Opened" means the process started, not that its GTK window connected. */
 export async function openLinuxSystemUpdater(): Promise<{ opened: boolean }> {
-  if (!(await systemUpdaterAvailable())) return { opened: false };
+  const updater = await availableSystemUpdater();
+  if (updater === null) return { opened: false };
+  const args = updater === 'pamac-manager' ? ['--updates'] : [];
 
   return new Promise((resolve) => {
     try {
-      const child = spawn(UPDATE_MANAGER_PATH, [], {
+      const child = spawn(systemUpdaterPath(updater), args, {
         detached: true,
         stdio: 'ignore',
         env: desktopSessionEnvironment(),

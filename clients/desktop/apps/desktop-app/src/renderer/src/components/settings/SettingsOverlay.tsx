@@ -1,5 +1,4 @@
 import { sidebarPageTransitionDelay } from '@/components/sidebar/sidebar-page-transition';
-import { useCodeGraphExperimentEnabled } from '@/hooks/useCodeGraphExperimentEnabled';
 import { useClaudeSettingsAvailable } from '@/lib/claude-settings-availability';
 import { localPlatform } from '@/lib/local-platform';
 import { useNavigationStore } from '@/stores/navigationStore';
@@ -46,8 +45,6 @@ import { beginSettingsScrollTarget } from './settings-scroll-target';
 import { SettingsSectionNavigationContext } from './settings-section-navigation';
 import { resolveSettingsSection } from './settings-section-resolution';
 import { settingsSectionAlias } from './catalog';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 
 /** Every page's code loader, so Settings can fetch them all ahead of use. */
 const settingsPageLoaders: (() => Promise<unknown>)[] = [];
@@ -267,7 +264,6 @@ function SettingsOverlayImpl({
   initialSection,
 }: SettingsOverlayProps): JSX.Element {
   const claudeSettingsAvailable = useClaudeSettingsAvailable();
-  const codeGraphExperimentEnabled = useCodeGraphExperimentEnabled();
   // Early access: the inset window layout, like the main window's.
 
   // Remote access settings describe the computer in front of the user, so
@@ -296,9 +292,6 @@ function SettingsOverlayImpl({
   // Hosted account and organization settings, when this window offers them.
   const hostedClient = useHostedSettingsClient();
   const hostedSettingsAvailable = hostedClient !== null;
-  const voiceEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyVoiceFeatures.key),
-  );
   const resolveVisibleSection = useCallback(
     (section: SettingsSection | undefined): SettingsSection => {
       // Experiments is always reachable: managed delegation and faster
@@ -306,21 +299,13 @@ function SettingsOverlayImpl({
       // the tab is never empty even when every flagged experiment is off.
       const resolved = resolveSettingsSection(section, localPlatform(), {
         claudeSettingsAvailable,
-        codeGraphEnabled: codeGraphExperimentEnabled,
         remoteAccessEnabled: remoteAccessResolvable,
         hostedSettingsAvailable,
-        voiceEnabled,
       });
       // A section that left the rail opens the tab that holds its rows.
       return settingsSectionAlias(resolved)?.tab ?? resolved;
     },
-    [
-      claudeSettingsAvailable,
-      codeGraphExperimentEnabled,
-      remoteAccessResolvable,
-      hostedSettingsAvailable,
-      voiceEnabled,
-    ],
+    [claudeSettingsAvailable, remoteAccessResolvable, hostedSettingsAvailable],
   );
   const [activeSection, setActiveSection] = useState<SettingsSection>(() =>
     resolveVisibleSection(initialSection),
@@ -642,7 +627,6 @@ function SettingsOverlayImpl({
               hostedSettingsAvailable ? renderHostedRail : undefined
             }
             localSelected={hostedLocation === null}
-            codeGraphEnabled={codeGraphExperimentEnabled}
             claudeSettingsAvailable={claudeSettingsAvailable}
             remoteAccessEnabled={remoteAccessEnabled}
             width={sidebarWidth}

@@ -30,6 +30,8 @@ import { readCanopyCloudAccountWithStatus } from '../lib/canopy-cloud-account-st
 import {
   assertPipelineContext,
   assertPipelineContextSnapshot,
+  createPipelineContextTargetResolver,
+  type PipelineContextTargetResolver,
   pipelineContextSnapshot,
   pipelineResourceContextEnabled,
 } from './resource-lanes';
@@ -68,12 +70,14 @@ export async function assertStoredPipelineContext(
   localId: string,
   projectId?: string,
   executionContext?: string,
+  resolveTarget?: PipelineContextTargetResolver,
 ): Promise<void> {
   if (!pipelineResourceContextEnabled()) return;
   await assertPipelineContext(
     await readStoredPipelineContext(localId, executionContext),
     projectId,
     executionContext,
+    resolveTarget,
   );
 }
 
@@ -196,10 +200,17 @@ export async function filterStoredPipelineContexts<T extends { id: string }>(
 ): Promise<T[]> {
   if (!pipelineResourceContextEnabled()) return rows;
   const snapshot = await pipelineContextSnapshot();
+  // Every row is checked against the same project: read its target once.
+  const resolveTarget = createPipelineContextTargetResolver();
   const allowed = await Promise.all(
     rows.map(async (row): Promise<boolean> => {
       try {
-        await assertStoredPipelineContext(row.id, projectId);
+        await assertStoredPipelineContext(
+          row.id,
+          projectId,
+          undefined,
+          resolveTarget,
+        );
         return true;
       } catch {
         return false;

@@ -344,6 +344,11 @@ export interface ChatInputAttempt<Payload = unknown> {
   itemId?: string;
   rootUserMessageId?: string;
   /**
+   * The host queue row a steer's claim took. Its copy never returns to the
+   * queue; only an explicit restore queues the input again (CAN-8967).
+   */
+  queueId?: string;
+  /**
    * The provider session (Claude SDK session id, Codex thread id) and, for
    * Codex, the turn this steer could land in; recorded before provider I/O.
    */

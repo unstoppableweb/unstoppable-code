@@ -15,6 +15,8 @@ export interface DiagramCanvasNode {
   readonly selected?: boolean;
   readonly ariaLabel?: string;
   readonly testId?: string;
+  /** Classes for the node's wrapper, e.g. a session replay mask. */
+  readonly className?: string;
 }
 
 /** A left-to-right connection from `source`'s right edge to `target`'s left edge. */
@@ -25,6 +27,8 @@ export interface DiagramCanvasEdge {
   readonly dashed?: boolean;
   /** Short caption drawn on the edge, such as the hidden parents it skips. */
   readonly label?: string;
+  /** Class on the edge's group, which also holds its label. */
+  readonly className?: string;
 }
 
 export interface DiagramCanvasViewportSize {

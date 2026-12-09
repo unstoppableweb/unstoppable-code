@@ -15,7 +15,6 @@ import {
 import { ShareBudgetPushAction } from './ShareBudgetPushAction';
 import { ShareScopeDetails } from './ShareScopeDetails';
 import type { UseSharePreviewResult } from './useSharePreview';
-import { useCanopyDesktopStartPageEnabled } from '@/hooks/useCanopyDesktopStartPageEnabled';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { openStartPageSettings } from '@/lib/start-page/save-start-page';
 import {
@@ -68,7 +67,6 @@ export function ShareScopePanel({
   // render of every open, and a conditional hook would violate the rules of
   // hooks on the render where it resolves.
   const runSharingSupported = useCanopyDesktopSharedContainerRunEnabled();
-  const startPageEnabled = useCanopyDesktopStartPageEnabled();
 
   if (!share.preview) {
     if (!share.previewFailed) return null;
@@ -135,7 +133,7 @@ export function ShareScopePanel({
         </Stack>
       )}
 
-      {startPageEnabled && share.preview.startPage && (
+      {share.preview.startPage && (
         <Surface variant="outline" data-testid="shared-container-start-page">
           <div className="flex flex-col gap-1 px-3 py-2 text-xs fg-secondary">
             <div>

@@ -148,7 +148,7 @@ export const REMOTE_EVENTS = {
  * Version 1 is every release before this check. After a bump, run
  * `pnpm run remote-control:contract:write`; see docs/remote-control-protocol.md.
  */
-export const REMOTE_PROTOCOL_VERSION = 31;
+export const REMOTE_PROTOCOL_VERSION = 32;
 
 /**
  * The first protocol a host takes a delivery row's `editToken` at (CAN-8815).
@@ -613,6 +613,17 @@ export const HelloResultSchema = z.object({
        * workflow run by its ids (CAN-9286). Absent means unsupported.
        */
       chatWorkflowRuns: z.boolean().optional(),
+      /**
+       * The host serves a browser
+       * `activity:read-chat-workflow-agent-transcript`, a workflow agent's
+       * transcript by its chat's ids (CAN-9286). Absent means unsupported.
+       */
+      chatWorkflowAgentTranscripts: z.boolean().optional(),
+      /**
+       * The host takes a browser plan approval's `expectedTrackedPlanRevision`
+       * guard (CAN-9483). Absent means unsupported: send it without.
+       */
+      planApprovalRevision: z.boolean().optional(),
       /**
        * The host serves `secret-request.settle` to this controller. Absent
        * means unsupported.

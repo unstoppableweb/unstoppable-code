@@ -1,5 +1,3 @@
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useEffect, useState } from 'react';
 import { subscribePreferencesUpdated } from '@/lib/preferences-events';
 
@@ -12,19 +10,16 @@ let lastKnownAvailable: boolean | undefined;
 /**
  * Tri-state availability (installed and on): `undefined` until the first
  * status read settles, so billing readiness never treats a pending read as
- * "not set up". The harness flag being off settles `false` straight away.
+ * "not set up". A caller that is not enabled settles `false` straight away.
  */
 export function useCopilotChatAvailability(
   enabled: boolean,
 ): boolean | undefined {
-  const copilotHarnessEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarness.key),
-  );
   const [available, setAvailable] = useState<boolean | undefined>(
     lastKnownAvailable,
   );
   useEffect(() => {
-    if (!enabled || !copilotHarnessEnabled) return;
+    if (!enabled) return;
     let mounted = true;
     let revision = 0;
     const refresh = (): void => {
@@ -60,8 +55,8 @@ export function useCopilotChatAvailability(
       offLocal();
       offHost();
     };
-  }, [enabled, copilotHarnessEnabled]);
-  if (!enabled || !copilotHarnessEnabled) return false;
+  }, [enabled]);
+  if (!enabled) return false;
   return available;
 }
 

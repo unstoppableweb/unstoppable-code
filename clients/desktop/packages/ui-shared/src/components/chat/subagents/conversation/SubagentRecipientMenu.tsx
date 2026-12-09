@@ -23,6 +23,7 @@ import {
   subagentStatusLabel,
 } from '../subagent-copy';
 import { SUBAGENT_RECIPIENT_CANNOT_MESSAGE_LABEL } from './conversation-copy';
+import { REPLAY_MASK_CLASS } from '../../../../lib/replay-privacy';
 
 export interface SubagentRecipientMenuProps {
   readonly open: boolean;
@@ -124,7 +125,9 @@ export function SubagentRecipientMenu({
                 )}
               </PickerOptionLeading>
               <PickerOptionContent>
-                <PickerOptionLabel>{recipient.title}</PickerOptionLabel>
+                <PickerOptionLabel>
+                  <span className={REPLAY_MASK_CLASS}>{recipient.title}</span>
+                </PickerOptionLabel>
                 <PickerOptionDescription>
                   {subagentRecipientRelationLabel(recipient)} ·{' '}
                   {recipientStatus(recipient, rootBusy)}

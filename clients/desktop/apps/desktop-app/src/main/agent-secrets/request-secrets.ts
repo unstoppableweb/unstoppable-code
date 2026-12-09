@@ -34,7 +34,6 @@ import { logMainProcessWarn } from '../lib/main-process-logging';
 import { isRecord } from '../lib/type-guards';
 import { sendToWindow, type SendableBrowserWindow } from '../lib/window-send';
 import { getChatSecretStore, type ChatSecretScope } from './chat-secret-store';
-import { isAgentSecretRequestsEnabled } from './feature-gate';
 import {
   beginSettlingSecretRequest,
   declineWaitingSecretRequest,
@@ -76,13 +75,6 @@ const SECRET_REQUEST_AGENT_NAMES: Partial<Record<AgentProviderType, string>> = {
 /** The agent's name for a provider's secret tools, or "The agent". */
 export function secretToolAgentName(providerType: AgentProviderType): string {
   return SECRET_REQUEST_AGENT_NAMES[providerType] ?? 'The agent';
-}
-
-export class SecretRequestUnavailableError extends Error {
-  constructor() {
-    super('Secret requests are unavailable in this session.');
-    this.name = 'SecretRequestUnavailableError';
-  }
 }
 
 export interface RequestSecretsHost {
@@ -187,8 +179,6 @@ export async function requestSecrets(
   input: RequestSecretsInput,
   options: { toolUseId?: string; signal?: AbortSignal } = {},
 ): Promise<RequestSecretsResult> {
-  if (!isAgentSecretRequestsEnabled())
-    throw new SecretRequestUnavailableError();
   const store = getChatSecretStore();
   const names = input.secrets.map((secret) => secret.name);
   const held = new Set(await store.heldNames(host.scope, names));
@@ -464,8 +454,6 @@ export async function submitSecretRequest(
   submission: SecretRequestSubmitRequest,
   options: SecretRequestAnswerOptions = {},
 ): Promise<SecretRequestSettleResponse> {
-  if (!isAgentSecretRequestsEnabled())
-    return refused('Secret requests are turned off.');
   const { requestId } = submission;
   const began = beginSettlingSecretRequest(requestId, 'submit');
   if (began === 'busy' || began === 'declining')

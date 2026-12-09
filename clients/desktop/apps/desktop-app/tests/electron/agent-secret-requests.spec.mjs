@@ -116,16 +116,9 @@ test.describe('agent secret requests', () => {
       },
     });
 
-    // E2E builds seed the LaunchDarkly-unavailable defaults, where the flag
-    // is off; opt in as a configured flag would.
     const { electronApp } = await withBundledBinaryOverridesScrubbed(() =>
       launchCanopy({
         userDataDir,
-        env: {
-          CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
-            'canopy-shared-agent-secret-requests': true,
-          }),
-        },
       }),
     );
     let closed = false;
@@ -263,11 +256,6 @@ test.describe('agent secret requests', () => {
     const { electronApp } = await withBundledBinaryOverridesScrubbed(() =>
       launchCanopy({
         userDataDir,
-        env: {
-          CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
-            'canopy-shared-agent-secret-requests': true,
-          }),
-        },
       }),
     );
     let closed = false;
@@ -386,11 +374,6 @@ test.describe('agent secret requests', () => {
     const { electronApp } = await withBundledBinaryOverridesScrubbed(() =>
       launchCanopy({
         userDataDir,
-        env: {
-          CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
-            'canopy-shared-agent-secret-requests': true,
-          }),
-        },
       }),
     );
     let closed = false;
@@ -528,11 +511,6 @@ test.describe('agent secret requests', () => {
     const { electronApp } = await withBundledBinaryOverridesScrubbed(() =>
       launchCanopy({
         userDataDir,
-        env: {
-          CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
-            'canopy-shared-agent-secret-requests': true,
-          }),
-        },
       }),
     );
     try {
@@ -675,11 +653,6 @@ async function startSecretChat({ marker, mode, steps, observers }) {
   const { electronApp } = await withBundledBinaryOverridesScrubbed(() =>
     launchCanopy({
       userDataDir,
-      env: {
-        CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
-          'canopy-shared-agent-secret-requests': true,
-        }),
-      },
     }),
   );
   const window = await electronApp.firstWindow();

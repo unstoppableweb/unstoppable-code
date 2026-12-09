@@ -1,4 +1,3 @@
-import { isAntigravityHarnessEnabled } from '../antigravity/feature-flag';
 import { requestDesktopSessionSnapshotInvalidation } from '../services/desktop-session-snapshot-invalidation';
 import { peekCopilotRuntimeAvailability } from '../copilot/runtime-availability';
 import { peekCursorRuntimeAvailability } from '../cursor/runtime-availability';
@@ -189,9 +188,6 @@ export const modelHarnessAssignmentController = {
     if (input.harness === 'cursor') {
       // Runtime status is local filesystem/provider plumbing. Defer that graph
       // until a Cursor assignment is requested; native assignments stay light.
-      const { assertCursorHarnessEnabled } =
-        await import('../cursor/feature-flag');
-      assertCursorHarnessEnabled();
       const { cursorConnectionStatus } =
         await import('../cursor/runtime-status');
       const status = await cursorConnectionStatus();
@@ -311,13 +307,9 @@ function buildSnapshotFromOllamaModels(
     ...(hasDiscoveredAccountModelCatalog('opencode') && {
       opencode: getOpenCodeModelEntries(),
     }),
-    ...(isAntigravityHarnessEnabled()
-      ? {
-          antigravity: getAntigravityModelEntries(),
-          antigravitySignIn: peekAntigravitySignIn(),
-          antigravityDiscovery: peekAntigravityDiscovery(),
-        }
-      : { antigravity: [] }),
+    antigravity: getAntigravityModelEntries(),
+    antigravitySignIn: peekAntigravitySignIn(),
+    antigravityDiscovery: peekAntigravityDiscovery(),
     claude: claudeEntries,
     codex: codexEntries,
     ollama: ollamaModels,

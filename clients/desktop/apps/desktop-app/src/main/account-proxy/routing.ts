@@ -21,7 +21,6 @@ import {
 import { getModelGatewayRequirementForOwner } from '../lib/model-gateway-state';
 import { recordAccountProxyResponse } from './attribution';
 import { ACCOUNT_PROXY_CODEX_PROVIDER_ID } from './codex-provider';
-import { isAccountProxyFlagEnabled } from './feature-flag';
 import { ACCOUNT_PROXY_OPEN_SERVER_TOKEN } from './client-key';
 import {
   accountProxyClientKeyVersion,
@@ -95,8 +94,6 @@ async function checkAccountProxySessionRoute(
   requireKnownAbsence = false,
   allowRepair = true,
 ): Promise<AccountProxyRouteTarget | null> {
-  // Cheap checks first: with the flag off this costs a session nothing.
-  if (!isAccountProxyFlagEnabled()) return null;
   // Local models stay on this device.
   if (isOllamaModel(options.model)) return null;
   if (resolveGatewayModelEntry(options.model)?.gatewayOnly === true) {
@@ -156,7 +153,6 @@ export type AccountProxyPreflightRoute = 'not-routed' | 'ready' | 'unconfirmed';
 export async function readAccountProxySessionRouteForPreflight(
   options: Pick<AccountProxyRouteCheck, 'harness' | 'resolveWorkOwner'>,
 ): Promise<AccountProxyPreflightRoute> {
-  if (!isAccountProxyFlagEnabled()) return 'not-routed';
   // A settings read that fails can't rule the proxy out.
   const routed = await refreshAccountProxyRouteForPreflight(
     options.harness,

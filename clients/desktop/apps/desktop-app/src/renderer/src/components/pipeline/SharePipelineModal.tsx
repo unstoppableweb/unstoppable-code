@@ -8,7 +8,6 @@ import {
   useState,
 } from 'react';
 import { Notice } from '@canopy/ui-shared';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { pipelineSharePath } from '@canopy/protocol/pipelines';
 import type { PipelinePackageAnalysisSummary } from '@canopy/protocol/pipelines';
 import type {
@@ -34,7 +33,6 @@ import {
   type ShareResourceShareInput,
 } from '@canopy/ui-app/sharing';
 import { DesktopShareResourceDialog } from '@/components/shared/share/DesktopShareResourceDialog';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import {
   projectPipelineRelativePath,
   serializePipelineDocument,
@@ -54,6 +52,7 @@ import {
   pipelineShareRepairEligibility,
   shareRepairBinding,
 } from '@/lib/fixShareDependenciesWithAI';
+import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
 
 const PIPELINES_CRUD_CAPABILITY = 'pipelines-crud-v1';
 const SHARE_SCOPES: readonly ShareResourceScope[] = [
@@ -112,9 +111,7 @@ export function SharePipelineModal({
     analysisRead.current += 1;
     setAnalyzedContentHash(null);
   }, [localPipelineInfo.id]);
-  const contextEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key),
-  );
+  const contextEnabled = useCanopyOrgProjectsEnabled();
   const rawPipeline = useMemo(
     () => serializePipelineDocument(pipeline),
     [pipeline],

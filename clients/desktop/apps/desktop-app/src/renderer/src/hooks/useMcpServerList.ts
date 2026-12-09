@@ -1,6 +1,5 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import { useCloudAccountAvailable } from '@/lib/cloud-account';
 import type {
   McpServerIndexEntry,
   McpServersIndexFile,
@@ -16,9 +15,7 @@ interface UseMcpServerListReturn {
 }
 
 export function useMcpServerList(): UseMcpServerListReturn {
-  const accountEnabled = useFeatureFlagsStore((state): boolean =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopySharedMcpAccountConnections.key),
-  );
+  const accountEnabled = useCloudAccountAvailable();
   const generation = useRef(0);
   const [accountConnectionsAvailable, setAccountConnectionsAvailable] =
     useState<boolean>();

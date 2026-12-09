@@ -15,6 +15,7 @@ import {
   useCloudDelegationLiveState,
 } from '@/cloud-chats/cloud-delegation-stop';
 import { isWebCoreScope } from '@/lib/chat-authority';
+import { usePairedWorkflowRunReads } from '@/components/activity/usePairedActivityReads';
 import { getChatTabLabel } from '@/lib/chatTabLabel';
 import { extractIpcErrorMessage } from '@/lib/errors';
 import { useChatStore, type ChatMessage } from '@/stores/chatStore';
@@ -233,10 +234,24 @@ export function useSubagentTree(
     worktreeId,
   ]);
 
+  // Where a paired root's computer serves its workflow runs (CAN-9433).
+  const pairedWorkflowRuns =
+    usePairedWorkflowRunReads(projectId ?? '') === 'served';
   useEffect(() => {
     if (!enabled || !scope || !rootChatId) return;
-    updateSubagentTreeRootChat(scope, rootChatId, projection);
-  }, [enabled, projectId, projection, rootChatId, scope, worktreeId]);
+    updateSubagentTreeRootChat(scope, rootChatId, {
+      ...projection,
+      pairedWorkflowRuns,
+    });
+  }, [
+    enabled,
+    pairedWorkflowRuns,
+    projectId,
+    projection,
+    rootChatId,
+    scope,
+    worktreeId,
+  ]);
 
   // A cloud root's cards keep their first state; the web core reads their
   // delegates' current one while its scope serves it (CAN-7133).

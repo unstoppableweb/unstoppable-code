@@ -6,8 +6,6 @@ import {
   type SkillSuggestion,
   type SkillSuggestionOrigin,
 } from '@canopy/desktop-shared/lib/skill-suggestions';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 
 /**
  * Renderer state for repeat-task skill suggestions (CAN-385). Main owns the
@@ -38,13 +36,6 @@ export const useSkillSuggestionStore = create<SkillSuggestionState>((set) => ({
   modalOpen: false,
   setModalOpen: (open): void => set({ modalOpen: open }),
 }));
-
-/** Whether the rollout flag allows skill suggestions on this desktop. */
-export function useSkillSuggestionsFlagEnabled(): boolean {
-  return useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopSkillSuggestions.key),
-  );
-}
 
 function resolutionKey(request: ResolveSkillSuggestionRequest): string {
   return request.source === SKILL_SUGGESTION_MODAL_SOURCE

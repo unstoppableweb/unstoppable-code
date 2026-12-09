@@ -4,11 +4,18 @@ import type {
   GitHubWorkflowRunArtifactReceiptV1,
   PipelineRunArtifactReceiptV1,
 } from '@canopy/desktop-shared/types';
-import { AgentActivitySection } from '@canopy/ui-app/agent-activity';
+import {
+  AgentActivitySection,
+  TurnAgentArtifacts,
+  useAgentArtifactTileHost,
+} from '@canopy/ui-app/agent-activity';
+import type { RemoteControlChatMessage } from '@canopy/protocol/remote-control/shell';
 import { isCapabilityTileReceipt } from '@canopy/ui-shared/components';
 import { AgentArtifactCard } from './AgentArtifactCard';
 import { GitHubWorkflowRunArtifactCard } from './GitHubWorkflowRunArtifactCard';
 import { PipelineRunArtifactCard } from './PipelineRunArtifactCard';
+
+const NO_MESSAGES: readonly RemoteControlChatMessage[] = [];
 
 interface AgentActivityChatTarget {
   projectId: string;
@@ -38,6 +45,20 @@ export const DesktopAgentActivitySection = memo(
     chatTarget,
     ownerUserMessageId,
   }: DesktopAgentActivitySectionProps): JSX.Element | null {
+    // A chat on another computer mounts a tile host (CAN-9383): its receipts
+    // render as the shared snapshot tiles and run cards web Remote Control
+    // shows, never this computer's live cards for that computer's items.
+    const pairedTileHost = useAgentArtifactTileHost();
+    if (pairedTileHost !== null) {
+      return (
+        <TurnAgentArtifacts
+          messages={NO_MESSAGES}
+          receipts={artifacts}
+          variant={variant}
+          defaultExpanded={defaultExpanded}
+        />
+      );
+    }
     // Created and changed items and watched GitHub workflow runs are rows
     // under the section's header. Pipeline runs keep the presentation of the
     // Pipeline Runs panel.

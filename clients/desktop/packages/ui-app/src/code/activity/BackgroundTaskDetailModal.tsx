@@ -126,6 +126,8 @@ export function BackgroundTaskDetailModal({
       setLines(outputLinesRef.current);
       setTruncated(false);
       setCapturedOnly(false);
+      // A read the source went from never answers here.
+      setLoading(false);
       return;
     }
 
@@ -148,7 +150,12 @@ export function BackgroundTaskDetailModal({
     void readFullOutput(outputSource)
       .then((response) => {
         if (cancelled) return;
-        if (response.lines.length > 0) {
+        if (response.unavailable === true) {
+          // Withheld, as a forgotten chat's output is: nothing stays shown.
+          setLines([]);
+          setTruncated(false);
+          setCapturedOnly(false);
+        } else if (response.lines.length > 0) {
           setLines(response.lines);
           setTruncated(response.truncated);
           setCapturedOnly(false);
@@ -377,9 +384,11 @@ export function BackgroundTaskDetailModal({
                 </Surface>
               ) : shownLines.length === 0 ? (
                 <Surface variant="sunken" corner="8" className="flex flex-1">
-                  <div className="flex flex-1 items-center justify-center py-8 text-s fg-secondary">
-                    No output available
-                  </div>
+                  {actions?.renderOutputUnavailable?.(task) ?? (
+                    <div className="flex flex-1 items-center justify-center py-8 text-s fg-secondary">
+                      No output available
+                    </div>
+                  )}
                 </Surface>
               ) : (
                 <AnsiOutput

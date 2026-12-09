@@ -22,7 +22,13 @@ import {
   type MigrationPresentation,
   type MigrationSessionRegistry,
 } from './migration-sessions';
-import type { MigrationAttempt } from './repository/migration-codec';
+import {
+  COPILOT_MIGRATION_SLOT,
+  type MigrationAttempt,
+  type MigrationBuildOrder,
+} from './repository/migration-codec';
+
+export type { MigrationBuildOrder } from './repository/migration-codec';
 import type { MigrationStorage } from './repository/migration-storage';
 
 export interface MigrationModuleOptions {
@@ -30,6 +36,8 @@ export interface MigrationModuleOptions {
   readonly storage: MigrationStorage;
   readonly brand: string;
   readonly build: string;
+  /** Every slot but Copilot's: orders builds for a copy resumed across them (CAN-9055 Q9). */
+  readonly buildOrder?: MigrationBuildOrder;
   readonly source: MigrationSourceIdentity;
   readonly os: MigrationHostOs;
   /** P4's account/head epoch; never taken from the launcher. */
@@ -125,6 +133,7 @@ export function createResumableMigrationModule(
     typeof importer.import === 'function' &&
     use &&
     typeof use.use === 'function' &&
+    (slotId === COPILOT_MIGRATION_SLOT || options.buildOrder !== undefined) &&
     (copy ||
       (deletion &&
         typeof deletion.remove === 'function' &&
@@ -207,13 +216,28 @@ export function createResumableMigrationModule(
     const identity = attempt.identity;
     if (
       identity.brand !== options.brand ||
-      identity.build !== options.build ||
+      (identity.build !== options.build && !acrossBuilds(attempt)) ||
       identity.sourceFlavor !== source.flavorId ||
       identity.sourceMode !== source.secureMode ||
       attempt.disposition === 'cancelled'
     )
       throw new Error('Stale migration identity.');
     return attempt;
+  }
+  /**
+   * A copy slot's attempt from another build (CAN-9055 Q9) is read only by an
+   * equal or newer build: an older one refuses before recovery can write.
+   * The import rules then apply as on one build: the same generation
+   * committed answers `exists`, an uncommitted one is superseded at prepare.
+   */
+  function acrossBuilds(attempt: MigrationAttempt): boolean {
+    if (!copy) return false;
+    const theirs = attempt.identity.buildOrder;
+    return (
+      theirs !== undefined &&
+      options.buildOrder !== undefined &&
+      compareBuildOrder(options.buildOrder, theirs) >= 0
+    );
   }
   function progress(): MigrationRecoveryResult {
     const attempt = current();
@@ -397,12 +421,16 @@ export function createResumableMigrationModule(
           )
             throw new Error('Import source changed.');
           const existing = current();
+          // A head from another build is only ever superseded at import.
+          if (existing && existing.identity.build !== options.build)
+            throw new Error('Stale migration identity.');
           const attempt =
             existing ??
             storage.prepare(
               {
                 brand: options.brand,
                 build: options.build,
+                ...(options.buildOrder && { buildOrder: options.buildOrder }),
                 sourceFlavor: source.flavorId,
                 sourceMode: source.secureMode,
                 slot: slotId,
@@ -493,7 +521,8 @@ export function createResumableMigrationModule(
                   return { kind: 'exists' };
                 // A new copy generation supersedes the current attempt at prepare.
                 const reuse =
-                  existing?.identity.generation === generation
+                  existing?.identity.generation === generation &&
+                  existing.identity.build === options.build
                     ? existing
                     : null;
                 const pin = copy ? storage.entryPin() : null;
@@ -503,6 +532,9 @@ export function createResumableMigrationModule(
                     {
                       brand: options.brand,
                       build: options.build,
+                      ...(options.buildOrder && {
+                        buildOrder: options.buildOrder,
+                      }),
                       sourceFlavor: source.flavorId,
                       sourceMode: source.secureMode,
                       slot: slotId,
@@ -657,4 +689,18 @@ export function createResumableMigrationModule(
       return sessions.get(sessionId);
     },
   };
+}
+
+/** Version parts numerically, then the build number; negative when `a` is older. */
+function compareBuildOrder(
+  a: MigrationBuildOrder,
+  b: MigrationBuildOrder,
+): number {
+  const left = a.version.split('.').map(Number);
+  const right = b.version.split('.').map(Number);
+  for (let i = 0; i < Math.max(left.length, right.length); i++) {
+    const diff = (left[i] ?? 0) - (right[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return a.number - b.number;
 }

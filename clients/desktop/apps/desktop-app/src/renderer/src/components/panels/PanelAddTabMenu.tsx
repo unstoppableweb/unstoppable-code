@@ -329,12 +329,6 @@ export function PanelAddTabMenu({
     })();
   };
 
-  const cursorEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.key),
-  );
-  const copilotEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarness.key),
-  );
   const ledgerEnabled = useFeatureFlagsStore((state) =>
     state.isEnabled(CLIENT_FEATURE_FLAGS.canopyLedgerEnabled.key),
   );
@@ -343,12 +337,7 @@ export function PanelAddTabMenu({
   // Snapshot the addable catalog when the menu opens (it derives from live
   // chat + layout store state; the menu is ephemeral, so open-time is enough).
   const entries = useMemo(() => {
-    const catalog = listAddablePanels(
-      worktreeKey,
-      cursorEnabled,
-      copilotEnabled,
-      ledgerEnabled,
-    );
+    const catalog = listAddablePanels(worktreeKey, ledgerEnabled);
     return catalog.filter(
       (entry) =>
         !excludeKinds?.includes(entry.kind) &&
@@ -358,14 +347,7 @@ export function PanelAddTabMenu({
             access,
           )),
     );
-  }, [
-    worktreeKey,
-    excludeKinds,
-    cursorEnabled,
-    copilotEnabled,
-    ledgerEnabled,
-    access,
-  ]);
+  }, [worktreeKey, excludeKinds, ledgerEnabled, access]);
   // Primary (singletons + chat/file) lead; the labeled "Usage",
   // "Workflows", and "Activity" groups each follow their own divider.
   const primaryEntries = entries.filter(

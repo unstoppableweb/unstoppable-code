@@ -27,7 +27,6 @@ import {
   isRetiredTemporaryWorkspace,
 } from '@canopy/desktop-shared/lib/workspace-visibility';
 import { applySourceChanges } from '../lib/workspace-source-changes';
-import { assertStartPageFeatureEnabled } from '../lib/start-page-feature-flag';
 import { validateId, validateOptionalRepoId } from '../lib/validation';
 import { sendToWindow } from '../lib/window-send';
 import { reconcileGitPendingWorktrees } from '../lib/worktree-boot-recovery';
@@ -904,9 +903,6 @@ export function registerProjectHandlers(
       request: ProjectApplySourceChangesRequest,
     ): Promise<ProjectApplySourceChangesResponse> => {
       validateId(request.projectId, 'projectId');
-      if (request.startPage !== undefined) {
-        assertStartPageFeatureEnabled();
-      }
       if (request.target.mode === 'existing') {
         validateId(request.target.worktreeId, 'worktreeId');
       }

@@ -294,6 +294,8 @@ export interface ActivityLiveBgTask {
   };
   /** False when Canopy cannot stop the task through its provider (Codex). */
   stoppable?: false;
+  /** A workflow's `wf_` run id, from its launch receipt (CAN-9441). */
+  runId?: string;
 }
 
 export interface ActivityLiveBgTasksChatState {

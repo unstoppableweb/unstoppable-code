@@ -84,7 +84,11 @@ const DesktopTerminalPanelSurface = memo(function DesktopTerminalPanelSurface(
       ? undefined
       : selectBucket(state, projectId, worktreeId)?.sessions[terminalId],
   );
-  const readOnlyReason = usePairedTerminalStatus(projectId, session);
+  const readOnlyReason = usePairedTerminalStatus(
+    projectId,
+    session,
+    terminalId,
+  );
   return (
     <TerminalPanelSurface
       {...props}

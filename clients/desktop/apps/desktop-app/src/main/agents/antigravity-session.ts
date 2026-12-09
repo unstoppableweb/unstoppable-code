@@ -11,7 +11,6 @@ import {
   openAntigravityAppTools,
   type AntigravityAppTools,
 } from '../antigravity/app-tools';
-import { assertAntigravityHarnessEnabled } from '../antigravity/feature-flag';
 import { readAntigravityTurnVerification } from '../antigravity/verification';
 import {
   mayExposeLedgerTools,
@@ -554,7 +553,6 @@ export class AntigravityProvider implements AgentProvider {
       );
       assertCurrent();
       const worker = assertAgentWorkerContext('AntigravityProvider.turn');
-      assertAntigravityHarnessEnabled();
       if (!(await isAntigravityConnectionEnabled())) {
         throw new Error(
           'Antigravity is disconnected or its connection setting could not be read. Check its connection in Settings before sending another message.',

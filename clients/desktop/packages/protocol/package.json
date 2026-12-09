@@ -253,6 +253,7 @@
     "./remote-control/harness-setup": "./src/remote-control/harness-setup.ts",
     "./remote-control/pairing-link": "./src/remote-control/pairing-link.ts",
     "./bot-glyph": "./src/bot-glyph.ts",
+    "./bots": "./src/bots/index.ts",
     "./bot-liveness": "./src/bot-liveness.ts",
     "./usage-analytics-optout": "./src/usage-analytics-optout/index.ts"
   },

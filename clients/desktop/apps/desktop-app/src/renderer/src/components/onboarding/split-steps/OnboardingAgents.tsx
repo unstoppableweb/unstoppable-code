@@ -97,9 +97,6 @@ import { useAuthTerminalLive } from './authTerminalLive';
 import { InlineAuthTerminal } from './InlineAuthTerminal';
 import { type InlineFailure } from '@/lib/inline-app-error';
 import { presentRendererAppError } from '@/lib/renderer-app-error';
-import { isCopilotHarnessReleased } from '@/lib/copilot-settings';
-import { isCursorHarnessReleased } from '@/lib/cursor-settings';
-import { isOpenCodeHarnessReleased } from '@/lib/opencode-settings';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useModelCatalogStore } from '@/stores/modelCatalogStore';
 import { useObservabilityStore } from '@/stores/observabilityStore';
@@ -1629,22 +1626,19 @@ function GatewayAgentRow(): JSX.Element | null {
 }
 
 /**
- * The agents step's lists: every agent whose release flag is on and an AI
+ * The agents step's lists: every agent this computer can run and an AI
  * gateway, then, set apart, the product's own account. Each connects in its
  * own row.
  */
 export function OnboardingAgents(): JSX.Element {
   const antigravity = useFeatureFlagsStore(isAntigravityHarnessReleased);
   const antigravityHost = useAntigravityHostSupported(antigravity);
-  const copilot = useFeatureFlagsStore(isCopilotHarnessReleased);
-  const opencode = useFeatureFlagsStore(isOpenCodeHarnessReleased);
-  const cursor = useFeatureFlagsStore(isCursorHarnessReleased);
   const rows: ReactNode[] = [
     <ClaudeAgentRow key="claude" />,
     <CodexAgentRow key="codex" />,
-    cursor && <CursorAgentRow key="cursor" />,
-    copilot && <CopilotAgentRow key="copilot" />,
-    opencode && <OpenCodeAgentRow key="opencode" />,
+    <CursorAgentRow key="cursor" />,
+    <CopilotAgentRow key="copilot" />,
+    <OpenCodeAgentRow key="opencode" />,
     // Where Settings offers it: macOS, and supported Linux hosts.
     antigravityHost && <AntigravityAgentRow key="antigravity" />,
     <GatewayAgentRow key="gateway" />,

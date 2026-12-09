@@ -1,4 +1,3 @@
-import { assertCursorHarnessEnabled } from './feature-flag';
 import type { CursorConnectionStatus } from '@canopy/desktop-shared/types';
 import { cursorRuntimeInstalled } from '@canopy/desktop-shared/node/cursor/runtime-status';
 import { getCursorRuntimeArtifact } from '@canopy/desktop-shared/node/cursor/runtime-metadata';
@@ -11,7 +10,6 @@ import {
 export async function cursorConnectionStatus(options?: {
   allowPreferenceRecovery?: boolean;
 }): Promise<CursorConnectionStatus> {
-  assertCursorHarnessEnabled();
   const artifact = getCursorRuntimeArtifact();
   const state = await cursorRuntimeInstalled();
   const supported = Boolean(artifact) && state.supported;

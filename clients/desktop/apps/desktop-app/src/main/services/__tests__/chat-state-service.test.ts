@@ -147,6 +147,7 @@ import * as agentAttachments from '../../lib/agent-attachments';
 import { TurnHeldForBackgroundWorkError } from '../../lib/turn-session-reuse';
 import { ModelGatewayRefusedError } from '../../lib/model-gateway-refusal';
 import { interruptChatTurnForQueuedMessage } from '../../lib/chat-turn-cancel';
+import { buildAppAdvisorUserPromptEvent } from '../../lib/chat-trusted-user-prompt';
 import * as approvalModeResolution from '../../lib/approval-mode-resolution';
 import * as planPersistence from '../../lib/plan-persistence';
 import * as resolveWorktree from '../../lib/resolve-worktree';
@@ -8776,13 +8777,20 @@ describe('chat state service', () => {
         expect(f.liveRows().some((row) => row.editLocked)).toBe(false);
         for (const row of queued)
           expect(row.request.pluginSelections).toMatchObject(REMOTE);
-        // One row goes out per finished turn: end enough turns to reach all
-        // of them. The restored row stays held.
+        // One row goes out per finished turn: end each turn once the last
+        // row has gone out, as a slow runner can take longer than any fixed
+        // pause to send it. The restored row stays held after one more.
         turn.live = false;
-        for (let turns = 0; turns < 4; turns += 1) {
+        for (const text of [
+          'First queued',
+          'Second queued',
+          'Queued from the phone',
+        ]) {
           f.queue.onTurnTerminal(chat, 'complete');
-          await new Promise((resolve) => setTimeout(resolve, 100));
+          await until(() => turn.dispatchedTexts.includes(text));
         }
+        f.queue.onTurnTerminal(chat, 'complete');
+        await new Promise((resolve) => setTimeout(resolve, 100));
         expect(turn.dispatchedTexts).toEqual([
           'First queued',
           'Second queued',
@@ -8822,13 +8830,16 @@ describe('chat state service', () => {
             : undefined,
         ),
       ).resolves.toMatchObject({ outcome: 'applied' });
+    // Ends the running turn and waits for the next queued row to go out: a
+    // slow runner can take longer than any fixed pause to send it.
     const endTurns = async (
       f: Awaited<ReturnType<typeof queuedChat>>,
-      turn: { live: boolean },
+      turn: { live: boolean; dispatchedTexts: string[] },
     ): Promise<void> => {
+      const sent = turn.dispatchedTexts.length;
       turn.live = false;
       f.queue.onTurnTerminal(chat, 'complete');
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await until(() => turn.dispatchedTexts.length > sent);
     };
 
     it.each([
@@ -8881,7 +8892,8 @@ describe('chat state service', () => {
         };
         await f.queue.submit(third, 'portal');
         await removeA(f, 'remove-a-identity', false);
-        for (let turns = 0; turns < 4; turns += 1) await endTurns(f, turn);
+        while (!turn.dispatchedTexts.includes('Third queued'))
+          await endTurns(f, turn);
         const index = turn.dispatchedRequests.findIndex(
           (request) => request.text === 'Third queued',
         );
@@ -10565,6 +10577,61 @@ describe('chat state service', () => {
         );
       },
     );
+
+    it('CAN-8555 an Orchestrator or Bot Resume saved but never accepted keeps the interrupted turn for its retry', async () => {
+      const { target } = setup();
+      await createChat(target);
+      await prompt(target, 'user-x');
+      await accept(target, 'user-x');
+      await restart(target);
+      const resume = {
+        text: 'Continue where you left off.',
+        userMessageId: 'user-resume',
+        resumesInterruptedTurn: true,
+        autoResume: {
+          reason: 'usage_limit' as const,
+          resumesUserMessageId: 'user-x',
+          resendsUserMessage: false,
+        },
+      };
+      // The Bot send saves its Resume prompt, then fails before `:accepted`.
+      const save = (): Promise<unknown> =>
+        target.ingestProviderEvent({
+          ...CHAT,
+          mutationId: 'chat-1:user-resume:user-prompt',
+          turnUserMessageId: 'user-resume',
+          data: buildAppAdvisorUserPromptEvent(resume, 'claude', {
+            id: 'user-resume',
+            role: 'user',
+            timestamp: 2,
+            blocks: [{ type: 'text', text: resume.text }],
+          }),
+        });
+      await save();
+      // The app restarts before any retry.
+      Object.defineProperty(target, 'reconcileHostRuntime', {
+        value: true,
+        configurable: true,
+      });
+      await target.getState(SCOPE);
+      Object.defineProperty(target, 'reconcileHostRuntime', {
+        value: false,
+        configurable: true,
+      });
+      const tab = (await target.getState(SCOPE)).tabsFile.tabs.find(
+        (candidate) => candidate.id === 'chat-1',
+      );
+      expect(tab?.interruptedTurns?.['user-x']?.abandoned).toBeUndefined();
+      await expect(target.turnOutcome(turn('user-x'))).resolves.toBe('pending');
+      // The retry under the same id is accepted and completes the turn.
+      await save();
+      await reportTurn(target, 'start', 'user-resume');
+      await accept(target, 'user-resume');
+      await complete(target, 'user-resume');
+      await expect(target.turnOutcome(turn('user-x'))).resolves.toBe(
+        'completed',
+      );
+    });
 
     it('reports a turn resumed after a second restart by the last resume', async () => {
       const { target } = setup();
@@ -14490,6 +14557,109 @@ describe('chat state service', () => {
       undefined,
       undefined,
     );
+  });
+
+  it('does not recover a queued copy of an input whose steer attempt already exists (CAN-8967)', async () => {
+    const { target, repository } = serviceWithRepository();
+    await createChat(target);
+    const scope = { ...SCOPE, chatId: 'chat-1' };
+    const steeredRequest = {
+      ...scope,
+      userMessageId: 'steered-user',
+      text: 'Steered while running',
+      providerType: 'codex' as const,
+      model: 'gpt-5.5',
+    };
+    const laterRequest = {
+      ...steeredRequest,
+      userMessageId: 'later-user',
+      text: 'Queued after',
+    };
+    // The steer's claim created the attempt and took the row out of the queue.
+    const ledger = {
+      version: 1 as const,
+      epoch: 0,
+      rows: [
+        {
+          id: 'steered-user',
+          revision: 1,
+          createdAt: 1,
+          state: 'sending' as const,
+          text: steeredRequest.text,
+          payload: steeredRequest,
+          settingsKey: 'settings',
+          origin: 'desktop' as const,
+          currentAttemptId: 'attempt-1',
+          attempts: [
+            {
+              id: 'attempt-1',
+              generation: 'generation-1',
+              provider: 'codex' as const,
+              createdAt: 1,
+              queueId: 'queue-steered',
+            },
+          ],
+        },
+      ],
+    };
+    expect(isInputLedger(ledger)).toBe(true);
+    // A durable runtime that still lists the claimed copy, written with the
+    // ledger in one transaction, so only hydration can drop it.
+    await repository.transact(
+      scope,
+      [
+        {
+          type: 'tab.metadata_patched',
+          tabId: 'chat-1',
+          patch: { inputDelivery: ledger },
+        },
+        {
+          type: 'runtime.patched',
+          chatId: 'chat-1',
+          runtime: {
+            status: 'idle',
+            queuedMessageIds: ['queue-steered', 'queue-later'],
+            queuedMessages: [
+              {
+                id: 'queue-steered',
+                request: steeredRequest,
+                origin: 'desktop',
+                enqueuedAtMs: 123,
+              },
+              {
+                id: 'queue-later',
+                request: laterRequest,
+                origin: 'desktop',
+                enqueuedAtMs: 124,
+              },
+            ],
+          },
+        },
+      ],
+      { source: 'provider', mutationId: 'seed-claimed-steer' },
+    );
+    const stale = (await repository.getState(scope)).runtimeByChatId['chat-1'];
+    expect(stale?.queuedMessageIds).toEqual(['queue-steered', 'queue-later']);
+    expect(stale?.queuedMessages?.map((message) => message.id)).toEqual([
+      'queue-steered',
+      'queue-later',
+    ]);
+
+    getChatQueueService().resetForTests();
+    const hydratePersistedInput = jest.spyOn(
+      getChatQueueService(),
+      'hydratePersistedInput',
+    );
+    const restarted = serviceWithRepository(
+      { inputSession: async () => undefined },
+      copyDurableFilesAtBoundary(),
+    ).target;
+    Object.defineProperty(restarted, 'reconcileHostRuntime', { value: true });
+    await restarted.getState(SCOPE);
+    // The attempt wins: only the later row returns to the queue.
+    expect(hydratePersistedInput.mock.calls.map((call) => call[1])).toEqual([
+      'queue-later',
+    ]);
   });
 
   it('recovers host runtime before watcher admission without losing FIFO or payloads', async () => {
@@ -18983,6 +19153,377 @@ describe('chat state service', () => {
       },
     );
 
+    // CAN-8967: a pressed Steer takes its row out of the in-memory queue
+    // before its preparation. Until its claim, every queue save keeps that row
+    // where a refusal would put it back, so a restart in between recovers it.
+    it('P42a a Steer keeps its row durable until its claim: a send saved during its preparation and a restart before the claim keep both rows (CAN-8967)', async () => {
+      const f = await deliveryFixture();
+      chatStateServiceModule.resetChatStateServiceForTests(f.target);
+      const queue = stateBackedQueue(f.target, jest.fn(), {
+        createId: () => 'queue-2',
+      });
+      queue.holdDrainsForStartup();
+      mockedGetChatQueueService.mockReturnValue(queue);
+      queue.hydratePersistedInput(f.request, 'queue-1', 'desktop', 1);
+      let release: () => void = () => undefined;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const reached = jest.fn();
+      const original = f.target.inputDelivery.steerQueued.bind(
+        f.target.inputDelivery,
+      );
+      const steerQueued = jest
+        .spyOn(f.target.inputDelivery, 'steerQueued')
+        .mockImplementationOnce(async (...args) => {
+          reached();
+          await held;
+          return original(...args);
+        });
+      const restartedQueue = stateBackedQueue(f.target, jest.fn());
+      let steering: Promise<unknown> | undefined;
+      try {
+        steering = queue.steer(f.scope, 'queue-1', {
+          commandId: 'steer-1',
+          outcome: 'applied',
+          entityId: 'chat-1',
+        });
+        await waitForCalls(reached);
+        // A second send while the steer prepares saves the queue.
+        await queue.submit(
+          { ...f.request, userMessageId: 'row-2', text: 'Second message' },
+          'desktop',
+        );
+        expect(
+          (await f.target.getState(f.scope)).runtimeByChatId['chat-1']
+            ?.queuedMessageIds,
+        ).toEqual(['queue-1', 'queue-2']);
+        // Live reconciliation of a queued runtime rebuilds its durable queue
+        // from the host queue while the steer still prepares: the unclaimed
+        // row keeps its id there, so the restart below still recovers it.
+        const saved = (await f.repository.getState(f.scope)).runtimeByChatId[
+          'chat-1'
+        ];
+        if (!saved) throw new Error('No chat runtime');
+        await f.repository.transact(
+          f.scope,
+          [
+            {
+              type: 'runtime.patched',
+              chatId: 'chat-1',
+              runtime: { ...saved, status: 'queued' },
+            },
+          ],
+          { source: 'provider' },
+        );
+        Object.defineProperty(f.target, 'reconcileHostRuntime', {
+          value: true,
+          configurable: true,
+        });
+        expect(
+          (await f.target.getState(f.scope)).runtimeByChatId['chat-1']
+            ?.queuedMessageIds,
+        ).toEqual(['queue-1', 'queue-2']);
+        Object.defineProperty(f.target, 'reconcileHostRuntime', {
+          value: false,
+          configurable: true,
+        });
+        // A restart before the claim recovers both rows, in order.
+        const restarted = serviceWithRepository(
+          { inputSession: async () => undefined },
+          copyDurableFilesAtBoundary(),
+        ).target;
+        chatStateServiceModule.resetChatStateServiceForTests(restarted);
+        restartedQueue.holdDrainsForStartup();
+        mockedGetChatQueueService.mockReturnValue(restartedQueue);
+        const hydrate = jest.spyOn(restartedQueue, 'hydratePersistedInput');
+        Object.defineProperty(restarted, 'reconcileHostRuntime', {
+          value: true,
+          configurable: true,
+        });
+        await restarted.getState(f.scope);
+        expect(hydrate.mock.calls.map((call) => call[1])).toEqual([
+          'queue-1',
+          'queue-2',
+        ]);
+        // Without the restart, the claim takes queue-1 and the steer goes in.
+        chatStateServiceModule.resetChatStateServiceForTests(f.target);
+        mockedGetChatQueueService.mockReturnValue(queue);
+        release();
+        await expect(steering).resolves.toBe('applied');
+        expect(f.submission).toHaveBeenCalledTimes(1);
+        await settle();
+        expect(
+          (await f.target.getState(f.scope)).runtimeByChatId['chat-1']
+            ?.queuedMessageIds,
+        ).toEqual(['queue-2']);
+      } finally {
+        release();
+        await steering?.catch(() => undefined);
+        steerQueued.mockRestore();
+        restartedQueue.resetForTests();
+        queue.resetForTests();
+      }
+    });
+
+    // CAN-8967: the claim commits before its callback releases the held row.
+    // Live reconciliation in between still reads the hold, so it must drop
+    // the copy the durable claim took, as a queue save does.
+    it('P42c live reconciliation between a steer claim and its callback never re-persists the taken copy (CAN-8967)', async () => {
+      const f = await deliveryFixture();
+      chatStateServiceModule.resetChatStateServiceForTests(f.target);
+      const queue = stateBackedQueue(f.target, jest.fn(), {
+        createId: () => 'queue-2',
+      });
+      queue.holdDrainsForStartup();
+      mockedGetChatQueueService.mockReturnValue(queue);
+      queue.hydratePersistedInput(f.request, 'queue-1', 'desktop', 1);
+      await queue.submit(
+        { ...f.request, userMessageId: 'row-2', text: 'Second message' },
+        'desktop',
+      );
+      let releaseSubmit: () => void = () => undefined;
+      const submitHeld = new Promise<void>((resolve) => {
+        releaseSubmit = resolve;
+      });
+      f.submission.mockImplementationOnce(async (_text, attemptId) => {
+        await submitHeld;
+        return { kind: 'accepted', attemptId };
+      });
+      const claimed = jest.fn();
+      let finishClaim: () => void = () => undefined;
+      const original = f.target.inputDelivery.steerQueued.bind(
+        f.target.inputDelivery,
+      );
+      const steerQueued = jest
+        .spyOn(f.target.inputDelivery, 'steerQueued')
+        .mockImplementationOnce(
+          (request, queuedIds, receipt, onClaimed, ...rest) =>
+            original(
+              request,
+              queuedIds,
+              receipt,
+              () => {
+                finishClaim = onClaimed;
+                claimed();
+              },
+              ...rest,
+            ),
+        );
+      let steering: Promise<unknown> | undefined;
+      try {
+        steering = queue.steer(f.scope, 'queue-1', {
+          commandId: 'steer-1',
+          outcome: 'applied',
+          entityId: 'chat-1',
+        });
+        await waitForCalls(claimed);
+        const saved = (await f.repository.getState(f.scope)).runtimeByChatId[
+          'chat-1'
+        ];
+        if (!saved) throw new Error('No chat runtime');
+        expect(saved.queuedMessageIds).toEqual(['queue-2']);
+        await f.repository.transact(
+          f.scope,
+          [
+            {
+              type: 'runtime.patched',
+              chatId: 'chat-1',
+              runtime: { ...saved, status: 'queued' },
+            },
+          ],
+          { source: 'provider' },
+        );
+        Object.defineProperty(f.target, 'reconcileHostRuntime', {
+          value: true,
+          configurable: true,
+        });
+        await f.target.getState(f.scope);
+        expect(
+          (await f.repository.getState(f.scope)).runtimeByChatId['chat-1']
+            ?.queuedMessageIds,
+        ).toEqual(['queue-2']);
+      } finally {
+        Object.defineProperty(f.target, 'reconcileHostRuntime', {
+          value: false,
+          configurable: true,
+        });
+        finishClaim();
+        releaseSubmit();
+        await steering?.catch(() => undefined);
+        steerQueued.mockRestore();
+        queue.resetForTests();
+      }
+    });
+
+    it('CAN-8967 an older claimed steer cannot release a newer preclaim hold', async () => {
+      const f = await deliveryFixture();
+      chatStateServiceModule.resetChatStateServiceForTests(f.target);
+      const queue = stateBackedQueue(f.target, jest.fn());
+      queue.holdDrainsForStartup();
+      mockedGetChatQueueService.mockReturnValue(queue);
+      for (const id of ['one', 'two', 'three'])
+        queue.hydratePersistedInput(
+          { ...f.request, userMessageId: id },
+          id,
+          'desktop',
+          1,
+        );
+      let finishFirst = () => {};
+      let finishSecond = () => {};
+      const firstHeld = new Promise<void>((resolve) => {
+        finishFirst = resolve;
+      });
+      const secondHeld = new Promise<void>((resolve) => {
+        finishSecond = resolve;
+      });
+      const firstClaimed = jest.fn();
+      const secondPreparing = jest.fn();
+      const spy = jest
+        .spyOn(f.target.inputDelivery, 'steerQueued')
+        .mockImplementationOnce(async (...args) => {
+          args[3]?.();
+          firstClaimed();
+          await firstHeld;
+          return true;
+        })
+        .mockImplementationOnce(async () => {
+          secondPreparing();
+          await secondHeld;
+          return false;
+        });
+      const receipt = {
+        commandId: 'overlap',
+        outcome: 'applied' as const,
+        entityId: 'chat-1',
+      };
+      try {
+        const first = queue.steer(f.scope, 'one', receipt);
+        await waitForCalls(firstClaimed);
+        const second = queue.steer(f.scope, 'two', receipt);
+        await waitForCalls(secondPreparing);
+        finishFirst();
+        await first;
+        expect(await queue.steer(f.scope, 'three', receipt)).toBe('busy');
+        finishSecond();
+        await second;
+      } finally {
+        finishFirst();
+        finishSecond();
+        spy.mockRestore();
+        queue.resetForTests();
+      }
+    });
+
+    // Rule A (CAN-8967): the claim owns the queue copy it took. A save taken
+    // before the claim that commits after it never writes that copy back, so
+    // whatever happens to the row later (Stop, Edit, or nothing), only the
+    // explicit restore returns the prompt, and at most once.
+    it.each(['no action', 'Stop', 'Edit'] as const)(
+      'P42 recovery of a refused steer, then %s: a stale queue copy saved before its claim never brings the prompt back (CAN-8967)',
+      async (after) => {
+        const f = await deliveryFixture();
+        chatStateServiceModule.resetChatStateServiceForTests(f.target);
+        const queue = stateBackedQueue(f.target, () => Promise.resolve(), {
+          hasActiveProviderTurn: () => true,
+        });
+        queue.holdDrainsForStartup();
+        mockedGetChatQueueService.mockReturnValue(queue);
+        // The claim takes the held copy queue-steered out of the queue.
+        await f.target.inputDelivery.steerQueued(
+          f.request,
+          () => [],
+          { commandId: 'steer-1', outcome: 'applied', entityId: 'chat-1' },
+          jest.fn(),
+          'desktop',
+          'restore',
+          undefined,
+          'queue-steered',
+        );
+        const pending = await f.getRow();
+        // A save taken before the claim commits after it: its copy of the
+        // claimed row is not written.
+        await f.target.reconcileHostQueue(
+          f.scope,
+          ['queue-steered'],
+          true,
+          undefined,
+          [
+            {
+              id: 'queue-steered',
+              request: f.request,
+              origin: 'desktop',
+              enqueuedAtMs: 1,
+            },
+          ],
+          'root-1',
+        );
+        const saved = (await f.target.getState(f.scope)).runtimeByChatId[
+          'chat-1'
+        ];
+        expect(saved?.queuedMessageIds).not.toContain('queue-steered');
+        expect(
+          (saved?.queuedMessages ?? []).map((message) => message.id),
+        ).not.toContain('queue-steered');
+        // The steer is refused; its restore has not landed yet.
+        await f.updateLedger((ledger) => ({
+          ...ledger,
+          rows: ledger.rows.map((row) => ({
+            ...row,
+            state: 'cancelled',
+            queueIntent: {
+              commandId: `steer-restore:${pending.currentAttemptId ?? ''}`,
+              epoch: ledger.epoch,
+            },
+          })),
+        }));
+        if (after === 'Stop')
+          await f.target.inputDelivery.stop(f.scope, async () => undefined);
+        if (after === 'Edit') await f.action('edit');
+        const hydrate = jest.spyOn(queue, 'hydratePersistedInput');
+        try {
+          Object.defineProperty(f.target, 'reconcileHostRuntime', {
+            value: true,
+            configurable: true,
+          });
+          await f.target.getState(f.scope);
+          expect(hydrate.mock.calls.map((call) => call[1])).not.toContain(
+            'queue-steered',
+          );
+          if (after === 'no action') {
+            const runtime = await waitForQueuedRuntime(f.target, pending.id);
+            // Only the intent's replay restores it: the prompt is queued once.
+            expect(
+              (runtime.queuedMessages ?? [])
+                .filter((message) =>
+                  runtime.queuedMessageIds.includes(message.id),
+                )
+                .map((message) => message.request.userMessageId),
+            ).toEqual([f.request.userMessageId]);
+            expect(runtime.queuedMessageIds).toEqual([pending.id]);
+          } else {
+            await settle();
+            const runtime = (await f.target.getState(f.scope)).runtimeByChatId[
+              'chat-1'
+            ];
+            // Stopped or moved to the editor: not queued under any id.
+            expect(
+              (runtime?.queuedMessages ?? []).map(
+                (message) => message.request.userMessageId,
+              ),
+            ).not.toContain(f.request.userMessageId);
+            expect(queue.holdsUserMessage(f.request, 'queue-steered')).toBe(
+              false,
+            );
+            expect(queue.holdsUserMessage(f.request, pending.id)).toBe(false);
+          }
+        } finally {
+          hydrate.mockRestore();
+          queue.resetForTests();
+        }
+      },
+    );
+
     it('P43 held restore, then edit: a refused steer the user edits and saves is never sent by the retry (CAN-8517)', async () => {
       const { f, queue, release, restore } = await heldRestoreFixture();
       try {
@@ -19533,6 +20074,132 @@ describe('chat state service', () => {
         restartedQueue.resetForTests();
       } finally {
         restore.mockRestore();
+        validation.mockRestore();
+      }
+    });
+
+    it('P55b refused workflow steer: its restored copy under the taken queue ID survives a later save and a restart (CAN-8967)', async () => {
+      const validation = jest
+        .spyOn(senderContext, 'revalidateAgentSenderRequest')
+        .mockResolvedValue(undefined);
+      const actorCheck = jest
+        .spyOn(senderContext, 'revalidateAgentSteeringActor')
+        .mockResolvedValue(undefined);
+      const actor = {
+        kind: 'pipeline' as const,
+        executionId: 'workflow-run',
+        pipelineId: 'workflow',
+        stepId: 'send',
+      };
+      const f = await deliveryFixture({
+        agentSenderProvenance: {
+          version: 1,
+          capturedAt: '2026-12-01T00:00:00.000Z',
+          acceptedInputId: 'row-1',
+          sender: actor,
+          owner: { kind: 'personal' },
+          agentOrigin: { ...SCOPE, chatId: 'author' },
+        },
+      });
+      chatStateServiceModule.resetChatStateServiceForTests(f.target);
+      const queue = stateBackedQueue(f.target, jest.fn(), {
+        schedule: () => setTimeout(() => undefined, 0),
+      });
+      mockedGetChatQueueService.mockReturnValue(queue);
+      queue.hydratePersistedInput(
+        f.request,
+        'queue-1',
+        'desktop',
+        1,
+        undefined,
+        undefined,
+        { revision: 2 },
+      );
+      // The session stops accepting steering right after the claim, so the
+      // handoff refuses and the workflow restore puts queue-1 back.
+      const originalTransact = f.repository.transactWith.bind(f.repository);
+      const capabilities = jest.spyOn(f.session, 'getSteeringCapabilities');
+      const beforeHandoff = f.session.getSteeringCapabilities?.();
+      let refuseHandoff = true;
+      const transact = jest
+        .spyOn(f.repository, 'transactWith')
+        .mockImplementation(async (scope, build, options) => {
+          const result = await originalTransact(scope, build, options);
+          if (
+            refuseHandoff &&
+            beforeHandoff &&
+            options?.mutationId?.startsWith('workflow-steer:steer-handoff-')
+          ) {
+            refuseHandoff = false;
+            capabilities.mockReturnValueOnce({
+              ...beforeHandoff,
+              steer: false,
+            });
+          }
+          return result;
+        });
+      const restartedQueue = stateBackedQueue(f.target, jest.fn(), {
+        hasActiveProviderTurn: () => true,
+      });
+      try {
+        await expect(
+          f.target.command(
+            envelope('workflow-steer', {
+              type: 'chat.steer_queued_message',
+              chatId: 'chat-1',
+              queuedMessageId: 'queue-1',
+              agentSteeringActor: actor,
+            }),
+          ),
+        ).rejects.toMatchObject({ code: 'owner_context_unavailable' });
+        expect(f.submission).not.toHaveBeenCalled();
+        expect((await f.getRow()).state).toBe('queued');
+        // The restore's own save writes queue-1, and so does a later save.
+        expect(
+          (await f.target.getState(f.scope)).runtimeByChatId['chat-1']
+            ?.queuedMessageIds,
+        ).toEqual(['queue-1']);
+        await f.target.reconcileHostQueue(
+          f.scope,
+          ['queue-1'],
+          true,
+          undefined,
+          [
+            {
+              id: 'queue-1',
+              request: f.request,
+              origin: 'desktop',
+              enqueuedAtMs: 1,
+            },
+          ],
+          'root-1',
+        );
+        expect(
+          (await f.target.getState(f.scope)).runtimeByChatId['chat-1']
+            ?.queuedMessageIds,
+        ).toEqual(['queue-1']);
+        // A restart hydrates it again from durable storage.
+        await f.repository.drainAll();
+        queue.resetForTests();
+        transact.mockRestore();
+        const restarted = serviceWithRepository().target;
+        chatStateServiceModule.resetChatStateServiceForTests(restarted);
+        restartedQueue.holdDrainsForStartup();
+        mockedGetChatQueueService.mockReturnValue(restartedQueue);
+        const hydrate = jest.spyOn(restartedQueue, 'hydratePersistedInput');
+        Object.defineProperty(restarted, 'reconcileHostRuntime', {
+          value: true,
+          configurable: true,
+        });
+        await restarted.getState(f.scope);
+        expect(hydrate.mock.calls.map((call) => call[1])).toContain('queue-1');
+        expect(restartedQueue.holdsUserMessage(f.request, 'row-1')).toBe(true);
+      } finally {
+        restartedQueue.resetForTests();
+        capabilities.mockRestore();
+        transact.mockRestore();
+        queue.resetForTests();
+        actorCheck.mockRestore();
         validation.mockRestore();
       }
     });

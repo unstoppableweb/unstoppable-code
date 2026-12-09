@@ -63,9 +63,8 @@ async function refreshCursorRuntimeStatus(options?: {
     // `false` when it wins the generation race) even though the error itself
     // propagates — `isCursorRuntimeAvailable()` is the layer that turns a
     // thrown error into a fail-closed `false` return; this function's own
-    // throw lets `probeCursorRuntimeStatus()` surface failures (including
-    // `assertCursorHarnessEnabled()` rejections) exactly as the status IPC
-    // handler did before this shared path existed.
+    // throw lets `probeCursorRuntimeStatus()` surface failures exactly as the
+    // status IPC handler did before this shared path existed.
     if (generation === currentGeneration) {
       lastAvailability = false;
     }
@@ -110,8 +109,8 @@ export function refreshCursorRuntimeAvailability(): Promise<boolean> {
  * Connect/Disconnect refresh cannot race each other into a stale cached
  * answer — the cache write on failure IS fail-closed. Propagates the probe
  * failure itself exactly as the status IPC handler did before this shared
- * path existed: `assertCursorHarnessEnabled()` failures are meant to reject
- * the call, not resolve it to a fail-closed value the way
+ * path existed: probe failures are meant to reject the call, not resolve
+ * it to a fail-closed value the way
  * `isCursorRuntimeAvailable()` does for its callers.
  */
 export function probeCursorRuntimeStatus(): Promise<CursorConnectionStatus> {

@@ -1,5 +1,4 @@
 import { AccountMcpConnectionError } from '@canopy/execution-engine/types/mcp-servers';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type {
   AccountMcpConnection,
   McpServersIndexFile,
@@ -14,7 +13,7 @@ import {
   normalizeAccountMcpTombstoneRefs,
 } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import { mergeAccountMcpInventory } from '@canopy/ui-app/capability/accountMcpRows';
-import { getFeatureFlagService } from '../feature-flags/service';
+import { accountMcpConnectionsAvailable } from '../local-only/hosted-features';
 import { CanopyCloudClientError } from '../canopy-cloud/client';
 import { listAccountMcpConnections } from '../canopy-cloud/mcp-connections';
 
@@ -23,11 +22,11 @@ export {
   mergeAccountMcpInventory,
 } from '@canopy/ui-app/capability/accountMcpRows';
 
-export function accountMcpConnectionsEnabled(): boolean {
-  return getFeatureFlagService().isEnabled(
-    CLIENT_FEATURE_FLAGS.canopySharedMcpAccountConnections.key,
-  );
-}
+/**
+ * Account MCP connections live with the hosted account, so a local-only
+ * build has none (docs/local-only-build.md).
+ */
+export { accountMcpConnectionsAvailable };
 
 interface AccountMcpRefLoadOptions {
   /** Loaders on hydration paths give up after this long and keep the refs. */
@@ -38,7 +37,7 @@ interface AccountMcpRefLoadOptions {
 export async function loadAccountMcpRefConnections(
   options: AccountMcpRefLoadOptions = {},
 ): Promise<AccountMcpConnection[] | null> {
-  if (!accountMcpConnectionsEnabled()) return null;
+  if (!accountMcpConnectionsAvailable()) return null;
   const request = listAccountMcpConnections().catch(
     (): AccountMcpConnection[] | null => null,
   );
@@ -97,10 +96,10 @@ export async function normalizeAccountMcpTombstones(
 export async function withAccountMcpInventory(
   index: McpServersIndexFile,
 ): Promise<McpServersIndexFile> {
-  if (!accountMcpConnectionsEnabled()) return index;
+  if (!accountMcpConnectionsAvailable()) return index;
   try {
     const connections = await listAccountMcpConnections();
-    if (!accountMcpConnectionsEnabled()) return index;
+    if (!accountMcpConnectionsAvailable()) return index;
     return {
       ...index,
       servers: mergeAccountMcpInventory(index.servers, connections),

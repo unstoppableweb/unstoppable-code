@@ -41,7 +41,6 @@ jest.mock('electron', (): unknown => ({
   BrowserWindow: { getAllWindows: (): unknown[] => [] },
 }));
 jest.mock('../feature-gate', () => ({
-  isAgentSecretRequestsEnabled: (): boolean => true,
   isRunWithSecretsSupported: (): boolean => true,
 }));
 jest.mock('../../observability', () => ({

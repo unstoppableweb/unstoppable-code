@@ -19,8 +19,6 @@ import {
 import { NAVIGATION_PAGE_MAP } from '@canopy/desktop-shared/types';
 import { localAgentEntryId } from '@canopy/protocol/unified-entry';
 import type { InstalledStatusFilterValue } from '@canopy/ui-shared/lib/installed-item-status';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from './featureFlagsStore';
 import type {
   AppAdvisorWindowLayout,
   ArchivedContainerViewerTab,
@@ -1180,7 +1178,6 @@ function isAgentNavigation(
     : intent?.kind === 'marketplace-browse' && intent.tab === 'agent';
 }
 
-let agentNavigationGeneration = 0;
 let forkedContainerFocusNonce = 0;
 
 export const useNavigationStore = create<NavigationState>(
@@ -1219,12 +1216,7 @@ export const useNavigationStore = create<NavigationState>(
     forkedContainerFocusHolds: 0,
     navigate: (requestedPage): void => {
       if (requestedPage === 'agents') {
-        if (
-          !useFeatureFlagsStore
-            .getState()
-            .isEnabled(CLIENT_FEATURE_FLAGS.canopySharedCustomAgents.key) ||
-          !isPageAvailable('plugins')
-        ) {
+        if (!isPageAvailable('plugins')) {
           get().navigate(NAVIGATION_FALLBACK_PAGE);
           return;
         }
@@ -1862,18 +1854,9 @@ export const useNavigationStore = create<NavigationState>(
       pluginsNavigationGeneration += 1;
       const requestGeneration = pluginsNavigationGeneration;
       const agentIntent = isAgentNavigation(intent);
-      const generation = agentNavigationGeneration;
-      if (
-        agentIntent &&
-        (!useFeatureFlagsStore
-          .getState()
-          .isEnabled(CLIENT_FEATURE_FLAGS.canopySharedCustomAgents.key) ||
-          !isPageAvailable('plugins'))
-      )
-        return;
+      if (agentIntent && !isPageAvailable('plugins')) return;
       runGuardedNavigation('plugins', (): void => {
         if (requestGeneration !== pluginsNavigationGeneration) return;
-        if (agentIntent && generation !== agentNavigationGeneration) return;
         set(pluginsNavigationUpdate(intent));
       });
     },
@@ -2083,25 +2066,6 @@ export const useNavigationStore = create<NavigationState>(
     },
   })),
 );
-
-// The navigation store outlives lazy pages. Invalidate agent requests here so
-// off/on cannot replay an editor that has not mounted (or a deferred guard).
-export function initAgentNavigationFlagTracking(): () => void {
-  return useFeatureFlagsStore.subscribe((state, previous) => {
-    const key = CLIENT_FEATURE_FLAGS.canopySharedCustomAgents.key;
-    if (
-      previous.snapshot.values[key] !== true ||
-      state.snapshot.values[key] === true
-    )
-      return;
-    agentNavigationGeneration += 1;
-    if (
-      isAgentNavigation(useNavigationStore.getState().pendingPluginsNavigation)
-    ) {
-      useNavigationStore.setState({ pendingPluginsNavigation: undefined });
-    }
-  });
-}
 
 interface E2eNavigationTestApi {
   /** The link in the install review, or null. */

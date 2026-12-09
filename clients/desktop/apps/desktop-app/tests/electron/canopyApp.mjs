@@ -580,7 +580,7 @@ export class CanopyAppDriver {
 
   /**
    * Opens Marketplace › Agents (CAN-4266: local agents moved here when the
-   * Agents page retired). Requires the `canopy-shared-custom-agents` flag.
+   * Agents page retired).
    * From an open detail too: the current Customize row returns to its root.
    */
   async openMarketplaceAgents() {

@@ -11,7 +11,6 @@ import { isOllamaSupportedOnPlatform } from '@canopy/desktop-shared/platform-cap
 import type { OllamaState } from '@canopy/desktop-shared/types';
 import { useOptionalCanopyClient } from '@canopy/app-state/CanopyClientProvider';
 import { normalizeModelGatewayBaseUrl } from '@canopy/protocol/canopy-server';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type {
   HarnessAntigravityRuntimeStatus,
   HarnessCopilotStatus,
@@ -29,11 +28,7 @@ import {
   useAntigravityRuntimeStatus,
   useAntigravityHostSupport,
 } from '@/lib/antigravity-settings';
-import {
-  useAccountProxyPageAvailable,
-  useAccountProxyStatus,
-} from '@/stores/accountProxyStore';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import { useAccountProxyStatus } from '@/stores/accountProxyStore';
 import { useModelCatalogStore } from '@/stores/modelCatalogStore';
 
 /**
@@ -198,23 +193,11 @@ export function useProviderConnections({
 }: {
   /**
    * Whether this computer runs the Antigravity CLI, from the page's own
-   * check (one read per window); `undefined` until it answers or while
-   * Antigravity is off. Its status is read only once this is `true`.
+   * check (one read per window); `undefined` until it answers. Its status
+   * is read only once this is `true`.
    */
   readonly antigravityHostSupported: boolean | undefined;
 }): ProviderConnections {
-  const cursorEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.key),
-  );
-  const copilotEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarness.key),
-  );
-  const opencodeEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopOpenCodeHarness.key),
-  );
-  const antigravityEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarness.key),
-  );
   const harness = useOptionalCanopyClient()?.harnessSetup;
   const [probed, setProbed] = useState<ProbedConnections>(lastProbed);
 
@@ -234,24 +217,21 @@ export function useProviderConnections({
           });
         })
         .catch(failed({ antigravityDisconnected: false }));
-      if (cursorEnabled)
-        void Promise.resolve(harness?.cursor.status())
-          .then((status) => {
-            answer({ cursor: managedConnection(status) });
-          })
-          .catch(failed({ cursor: UNREAD_MANAGED }));
-      if (copilotEnabled)
-        void Promise.resolve(harness?.copilot.status())
-          .then((status) => {
-            answer({ copilot: managedConnection(status) });
-          })
-          .catch(failed({ copilot: UNREAD_MANAGED }));
-      if (opencodeEnabled)
-        void Promise.resolve(harness?.opencode.status())
-          .then((status) => {
-            answer({ opencode: managedConnection(status) });
-          })
-          .catch(failed({ opencode: UNREAD_MANAGED }));
+      void Promise.resolve(harness?.cursor.status())
+        .then((status) => {
+          answer({ cursor: managedConnection(status) });
+        })
+        .catch(failed({ cursor: UNREAD_MANAGED }));
+      void Promise.resolve(harness?.copilot.status())
+        .then((status) => {
+          answer({ copilot: managedConnection(status) });
+        })
+        .catch(failed({ copilot: UNREAD_MANAGED }));
+      void Promise.resolve(harness?.opencode.status())
+        .then((status) => {
+          answer({ opencode: managedConnection(status) });
+        })
+        .catch(failed({ opencode: UNREAD_MANAGED }));
       if (isOllamaSupportedOnPlatform()) {
         const publishedWhenAsked = ollamaPublished;
         const superseded = (): boolean =>
@@ -286,7 +266,7 @@ export function useProviderConnections({
       off();
       offOllama?.();
     };
-  }, [cursorEnabled, copilotEnabled, opencodeEnabled, harness]);
+  }, [harness]);
 
   // Antigravity's CLI is read on its own: the page's host check answers a
   // moment after the page opens, and that answer must not send the other
@@ -325,17 +305,13 @@ export function useProviderConnections({
     (state) => antigravitySignInState(state.snapshot) === 'connected',
   );
   const proxy = useAccountProxyStatus();
-  // A flag that is off reads nothing, and an answer kept from while it was
-  // on must not bring its row back.
-  const cursor = cursorEnabled ? probed.cursor : undefined;
-  const copilot = copilotEnabled ? probed.copilot : undefined;
-  const opencode = opencodeEnabled ? probed.opencode : undefined;
+  const { cursor, copilot, opencode } = probed;
   // Settled as "no CLI" once the computer is known not to run it.
   const runtimeStatus = useAntigravityRuntimeStatus((state) => state.status);
   const antigravityRuntime =
     antigravityHostSupported === true
       ? runtimeStatus
-      : antigravityHostSupported === false || !antigravityEnabled
+      : antigravityHostSupported === false
         ? null
         : undefined;
   const antigravitySettled =
@@ -372,16 +348,16 @@ export function useProviderConnections({
     pending:
       claude === undefined ||
       codex === undefined ||
-      (cursorEnabled && cursor === undefined) ||
-      (copilotEnabled && copilot === undefined) ||
-      (opencodeEnabled && opencode === undefined) ||
+      cursor === undefined ||
+      copilot === undefined ||
+      opencode === undefined ||
       !antigravitySettled ||
       (isOllamaSupportedOnPlatform() && probed.ollama === undefined),
     unreadRows:
       // Cursor brings Grok's row with it.
-      (cursorEnabled && cursor === undefined ? 2 : 0) +
-      (copilotEnabled && copilot === undefined ? 1 : 0) +
-      (opencodeEnabled && opencode === undefined ? 1 : 0),
+      (cursor === undefined ? 2 : 0) +
+      (copilot === undefined ? 1 : 0) +
+      (opencode === undefined ? 1 : 0),
   };
 }
 
@@ -469,39 +445,29 @@ export interface OfferedProviders {
 /**
  * Which providers this computer can run, with their connections: the one
  * answer the Providers page builds its rows from and Settings search offers
- * them by. A provider behind a flag that is off, on a platform that cannot
- * run it, or whose support has not been read yet is not offered.
+ * them by. A provider on a platform that cannot run it, or whose support has
+ * not been read yet, is not offered.
  */
 export function useOfferedProviders(): {
   readonly connections: ProviderConnections;
   readonly offered: OfferedProviders;
 } {
-  const antigravityEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarness.key),
-  );
-  const antigravityHostSupport = useAntigravityHostSupport(antigravityEnabled);
+  const antigravityHostSupport = useAntigravityHostSupport(true);
   const connections = useProviderConnections({
     antigravityHostSupported: antigravityHostSupport,
   });
-  const accountProxyFlagEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopAccountProxy.key),
-  );
-  const accountProxyPageAvailable = useAccountProxyPageAvailable();
   return {
     connections,
     offered: {
-      // `undefined` covers both a flag that is off and a read not answered
-      // yet.
+      // `undefined` is a read not answered yet.
       cursor: connections.cursor?.supported === true,
       copilot:
         connections.copilot !== undefined &&
         (connections.copilot.supported || window.platform === 'linux'),
       opencode: connections.opencode?.supported === true,
-      antigravity: antigravityEnabled && antigravityHostSupport === true,
+      antigravity: antigravityHostSupport === true,
       ollama: isOllamaSupportedOnPlatform(),
-      // Nothing until the account proxy's flag is on and its page is
-      // available.
-      accountProxy: accountProxyFlagEnabled && accountProxyPageAvailable,
+      accountProxy: true,
     },
   };
 }

@@ -344,9 +344,11 @@ export const ONE_WINDOW_CAPABILITY_CHANNELS = {
    * their pushes, read only. Each read names exactly the task's own ids
    * (`oneWindowActivityReadAllowed`); its pushes are received, never
    * called. Refreshing a summary is a write with its own capability
-   * (`summaryRefresh`, CAN-8903). Stopping a process, reading its output and
-   * every plan write stay off (CAN-8580), and so does a plan's own read,
-   * which gets its own capability (CAN-8751).
+   * (`summaryRefresh`, CAN-8903). Stopping a process, the output reads that
+   * name a path or push every task's output, and every plan write stay off
+   * (CAN-8580), and so does a plan's own read, which gets its own capability
+   * (CAN-8751). A process's output is read by its task's ids alone, under
+   * `backgroundOutput` (CAN-8752).
    */
   activityReads: [
     'worktree-summary:load',
@@ -474,6 +476,15 @@ export const ONE_WINDOW_CAPABILITY_CHANNELS = {
     'chat:read-delegation-content',
     'chat:read-delegation-blocks',
   ],
+  /**
+   * A background process's output, read only (CAN-8752), the one exception
+   * to CAN-8580's: named by its task's ids alone
+   * (`oneWindowTaskOutputReadAllowed`), never a path. The host reads only
+   * the file its own provider recorded for that task, in bounded slices the
+   * controller pulls. Stopping a process, output polling, the path reads
+   * and the output push stay off.
+   */
+  backgroundOutput: ['activity:read-task-output'],
 } as const satisfies Readonly<Record<string, readonly string[]>>;
 
 export type OneWindowCapability = keyof typeof ONE_WINDOW_CAPABILITY_CHANNELS;
@@ -1713,6 +1724,41 @@ function oneWindowWorkflowRunReadAllowed(args: readonly unknown[]): boolean {
   );
 }
 
+const ONE_WINDOW_TASK_OUTPUT_CHANNEL = 'activity:read-task-output';
+const ONE_WINDOW_TASK_OUTPUT_FIELDS: ReadonlySet<string> = new Set([
+  'projectId',
+  'worktreeId',
+  'chatId',
+  'taskId',
+  'fromOffset',
+]);
+/** A provider's task id, as the host's `validateTaskId` takes it, bounded. */
+const ONE_WINDOW_TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/**
+ * One `backgroundOutput` read (CAN-8752): a task's own ids, its chat and
+ * task, and an optional byte offset; never a path.
+ */
+function oneWindowTaskOutputReadAllowed(args: readonly unknown[]): boolean {
+  const request = args[0];
+  return (
+    args.length === 1 &&
+    isRecord(request) &&
+    onlyFields(request, ONE_WINDOW_TASK_OUTPUT_FIELDS) &&
+    isOwnWorktree(request) &&
+    isOwnId(request.chatId) &&
+    typeof request.taskId === 'string' &&
+    ONE_WINDOW_TASK_ID.test(request.taskId) &&
+    isOptional(
+      request.fromOffset,
+      (offset) =>
+        typeof offset === 'number' &&
+        Number.isSafeInteger(offset) &&
+        offset >= 0,
+    )
+  );
+}
+
 const ONE_WINDOW_WORKFLOW_AGENT_CHANNEL =
   'activity:read-chat-workflow-agent-transcript';
 const ONE_WINDOW_WORKFLOW_AGENT_FIELDS: ReadonlySet<string> = new Set([
@@ -2052,6 +2098,12 @@ export function oneWindowInvocationAllowed(
     return (
       (capabilities === undefined || capabilities.has('workflowRuns')) &&
       oneWindowWorkflowRunReadAllowed(args)
+    );
+  // A process's output, by its task's ids, where announced (CAN-8752).
+  if (channel === ONE_WINDOW_TASK_OUTPUT_CHANNEL)
+    return (
+      (capabilities === undefined || capabilities.has('backgroundOutput')) &&
+      oneWindowTaskOutputReadAllowed(args)
     );
   if (channel === ONE_WINDOW_WORKFLOW_AGENT_CHANNEL)
     return (

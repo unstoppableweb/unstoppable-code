@@ -3011,6 +3011,27 @@ export class ChatStateV2Backend {
     return this.serial(() => this.settleRegistryResult(input));
   }
 
+  /**
+   * Whether a delegate generation has a registered stream, found as a page
+   * read finds it: that stream only, never the legacy parent scan or the
+   * whole registry (CAN-9561).
+   */
+  public async hasRegisteredChildStream(
+    target: TranscriptTarget,
+  ): Promise<boolean> {
+    const validated = TranscriptTargetSchema.parse(target);
+    if (validated.kind !== 'delegation') return false;
+    return this.serial(() =>
+      this.childReader(validated.chatId, validated).then(
+        () => true,
+        (error: unknown) => {
+          if (isUnknownChildStreamError(error)) return false;
+          throw error;
+        },
+      ),
+    );
+  }
+
   /** Current descriptor projected from the journal, falling back to storage. */
   public async childStreamDescriptor(
     target: TranscriptTarget,

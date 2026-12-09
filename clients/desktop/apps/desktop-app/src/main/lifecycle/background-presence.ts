@@ -1,4 +1,5 @@
 import { Menu, Tray, type NativeImage } from 'electron';
+import { activationJourneyAvailable } from '../local-only/hosted-features';
 
 /**
  * Background presence for the activation journey (CAN-1967 phase 4).
@@ -67,27 +68,19 @@ export function setCloseToTrayPreference(enabled: boolean): void {
   closeToTrayEnabled = enabled;
 }
 
-/**
- * Close-to-tray rides the activation-journey flag rather than shipping on its
- * own. It is the riskiest part of the journey work -- it changes what the
- * close button does, there is no Windows CI, and verification is manual -- so
- * it would otherwise be the one piece taking effect for every non-macOS user
- * while the campaigns it exists to serve stay dark. Flag off means the app
- * quits on close exactly as it does today.
- */
-let journeyFlagEnabled = false;
-
-export function setActivationJourneyFlagEnabled(enabled: boolean): void {
-  journeyFlagEnabled = enabled;
-}
-
-/** The raw journey flag, independent of the close-to-tray preference. */
+/** Whether the journey runs, independent of the close-to-tray preference. */
 export function isActivationJourneyEnabled(): boolean {
-  return journeyFlagEnabled;
+  return activationJourneyAvailable();
 }
 
+/**
+ * Close-to-tray rides the activation journey rather than shipping on its
+ * own: it exists so the journey's campaigns can fire on Windows. Where the
+ * journey is dark (a local-only build, `activationJourneyAvailable()`) the
+ * app quits on close.
+ */
 export function isCloseToTrayEnabled(): boolean {
-  return closeToTrayEnabled && journeyFlagEnabled;
+  return closeToTrayEnabled && isActivationJourneyEnabled();
 }
 
 let tray: Tray | null = null;

@@ -12,7 +12,6 @@ import { readPreferencesFile } from '../lib/preferences-store';
 import { resolveProjectStartPage } from '../lib/project-start-page';
 import { readAllSidebarItems } from '../lib/sidebar-items';
 import { sendToAllWindows } from '../lib/window-send';
-import { isStartPageFeatureEnabled } from '../lib/start-page-feature-flag';
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
 import { computeWorkspaceReadinessAudit } from '../lib/workspace-readiness';
 import { readWorkspaceSettingsData } from '../lib/workspace-source';
@@ -80,7 +79,6 @@ export function mainAdvisorWorkspaceActionHost(options: {
         advisorWorkspaceCaller(options.chatId),
         workspaceId,
       ),
-    isStartPageEnabled: isStartPageFeatureEnabled,
     resolveStartPage: resolveProjectStartPage,
     readReadiness: (workspaceId, worktreeId) =>
       computeWorkspaceReadinessAudit(workspaceId, worktreeId),

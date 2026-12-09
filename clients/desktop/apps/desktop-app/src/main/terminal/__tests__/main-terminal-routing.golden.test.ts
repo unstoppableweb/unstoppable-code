@@ -15,6 +15,12 @@ import {
 } from '../../../renderer/src/client/paired-terminal-client';
 import { createAppError } from '@canopy/protocol/app-errors';
 import { setClientAppErrorResolver } from '@canopy/desktop-instrumentation/client';
+import { bindTerminalClient } from '@canopy/app-state/terminal';
+import { clearPairedComputers } from '../../../renderer/src/lib/paired-teardown';
+import {
+  startPairedTerminalClose,
+  usePairedTerminalCloseRefusals,
+} from '../../../renderer/src/stores/chat/paired-computer/terminal-close-refusals';
 import {
   clearPairedComputerConnectionState,
   publishPairedComputerConnectionState,
@@ -426,6 +432,10 @@ describe("a paired computer's terminal (CAN-7779, CAN-9478)", () => {
     });
     const kill = (): Promise<void> =>
       paired.command('terminal.kill', { terminalId: q('t1'), scope: SCOPE });
+    const closePairedTerminal = (
+      terminalId: string,
+      scope: typeof SCOPE,
+    ): Promise<boolean> => startPairedTerminalClose(terminalId).send(scope);
 
     it('keeps a listed terminal the host refused to close', async () => {
       await paired.query('terminal.list', SCOPE);
@@ -444,6 +454,54 @@ describe("a paired computer's terminal (CAN-7779, CAN-9478)", () => {
       await paired.query('terminal.list', SCOPE);
       listed = [];
       await expect(kill()).resolves.toBeUndefined();
+    });
+
+    // A refused close is kept for its pane, which says why, until a close
+    // goes through or that computer's pairing is torn down.
+    it('keeps a refused close for its pane until a close goes through', async () => {
+      const refused = (): boolean =>
+        usePairedTerminalCloseRefusals.getState().refused.has(q('t1'));
+      const unbind = bindTerminalClient(paired);
+      try {
+        await paired.query('terminal.list', SCOPE);
+        expect(await closePairedTerminal(q('t1'), SCOPE)).toBe(false);
+        expect(refused()).toBe(true);
+        clearPairedComputers({ deviceIds: new Set([DEV]) });
+        expect(refused()).toBe(false);
+        expect(await closePairedTerminal(q('t1'), SCOPE)).toBe(false);
+        expect(refused()).toBe(true);
+        listed = [];
+        expect(await closePairedTerminal(q('t1'), SCOPE)).toBe(true);
+        expect(refused()).toBe(false);
+      } finally {
+        unbind();
+      }
+    });
+
+    // One that settles after that computer's teardown records nothing, so a
+    // later pairing never inherits it; another computer's teardown leaves it.
+    it('records nothing for a close refused after its pairing was torn down', async () => {
+      const refused = (): boolean =>
+        usePairedTerminalCloseRefusals.getState().refused.has(q('t1'));
+      const unbind = bindTerminalClient(paired);
+      try {
+        await paired.query('terminal.list', SCOPE);
+        const kept = closePairedTerminal(q('t1'), SCOPE);
+        clearPairedComputers({ deviceIds: new Set(['another-computer']) });
+        expect(await kept).toBe(false);
+        expect(refused()).toBe(true);
+        const closing = closePairedTerminal(q('t1'), SCOPE);
+        clearPairedComputers({ deviceIds: new Set([DEV]) });
+        expect(await closing).toBe(false);
+        expect(refused()).toBe(false);
+        // A close started before a wait, torn down before it's sent.
+        const waiting = startPairedTerminalClose(q('t1'));
+        clearPairedComputers({ deviceIds: new Set([DEV]) });
+        expect(await waiting.send(SCOPE)).toBe(false);
+        expect(refused()).toBe(false);
+      } finally {
+        unbind();
+      }
     });
   });
 });

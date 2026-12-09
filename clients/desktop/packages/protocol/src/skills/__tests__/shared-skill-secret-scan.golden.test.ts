@@ -26,6 +26,19 @@ import {
 } from '../../shared-containers/capability-definitions';
 import { SECRET_ASSIGNMENT_KEYS_SOURCE } from '../../secret-redaction';
 import {
+  screenSharedBotContent,
+  sharedBotSecretMessage,
+  SHARED_BOT_SCREENING_MAX_FINDINGS,
+  type SharedBotScreenedPart,
+} from '../../bots/screening';
+import {
+  validateSharedBotDocument,
+  type SharedBotChatRoutineAction,
+  type SharedBotDocument,
+} from '../../bots/share';
+import type { ConfiguredPromptReference } from '../../configured-prompt-references';
+import type { ShareablePluginRef } from '../../plugins';
+import {
   DEFINITION_CREDENTIAL_RULE,
   SHARED_SKILL_SECRET_DETECTED_CODE,
   escapeDecodedCopy,
@@ -3939,5 +3952,288 @@ describe('a token after an escape written as text is refused by every check (CAN
     expect(findPackageFileCredentialRule(bytes(printf))).toBe(
       'credential_assignment',
     );
+  });
+});
+
+// CAN-9524: a shared Bot is screened with the same checks. Every string the
+// Bot validator keeps is either screened or fixed in shape by the validator,
+// so a new field cannot reach a share unscreened. A valid Bot has no file
+// mention, skill mention or Agent model (CAN-9523 Rule A), so the fixture
+// mentions a Codex plugin and uses a plain model.
+describe('shared Bot content screening covers every kept text (CAN-9524)', () => {
+  const NPM = `np${'m'}_${repeat('p', 36)}`;
+  const AWS = `AK${'IA'}${repeat('Q', 16)}`;
+  const skill = (
+    skillName = 'lint',
+    repo = 'acme/tools',
+  ): ShareablePluginRef => ({
+    type: 'skill',
+    source: { type: 'github', repo },
+    skill_name: skillName,
+  });
+  const codex = (id = 'market'): ShareablePluginRef => ({
+    type: 'codex_plugin',
+    marketplace: { type: 'codex-builtin', id },
+    plugin_name: 'fmt',
+  });
+  const claudePlugin: ShareablePluginRef = {
+    type: 'claude_plugin',
+    marketplace: { type: 'builtin', id: 'app' },
+    plugin_name: 'review',
+  };
+  const pluginRef = (ref: ShareablePluginRef): ConfiguredPromptReference => ({
+    textStart: 22,
+    displayText: 'lint',
+    kind: 'plugin',
+    plugin: { kind: 'portable', ref },
+  });
+  const schedule = {
+    kind: 'cron',
+    expression: '0 9 * * *',
+    timezone: 'local',
+  } as const;
+  const rawBot = (): SharedBotDocument => ({
+    version: 1,
+    id: 'bot_01m989c9m0zc6vwdz24r4730bx',
+    name: 'Helper',
+    description: 'Answers questions',
+    glyph: {
+      kind: 'icon',
+      name: 'robot',
+      color: { kind: 'custom', hex: '#112233' },
+    },
+    instructions: 'Be helpful.',
+    plugins: [skill(), codex(), claudePlugin],
+    routines: [
+      {
+        id: 'chat',
+        name: 'Daily',
+        schedule,
+        action: {
+          kind: 'chat',
+          prompt: 'Read notes.md and use lint',
+          promptReferences: [pluginRef(codex())],
+          modelConfig: { model: 'claude-opus', thinkingLevel: 'high' },
+          plugins: [skill(), codex()],
+        },
+      },
+    ],
+  });
+  const emojiBot = (): SharedBotDocument => ({
+    ...rawBot(),
+    glyph: {
+      kind: 'emoji',
+      emoji: '🤖',
+      color: { kind: 'theme', key: 'neutral' },
+    },
+  });
+  function chat(raw: SharedBotDocument): SharedBotChatRoutineAction {
+    const action = raw.routines[0]?.action;
+    if (!action) throw new Error('expected a chat routine');
+    return action;
+  }
+  const edit =
+    (change: (raw: SharedBotDocument) => void, base = rawBot) =>
+    (): SharedBotDocument => {
+      const raw = base();
+      change(raw);
+      return raw;
+    };
+
+  // Strings the validator fixes to an id, enum, hash, color, cron
+  // expression, or a slice of the prompt (`displayText`).
+  const FIXED_SHAPE = new Set([
+    'id',
+    'glyph.kind',
+    'glyph.color.kind',
+    'glyph.color.hex',
+    'glyph.color.key',
+    'routines[].schedule.kind',
+    'routines[].schedule.expression',
+    'routines[].schedule.timezone',
+    'routines[].action.kind',
+    'routines[].action.promptReferences[].kind',
+    'routines[].action.promptReferences[].displayText',
+    'routines[].action.promptReferences[].plugin.kind',
+    'routines[].action.modelConfig.thinkingLevel',
+  ]);
+  // Plugin refs are screened whole, every string they hold.
+  const PLUGIN_REFS = [
+    'plugins[].',
+    'routines[].action.plugins[].',
+    'routines[].action.promptReferences[].plugin.ref.',
+  ];
+  // Each screened text, with a valid way to plant a secret in it and the
+  // part the finding must name.
+  interface Plant {
+    make: () => SharedBotDocument;
+    part: SharedBotScreenedPart;
+  }
+  const SCREENED: Record<string, Plant> = {
+    name: { make: () => ({ ...rawBot(), name: NPM }), part: 'name' },
+    description: {
+      make: () => ({ ...rawBot(), description: `Uses ${NPM}` }),
+      part: 'description',
+    },
+    instructions: {
+      make: () => ({ ...rawBot(), instructions: `One\nUse ${NPM}` }),
+      part: 'instructions',
+    },
+    'glyph.name': {
+      make: () => ({
+        ...rawBot(),
+        glyph: {
+          kind: 'icon',
+          name: NPM,
+          color: { kind: 'theme', key: 'neutral' },
+        },
+      }),
+      part: 'glyph',
+    },
+    'glyph.emoji': {
+      make: () => ({
+        ...emojiBot(),
+        glyph: {
+          kind: 'emoji',
+          emoji: AWS,
+          color: { kind: 'theme', key: 'neutral' },
+        },
+      }),
+      part: 'glyph',
+    },
+    // A routine id fits a short id pattern, which an access key also fits.
+    'routines[].id': {
+      make: edit((raw) => {
+        const routine = raw.routines[0];
+        if (routine) routine.id = AWS;
+      }),
+      part: { routine: 1, field: 'id' },
+    },
+    'routines[].name': {
+      make: edit((raw) => {
+        const routine = raw.routines[0];
+        if (routine) routine.name = `Daily ${NPM}`;
+      }),
+      part: { routine: 1, field: 'name' },
+    },
+    'routines[].action.prompt': {
+      make: edit((raw) => {
+        chat(raw).prompt += ` ${NPM}`;
+      }),
+      part: { routine: 1, field: 'prompt' },
+    },
+    'routines[].action.modelConfig.model': {
+      make: edit((raw) => {
+        chat(raw).modelConfig = { model: NPM };
+      }),
+      part: { routine: 1, field: 'model' },
+    },
+  };
+  const PLUGIN_PLANTS: Record<string, Plant> = {
+    'top-level skill name': {
+      make: () => ({
+        ...rawBot(),
+        plugins: [skill(NPM), codex(), claudePlugin],
+      }),
+      part: 'plugins',
+    },
+    'top-level repository': {
+      make: () => ({
+        ...rawBot(),
+        plugins: [skill('lint', `${NPM}/tools`), codex(), claudePlugin],
+      }),
+      part: 'plugins',
+    },
+    'top-level Codex marketplace': {
+      make: () => ({
+        ...rawBot(),
+        plugins: [skill(), codex(NPM), claudePlugin],
+      }),
+      part: 'plugins',
+    },
+    'routine plugin': {
+      make: edit((raw) => {
+        chat(raw).plugins = [codex(NPM)];
+        chat(raw).promptReferences = [pluginRef(codex(NPM))];
+      }),
+      part: { routine: 1, field: 'plugins' },
+    },
+    'routine prompt reference': {
+      make: edit((raw) => {
+        chat(raw).plugins = [codex(NPM)];
+        chat(raw).promptReferences = [pluginRef(codex(NPM))];
+      }),
+      part: { routine: 1, field: 'references' },
+    },
+  };
+
+  function validated(raw: unknown): SharedBotDocument {
+    const result = validateSharedBotDocument(raw);
+    if (!result.ok) throw new Error(result.error);
+    return result.document;
+  }
+
+  function stringPaths(value: unknown, path: string, into: Set<string>): void {
+    if (typeof value === 'string') {
+      into.add(path);
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) stringPaths(item, `${path}[]`, into);
+      return;
+    }
+    if (typeof value !== 'object' || value === null) return;
+    for (const [key, item] of Object.entries(value)) {
+      stringPaths(item, path === '' ? key : `${path}.${key}`, into);
+    }
+  }
+
+  it('screens or fixes the shape of every string a valid Bot keeps', () => {
+    const paths = new Set<string>();
+    stringPaths(validated(rawBot()), '', paths);
+    stringPaths(validated(emojiBot()), '', paths);
+    const unscreened = [...paths].filter(
+      (path) =>
+        !FIXED_SHAPE.has(path) &&
+        !(path in SCREENED) &&
+        !PLUGIN_REFS.some((prefix) => path.startsWith(prefix)),
+    );
+    expect(unscreened).toEqual([]);
+    // The lists name only paths a Bot really has.
+    for (const path of [...FIXED_SHAPE, ...Object.keys(SCREENED)]) {
+      expect(paths).toContain(path);
+    }
+    expect(screenSharedBotContent(validated(rawBot()))).toEqual({
+      blocked: [],
+      warnings: [],
+    });
+  });
+
+  it.each(Object.entries({ ...SCREENED, ...PLUGIN_PLANTS }))(
+    'blocks a secret in %s',
+    (_path, { make, part }) => {
+      const { blocked } = screenSharedBotContent(validated(make()));
+      expect(blocked.map((finding) => finding.part)).toContainEqual(part);
+      // Neither the findings nor their messages echo the planted value.
+      expect(JSON.stringify(blocked)).not.toContain(NPM);
+      expect(JSON.stringify(blocked)).not.toContain(AWS);
+      for (const finding of blocked) {
+        expect(sharedBotSecretMessage(finding)).not.toContain(NPM);
+        expect(sharedBotSecretMessage(finding)).not.toContain(AWS);
+      }
+    },
+  );
+
+  it('caps each list while collecting, at the largest instructions a Bot holds', () => {
+    const lines = Array.from({ length: 20_000 }, (_, i) =>
+      i % 2 === 0 ? `mail a${i}@example.com` : `use ${NPM}`,
+    );
+    const raw = {
+      ...rawBot(),
+      instructions: lines.join('\n').slice(0, 200_000),
+    };
+    const { blocked, warnings } = screenSharedBotContent(validated(raw));
+    expect(blocked).toHaveLength(SHARED_BOT_SCREENING_MAX_FINDINGS);
+    expect(warnings).toHaveLength(SHARED_BOT_SCREENING_MAX_FINDINGS);
   });
 });

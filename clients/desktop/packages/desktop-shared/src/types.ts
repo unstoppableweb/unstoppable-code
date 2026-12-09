@@ -3671,8 +3671,8 @@ export interface UpdateInfoData {
   version: string;
   /** Linux package files changed on disk; applying only relaunches the app. */
   installedByPackageManager?: true;
-  /** Available system updater for a supported Linux .deb install. */
-  systemUpdater?: 'update-manager';
+  /** Available system updater for a supported Linux package install. */
+  systemUpdater?: 'update-manager' | 'pamac-manager';
   releaseDate?: string;
   releaseNotes?: string | null;
   /** Linux .deb updates are metadata-only. This is the official brand page. */
@@ -3689,6 +3689,21 @@ export interface UpdateInfoData {
 }
 
 export type UpdateReleaseFlavor = 'stable' | 'rc' | 'internal';
+
+export interface LinuxPackageStatus {
+  manager: 'pacman';
+  channel: UpdateReleaseFlavor;
+  repositoryLine: string;
+  ownership: 'observed' | 'unobservable';
+  keyring: 'ok' | 'missing' | 'unknown';
+  lock: { present: false } | { present: true; since: string };
+  systemUpdater: 'pamac-manager' | null;
+}
+
+export type LinuxPackageStatusResult =
+  | { state: 'unsupported' }
+  | { state: 'pending' }
+  | { state: 'pacman'; status: LinuxPackageStatus };
 
 export interface TargetUpdateInfo {
   tag: string;
@@ -14293,6 +14308,7 @@ export interface UpdateApi {
   scheduleUpdate(): Promise<void>;
   cancelScheduledUpdate(): Promise<void>;
   openSystemUpdater(): Promise<{ opened: boolean }>;
+  getLinuxPackageStatus(): Promise<LinuxPackageStatusResult>;
   reportBusyState(busy: boolean): Promise<void>;
   getAppVersion(): Promise<string>;
   getDependencyVersions(): Promise<DependencyVersions>;
@@ -17504,6 +17520,12 @@ export interface CanopyApi {
    * through `lib/local-only-build.ts`.
    */
   readonly selfHostBuild?: boolean;
+  /**
+   * E2E builds only: true when the suite keeps guest mode off
+   * (`CANOPY_E2E_GUEST_MODE=off`). Always false in production, where guest
+   * mode follows the `cloudAccount` capability.
+   */
+  readonly e2eGuestModeOff?: boolean;
   reloadWindow: () => Promise<boolean>;
   restartApp: () => Promise<boolean>;
   /** Local window boot barrier; does not route through a paired computer. */
@@ -24617,6 +24639,7 @@ export const IPC_CHANNELS = {
   updateSchedule: 'update:schedule',
   updateCancelScheduled: 'update:cancel-scheduled',
   updateOpenSystemUpdater: 'update:open-system-updater',
+  updateGetLinuxPackageStatus: 'update:get-linux-package-status',
   updateReportBusy: 'update:report-busy',
   updateGetVersion: 'update:get-version',
   updateGetDependencyVersions: 'update:get-dependency-versions',
@@ -24980,6 +25003,9 @@ export const IPC_CHANNELS = {
   botsChanged: 'bots:changed',
   // CAN-7405: the person's New Bot dialog. This computer's own app windows only.
   botsCreate: 'bots:create',
+  // CAN-9555: moves a legacy Orchestrator task into a new Bot. This
+  // computer's own app windows only.
+  botsMigrateLegacyTask: 'bots:migrate-legacy-task',
   // CAN-7405: Bot settings for a custom Bot. This computer's own app windows only.
   botsEdit: 'bots:edit',
   botsDelete: 'bots:delete',

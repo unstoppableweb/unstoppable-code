@@ -7,10 +7,7 @@ import {
   windowAgentInterfacePort,
   type AgentInterfacePort,
 } from '../agents/agent-interface-port';
-import {
-  isAgentSecretRequestsEnabled,
-  isRunWithSecretsSupported,
-} from '../agent-secrets/feature-gate';
+import { isRunWithSecretsSupported } from '../agent-secrets/feature-gate';
 import { isWatchDelegatesCompatibilityName } from '@canopy/desktop-shared/node/delegation/watch-delegates-tombstone';
 import { randomUUID } from 'node:crypto';
 import { createShowVisualHost } from '../canopy-tools/show-visual-host';
@@ -752,7 +749,6 @@ export class CanopyToolRouter {
     if (
       isAgentSecretInjectedToolKey(canonicalKey) &&
       (route.secretRequests !== true ||
-        !isAgentSecretRequestsEnabled() ||
         (canonicalKey === 'run_with_secrets' && !isRunWithSecretsSupported()))
     ) {
       return jsonRpcError(id, -32602, `Unknown ${BRAND.displayName} MCP tool`);

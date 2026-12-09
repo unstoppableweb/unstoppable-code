@@ -19,9 +19,6 @@ export const ORG_CONTEXT_ORGANIZATIONS = [
   updatedAt: '2026-01-01T00:00:00.000Z',
 }));
 export const ORG_CONTEXT_ENV = {
-  CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
-    'canopy-shared-org-projects-enabled': true,
-  }),
   // These specs drive the same-repository relationship and explicit setup or
   // conversion by hand, so automatic conversion (CAN-3416) must not convert
   // their matching Personal checkouts first. Specs of automatic conversion

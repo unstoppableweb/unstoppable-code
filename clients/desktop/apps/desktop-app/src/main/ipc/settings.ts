@@ -1,5 +1,6 @@
 import { logMainProcessError } from '../lib/main-process-logging';
 import { setModelGatewayEgressOrigins } from '../local-only/gateway-egress-origin';
+import { guestSessionsAvailable } from '../local-only/hosted-features';
 import { saveGitHubPat } from '../lib/github-pat-save';
 import {
   captureGitHubPatSave,
@@ -209,7 +210,6 @@ import {
   type CoreIntegrationCredentialValidateResult,
 } from '@canopy/protocol/canopy-core';
 import { getFeatureFlagService } from '../feature-flags';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import {
   DEFAULT_DIGEST_PREFERENCES,
   parseDigestPreferences,
@@ -1549,26 +1549,28 @@ function awaitOAuthPreparation<T>(
  * After disconnecting a real Canopy Cloud account, fall back to an anonymous
  * guest session so the app is never left credential-less. A fully-signed-out
  * state dead-ends contextual features (AI Credits / UD linking) with no
- * actionable control, so in guest-mode builds "signed out" should mean
- * "anonymous guest", not "no identity at all".
+ * actionable control, so "signed out" should mean "anonymous guest", not
+ * "no identity at all".
  *
- * Only mints when guest mode is enabled and the user has already accepted the
- * terms: an explicit guest consent, or the first-run legal consent (same ToS),
- * which is recorded as guest consent so the guest record is explicit and future
- * guest mints are satisfied. Best-effort: any failure (guest mode off, no
- * recorded consent, offline mint) returns `null` and leaves the disconnected
- * state intact.
+ * Only mints when the user has already accepted the terms: an explicit guest
+ * consent, or the first-run legal consent (same ToS), which is recorded as
+ * guest consent so the guest record is explicit and future guest mints are
+ * satisfied. A local-only build has no guest sessions, so it returns `null`
+ * before recording anything. Best-effort: any failure (no recorded consent or
+ * an offline mint) returns `null` and leaves the disconnected state intact.
  */
 async function restoreGuestSessionAfterDisconnect(): Promise<CanopyCloudAccountPublicState | null> {
+  if (!guestSessionsAvailable()) return null;
+  // E2E only: the suite keeps guest mode off unless a spec opts in, as the
+  // renderer does (preload's `e2eGuestModeOff`). Folded away in production.
+  if (
+    typeof __CANOPY_E2E__ !== 'undefined' &&
+    __CANOPY_E2E__ &&
+    process.env.CANOPY_E2E_GUEST_MODE === 'off'
+  ) {
+    return null;
+  }
   try {
-    if (
-      !getFeatureFlagService().isEnabled(
-        CLIENT_FEATURE_FLAGS.canopyGuestModeEnabled.key,
-      )
-    ) {
-      return null;
-    }
-
     const prefs = await readPreferencesFile();
     if (!prefs.guestConsentAcceptedAt) {
       // No explicit guest consent, but the first-run legal consent covers the
@@ -3226,6 +3228,11 @@ export function registerSettingsHandlers(runtime: {
       _event,
       consent: CanopyGuestConsent | undefined,
     ): Promise<CanopyCloudAccountPublicState> => {
+      // A local-only build has no guest sessions; refuse before recording
+      // consent. Its first run never offers guest mode.
+      if (!guestSessionsAvailable()) {
+        throw new Error('Guest sessions are not available in this build.');
+      }
       // Record consent locally first so a mint that must be retried later
       // (offline first launch) still has the recorded acceptance. Consent is a
       // desktop-local record; the guest-mint endpoint does not receive it.

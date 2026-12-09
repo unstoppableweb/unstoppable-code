@@ -26,12 +26,10 @@ import type {
  * card there. `'claude'` always opens Providers through its alias: the
  * Claude card is there whatever Claude-only rows the platform shows.
  *
- * The `'code-graph'` section downgrades to `'canopy'` while the Code Graph
- * feature flag is off, matching its hidden nav entry. `'remote-access'` does
- * the same while remote access is unavailable in this window.
+ * `'remote-access'` downgrades to `'canopy'` while remote access is
+ * unavailable in this window, matching its hidden nav entry.
  *
- * `'voice'` opens Shortcuts while voice features are off; `'dictation'`
- * opens Voice while they are on (CAN-8467).
+ * `'dictation'` opens Voice, which holds the Dictation rows (CAN-8467).
  *
  * With hosted account settings available, `'notifications'` has no rail row
  * and no local page: the overlay opens hosted Notifications instead, and the
@@ -42,24 +40,13 @@ export function resolveSettingsSection(
   platform: NodeJS.Platform,
   options: {
     claudeSettingsAvailable?: boolean;
-    codeGraphEnabled?: boolean;
     remoteAccessEnabled?: boolean;
     hostedSettingsAvailable?: boolean;
-    voiceEnabled?: boolean;
   } = {},
 ): SettingsSection {
   const migrated = migrateLegacySettingsSection(requested);
-  // With voice features on, Dictation lives on the Voice tab (CAN-8467);
-  // off, the Voice tab is gone and its requests open Shortcuts, which then
-  // holds Dictation again.
-  if (migrated === 'voice' && options.voiceEnabled !== true) {
-    return 'shortcuts';
-  }
-  if (
-    migrated === 'dictation' &&
-    options.voiceEnabled === true &&
-    isVoiceDictationPlatform(platform)
-  ) {
+  // Dictation lives on the Voice tab (CAN-8467).
+  if (migrated === 'dictation' && isVoiceDictationPlatform(platform)) {
     return 'voice';
   }
   if (migrated === 'dictation' && !isVoiceDictationPlatform(platform)) {
@@ -67,9 +54,6 @@ export function resolveSettingsSection(
   }
   if (migrated === 'ollama' && !isOllamaSupportedOnPlatform()) {
     return 'account';
-  }
-  if (migrated === 'code-graph' && options.codeGraphEnabled === false) {
-    return 'canopy';
   }
   if (migrated === 'remote-access' && options.remoteAccessEnabled === false) {
     return 'canopy';

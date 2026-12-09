@@ -20,7 +20,6 @@ import {
 } from '../lib/model-gateway-credential-store';
 import { modelGatewayCredentialConnectSaved } from '../lib/model-gateway-credential-save-outcome';
 import { probeModelGateway } from './model-gateway-probe';
-import { aiGatewaySettingsAvailable } from './ai-gateway-availability';
 import {
   getLocalModelGatewayOrganizationId,
   LOCAL_MODEL_GATEWAY_ACCOUNT_ID,
@@ -28,11 +27,9 @@ import {
 } from '../lib/local-model-gateway-store';
 import { accountUsesDeviceModelGateway } from '@canopy/desktop-shared/lib/org-model-gateway';
 
-/** The device gateway's settings gate, after loading the device store. */
+/** Loads the device store before a device gateway settings operation. */
 export async function requireDeviceAiGatewaySettings(): Promise<void> {
   await readLocalModelGateway();
-  if (!aiGatewaySettingsAvailable())
-    throw new SettingsOperationError({ code: 'not_found' });
 }
 export async function authorizeDesktopGatewayScope(
   session: SettingsBridgeSession,

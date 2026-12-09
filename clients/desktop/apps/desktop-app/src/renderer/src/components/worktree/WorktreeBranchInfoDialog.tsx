@@ -42,7 +42,6 @@ import {
   CheckIcon as AppCatalogCheckIcon,
   Copy as AppCatalogCopy,
 } from '@canopy/ui-shared/icons/AppIcons';
-import { useCodeGraphExperimentEnabled } from '@/hooks/useCodeGraphExperimentEnabled';
 import { useCodeGraphBuildStore } from '@/stores/codeGraphBuildStore';
 import { Tooltip } from '@canopy/ui-shared';
 import {
@@ -313,15 +312,11 @@ const BRANCH_INFO_TAB_LABELS: Readonly<Record<BranchInfoTab, string>> = {
 function BranchInfoTabs({
   active,
   onChange,
-  codeGraphEnabled,
 }: {
   active: BranchInfoTab;
   onChange: (tab: BranchInfoTab) => void;
-  codeGraphEnabled: boolean;
 }): JSX.Element {
-  const tabs: BranchInfoTab[] = codeGraphEnabled
-    ? ['details', 'pipelines', 'code-graph']
-    : ['details', 'pipelines'];
+  const tabs: BranchInfoTab[] = ['details', 'pipelines', 'code-graph'];
   return (
     <TabBar
       className=""
@@ -908,19 +903,12 @@ export function WorktreeBranchInfoDialog({
   const [projectPipelines, setProjectPipelines] = useState<PipelineInfo[]>([]);
   const [pipelinesLoading, setPipelinesLoading] = useState(false);
 
-  const codeGraphExperimentEnabled = useCodeGraphExperimentEnabled();
   // Live "building" flag for this worktree's code graph, keyed
   // `${projectId}/${worktreeId}`, so the panel reflects a build already running
   // (started elsewhere) and refreshes when it finishes.
   const isBuildingCodeGraph = useCodeGraphBuildStore(
     (state) => state.building[`${projectId}/${worktree.uuid}`] === true,
   );
-  // If the flag flips off while the Code Graph tab is active, fall back to
-  // Details so a hidden tab's panel never lingers.
-  const effectiveBranchInfoTab: BranchInfoTab =
-    branchInfoTab === 'code-graph' && !codeGraphExperimentEnabled
-      ? 'details'
-      : branchInfoTab;
 
   const openCodeGraphSettings = useCallback((): void => {
     onClose();
@@ -1407,21 +1395,17 @@ export function WorktreeBranchInfoDialog({
         onClose={handleClose}
       >
         <div>
-          <BranchInfoTabs
-            active={effectiveBranchInfoTab}
-            onChange={setBranchInfoTab}
-            codeGraphEnabled={codeGraphExperimentEnabled}
-          />
+          <BranchInfoTabs active={branchInfoTab} onChange={setBranchInfoTab} />
         </div>
-        {effectiveBranchInfoTab === 'pipelines' && (
+        {branchInfoTab === 'pipelines' && (
           <ProjectPipelineList
             pipelines={projectPipelines}
             loading={pipelinesLoading}
             onView={handleViewPipeline}
           />
         )}
-        {effectiveBranchInfoTab === 'code-graph' && codeGraphPanel}
-        {effectiveBranchInfoTab === 'details' && (
+        {branchInfoTab === 'code-graph' && codeGraphPanel}
+        {branchInfoTab === 'details' && (
           <Stack gap="inline">
             <div>{labelField}</div>
             {branchSetupNotice}
@@ -1590,21 +1574,17 @@ export function WorktreeBranchInfoDialog({
       onClose={handleClose}
     >
       <div>
-        <BranchInfoTabs
-          active={effectiveBranchInfoTab}
-          onChange={setBranchInfoTab}
-          codeGraphEnabled={codeGraphExperimentEnabled}
-        />
+        <BranchInfoTabs active={branchInfoTab} onChange={setBranchInfoTab} />
       </div>
-      {effectiveBranchInfoTab === 'pipelines' && (
+      {branchInfoTab === 'pipelines' && (
         <ProjectPipelineList
           pipelines={projectPipelines}
           loading={pipelinesLoading}
           onView={handleViewPipeline}
         />
       )}
-      {effectiveBranchInfoTab === 'code-graph' && codeGraphPanel}
-      {effectiveBranchInfoTab === 'details' && (
+      {branchInfoTab === 'code-graph' && codeGraphPanel}
+      {branchInfoTab === 'details' && (
         <Stack gap="item">
           <Stack gap="inline">
             <div>{labelField}</div>

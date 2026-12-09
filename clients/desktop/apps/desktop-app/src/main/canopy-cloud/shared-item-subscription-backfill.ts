@@ -18,9 +18,8 @@
 import { access } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { SharedItemKind } from '@canopy/protocol/shared-item-subscriptions';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type { SharedItemInstallRecord } from './shared-item-subscriptions';
-import { getFeatureFlagService } from '../feature-flags';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
 import { readCanopyCloudAccountWithStatus } from '../lib/canopy-cloud-account-store';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { createResourceInstallReceiptsStore } from '../lib/resource-install-receipts';
@@ -63,18 +62,6 @@ async function readReceiptedLocalOrigins(
   return new Map(
     Array.from(latest, ([localId, origin]) => [localId, origin.remoteId]),
   );
-}
-
-/**
- * Whether team and organization receipts apply. Throws while flags are still
- * loading, so a startup backfill counts that source as failed and retries it
- * instead of settling on the not-yet-loaded value.
- */
-function orgProjectsEnabled(): boolean {
-  const service = getFeatureFlagService();
-  if (service.getSnapshot().status === 'initializing')
-    throw new Error('Feature flags are still loading.');
-  return service.isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key);
 }
 
 function nonEmpty(value: string | undefined): string | null {
@@ -192,7 +179,7 @@ async function collectReceiptedInstalls(
   kind: Extract<SharedItemKind, 'skill' | 'pipeline'>,
   exists: (localId: string) => Promise<boolean>,
 ): Promise<SharedItemInstallRecord[]> {
-  if (!orgProjectsEnabled()) return [];
+  if (!organizationProjectsAvailable()) return [];
   const records: SharedItemInstallRecord[] = [];
   // Receipts outlive their local copies, so only copies still present count.
   const origins = Array.from(await readReceiptedLocalOrigins(family));
@@ -215,7 +202,7 @@ async function collectTeamSkills(): Promise<SharedItemInstallRecord[]> {
 }
 
 async function collectTeamPipelines(): Promise<SharedItemInstallRecord[]> {
-  if (!orgProjectsEnabled()) return [];
+  if (!organizationProjectsAvailable()) return [];
   const { listPipelines } = await import('../pipelines/pipeline-service');
   const listed = listPipelines();
   const ids = new Set(

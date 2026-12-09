@@ -5,6 +5,9 @@ import {
   SettingsLoadMoreRow,
   SettingsRowsGroup,
 } from '@canopy/ui-shared/components';
+import { ChatTranscriptSkeleton } from '@canopy/ui-app/chat-panel';
+import { PanelTabLabelSkeleton } from '@canopy/ui-shared/components/panels';
+import { ChatIcon } from '@canopy/ui-shared/icons';
 import {
   SpecimenCell,
   SpecimenGrid,
@@ -22,6 +25,47 @@ export function ChatEmptyStateSpecimen(): JSX.Element {
         <SpecimenCell label="Empty chat">
           <div className="flex h-48 items-center justify-center">
             <ChatEmptyState />
+          </div>
+        </SpecimenCell>
+      </SpecimenGrid>
+    </SpecimenPanel>
+  );
+}
+
+/**
+ * A chat whose transcript or chat list has not arrived: the measured message
+ * rows, shown after the shared loading delay. The cell pads like the
+ * transcript slot the skeleton steps back out of.
+ */
+export function ChatTranscriptSkeletonSpecimen(): JSX.Element {
+  return (
+    <SpecimenPanel
+      title="Every state"
+      hint="One state: loading. It appears after the shared delay, and the slow note joins it once the load runs long."
+    >
+      <SpecimenGrid min={360}>
+        <SpecimenCell label="Loading conversation">
+          <div className="flex h-64 p-6">
+            <ChatTranscriptSkeleton slowNote="Loading conversation…" />
+          </div>
+        </SpecimenCell>
+      </SpecimenGrid>
+    </SpecimenPanel>
+  );
+}
+
+/** A panel tab whose chat is not known yet: a measured bar for its title. */
+export function PanelTabLabelSkeletonSpecimen(): JSX.Element {
+  return (
+    <SpecimenPanel
+      title="Every state"
+      hint="One state: the tab's chat list is still loading. The chat's title replaces the bar."
+    >
+      <SpecimenGrid min={240}>
+        <SpecimenCell label="Loading chats">
+          <div className="flex items-center gap-2 text-s">
+            <ChatIcon size="sm" aria-hidden="true" className="fg-secondary" />
+            <PanelTabLabelSkeleton label="Loading chats" />
           </div>
         </SpecimenCell>
       </SpecimenGrid>

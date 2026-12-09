@@ -103,10 +103,6 @@ import {
   type PluginHarnessId,
 } from '@canopy/plugin-interop/harness-support';
 import { pluginNeedsInstall } from '@canopy/ui-shared/lib/plugin-install-status';
-import { isCursorHarnessEnabled } from '../cursor/feature-flag';
-import { isCopilotHarnessEnabled } from '../copilot/feature-flag';
-import { isOpenCodeHarnessEnabled } from '../opencode/feature-flag';
-import { isAntigravityHarnessEnabled } from '../antigravity/feature-flag';
 import { getAntigravityModelEntries } from '@canopy/execution-engine/model-catalog';
 
 /**
@@ -444,12 +440,11 @@ function createMarketplaceShareResolver(
 /** The harnesses this desktop offers, as its plugin page lists them. */
 function offeredHarnesses(): PluginHarnessId[] {
   return offeredPluginHarnesses({
-    cursor: isCursorHarnessEnabled(),
-    copilot: isCopilotHarnessEnabled(),
-    opencode: isOpenCodeHarnessEnabled(),
+    cursor: true,
+    copilot: true,
+    opencode: true,
     // Labs: offered only where Google models were discovered.
-    antigravity:
-      isAntigravityHarnessEnabled() && getAntigravityModelEntries().length > 0,
+    antigravity: getAntigravityModelEntries().length > 0,
   });
 }
 

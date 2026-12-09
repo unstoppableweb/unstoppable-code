@@ -9,8 +9,8 @@ import { PageTitlebar } from '../shared/PageTitlebar';
  * The desktop Artifacts page (CAN-8018, CAN-8227): the shared gallery of
  * artifacts the person shared and ones shared with them. Desktop has no
  * in-app viewer yet, so opening an artifact hands its link to the system
- * browser through the host port. Reachable only while
- * `canopy-shared-artifacts` is on (the page gate); a signed-out window says
+ * browser through the host port. Reachable only on a host with a cloud
+ * account (the page gate); a signed-out window says
  * why the gallery is empty. Start a chat opens the home composer.
  */
 export function SharedArtifactsPage(): JSX.Element {

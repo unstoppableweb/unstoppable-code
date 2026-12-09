@@ -1,4 +1,3 @@
-import { assertAntigravityHarnessEnabled } from './feature-flag';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ProviderProcess } from '@canopy/desktop-shared/node/provider-process/spawn';
@@ -91,7 +90,6 @@ export class AntigravitySignIn {
     onPasteCodeReady?: (sessionId: string) => void,
   ) {
     assertSignInWorkerContext('AntigravitySignIn');
-    assertAntigravityHarnessEnabled();
     this.sessionId = sessionId;
     this.emitter = emitter;
     this.mode = mode;
@@ -187,7 +185,6 @@ export class AntigravitySignIn {
       cwd,
       profile,
       spawnProcess: spawnProviderProcess,
-      assertEnabled: assertAntigravityHarnessEnabled,
       owner: { kind: 'discovery', id: this.sessionId },
       signal: this.abort.signal,
     });

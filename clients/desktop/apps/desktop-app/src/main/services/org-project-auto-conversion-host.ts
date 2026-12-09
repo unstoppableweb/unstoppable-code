@@ -1,7 +1,5 @@
 import { readPersonalProjectConversionPolicy } from '../canopy-cloud/personal-organization-upgrade';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { isRetiredTemporaryWorkspace } from '@canopy/desktop-shared/lib/workspace-visibility';
-import { getFeatureFlagService } from '../feature-flags';
 import { getObservabilityService } from '../observability';
 import { getCanopyCloudCredentials } from '../lib/canopy-cloud-account-store';
 import { getRemoteUrlStrict } from '../lib/git';
@@ -20,6 +18,7 @@ import {
   type OrgProjectAutoConversionWorkspaces,
   type OrgProjectMigrationPassEvent,
 } from './org-project-auto-conversion';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 let service: OrgProjectAutoConversion | null = null;
 let unsubscribers: Array<() => void> = [];
@@ -36,11 +35,7 @@ function allowedInThisBuild(): boolean {
 }
 
 function enabled(): boolean {
-  return (
-    getFeatureFlagService().isEnabled(
-      CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-    ) && allowedInThisBuild()
-  );
+  return organizationProjectsAvailable() && allowedInThisBuild();
 }
 
 function record(event: OrgProjectAutoConversionEvent): void {
@@ -169,14 +164,13 @@ function createProductionDeps(): OrgProjectAutoConversionDeps {
 /**
  * Start automatic conversion (CAN-3416). Called once after the context and
  * catalog services initialize; it only subscribes and schedules, so it costs
- * startup nothing. With the flag off nothing is scheduled; turning it on
- * later schedules a run through the flag subscription.
+ * startup nothing. Without organization projects (local-only) its runs do
+ * nothing.
  */
 export function startOrgProjectAutoConversion(): void {
   if (service) return;
   const current = createOrgProjectAutoConversion(createProductionDeps());
   service = current;
-  let lastEnabled = enabled();
   unsubscribers = [
     // Every organization catalog refresh, including the periodic one.
     getOrgProjectCatalogService().subscribe((snapshot): void => {
@@ -186,13 +180,6 @@ export function startOrgProjectAutoConversion(): void {
     // switch changes no membership, and refreshes that context's catalog.
     getWorkspaceContextService().subscribe((state): void => {
       if (state.reason !== 'switch') current.trigger();
-    }),
-    // Only the rollout flag matters; other flag updates are not triggers.
-    getFeatureFlagService().onSnapshotChanged((): void => {
-      const next = enabled();
-      if (next === lastEnabled) return;
-      lastEnabled = next;
-      current.trigger();
     }),
   ];
   current.start();

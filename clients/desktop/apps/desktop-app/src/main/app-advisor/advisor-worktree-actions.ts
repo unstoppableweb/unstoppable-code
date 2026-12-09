@@ -305,7 +305,9 @@ async function createWorktree(
       message: created.message,
       retryable: true,
     });
-  if (action.select !== false)
+  // CAN-9531: an agent's new worktree only joins the list; the person's view
+  // moves only when the agent asks for it with select: true.
+  if (action.select === true)
     await host.selectWorktree(action.workspaceId, created.worktreeId);
   return {
     ok: true,

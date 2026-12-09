@@ -155,7 +155,7 @@ export async function describeMcpServerForMaterialization(
     deps.loadAccountConnections ??
     (async (): Promise<AccountMcpConnection[] | null> => {
       const catalog = await import('./account-catalog');
-      return catalog.accountMcpConnectionsEnabled()
+      return catalog.accountMcpConnectionsAvailable()
         ? catalog.loadAccountMcpRefConnections()
         : [];
     });

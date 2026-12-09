@@ -1,6 +1,5 @@
 import * as legacy from './legacy-connection';
 import { readCopilotSelectionPreferences } from './selection-receipt';
-import { assertCopilotHarnessEnabled } from './feature-flag';
 import {
   createCopilotConnectionProxy,
   CopilotVaultUnavailableError,
@@ -30,7 +29,6 @@ const proxy = createCopilotConnectionProxy({
     return vault;
   },
   shutdownVault: () => vault?.shutdownCopilotRuntimes() ?? Promise.resolve(),
-  assertEnabled: assertCopilotHarnessEnabled,
 });
 export const {
   copilotConnectionStatus,

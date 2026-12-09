@@ -12,8 +12,6 @@ import {
   type WorkspaceContextState,
 } from '@canopy/desktop-shared/types';
 import { isWorkspaceContextOrganizationRole } from '@canopy/protocol/workspace-context';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { getFeatureFlagService } from '../feature-flags';
 import { writeFileAtomically } from './atomic-file';
 import {
   readCanopyCloudAccountWithStatus,
@@ -21,6 +19,7 @@ import {
   type CanopyCloudAccountEntry,
 } from './canopy-cloud-account-store';
 import { getWorkspaceContextFilePath } from './paths';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 export type {
   WorkspaceContextBroadcast,
@@ -107,13 +106,8 @@ export interface WorkspaceContextService {
   accountEpoch(): number;
   /** Main-only resource mapping, never a switcher organization. */
   personalOrganizationId(): string | null;
+  /** Terminal: stops retries and subscriptions, including a pending initialize. */
   dispose(): void;
-}
-
-function isRolloutEnabled(): boolean {
-  return getFeatureFlagService().isEnabled(
-    CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -239,6 +233,8 @@ export function createWorkspaceContextService(): WorkspaceContextService {
   let adoptedAccounts = 0;
   /** Pending retry of a startup read that found secure storage unavailable. */
   let startupRetry: ReturnType<typeof setTimeout> | null = null;
+  /** Set by dispose(), so a retry read still in flight never re-arms. */
+  let disposed = false;
   /**
    * Bumped on every account event the service processes. A startup retry
    * captures it before reading and discards its result when it moved, so a
@@ -258,19 +254,16 @@ export function createWorkspaceContextService(): WorkspaceContextService {
   let chain: Promise<unknown> = Promise.resolve();
   let initialized: Promise<void> | null = null;
   let unsubscribeAccount: (() => void) | null = null;
-  let unsubscribeFlags: (() => void) | null = null;
-  let rolloutEnabled = isRolloutEnabled();
   let personalOrganizationId: string | null = null;
 
   /**
-   * CAN-2960: the rollout flag is the single switch for organization
-   * projects on the desktop. While it is off every consumer of this service
-   * (renderer, telemetry, catalog, background bindings) sees the Personal
-   * context and no memberships, whatever selection is persisted; the stored
-   * selection is untouched so it returns when the flag does.
+   * CAN-2960: a build without organization projects (local-only) projects
+   * the Personal context and no memberships to every consumer of this
+   * service (renderer, telemetry, catalog, background bindings), whatever
+   * selection is persisted; the stored selection is left untouched.
    */
   function projected(): WorkspaceContextState {
-    return isRolloutEnabled()
+    return organizationProjectsAvailable()
       ? state
       : { ...state, context: PERSONAL_WORKSPACE_CONTEXT, organizations: [] };
   }
@@ -442,7 +435,7 @@ export function createWorkspaceContextService(): WorkspaceContextService {
    * answers; give up quietly after the last attempt.
    */
   function scheduleStartupRetry(attempt: number): void {
-    if (attempt >= STARTUP_READ_RETRY_DELAYS_MS.length) {
+    if (disposed || attempt >= STARTUP_READ_RETRY_DELAYS_MS.length) {
       return;
     }
     startupRetry = setTimeout(() => {
@@ -467,32 +460,18 @@ export function createWorkspaceContextService(): WorkspaceContextService {
     startupRetry.unref?.();
   }
 
-  function handleRolloutChange(): void {
-    void enqueue((): Promise<void> => {
-      const next = isRolloutEnabled();
-      if (next === rolloutEnabled) return Promise.resolve();
-      rolloutEnabled = next;
-      // Serialize notifications with context/account mutations; projection
-      // still reads the live flag while an earlier persistence is pending.
-      broadcast('organizations');
-      return Promise.resolve();
-    });
-  }
-
   return {
     initialize(): Promise<void> {
       initialized ??= enqueue(async () => {
         const startup = await readAccountForStartup();
         await adoptAccount(startup.kind === 'read' ? startup.entry : null);
+        if (disposed) return;
         if (startup.kind === 'unavailable') {
           scheduleStartupRetry(0);
         }
         unsubscribeAccount = subscribeCanopyCloudAccountChanges((entry) => {
           void enqueue(() => handleAccountChange(entry));
         });
-        unsubscribeFlags =
-          getFeatureFlagService().onSnapshotChanged(handleRolloutChange);
-        handleRolloutChange();
       });
       return initialized;
     },
@@ -501,7 +480,7 @@ export function createWorkspaceContextService(): WorkspaceContextService {
     },
     setContext(context, expectedRevision): Promise<WorkspaceContextState> {
       return enqueue(async () => {
-        if (!isRolloutEnabled()) {
+        if (!organizationProjectsAvailable()) {
           if (context.kind === 'personal') return projected();
           throw new WorkspaceContextError(
             'unknown-organization',
@@ -549,11 +528,10 @@ export function createWorkspaceContextService(): WorkspaceContextService {
       return accountGeneration;
     },
     personalOrganizationId(): string | null {
-      return rolloutEnabled ? personalOrganizationId : null;
+      return organizationProjectsAvailable() ? personalOrganizationId : null;
     },
     dispose(): void {
-      unsubscribeFlags?.();
-      unsubscribeFlags = null;
+      disposed = true;
       unsubscribeAccount?.();
       if (startupRetry) {
         clearTimeout(startupRetry);
@@ -573,11 +551,11 @@ export function getWorkspaceContextService(): WorkspaceContextService {
 }
 
 /**
- * Main-process list/search scoping context. A disabled rollout deliberately
- * returns `undefined` so legacy all-workspace behavior remains unchanged.
+ * Main-process list/search scoping context. A build without organization
+ * projects returns `undefined`, keeping all-workspace behavior.
  */
 export function getWorkspaceScopingContext(): WorkspaceContext | undefined {
-  return isRolloutEnabled()
+  return organizationProjectsAvailable()
     ? getWorkspaceContextService().getState().context
     : undefined;
 }

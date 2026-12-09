@@ -1,7 +1,6 @@
 import { toAppError } from '@canopy/protocol/app-errors';
 import { organizationAgentGateAllows } from '../../organization-capabilities/agent-gate';
 import { logMainProcessWarn } from '../../lib/main-process-logging';
-import { isOpenCodeHarnessEnabled } from '../../opencode/feature-flag';
 import { parseAgentRouteModelId } from '@canopy/protocol/agents';
 import { delegationRuntimeUnavailableReason } from './runtime-support';
 import {
@@ -10,7 +9,6 @@ import {
   antigravityDelegateRawModel,
 } from '../../antigravity/delegation-admission';
 import { isAntigravityConnectionEnabled } from '../../antigravity/connection';
-import { isCopilotHarnessEnabled } from '../../copilot/feature-flag';
 import { peekCursorAccount } from '../../cursor/connection';
 import { readPreferencesFile } from '../../lib/preferences-store';
 import type {
@@ -275,10 +273,7 @@ export async function discoverManagedDelegationModels(
           };
         }
         if (harness === 'opencode') {
-          if (
-            !isOpenCodeHarnessEnabled() ||
-            !(await readPreferencesFile()).opencodeEnabled
-          )
+          if (!(await readPreferencesFile()).opencodeEnabled)
             return disabled('Connect OpenCode in Settings.');
           return {
             ...choice,
@@ -289,10 +284,7 @@ export async function discoverManagedDelegationModels(
           };
         }
         if (harness === 'copilot') {
-          if (
-            !isCopilotHarnessEnabled() ||
-            !(await readPreferencesFile()).copilotEnabled
-          )
+          if (!(await readPreferencesFile()).copilotEnabled)
             return disabled('Connect Copilot in Settings.');
           return {
             ...choice,

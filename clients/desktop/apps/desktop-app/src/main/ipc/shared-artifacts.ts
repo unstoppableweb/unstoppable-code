@@ -48,8 +48,7 @@ import { registerIpcHandler } from './register';
  * and keeps the source index; the renderer sends locators and keys.
  *
  * Every channel validates its input with the protocol and locator schemas,
- * answers `capability_unavailable` unless `canopy-shared-artifacts` is on and
- * an account is signed in, and serves only this computer's main and
+ * answers `capability_unavailable` unless an account is signed in, and serves only this computer's main and
  * Orchestrator windows (`SHARED_ARTIFACT_SURFACES`). No channel is tunneled
  * for Remote Control.
  */

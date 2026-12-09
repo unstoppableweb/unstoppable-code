@@ -23,8 +23,6 @@ import type {
 import type { UnifiedLocalAgentInput } from '@canopy/protocol/unified-entry';
 import { marketplaceLocalAgentInputs } from '@/lib/marketplaceAgents';
 import { useAgentsStore } from '@/stores/agentsStore';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type { SharedPluginSummary } from '@canopy/protocol/plugins';
 import type { WorkspaceTemplateShareSummary } from '@canopy/protocol/workspace-templates';
 import { isCanopyCloudConnected } from '@/lib/canopy-cloud';
@@ -50,6 +48,7 @@ import type { CuratedPipelineListQuery } from '@canopy/protocol/pipeline-catalog
 import type { MarketplaceUnshareKind } from '@canopy/ui-shared/lib';
 import { AUTOMATION_PUBLIC_SHARE_CHANGED_EVENT } from '@/lib/share-links';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
+import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
 
 export interface CapabilityMarketplaceInventory {
   removeSharedResource: (kind: MarketplaceUnshareKind, id: string) => void;
@@ -199,7 +198,7 @@ export function useCapabilityMarketplaceInventory(
     curatedEnabled?: boolean;
     /** False on tabs that never list automations, so their catalog stays unloaded. */
     curatedAutomationsEnabled?: boolean;
-    /** True on tabs that list shared agents, while the Agents flag is on. */
+    /** True on tabs that list shared agents. */
     sharedAgentsEnabled?: boolean;
     /**
      * True while local agents list or an agent detail/editor is pending,
@@ -487,9 +486,7 @@ export function useCapabilityMarketplaceInventory(
   const agentInventoryGeneration = useAgentsStore(
     (state) => state.inventoryGeneration,
   );
-  const orgProjectsEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key),
-  );
+  const orgProjectsEnabled = useCanopyOrgProjectsEnabled();
   const loadAgents = useAgentsStore((state) => state.load);
   const subscribeAgents = useAgentsStore((state) => state.subscribe);
   useEffect(() => {

@@ -1,9 +1,6 @@
 import { agentCatalogHarnesses } from './agent-catalog-compatibility';
 import { isSelectableAgentOverrideModel } from '@canopy/execution-engine/model-catalog';
 import { isConcreteAgentModel } from '@canopy/protocol/models';
-import { isAntigravityHarnessEnabled } from '../antigravity/feature-flag';
-import { isOpenCodeHarnessEnabled } from '../opencode/feature-flag';
-import { isCopilotHarnessEnabled } from '../copilot/feature-flag';
 // ---------------------------------------------------------------------------
 // Projects the desktop's runtime model registry into the browser-safe
 // `ModelCatalog` wire contract (CAN-1218) so the portal model picker can show
@@ -51,7 +48,6 @@ import {
   resolveAgentModelDefinition,
   resolveModelAlias,
 } from '@canopy/desktop-shared/types';
-import { isCursorHarnessEnabled } from '../cursor/feature-flag';
 import { peekProviderSetupFacts } from './provider-setup-status';
 import { isModelBlockedByCurrentPolicy } from '../lib/model-policy-state';
 import { getLastProjectedDefaultModel } from '../lib/default-model-lane-resolver';
@@ -101,10 +97,8 @@ export function buildProjectedModelCatalog(
 ): ModelCatalog {
   defaultModel ??= getLastProjectedDefaultModel();
   const catalog: ModelCatalogOption[] = [];
-  const openCodeEnabled =
-    options.opencode === true && isOpenCodeHarnessEnabled();
-  const antigravityEnabled =
-    options.antigravity === true && isAntigravityHarnessEnabled();
+  const openCodeEnabled = options.opencode === true;
+  const antigravityEnabled = options.antigravity === true;
   const projectChoice = (option: ModelCatalogOption): void => {
     const preferredSurfaceSupported =
       (antigravityEnabled ||
@@ -196,17 +190,16 @@ export function buildProjectedModelCatalog(
   // availability's `setup.cursor` carries the reason instead.
   if (
     options.cursor === true &&
-    isCursorHarnessEnabled() &&
     peekProviderSetupFacts('cursor')?.supported !== false
   ) {
     for (const id of CURSOR_MODELS) {
       if (!excluded(id)) push(id, 'cursor');
     }
   }
-  if (options.copilot === true && isCopilotHarnessEnabled()) {
+  if (options.copilot === true) {
     for (const id of COPILOT_MODELS) if (!excluded(id)) push(id, 'copilot');
   }
-  if (options.opencode === true && isOpenCodeHarnessEnabled())
+  if (openCodeEnabled)
     for (const id of OPENCODE_MODELS) if (!excluded(id)) push(id, 'opencode');
   const projectedIds = new Set(catalog.map((option) => option.id));
   for (const route of getGatewayModelEntries()) {

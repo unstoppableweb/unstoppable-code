@@ -26,7 +26,6 @@ import {
   getRendererModelFactsVersion,
   subscribeRendererModelFacts,
 } from '@/stores/modelPolicyRuntime';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useGitHubStore } from '@/stores/githubStore';
 import type { NavigationPage } from '@/stores/navigationStore';
 import { useObservabilityStore } from '@/stores/observabilityStore';
@@ -55,7 +54,6 @@ import {
 import { REMOTE_CONTROL_LABEL } from '@canopy/protocol';
 import { toAppError } from '@canopy/protocol/app-errors';
 import { accountBillingPath } from '@canopy/protocol/billing';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import {
   SidebarAccountFooter,
   SidebarAccountRailActions,
@@ -127,9 +125,6 @@ function syncPausedExplanation(): string {
 function useDesktopOtherBillingSourceReady(): boolean {
   const availability = useProviderAvailability();
   const usageLimitByChat = useAiCreditsBannerStore((s) => s.usageLimitByChat);
-  const gatewayEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyAiGatewaySettingsEnabled.key),
-  );
   const laneFactsVersion = useSyncExternalStore(
     subscribeRendererBillingLaneFacts,
     getRendererBillingLaneFactsVersion,
@@ -157,32 +152,24 @@ function useDesktopOtherBillingSourceReady(): boolean {
         runsTargetModel: false,
       }),
     );
-    if (gatewayEnabled) {
-      // The gateway's models are listed only once this computer holds its
-      // key, so a held key is also a configured gateway.
-      const gateway = personalGatewaySwitch();
-      sources.push(
-        buildDesktopGatewaySource({
-          configured: gateway.keyHeld,
-          keyHeld: gateway.keyHeld,
-          chatOnGateway: false,
-          ...(gateway.unavailableReason !== undefined
-            ? { blockedReason: gateway.unavailableReason }
-            : {}),
-        }),
-      );
-    }
+    // The gateway's models are listed only once this computer holds its
+    // key, so a held key is also a configured gateway.
+    const gateway = personalGatewaySwitch();
+    sources.push(
+      buildDesktopGatewaySource({
+        configured: gateway.keyHeld,
+        keyHeld: gateway.keyHeld,
+        chatOnGateway: false,
+        ...(gateway.unavailableReason !== undefined
+          ? { blockedReason: gateway.unavailableReason }
+          : {}),
+      }),
+    );
     return isOtherBillingSourceReady(sources);
     // The gateway facts live in renderer singletons; their versions say when
     // to re-read them.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    availability,
-    usageLimitByChat,
-    gatewayEnabled,
-    laneFactsVersion,
-    modelFactsVersion,
-  ]);
+  }, [availability, usageLimitByChat, laneFactsVersion, modelFactsVersion]);
 }
 
 /**
@@ -269,29 +256,16 @@ export function SidebarAccountMenu({
 
   const syncPausedDescriptionId = useId();
   const usage = useObservabilityStore((state) => state.usage);
-  const cursorEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.key),
-  );
-  const externalAgentsMenuEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopExternalAgentsMenu.key),
-  );
   const accountProxy = useAccountProxyStatus();
   const { state: aiCreditsState, routingMode: aiCreditsRoutingMode } =
     useAiCreditsUsage();
   const providerUsageAlertLevel = useMemo(
     () =>
-      computeUsageAlertLevel(
-        cursorEnabled
-          ? usage
-          : {
-              ...usage,
-              providers: usage.providers.filter(
-                (provider) => provider.provider !== 'cursor',
-              ),
-            },
-        { status: accountProxy, aiCreditsRoutingMode },
-      ),
-    [usage, cursorEnabled, accountProxy, aiCreditsRoutingMode],
+      computeUsageAlertLevel(usage, {
+        status: accountProxy,
+        aiCreditsRoutingMode,
+      }),
+    [usage, accountProxy, aiCreditsRoutingMode],
   );
   const aiCreditsAlertLevel = useMemo(
     () =>
@@ -654,7 +628,7 @@ export function SidebarAccountMenu({
                   )}
                 </MenuItem>
               )}
-              {canSignOut && externalAgentsMenuEnabled && (
+              {canSignOut && cloudAccountAvailable && (
                 <AccountMenuExternalAgentsItem
                   onOpenPath={(path) =>
                     handleItemClick(() => {

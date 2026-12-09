@@ -54,6 +54,34 @@ export function hasPendingInputWork(ledger: unknown): boolean {
   );
 }
 
+/**
+ * The host queue copies that steer claims took (CAN-8967). A claim owns the
+ * copy it took: no queue save or hydration brings it back, whatever later
+ * happens to its row. Only a restore queues the input again: under the row's
+ * own ID, which is free again while the row is queued, or, for a workflow
+ * steer, under the copy its attempt took, which that restore's commit hands
+ * back (it drops the attempt's `queueId`). `restoring` names the restore
+ * queueing a row in the same write, before its commit applies.
+ */
+export function queueCopiesTakenByClaims(
+  ledger: unknown,
+  restoring?: { rowId: string; steerAttemptId?: string },
+): ReadonlySet<string> {
+  const taken = new Set<string>();
+  if (!isInputLedger(ledger)) return taken;
+  for (const row of ledger.rows) {
+    const restoringRow = row.id === restoring?.rowId;
+    const queued = row.state === 'queued' || restoringRow;
+    for (const attempt of row.attempts) {
+      if (attempt.queueId === undefined) continue;
+      if (queued && attempt.queueId === row.id) continue;
+      if (restoringRow && attempt.id === restoring?.steerAttemptId) continue;
+      taken.add(attempt.queueId);
+    }
+  }
+  return taken;
+}
+
 const SUPERSEDED_PICKUP_REASON =
   'A superseded delivery attempt was picked up. Review the provider transcript before retrying this message.';
 

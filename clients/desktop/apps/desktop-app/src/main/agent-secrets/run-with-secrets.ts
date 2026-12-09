@@ -22,10 +22,7 @@ import {
   SecretFileValuesUnavailableError,
 } from './chat-secret-store';
 import { registerRunningSecretCommand } from './running-commands';
-import {
-  isAgentSecretRequestsEnabled,
-  isRunWithSecretsSupported,
-} from './feature-gate';
+import { isRunWithSecretsSupported } from './feature-gate';
 import {
   RedactedOutput,
   RUN_WITH_SECRETS_OUTPUT_WITHHELD_UNREADABLE,
@@ -78,8 +75,7 @@ export async function runWithSecrets(
   input: RunWithSecretsInput,
   options: AgentSecretToolCallOptions = {},
 ): Promise<RunWithSecretsResult> {
-  if (!isAgentSecretRequestsEnabled() || !isRunWithSecretsSupported())
-    throw new SecretToolUnavailableError();
+  if (!isRunWithSecretsSupported()) throw new SecretToolUnavailableError();
   const store = getChatSecretStore();
   const names = [
     ...new Set([
@@ -120,7 +116,6 @@ export async function runWithSecrets(
       },
       { ...options, signal },
     );
-    if (!isAgentSecretRequestsEnabled()) throw new SecretToolUnavailableError();
     // Every value the chat holds or held before (revoked or replaced,
     // CONTRACTS.md §4a), and every value written to a secrets file in its
     // worktree, is redacted, not only the ones passed in: a command can reach

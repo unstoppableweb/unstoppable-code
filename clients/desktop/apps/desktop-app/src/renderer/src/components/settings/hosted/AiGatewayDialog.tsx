@@ -4,13 +4,8 @@ import {
   CenteredLoadingSpinner,
   DialogModal,
 } from '@canopy/ui-shared/components';
-import {
-  HostedSettingsErrorState,
-  HostedSettingsPageContent,
-} from '@canopy/ui-app/settings/pages';
-import { useDeviceAiGatewaySettingsAvailable } from '@/hooks/useDeviceAiGatewaySettingsAvailable';
+import { HostedSettingsPageContent } from '@canopy/ui-app/settings/pages';
 import { lazyLoadErrorBoundaryHost } from '@/lib/desktop-error-boundary-host';
-import { useNavigationStore } from '@/stores/navigationStore';
 import { useHostedSettingsAccount } from './desktop-settings-host-context';
 import { DeviceAiGatewayPage } from './DeviceAiGatewayPage';
 import { AiGatewayEditorFrame } from '@canopy/ui-app/settings/ai-gateway/AiGatewayEditor';
@@ -22,34 +17,14 @@ const AI_GATEWAY_ROUTE: AccountSettingsRoute = {
 
 /**
  * The gateway editor the AI gateway page shows, for the dialog: the
- * account's own gateway when signed in, this computer's while signed out or
- * a guest, and the sign-in prompt where a signed-out computer has no gateway
- * of its own.
+ * account's own gateway when signed in, and this computer's while signed out
+ * or a guest.
  */
-function AiGatewayDialogBody({
-  onClose,
-}: {
-  readonly onClose: () => void;
-}): JSX.Element {
+function AiGatewayDialogBody(): JSX.Element {
   const account = useHostedSettingsAccount();
-  const deviceGatewayAvailable = useDeviceAiGatewaySettingsAvailable();
   if (account.status === 'loading') return <CenteredLoadingSpinner />;
-  if (account.status === 'signed_out') {
-    if (deviceGatewayAvailable) return <DeviceAiGatewayPage />;
-    return (
-      <HostedSettingsErrorState
-        code="signed_out"
-        signedOutMessage="Log in to set up your AI gateway."
-        onSignIn={(): void => {
-          onClose();
-          useNavigationStore.getState().openAccountOrganizationSettings({
-            scope: 'account',
-            page: 'account',
-          });
-        }}
-      />
-    );
-  }
+  // Signed out, the dialog sets up this device's own gateway.
+  if (account.status === 'signed_out') return <DeviceAiGatewayPage />;
   return (
     <HostedSettingsPageContent
       route={AI_GATEWAY_ROUTE}
@@ -78,7 +53,7 @@ export function AiGatewayDialog({
     >
       {/* The dialog is the setup's surface: no settings box inside it. */}
       <AiGatewayEditorFrame framed={false}>
-        <AiGatewayDialogBody onClose={onClose} />
+        <AiGatewayDialogBody />
       </AiGatewayEditorFrame>
     </DialogModal>
   );

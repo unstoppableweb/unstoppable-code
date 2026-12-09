@@ -9,7 +9,6 @@ import {
 } from '@canopy/core-runtime/dictation';
 import { DEFAULT_VOICE_MODEL } from '@canopy/core-runtime/voice';
 import { getBrandEnv } from '@canopy/execution-engine/brand/env';
-import { isVoiceDictationPlatform } from '@canopy/desktop-shared/platform-capabilities';
 import type { AsrModelFiles } from '../voice-call/config';
 import {
   getCanopyReleaseFlavor,
@@ -22,7 +21,6 @@ import {
   type DesktopDictationHostOptions,
   type SpeechModelFetch,
 } from './speech-model-host';
-import { voiceFeaturesEnabled } from './voice-features';
 
 /**
  * Where release builds download the speech model from.
@@ -127,15 +125,13 @@ export function desktopSpeechModel(
 
 /**
  * The recognition model's store, fetching through Electron's network stack:
- * for dictation (macOS and Linux), and for voice mode while voice features
- * are on (CAN-8468).
+ * for dictation (macOS and Linux), and for voice mode on every desktop
+ * platform (CAN-8468).
  */
 export function desktopSpeechModelHostOptions(): DesktopDictationHostOptions {
   const baseUrl = resolveSpeechModelBaseUrl();
   return {
-    supported: () =>
-      isVoiceDictationPlatform(hostPlatformOperatingSystem()) ||
-      voiceFeaturesEnabled(),
+    supported: () => true,
     modelsDir: getDictationModelsDir(),
     baseUrl,
     fetch: speechModelFetch(baseUrl),
@@ -144,11 +140,11 @@ export function desktopSpeechModelHostOptions(): DesktopDictationHostOptions {
 
 /**
  * The voices' store: the same directory as the recognition model, on every
- * desktop platform while voice features are on (CAN-8467).
+ * desktop platform (CAN-8467).
  */
 export function desktopVoiceModelHostOptions(): DesktopDictationHostOptions {
   return {
-    supported: voiceFeaturesEnabled,
+    supported: () => true,
     modelsDir: getDictationModelsDir(),
     baseUrl: RELEASE_VOICE_MODEL_BASE_URL,
     fetch: speechModelFetch(RELEASE_VOICE_MODEL_BASE_URL),

@@ -1,5 +1,4 @@
 import { CursorModelAuthenticationError } from '../cursor/model-discovery-error';
-import { assertCursorHarnessEnabled } from '../cursor/feature-flag';
 import { getObservabilityService } from '../observability';
 import { BrowserWindow, type WebContents } from 'electron';
 import {
@@ -163,7 +162,6 @@ export function registerCursorConnectionHandlers(): void {
   registerIpcHandler<[], CursorModelEntry[]>(
     IPC_CHANNELS.cursorConnectionModels,
     async (event) => {
-      assertCursorHarnessEnabled();
       const owner = event.sender;
       assertOwner(owner, event.senderFrame);
       // Defer the local ACP/installer module until discovery is requested so
@@ -171,7 +169,6 @@ export function registerCursorConnectionHandlers(): void {
       const { listCursorModels, invalidateCursorModels } =
         await import('../cursor/models');
       assertOwner(owner, event.senderFrame);
-      assertCursorHarnessEnabled();
       const stop = (): void => {
         void invalidateCursorModels();
       };
@@ -323,7 +320,6 @@ export function registerCursorConnectionHandlers(): void {
     // Async so the disabled-harness guard rejects the invoke rather than
     // throwing synchronously at the caller.
     async (event, client) => {
-      assertCursorHarnessEnabled();
       // Refused before it claims setup, clears the catalog or installs: a
       // controller that can't show the link could never finish the sign-in.
       const signInOptions = remoteSignInOptions(event, client);
@@ -336,7 +332,6 @@ export function registerCursorConnectionHandlers(): void {
         const { connectCursor } = await import('../cursor/connection');
         // Re-check after the awaits: the flag can flip while the runtime graph
         // loads, and this is the last point before a download or a sign-in.
-        assertCursorHarnessEnabled();
         const status = await connectCursor(signal, progress, signInOptions);
         await republishCursorModels(signal, status);
         return status;
@@ -351,7 +346,6 @@ export function registerCursorConnectionHandlers(): void {
     // Async so the disabled-harness guard rejects the invoke rather than
     // throwing synchronously at the caller.
     async (event, intent, client) => {
-      assertCursorHarnessEnabled();
       // The intent decides whether a sign-out runs, so it is validated here
       // rather than defaulted: an unrecognized value must not fall through to
       // the destructive branch.
@@ -361,7 +355,6 @@ export function registerCursorConnectionHandlers(): void {
       assertCursorSignInReachable(signInOptions);
       return runOwned(event, async (signal, progress) => {
         const { changeCursorAccount } = await import('../cursor/connection');
-        assertCursorHarnessEnabled();
         const status = await changeCursorAccount(
           signal,
           progress,
@@ -385,13 +378,11 @@ export function registerCursorConnectionHandlers(): void {
   registerIpcHandler<[], CursorAccount | null>(
     IPC_CHANNELS.cursorConnectionAccount,
     async (event) => {
-      assertCursorHarnessEnabled();
       const owner = event.sender;
       assertOwner(owner, event.senderFrame);
       // A probe never interrupts setup; report unknown while one is running.
       if (active.size) throw new Error('Cursor setup is already running.');
       const { readCursorAccount } = await import('../cursor/connection');
-      assertCursorHarnessEnabled();
       // Re-check after the await: an operation can claim the CLI while the
       // runtime graph loads, and it aborts probes it does not know about.
       // `assertOwner` is also the only check on `shuttingDown`, and a probe

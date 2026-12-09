@@ -72,9 +72,6 @@ export function useDesktopBillingReadinessSync(): void {
   const cursor = useCursorChatAvailability(true);
   const copilot = useCopilotChatAvailability(true);
   const opencode = useOpenCodeChatAvailability(true);
-  const antigravityEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarness.key),
-  );
   const antigravitySnapshot = useModelCatalogStore((state) =>
     state.snapshot === null || state.snapshot === undefined
       ? undefined
@@ -116,12 +113,7 @@ export function useDesktopBillingReadinessSync(): void {
       { id: 'cursor', state: triState(cursor) },
       { id: 'copilot', state: triState(copilot) },
       { id: 'opencode', state: triState(opencode) },
-      {
-        id: 'antigravity',
-        state: antigravityEnabled
-          ? triState(antigravitySnapshot)
-          : 'unavailable',
-      },
+      { id: 'antigravity', state: triState(antigravitySnapshot) },
     ];
     publishDesktopBillingReadiness(facts, scopeKey);
   }, [
@@ -132,7 +124,6 @@ export function useDesktopBillingReadinessSync(): void {
     cursor,
     copilot,
     opencode,
-    antigravityEnabled,
     antigravitySnapshot,
     scopeKey,
   ]);

@@ -2376,6 +2376,11 @@ export function getProjectSetupsDir(): string {
   return join(getDataDir(), 'project-setups');
 }
 
+/** Journals of legacy Orchestrator task migrations into a Bot (CAN-9553). */
+export function getLegacyTaskMigrationsDir(): string {
+  return join(getDataDir(), 'legacy-task-migrations');
+}
+
 export function getOrgSharedMultiRepoCreationsDir(): string {
   return join(getDataDir(), 'org-shared-multi-repo-creations');
 }

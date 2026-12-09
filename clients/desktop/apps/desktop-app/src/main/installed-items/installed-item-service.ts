@@ -79,7 +79,7 @@ import {
   deleteCollectionConfig,
   deleteCollectionConfigForContext,
 } from '../collections/collection-store';
-import { accountMcpConnectionsEnabled } from '../mcp/account-catalog';
+import { accountMcpConnectionsAvailable } from '../mcp/account-catalog';
 import {
   listAccountMcpConnections,
   updateAccountMcpConnection,
@@ -349,7 +349,7 @@ async function records(
       });
     }
   }
-  if (accountMcpConnectionsEnabled()) {
+  if (accountMcpConnectionsAvailable()) {
     const editable = await accountMcpConnectionsEditable();
     for (const connection of await accountConnections()) {
       const ref = { kind: 'account-mcp', connectionId: connection.id } as const;
@@ -465,7 +465,7 @@ export const installedItemService = createInstalledItemStatusService({
     }
     if (ref.kind !== 'account-mcp') throw new Error('Not an MCP target.');
     if (
-      !accountMcpConnectionsEnabled() ||
+      !accountMcpConnectionsAvailable() ||
       !(await accountMcpConnectionsEditable())
     )
       throw new Error('Account connection editing is unavailable.');

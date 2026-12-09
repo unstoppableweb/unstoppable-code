@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import {
   serializeWorkspaceContext,
   type WorkspaceContext,
@@ -13,7 +12,6 @@ import type {
   ForeignActivityStopRequest,
   ForeignActivityTarget,
 } from '@canopy/protocol/foreign-activity';
-import { getFeatureFlagService } from '../feature-flags';
 import { getDataDir } from '../lib/paths';
 import { writeFileAtomically } from '../lib/atomic-file';
 import {
@@ -36,6 +34,7 @@ import {
   type ForeignActivitySourceOperation,
   type ForeignActivitySourceUpdate,
 } from './foreign-activity-sources';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 export const FOREIGN_ACTIVITY_CHANGED_ERROR =
   'Activity changed. Open the project to continue.';
@@ -79,9 +78,7 @@ const fileSchema = z.object({
 });
 
 export function foreignActivityEnabled(): boolean {
-  return getFeatureFlagService().isEnabled(
-    CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-  );
+  return organizationProjectsAvailable();
 }
 function key(operation: ForeignActivitySourceOperation): string {
   return JSON.stringify([
@@ -144,7 +141,6 @@ export class ForeignActivityCarryoverService {
   private projectionSequence = 0;
   private generation = 0;
   private accountId = '';
-  private enabled = false;
   private closing = false;
   private chain: Promise<void> = Promise.resolve();
   private writes: Promise<void> = Promise.resolve();
@@ -168,7 +164,6 @@ export class ForeignActivityCarryoverService {
     return this.initialized;
   }
   private async start(): Promise<void> {
-    this.enabled = foreignActivityEnabled();
     let account = await readCanopyCloudAccountWithStatus({ cache: false });
     if (account.status !== 'ok')
       account = await readCanopyCloudAccountWithStatus({ cache: false });
@@ -231,38 +226,6 @@ export class ForeignActivityCarryoverService {
           await this.loadSnapshot(snapshot);
           if (generation !== this.generation) return;
           this.ledger.switchContext(this.accountId, state.context);
-        });
-      }),
-    );
-    this.disposers.push(
-      getFeatureFlagService().onSnapshotChanged((): void => {
-        if (this.closing) return;
-        const enabled = foreignActivityEnabled();
-        if (enabled === this.enabled) return;
-        this.enabled = enabled;
-        this.generation += 1;
-        const generation = this.generation;
-        if (!enabled) {
-          this.operations.clear();
-          this.names.clear();
-          this.ledger.purge();
-          void this.enqueue(async (): Promise<void> => {
-            await this.writes;
-            await rm(this.filePath(), { force: true });
-          });
-          return;
-        }
-        if (this.accountId === '') {
-          this.recoverAccount();
-          return;
-        }
-        const snapshot = foreignActivitySourceSnapshot();
-        const context = getWorkspaceContextService().getState().context;
-        void this.enqueue(async (): Promise<void> => {
-          if (generation !== this.generation) return;
-          await this.loadSnapshot(snapshot);
-          if (generation !== this.generation) return;
-          this.ledger.switchContext(this.accountId, context);
         });
       }),
     );

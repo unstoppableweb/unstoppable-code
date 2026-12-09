@@ -1,6 +1,7 @@
 import {
   TERMINAL_OUTPUT_INTERRUPTION_DETECTION_TAIL_CHARS,
   terminalOutputIndicatesUserInterruptedTurn,
+  type RemoteTerminalKillOutcome,
   type RemoteTerminals,
   type TerminalAttachment,
   type TerminalAttachmentRequest,
@@ -206,11 +207,25 @@ export class RoutedWorkerTerminal implements WorkerTerminalPort {
 
   public kill(
     terminalId: string,
-    options?: { signal?: string | null; canCommit?: () => boolean },
+    options?: {
+      signal?: string | null;
+      canCommit?: () => boolean;
+      /** Once the close ran or was dropped; an in-process one runs at once. */
+      onSettled?: (outcome: RemoteTerminalKillOutcome) => void;
+    },
   ): void {
     const daemon = this.inDaemon(terminalId);
-    if (daemon) daemon.kill(terminalId, options?.signal, options?.canCommit);
-    else this.engine.kill(terminalId, options);
+    if (daemon)
+      daemon.kill(
+        terminalId,
+        options?.signal,
+        options?.canCommit,
+        options?.onSettled,
+      );
+    else {
+      this.engine.kill(terminalId, options);
+      options?.onSettled?.('closed');
+    }
   }
 
   public killWorktree(scope: TerminalWorktreeScope): void {

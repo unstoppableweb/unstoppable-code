@@ -84,6 +84,7 @@ export interface ElectronDaemonHealth {
    * first attach attempt never flashes the notice.
    */
   noteSettingsHeld(held: boolean): void;
+  noteOperationTrackingLost(lost: boolean): void;
   /** Recovery handoff: one-way latch; no Try again or late reach can lift it. */
   beginRecovery(): void;
   /** Quit: ignores every later event and retry. */
@@ -130,6 +131,7 @@ export function createElectronDaemonHealth(
   let heldReason: BackgroundServiceUnreachableReason | undefined;
   let backupWarning: BackgroundServiceBackupWarning | undefined;
   let settingsKept = false;
+  let trackingLost = false;
   /** The first latched failure kept hidden by the current `reconnecting`. */
   let hiddenReason: BackgroundServiceUnreachableReason | undefined;
   /** A hidden failure the last consumer turning off cleared, unreached. */
@@ -148,6 +150,7 @@ export function createElectronDaemonHealth(
     const first = recovery ? firstReason : undefined;
     const settingsHeld =
       settingsKept && consumers.has('preferences') ? true : undefined;
+    const operationTrackingLost = trackingLost ? true : undefined;
     if (
       state === status.state &&
       reason === status.reason &&
@@ -157,7 +160,8 @@ export function createElectronDaemonHealth(
       first === status.firstReason &&
       launch === status.launch &&
       backupWarning === status.backupWarning &&
-      settingsHeld === status.settingsHeld
+      settingsHeld === status.settingsHeld &&
+      operationTrackingLost === status.operationTrackingLost
     )
       return;
     const previous = status;
@@ -171,6 +175,7 @@ export function createElectronDaemonHealth(
       ...(launch && { launch }),
       ...(backupWarning && { backupWarning }),
       ...(settingsHeld && { settingsHeld }),
+      ...(operationTrackingLost && { operationTrackingLost }),
       sequence: previous.sequence + 1,
     };
     if (status.reason && status.reason !== previous.reason)
@@ -302,6 +307,11 @@ export function createElectronDaemonHealth(
       settingsKept = held;
       update(status.state, status.retry, status.reason);
     },
+    noteOperationTrackingLost(lost): void {
+      if (stopped || lost === trackingLost) return;
+      trackingLost = lost;
+      update(status.state, status.retry, status.reason);
+    },
     requireRestart(handoff, launch): void {
       if (stopped) return;
       restartRequired = true;
@@ -316,6 +326,8 @@ export function createElectronDaemonHealth(
     beginRecovery(): void {
       latched = true;
       stopped = true;
+      trackingLost = false;
+      update(status.state, status.retry, status.reason);
     },
     setConsumerEnabled(consumer, enabled): void {
       if (enabled) consumers.add(consumer);
@@ -372,6 +384,8 @@ export function createElectronDaemonHealth(
     },
     stop(): void {
       stopped = true;
+      trackingLost = false;
+      update(status.state, status.retry, status.reason);
     },
   };
 }

@@ -3,8 +3,6 @@ import {
   clearArtifactAgentRemovals,
   recordArtifactAgentRemoval,
 } from './agentArtifactInventoryStore';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from './featureFlagsStore';
 import { useWorkspaceContextStore } from './workspaceContextStore';
 import { create } from 'zustand';
 import type {
@@ -14,6 +12,7 @@ import type {
   SaveAgentModelRequest,
 } from '@canopy/execution-engine/types/agent-models';
 import { extractIpcErrorMessage } from '@/lib/errors';
+import { organizationProjectsAvailable } from '@/hooks/useCanopyOrgProjectsEnabled';
 
 /**
  * Renderer store for the LOCAL custom Agent models surfaced in the Marketplace
@@ -76,9 +75,7 @@ export const useAgentsStore = create<AgentsState>((set, get) => ({
 
   load: async (): Promise<void> => {
     const sequence = ++loadSequence;
-    const contextEnabled = useFeatureFlagsStore
-      .getState()
-      .isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key);
+    const contextEnabled = organizationProjectsAvailable();
     const generation = useWorkspaceContextStore.getState().appliedGeneration;
     const artifactScope = artifactInventoryScope();
     const contextChanged =
@@ -185,9 +182,7 @@ export const useAgentsStore = create<AgentsState>((set, get) => ({
     const context = useWorkspaceContextStore.subscribe((state, previous) => {
       if (
         state.appliedGeneration !== previous.appliedGeneration &&
-        useFeatureFlagsStore
-          .getState()
-          .isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key)
+        organizationProjectsAvailable()
       )
         void get().load();
     });

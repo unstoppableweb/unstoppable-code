@@ -38,6 +38,7 @@ import {
   type CanopyGuestConsent,
 } from '@canopy/desktop-shared/constants/consent';
 import { isGuestAccount } from '@canopy/desktop-shared/lib/guest-account';
+import { INSTALLED_UPDATE_NOTIFICATION_ID_PREFIX } from '@canopy/desktop-shared/lib/linux-update-copy';
 import {
   APP_ADVISOR_PROJECT_ID,
   type AppAdvisorAction,
@@ -226,8 +227,7 @@ import {
 import { useCloudConnectGateStore } from './stores/cloudConnectGateStore';
 import { useFeatureFlagsStore } from './stores/featureFlagsStore';
 import { useRemoteControlStore } from './stores/remoteControlStore';
-import { useLabsExperimentEnabled } from './stores/labsExperimentsStore';
-import { ORCHESTRATOR_PAGE_EXPERIMENT_ID } from './lib/orchestratorPageExperiment';
+import { useCloudAccountAvailable } from './lib/cloud-account';
 import { openOrchestratorWorkflowDraft } from './lib/workflows/orchestrator-workflow-draft';
 import { useFileLabelsStore } from './stores/fileLabelsStore';
 import { useFileTabUiStore } from './stores/fileTabUiStore';
@@ -236,10 +236,7 @@ import { useGlobalPluginDefaultsStore } from './stores/globalPluginDefaultsStore
 import { startLinkBrowserTargetReporter } from './stores/linkBrowserTargetReporter';
 import { initNavigationHistoryTracking } from './stores/navigationHistoryStore';
 import { useNavigationModeStore } from './stores/navigationModeStore';
-import {
-  initAgentNavigationFlagTracking,
-  useNavigationStore,
-} from './stores/navigationStore';
+import { useNavigationStore } from './stores/navigationStore';
 import { setFixedSidePanelTabsClosable } from './stores/panelLayoutStore';
 import { usePipelineCompatDetailStore } from './stores/pipelineCompatDetailStore';
 import { useProjectsStore } from './stores/projectsStore';
@@ -598,9 +595,12 @@ function App(): JSX.Element {
   const visiblePage = activePageAvailable
     ? activePage
     : NAVIGATION_FALLBACK_PAGE;
-  const guestModeEnabled = useFeatureFlagsStore((s) =>
-    s.isEnabled(CLIENT_FEATURE_FLAGS.canopyGuestModeEnabled.key),
-  );
+  // Guest mode mints a hosted guest account, so it follows the
+  // `cloudAccount` capability: off in a local-only build. E2E suites may
+  // also keep it off (`e2eGuestModeOff`, always false in production).
+  const cloudAccountAvailable = useCloudAccountAvailable();
+  const guestModeEnabled =
+    cloudAccountAvailable && window.api?.e2eGuestModeOff !== true;
   // null = account state not yet loaded; keep showing the loading screen until
   // we know whether the gate should block the shell.
   const [cloudConnected, setCloudConnected] = useState<boolean | null>(null);
@@ -627,11 +627,13 @@ function App(): JSX.Element {
   >(null);
   const desktopSharedContainersEnabled =
     useCanopyDesktopSharedContainersEnabled();
-  // First-run identity establishment is driven by the flags as named:
-  //   - guest mode on → silently mint an anonymous guest (the anon-usage path);
-  //     this is independent of `cloud-sign-in-required` so anon users still get
-  //     a synced identity in production without ever being forced to sign in.
-  //   - guest mode off + sign-in required → the blocking sign-in wall.
+  // First-run identity establishment:
+  //   - guest mode on (wherever a cloud account is available) → silently mint
+  //     an anonymous guest (the anon-usage path), independent of
+  //     `cloud-sign-in-required`, so anon users get a synced identity without
+  //     ever being forced to sign in.
+  //   - guest mode off + sign-in required → the blocking sign-in wall. No
+  //     production build reaches this; only the E2E guest-mode seam does.
   const cloudSignInWallActive = cloudSignInRequired && !guestModeEnabled;
   const firstRunIdentityGateActive = guestModeEnabled || cloudSignInWallActive;
   // When guest mode is on, recorded consent satisfies the gate even before the
@@ -681,9 +683,6 @@ function App(): JSX.Element {
   // own page draws the panel grid in the slot `AppAdvisorDockPage` reports.
   const appAdvisorDocked = useAppAdvisorStore(
     (s) => s.open && s.layout === 'docked',
-  );
-  const orchestratorPageEnabled = useLabsExperimentEnabled(
-    ORCHESTRATOR_PAGE_EXPERIMENT_ID,
   );
   // Any navigation leaves the Orchestrator page: a page request (even for
   // the page already open), or another worktree or chat chosen anywhere
@@ -1041,16 +1040,29 @@ function App(): JSX.Element {
   }, []);
 
   useEffect(() => {
+    return window.api.onOsNotificationClicked(async ({ id }): Promise<void> => {
+      if (!id.startsWith(INSTALLED_UPDATE_NOTIFICATION_ID_PREFIX)) return;
+      const state = await window.api.update.getState();
+      if (
+        state.phase === 'downloaded' &&
+        state.info?.installedByPackageManager === true
+      ) {
+        useNavigationStore.getState().openSettings('legal', {
+          scrollTo: 'settings-update-ready',
+        });
+      }
+    });
+  }, []);
+
+  useEffect(() => {
     const disposeClaudeTerminalChatSync = initializeClaudeTerminalChatSync();
     const disposeVisibleContextSync = initializeVisibleContextSync();
     const disposeCurrentUiState = initCurrentUiStateTracking();
-    const disposeAgentNavigationFlags = initAgentNavigationFlagTracking();
 
     return (): void => {
       disposeClaudeTerminalChatSync();
       disposeVisibleContextSync();
       disposeCurrentUiState();
-      disposeAgentNavigationFlags();
     };
   }, []);
 
@@ -1818,19 +1830,14 @@ function App(): JSX.Element {
             }}
             ledgerEnabled={ledgerEnabled}
             claudeTuiWorkersEnabled={claudeTuiWorkersEnabled}
-            // With the Orchestrator page experiment the row opens it as a page
-            // here, in the normal chat layout; ⌘L and agent requests keep the
-            // floating panel.
+            // The row opens the Orchestrator as a page here, in the normal
+            // chat layout; ⌘L and agent requests keep the floating panel.
             onAppAdvisorClick={() => {
-              if (orchestratorPageEnabled) {
-                // The row names the Orchestrator, whichever Bot the one Bot
-                // renderer shows (BOTS-09).
-                useAppAdvisorStore
-                  .getState()
-                  .openDocked({ botId: APP_ADVISOR_BOT_ID });
-              } else {
-                dispatchUiAction({ type: 'app_advisor.open' });
-              }
+              // The row names the Orchestrator, whichever Bot the one Bot
+              // renderer shows (BOTS-09).
+              useAppAdvisorStore
+                .getState()
+                .openDocked({ botId: APP_ADVISOR_BOT_ID });
             }}
             appAdvisorOpen={appAdvisorOpen}
             appAdvisorThinking={appAdvisorThinking}

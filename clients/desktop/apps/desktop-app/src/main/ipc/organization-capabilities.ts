@@ -7,7 +7,7 @@ import {
   organizationPipelinesFor,
   organizationLayerForWorkspace,
   subscribeOrganizationLayerChanged,
-  watchOrganizationAgentsFlag,
+  reconcileOrganizationAgentsWhenUnavailable,
 } from '../organization-capabilities/service';
 import { setOrganizationAgentGate } from '../organization-capabilities/agent-gate';
 import { setOrganizationPipelineLookup } from '../organization-capabilities/pipeline-gate';
@@ -51,7 +51,7 @@ export function registerOrganizationCapabilitiesHandlers(): void {
       return readOrganizationLayerView(projectId, worktreeId);
     },
   );
-  watchOrganizationAgentsFlag();
+  reconcileOrganizationAgentsWhenUnavailable();
   setOrganizationAgentGate(organizationAgentAllowed);
   setOrganizationPipelineLookup(organizationPipelinesFor);
   subscribeOrganizationLayerChanged((workspaceId) => {

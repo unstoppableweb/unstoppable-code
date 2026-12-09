@@ -13,12 +13,7 @@ import {
   publishOpenCodeAccounts,
 } from './account-information';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
-import { getFeatureFlagService } from '../feature-flags';
 import { broadcastPreferencesChanged } from '../lib/preferences-broadcast';
-import {
-  assertOpenCodeHarnessEnabled,
-  isOpenCodeHarnessEnabled,
-} from './feature-flag';
 import { buildDelegationCursorEnvironment } from '@canopy/desktop-shared/node/delegation/environment';
 import {
   beginOpenCodeAvailabilityProbe,
@@ -78,16 +73,6 @@ interface Discovery {
 let discovery: Discovery | undefined;
 let connecting = false;
 let setupAbort: AbortController | undefined;
-let observingRollout = false;
-function observeRollout(): void {
-  if (observingRollout) return;
-  observingRollout = true;
-  getFeatureFlagService().onSnapshotChanged(() => {
-    if (isOpenCodeHarnessEnabled()) return;
-    setupAbort?.abort();
-    void revokeOpenCodeRuntimes().catch(() => undefined);
-  });
-}
 const live = new Set<{ abort: AbortController; done: Promise<void> }>();
 
 function artifact(): ReturnType<typeof getOpenCodeRuntimeArtifact> {
@@ -155,7 +140,7 @@ export async function opencodeConnectionStatus(options?: {
   } else {
     opencodeEnabled = (await readPreferencesFile()).opencodeEnabled === true;
   }
-  const enabled = !connecting && isOpenCodeHarnessEnabled() && opencodeEnabled;
+  const enabled = !connecting && opencodeEnabled;
   // Setup commits without revoking its model-discovery generation. Reads begun
   // during setup, or before a preference change, cannot replace its observations.
   const current =
@@ -165,7 +150,7 @@ export async function opencodeConnectionStatus(options?: {
   if (current && installed && enabled && !peekOpenCodeAccounts())
     publishOpenCodeAccounts(unavailableAccounts());
   if (current) publish(!!selected && installed && enabled);
-  if (current && !connecting && isOpenCodeHarnessEnabled()) {
+  if (current && !connecting) {
     observeOpenCodeRuntime(installed && enabled, 'read');
     if (installed && enabled) observeOpenCodeConnection('read');
     else resetOpenCodeAccountConnection();
@@ -181,7 +166,6 @@ export async function opencodeConnectionStatus(options?: {
 }
 
 export function assertOpenCodeConnectionGeneration(expected: number): void {
-  assertOpenCodeHarnessEnabled();
   if (generation !== expected)
     throw new Error('OpenCode connection changed. Try again.');
 }
@@ -212,8 +196,6 @@ export async function openManagedOpenCodeRuntime(options: {
   executionKind?: 'agent' | 'pipeline';
   environment?: Record<string, string>;
 }): Promise<ManagedOpenCodeRuntime> {
-  assertOpenCodeHarnessEnabled();
-  observeRollout();
   if (connecting && options.requireEnabled !== false)
     throw new Error('OpenCode setup is still in progress.');
   const epoch = generation;
@@ -405,8 +387,7 @@ export async function listOpenCodeModels(
   signal.throwIfAborted();
   const preferences = await readPreferencesFile();
   signal.throwIfAborted();
-  if (!isOpenCodeHarnessEnabled() || !preferences.opencodeEnabled || connecting)
-    return [];
+  if (!preferences.opencodeEnabled || connecting) return [];
   const clone = (models: readonly OpenCodeModelEntry[]): OpenCodeModelEntry[] =>
     models.map((entry) => ({
       ...entry,
@@ -426,11 +407,7 @@ export async function listOpenCodeModels(
       )
         .then((result) => result.models)
         .catch((error: unknown) => {
-          if (
-            epoch === generation &&
-            isOpenCodeHarnessEnabled() &&
-            !controller.signal.aborted
-          )
+          if (epoch === generation && !controller.signal.aborted)
             publishOpenCodeAccounts(unavailableAccounts());
           throw error;
         }),
@@ -591,8 +568,6 @@ async function connectOpenCodeImpl(
   progress: (status: OpenCodeConnectionStatus) => void,
   options: OpenCodeRevokeOptions,
 ): Promise<OpenCodeConnectionStatus> {
-  assertOpenCodeHarnessEnabled();
-  observeRollout();
   if (connecting) throw new Error('OpenCode setup is already running.');
   connecting = true;
   const controller = new AbortController();
@@ -753,11 +728,7 @@ export async function refreshOpenCodeAccounts(
   try {
     const preferences = await readPreferencesFile();
     if (epoch !== generation) return;
-    if (
-      !isOpenCodeHarnessEnabled() ||
-      !preferences.opencodeEnabled ||
-      connecting
-    ) {
+    if (!preferences.opencodeEnabled || connecting) {
       publishOpenCodeAccounts(undefined);
       return;
     }
@@ -765,8 +736,7 @@ export async function refreshOpenCodeAccounts(
     if (!discovery) cached = undefined;
     await listOpenCodeModels(signal);
   } catch {
-    if (epoch === generation && isOpenCodeHarnessEnabled())
-      publishOpenCodeAccounts(unavailableAccounts());
+    if (epoch === generation) publishOpenCodeAccounts(unavailableAccounts());
   } finally {
     if (via === 'in_app') pendingInAppAccountConnection = false;
   }

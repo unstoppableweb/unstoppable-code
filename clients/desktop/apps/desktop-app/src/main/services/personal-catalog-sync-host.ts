@@ -4,8 +4,6 @@ import { join } from 'node:path';
 import { mkdir, readFile, rm } from 'node:fs/promises';
 import { writeFileAtomically } from '../lib/atomic-file';
 import { broadcastPreferencesSynced } from '../lib/preferences-broadcast';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { getFeatureFlagService } from '../feature-flags';
 import {
   getCanopyCloudCredentials,
   subscribeCanopyCloudAccountChanges,
@@ -42,6 +40,7 @@ import {
   detachedWorkCallback,
   trackDetachedWork,
 } from '@canopy/desktop-shared/node/lib/detached-work';
+import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
 const ROUTE = '/projects/personal/registrations';
 let service: PersonalCatalogSyncService | null = null;
@@ -53,9 +52,7 @@ let refreshPending = false;
 let epoch = 0;
 let preferenceChanges: Promise<void> = Promise.resolve();
 function enabled(): boolean {
-  return getFeatureFlagService().isEnabled(
-    CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key,
-  );
+  return organizationProjectsAvailable();
 }
 function outboxFile(accountId: string): string {
   return join(

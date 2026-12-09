@@ -45,7 +45,7 @@ export async function openAntigravityTerminalLogin(input: {
   cwd: string;
   profile: string;
   spawnProcess: ProviderProcessSpawner;
-  assertEnabled: () => void | Promise<void>;
+  assertEnabled?: () => void | Promise<void>;
   owner: ProviderProcessOwner;
   signal?: AbortSignal;
   /** See `openAntigravityRuntime`; tests pass an empty directory. */
@@ -72,7 +72,7 @@ export async function openAntigravityTerminalLogin(input: {
   if (!executable || !executableIdentity)
     throw new Error('Google could not start.');
   input.signal?.throwIfAborted();
-  await input.assertEnabled();
+  await input.assertEnabled?.();
   // Exactly the file that reported the pinned version. The shared verdict
   // for the path isn't enough: another launch may have verified a different
   // file there while the version check closed.

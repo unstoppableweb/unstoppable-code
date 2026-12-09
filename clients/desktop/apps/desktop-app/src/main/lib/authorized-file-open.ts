@@ -137,25 +137,28 @@ export async function readAuthorizedRegularFile(
   try {
     if (opened.fileStat.size > maxBytes)
       throw new Error('Image exceeds the 2 MiB limit');
-    const chunks: Buffer[] = [];
-    let size = 0;
-    while (size <= maxBytes) {
-      const chunk = Buffer.allocUnsafe(
-        Math.min(64 * 1024, maxBytes + 1 - size),
-      );
-      const { bytesRead } = await opened.fileHandle.read(
-        chunk,
-        0,
-        chunk.length,
-        null,
-      );
-      if (bytesRead === 0) break;
-      chunks.push(chunk.subarray(0, bytesRead));
-      size += bytesRead;
-    }
-    if (size > maxBytes) throw new Error('Image exceeds the 2 MiB limit');
-    return Buffer.concat(chunks, size);
+    const data = await readUpTo(opened.fileHandle, maxBytes + 1);
+    if (data.length > maxBytes)
+      throw new Error('Image exceeds the 2 MiB limit');
+    return data;
   } finally {
     await opened.fileHandle.close();
   }
+}
+
+/** At most `limit` bytes from the handle, whatever its earlier stat said. */
+export async function readUpTo(
+  fileHandle: FileHandle,
+  limit: number,
+): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  while (size < limit) {
+    const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, limit - size));
+    const { bytesRead } = await fileHandle.read(chunk, 0, chunk.length, null);
+    if (bytesRead === 0) break;
+    chunks.push(chunk.subarray(0, bytesRead));
+    size += bytesRead;
+  }
+  return Buffer.concat(chunks, size);
 }

@@ -1,5 +1,3 @@
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/constants/canopy-cloud';
@@ -7,6 +5,7 @@ import type { CanopyCloudAccountPublicState } from '@canopy/desktop-shared/types
 import type { SharedAutomationSummary } from '@canopy/protocol/automations';
 import { isCanopyCloudConnected } from '@/lib/canopy-cloud';
 import { resolveSharedResourceErrorMessage } from '@/lib/sharedResourceErrors';
+import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
 
 const PAGE_SIZE = 25;
 const AUTOMATIONS_CRUD_CAPABILITY = 'automations-crud-v1';
@@ -71,9 +70,7 @@ function getCloudAccountIdentity(
 export function useSharedAutomationList(
   initialFilters?: SharedAutomationListFilters,
 ): UseSharedAutomationListReturn {
-  const contextEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key),
-  );
+  const contextEnabled = useCanopyOrgProjectsEnabled();
   const contextGeneration = useWorkspaceContextStore((state) =>
     contextEnabled ? state.appliedGeneration : 0,
   );

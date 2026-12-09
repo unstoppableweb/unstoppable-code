@@ -114,7 +114,6 @@ import {
   useBaseBranchAlignmentStore,
   type BaseBranchAlignmentDrift,
 } from '@/stores/baseBranchAlignmentStore';
-import { useCanopyDesktopPrSplitEnabled } from '@/hooks/useCanopyDesktopPrSplitEnabled';
 import {
   collapseBranchDuplicates,
   findBranchPresence,
@@ -834,10 +833,9 @@ export const PrStatusBar = memo(function PrStatusBar({
     worktreeId,
     isSingleRepoWorkspace,
   );
-  const canopyDesktopPrSplitEnabled = useCanopyDesktopPrSplitEnabled();
   const headerSplitPr = useMemo(
     (): PullRequestActionsFacts['splitPr'] =>
-      !canopyDesktopPrSplitEnabled || !splitPrReadiness.eligible
+      !splitPrReadiness.eligible
         ? null
         : splitPrReadiness.blockers.length === 0
           ? {}
@@ -846,7 +844,7 @@ export const PrStatusBar = memo(function PrStatusBar({
                 .map((blocker) => SPLIT_PR_BLOCKER_COPY[blocker])
                 .join('\n'),
             },
-    [canopyDesktopPrSplitEnabled, splitPrReadiness],
+    [splitPrReadiness],
   );
 
   // ---- Activity store ----

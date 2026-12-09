@@ -25,7 +25,6 @@ import {
 } from './layout-projection';
 import { resolve } from 'node:path';
 import { logMainProcessWarn } from '../lib/main-process-logging';
-import { isStartPageFeatureEnabled } from '../lib/start-page-feature-flag';
 
 export interface PublishedChatArtifact {
   artifactChatId: string;
@@ -198,10 +197,7 @@ export async function projectSharedContainerViewerChats(
     containerId,
   );
   const publishedLayout = 'layout' in layout ? layout.layout : undefined;
-  const startPage =
-    isStartPageFeatureEnabled() && 'startPage' in layout
-      ? layout.startPage
-      : undefined;
+  const startPage = 'startPage' in layout ? layout.startPage : undefined;
   const projectedLayout = startPage
     ? createSharedContainerStartPageLayout(startPage)
     : publishedLayout;

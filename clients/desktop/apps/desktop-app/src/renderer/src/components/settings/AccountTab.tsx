@@ -1,14 +1,10 @@
 import { isAntigravityHarnessReleased } from '@/lib/antigravity-settings';
 import { GoogleSubscriptionConnection } from './GoogleSubscriptionConnection';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
-import { isCursorHarnessReleased } from '@/lib/cursor-settings';
-import { isCopilotHarnessReleased } from '@/lib/copilot-settings';
-import { isOpenCodeHarnessReleased } from '@/lib/opencode-settings';
 import { CopilotConnection } from './CopilotConnection';
 import { OpenCodeConnection } from './OpenCodeConnection';
 import { CursorConnection } from './CursorConnection';
 import { AccountProxyProviderDialog } from './account-proxy/AccountProxyTab';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { CursorApprovalCheck } from './CursorApprovalCheck';
 import {
   Fragment,
@@ -248,9 +244,6 @@ function useProviderEntries(
   onSetUpGateway: () => void,
 ): ProviderEntries {
   const { connections, offered } = useOfferedProviders();
-  const cursorReleased = useFeatureFlagsStore(isCursorHarnessReleased);
-  const copilotReleased = useFeatureFlagsStore(isCopilotHarnessReleased);
-  const opencodeReleased = useFeatureFlagsStore(isOpenCodeHarnessReleased);
   const antigravityReleased = useFeatureFlagsStore(
     isAntigravityHarnessReleased,
   );
@@ -277,7 +270,6 @@ function useProviderEntries(
         row: (
           <CursorConnection
             key="cursor"
-            preview={!cursorReleased}
             hostStatus={connections.cursor.status}
           />
         ),
@@ -286,7 +278,7 @@ function useProviderEntries(
         id: 'grok',
         // There is no Grok connection: its plans come with a Cursor sign-in.
         connected: false,
-        row: <GrokUnifyRow key="grok" preview={!cursorReleased} />,
+        row: <GrokUnifyRow key="grok" />,
       },
     );
   }
@@ -298,7 +290,6 @@ function useProviderEntries(
       row: (
         <CopilotConnection
           key="copilot"
-          preview={!copilotReleased}
           hostStatus={connections.copilot.status}
         />
       ),
@@ -311,7 +302,6 @@ function useProviderEntries(
       row: (
         <OpenCodeConnection
           key="opencode"
-          preview={!opencodeReleased}
           hostStatus={connections.opencode.status}
         />
       ),
@@ -502,9 +492,6 @@ function ProvidersLoading({ rows }: { readonly rows: number }): JSX.Element {
  * shows them there.
  */
 export function AccountTab(): JSX.Element {
-  const cursorEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.key),
-  );
   const hostedSettingsAvailable = useHostedSettingsAvailable();
   // No hosted account to sign in to in a local-only build.
   const cloudAccountAvailable = useCloudAccountAvailable();
@@ -574,7 +561,7 @@ export function AccountTab(): JSX.Element {
       ) : null}
       {/* A check for this app's own development, behind one row; nothing
           while unavailable. */}
-      {cursorEnabled && <CursorApprovalCheck collapsible />}
+      <CursorApprovalCheck collapsible />
 
       {!hostedSettingsAvailable && cloudAccountAvailable && (
         <SettingsSection title="Account">

@@ -19,7 +19,6 @@ import {
   copilotInstallationStatus,
 } from './legacy-connection';
 import { readCopilotSelectionPreferences } from './selection-receipt';
-import { assertCopilotHarnessEnabled } from './feature-flag';
 import { CopilotPolicyError } from './service-errors';
 import { CopilotSignInExpiredError } from './credential-broker';
 import { initCopilotModels } from '@canopy/desktop-shared/types';
@@ -159,7 +158,6 @@ export function createCopilotVaultConnection(options: {
   let settingUp = false;
   const handles = new Set<ReturnType<typeof createCopilotConsumerHandle>>();
   function admit(): void {
-    assertCopilotHarnessEnabled();
     if (closed) throw new CopilotVaultUnavailableError();
   }
   async function status(onDemand = false): Promise<CopilotConnectionStatus> {

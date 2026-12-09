@@ -908,6 +908,12 @@ export interface CanopyCapabilities {
    */
   readonly chatWorkflowRuns?: boolean;
   /**
+   * Host reads a workflow agent's transcript by the chat's ids through
+   * `CanopyClient.workflowRuns.agentTranscripts` (CAN-9286). Optional and
+   * default-deny: unset keeps an agent's result preview.
+   */
+  readonly chatWorkflowAgentTranscripts?: boolean;
+  /**
    * Host serves the Subagents and subagent chat panels for a scope whose
    * delegates don't run on this computer, from what its chats already hold:
    * their delegate cards, transcripts and live delegate state (CAN-7133).

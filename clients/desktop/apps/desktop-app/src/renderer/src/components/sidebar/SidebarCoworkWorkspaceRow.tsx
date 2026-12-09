@@ -75,7 +75,6 @@ import {
   useSidebarItemGroupsStore,
   observeCoworkSidebarEntries,
 } from '@/stores/sidebarItemGroupsStore';
-import { useSpaceNotificationControlsEnabled } from '@/hooks/useSpaceNotificationSidebarProps';
 import {
   spaceNotificationMenuStateFor,
   useSpaceNotificationStore,
@@ -158,10 +157,7 @@ import { useCloudConnectGateStore } from '@/stores/cloudConnectGateStore';
 import { openImportSessionModal } from '@/stores/importSessionModalStore';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
-import {
-  DesktopBotsProjectGlyph,
-  DesktopBotsProjectUnpinMenuItems,
-} from '@/components/bots/DesktopBotsProjectGlyph';
+import { DesktopBotsProjectUnpinMenuItems } from '@/components/bots/DesktopBotsProjectUnpinMenuItems';
 import { DesktopBotCreatorMark } from '@/components/bots/DesktopBotCreatorMark';
 
 const EMPTY_LEGACY_ARCHIVED: StandaloneChatMeta[] = [];
@@ -211,18 +207,13 @@ function CoworkGroupStatus({
     (total, entry) => total + (backgroundCounts[entry.id] ?? 0),
     0,
   );
-  const notificationControlsEnabled = useSpaceNotificationControlsEnabled();
   // Scalar selector: the muted members' ids, joined, so an unrelated save
   // does not re-render the group.
   const mutedEntryIds = useSpaceNotificationStore((state) =>
-    notificationControlsEnabled
-      ? entries
-          .filter((entry) =>
-            isWorkEntrySpaceMuted(state, workspaceId, entry.id),
-          )
-          .map((entry) => entry.id)
-          .join('\n')
-      : '',
+    entries
+      .filter((entry) => isWorkEntrySpaceMuted(state, workspaceId, entry.id))
+      .map((entry) => entry.id)
+      .join('\n'),
   );
   const mutedEntries = useMemo(
     () =>
@@ -458,11 +449,10 @@ function SidebarWorkEntryMenuItems({
   workspaceId: string;
   entryId: string;
 }): JSX.Element {
-  const controlsEnabled = useSpaceNotificationControlsEnabled();
   const snapshot = useSpaceNotificationStore((s) => s.snapshot);
   const progress = useSpaceNotificationStore((s) => s.progress);
   // Signed-out and guest sessions have no saved choices to show or change.
-  const enabled = controlsEnabled && snapshot.accountKey !== null;
+  const enabled = snapshot.accountKey !== null;
   const scope = useMemo(
     () => ({ projectId: workspaceId, worktreeId: entryId }),
     [workspaceId, entryId],
@@ -633,11 +623,8 @@ function SidebarWorkEntryRowContent({
   const isThinking = liveStreaming ?? entry.hasActiveChat ?? false;
   const backgroundTasks =
     useBackgroundTaskCounts(workspaceId, [entry.id])[entry.id] ?? 0;
-  const notificationControlsEnabled = useSpaceNotificationControlsEnabled();
-  const spaceMuted = useSpaceNotificationStore(
-    (state) =>
-      notificationControlsEnabled &&
-      isWorkEntrySpaceMuted(state, workspaceId, entry.id),
+  const spaceMuted = useSpaceNotificationStore((state) =>
+    isWorkEntrySpaceMuted(state, workspaceId, entry.id),
   );
   const hasUnread =
     !spaceMuted && (liveUnread ?? (entry.unreadChats?.length ?? 0) > 0);
@@ -1855,15 +1842,10 @@ function SidebarCoworkWorkspaceRowImpl({
               collapsed={!expanded}
               testIdSuffix={testIdSuffix}
             >
-              <DesktopBotsProjectGlyph
-                projectId={item.id}
-                fallback={
-                  <ProjectIcon
-                    kind="cowork"
-                    color={item.color}
-                    testIdSuffix={testIdSuffix}
-                  />
-                }
+              <ProjectIcon
+                kind="cowork"
+                color={item.color}
+                testIdSuffix={testIdSuffix}
               />
             </WorkspaceIconDisclosureSwap>
           </WorkspaceIconSlot>
@@ -1881,15 +1863,10 @@ function SidebarCoworkWorkspaceRowImpl({
               collapsed={!expanded}
               testIdSuffix={testIdSuffix}
             >
-              <DesktopBotsProjectGlyph
-                projectId={item.id}
-                fallback={
-                  <ProjectIcon
-                    kind="cowork"
-                    color={item.color}
-                    testIdSuffix={testIdSuffix}
-                  />
-                }
+              <ProjectIcon
+                kind="cowork"
+                color={item.color}
+                testIdSuffix={testIdSuffix}
               />
             </WorkspaceIconDisclosureSwap>
           </ControlButton>

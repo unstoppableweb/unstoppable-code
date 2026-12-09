@@ -1,5 +1,6 @@
 'use client';
 
+import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
   useCallback,
   useEffect,
@@ -350,15 +351,23 @@ export function SubagentComposer({
   const interruptEnabled = nativeSelf
     ? capabilities.nativeInterrupt && onInterruptNative !== undefined
     : selfMessagingAvailable;
-  const buttonTooltip = interruptVisible
-    ? interruptEnabled
-      ? SUBAGENT_COMPOSER_INTERRUPT_LABEL
-      : SUBAGENT_COMPOSER_INTERRUPT_UNAVAILABLE_LABEL
-    : selfRecipient
-      ? SUBAGENT_COMPOSER_SEND_LABEL
-      : selectedRecipient
-        ? subagentComposerSendAndOpenLabel(selectedRecipient.title)
-        : SUBAGENT_COMPOSER_SEND_LABEL;
+  const buttonTooltip = interruptVisible ? (
+    interruptEnabled ? (
+      SUBAGENT_COMPOSER_INTERRUPT_LABEL
+    ) : (
+      SUBAGENT_COMPOSER_INTERRUPT_UNAVAILABLE_LABEL
+    )
+  ) : selfRecipient ? (
+    SUBAGENT_COMPOSER_SEND_LABEL
+  ) : selectedRecipient ? (
+    // The tooltip names the recipient, so it stays out of session
+    // replay (CAN-9507).
+    <span className={REPLAY_MASK_CLASS}>
+      {subagentComposerSendAndOpenLabel(selectedRecipient.title)}
+    </span>
+  ) : (
+    SUBAGENT_COMPOSER_SEND_LABEL
+  );
   // Self sends queue behind an in-flight command; other recipients wait.
   const buttonDisabled = interruptVisible
     ? !interruptEnabled

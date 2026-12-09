@@ -55,8 +55,8 @@ export interface WebCoreScopeOptions {
 /**
  * Whether the desktop runs a cloud chat's terminals as durable shells in its
  * sandbox: whenever it shows cloud chats. With that flag off, every terminal
- * is local and a cloud scope has none. canopy-cloud-durable-terminals no
- * longer gates them (retired, CAN-6924).
+ * is local and a cloud scope has none. No rollout flag of their own gates
+ * them (CAN-6924).
  */
 export function cloudTerminalsEnabled(
   isEnabled: (key: ClientFeatureFlagKey) => boolean,

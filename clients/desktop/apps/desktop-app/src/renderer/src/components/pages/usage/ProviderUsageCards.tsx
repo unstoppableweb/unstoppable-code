@@ -11,8 +11,6 @@ import type {
   UsageLimitedSessionItem,
   PersistedChatTab,
 } from '@canopy/desktop-shared/types';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import {
   Button,
@@ -456,16 +454,11 @@ function isAccountProviderUsageSummary(
   );
 }
 
-/** Account-usage summaries in wire order, respecting the Cursor rollout. */
+/** Account-usage summaries in wire order. */
 export function selectAccountProviderUsageSummaries(
   usage: AgentUsageOverview,
-  cursorEnabled = true,
-  copilotEnabled = true,
 ): AccountProviderUsageSummary[] {
-  return usage.providers
-    .filter(isAccountProviderUsageSummary)
-    .filter((provider) => cursorEnabled || provider.provider !== 'cursor')
-    .filter((provider) => copilotEnabled || provider.provider !== 'copilot');
+  return usage.providers.filter(isAccountProviderUsageSummary);
 }
 
 interface ProviderUsageCardProps {
@@ -616,17 +609,7 @@ export function ProviderUsageCards({
   refreshProviderUsage,
   refreshProviderUsageDetails,
 }: ProviderUsageCardsProps): JSX.Element {
-  const cursorEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.key),
-  );
-  const copilotEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCopilotHarness.key),
-  );
-  const providers = selectAccountProviderUsageSummaries(
-    usage,
-    cursorEnabled,
-    copilotEnabled,
-  );
+  const providers = selectAccountProviderUsageSummaries(usage);
 
   return (
     <>
@@ -653,10 +636,7 @@ export function AntigravityUsageSection({
 }: {
   usage: AgentUsageOverview;
 }): JSX.Element | null {
-  const enabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopAntigravityHarness.key),
-  );
-  if (!enabled || !usage.antigravityAccount) return null;
+  if (!usage.antigravityAccount) return null;
   return <AntigravityAccountCard snapshot={usage.antigravityAccount} />;
 }
 
@@ -667,10 +647,7 @@ export function OpenCodeUsageSection({
   usage: AgentUsageOverview;
 }): JSX.Element | null {
   const openSettings = useNavigationStore((state) => state.openSettings);
-  const enabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopOpenCodeHarness.key),
-  );
-  if (!enabled || !usage.openCodeAccounts) return null;
+  if (!usage.openCodeAccounts) return null;
   return (
     <OpenCodeAccountCard
       snapshot={usage.openCodeAccounts}

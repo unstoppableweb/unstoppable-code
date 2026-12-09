@@ -87,6 +87,7 @@ function showTerminalFailure(failure: UpdateTerminalFailure): void {
 export function canOpenLinuxUpdateTerminal(): boolean {
   const selected = useChatStore.getState().selectedWorktree;
   return (
+    window.localPlatform === 'linux' &&
     window.api.remoteControl.getContext().mode === 'local' &&
     selected !== null &&
     !isWebCoreScope(selected.worktreeId) &&
@@ -96,8 +97,29 @@ export function canOpenLinuxUpdateTerminal(): boolean {
   );
 }
 
+export type LinuxUpdateManager = 'deb' | 'pacman';
+type LinuxUpdateCopy = ReturnType<typeof linuxUpdateCopy>;
+
+export function linuxUpdateTerminalCommand(
+  copy: LinuxUpdateCopy,
+  manager: LinuxUpdateManager,
+): string | undefined {
+  return manager === 'deb' ? copy.apt?.command : copy.pacman?.command;
+}
+
+export function isLinuxUpdateTerminalCommand(
+  copy: LinuxUpdateCopy,
+  data: string,
+): boolean {
+  return (
+    !/\p{Cc}/u.test(data) &&
+    (data === copy.apt?.command || data === copy.pacman?.command)
+  );
+}
+
 /** Types trusted display copy into a new shell, never initialCommand or Enter. */
 export async function openLinuxUpdateTerminal(
+  manager: LinuxUpdateManager,
   isActionCurrent?: () => boolean,
   offerVersion?: string,
 ): Promise<{
@@ -113,10 +135,9 @@ export async function openLinuxUpdateTerminal(
     return { opened: false, reason: 'no-local-worktree' };
   }
   const copy = linuxUpdateCopy(brand, __CANOPY_RELEASE_FLAVOR__);
-  const data = copy.apt?.command;
-  // The allowlist excludes all control characters, shell substitutions and
-  // quoting. Brand validation restricts cliName too; never accept feed text.
-  if (!data || !/^[a-z0-9 &.\-]+$/.test(data) || /[\r\n]/.test(data)) {
+  const data = linuxUpdateTerminalCommand(copy, manager);
+  // Never type feed or status text, shell input delimiters, or Enter.
+  if (!data || !isLinuxUpdateTerminalCommand(copy, data)) {
     showTerminalFailure({
       message: "Couldn't open the update terminal. Copy the command instead.",
     });

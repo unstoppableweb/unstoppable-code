@@ -1,5 +1,3 @@
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { useFeatureFlagsStore } from '../../stores/featureFlagsStore';
 import {
   type JSX,
   type PointerEvent as ReactPointerEvent,
@@ -60,6 +58,7 @@ import {
 } from '@/lib/pipelineDocument';
 import type { PipelineData } from '@canopy/execution-engine/types/pipeline';
 import { openCloudAccountSettings } from '@/lib/navigation/settings-destinations';
+import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
 
 export type ProjectContext = {
   cwd: string;
@@ -299,9 +298,7 @@ export interface PipelinesPageProps {
 export function PipelinesPage({
   renderList,
 }: PipelinesPageProps = {}): JSX.Element {
-  const contextEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key),
-  );
+  const contextEnabled = useCanopyOrgProjectsEnabled();
   const selectedWorktree = useChatStore((s) => s.selectedWorktree);
   // The edit shell (CAN-4072) shows a pipeline or an automation over the
   // list; this page keeps the assistant drawer beside it.

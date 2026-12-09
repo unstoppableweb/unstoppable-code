@@ -1,14 +1,13 @@
 import { BRAND } from '@canopy/brand/current';
 import {
-  MESSAGING_CHANNEL_FLAG_KEYS,
   MESSAGING_CHANNEL_IDS,
   MESSAGING_CHANNELS,
   type MessagingChannelCapabilities,
   type MessagingChannelId,
 } from '@canopy/protocol/messaging-channels';
-import { getFeatureFlagService } from '../feature-flags';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { conversationsChannelOf } from '../remote-control/host/hosted-orchestrator-desktop';
+import { messagingChannelEnabled } from '../remote-control/messaging-channel-enabled';
 import { slackTurnGuidanceFor } from './slack-turn-guidance';
 
 const appName = BRAND.displayName;
@@ -101,7 +100,10 @@ export interface MessagingTurnGuidanceDeps {
     worktreeId: string,
     chatId: string,
   ): Promise<MessagingChannelId | null>;
-  /** The channel's flag; a synchronous in-memory read. */
+  /**
+   * Whether this computer serves the channel (`messagingChannelEnabled`); a
+   * synchronous in-memory read.
+   */
   flagEnabled(channel: MessagingChannelId): boolean;
   /** Slack's own guidance, as it shipped. */
   slack(worktreeId: string, chatId: string): Promise<string | null>;
@@ -111,15 +113,14 @@ const DEFAULT_DEPS: MessagingTurnGuidanceDeps = {
   channelOf: conversationsChannelOf,
   // The person's listening preference is deliberately not checked: a turn
   // queued just before they turn it off still gets the guidance.
-  flagEnabled: (channel) =>
-    getFeatureFlagService().isEnabled(MESSAGING_CHANNEL_FLAG_KEYS[channel]),
+  flagEnabled: messagingChannelEnabled,
   slack: (worktreeId, chatId) => slackTurnGuidanceFor(worktreeId, chatId),
 };
 
 /**
  * The guidance for an Orchestrator turn in a messaging channel's tab, or
  * null: Slack's own for a Slack tab (unchanged), the capability-built text
- * for any other channel's tab while that channel's flag is on. Fail-open: a
+ * for any other channel's tab while this computer serves that channel. Fail-open: a
  * read failure logs a warning and leaves the guidance out, never failing the
  * turn.
  */
@@ -129,7 +130,7 @@ export async function messagingTurnGuidanceFor(
   deps: MessagingTurnGuidanceDeps = DEFAULT_DEPS,
 ): Promise<string | null> {
   try {
-    // With every channel's flag off no tab can be a channel's, so the turn
+    // With every channel off no tab can be a channel's, so the turn
     // reads nothing, as it did before any channel (Slack's guidance checks
     // its flag first too).
     if (!MESSAGING_CHANNEL_IDS.some((each) => deps.flagEnabled(each)))

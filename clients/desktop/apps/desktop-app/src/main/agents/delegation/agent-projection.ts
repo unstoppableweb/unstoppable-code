@@ -46,7 +46,7 @@ import { getMcpServerFilePath } from '../../lib/paths';
 import { readPreferencesFile } from '../../lib/preferences-store';
 import { readMcpAccountIndexEntry } from '../../mcp/account-routing';
 import {
-  accountMcpConnectionsEnabled,
+  accountMcpConnectionsAvailable,
   loadAccountMcpRefConnections,
 } from '../../mcp/account-catalog';
 import {
@@ -761,7 +761,7 @@ async function materializeSingleAgentPluginItem(
       }
     }
     if (parsed === undefined) {
-      if (!accountMcpConnectionsEnabled())
+      if (!accountMcpConnectionsAvailable())
         throw new DelegationAgentCapabilityError(
           accountOnly ? 'unsupported_capability' : 'missing_selection',
         );
@@ -1126,7 +1126,7 @@ export async function materializeDelegationCapabilities(
           } catch {
             // The item projection records invalid persisted configuration.
           }
-        } else if (accountMcpConnectionsEnabled()) {
+        } else if (accountMcpConnectionsAvailable()) {
           const connections = (await loadAccountConnections()) ?? [];
           const connection = accountMcpConnectionForRef(ref, connections);
           if (connection) {

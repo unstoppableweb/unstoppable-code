@@ -1,8 +1,6 @@
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { useEffect, useState, type JSX, type ReactNode } from 'react';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { Button, DialogModal, ToggleSwitch } from '@canopy/ui-shared';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useCanopyCloudConnected } from '@/hooks/useCanopyCloudConnected';
 import type { PreferencesData } from '@canopy/desktop-shared/types';
 import {
@@ -13,6 +11,7 @@ import {
 } from '@canopy/ui-shared/components';
 import { FolderIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { SettingsGroup, SettingsRow, SettingsSection } from './SettingsLayout';
+import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
 
 const HEADING = 'Personal projects on the web';
 const TOGGLE_ID = 'personal-catalog-toggle';
@@ -85,7 +84,7 @@ interface PersonalCatalogRowsProps {
  * `renderFrame`: Settings → Privacy, or the hosted Public profile page's
  * device card. Only one of those mounts it at a time, so the App
  * Advisor slice is reported once. Hidden (nothing at all) while the
- * organization-projects flag is off or preferences are still loading.
+ * host has no organization projects or preferences are still loading.
  */
 export function PersonalCatalogRows({
   placement,
@@ -95,9 +94,7 @@ export function PersonalCatalogRows({
   description,
   onTurnedOff,
 }: PersonalCatalogRowsProps): JSX.Element | null {
-  const enabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyOrgProjectsEnabled.key),
-  );
+  const enabled = useCanopyOrgProjectsEnabled();
   const signedIn = useCanopyCloudConnected();
   const [prefs, setPrefs] = useState<PreferencesData | null>(null);
   const [pending, setPending] = useState(false);

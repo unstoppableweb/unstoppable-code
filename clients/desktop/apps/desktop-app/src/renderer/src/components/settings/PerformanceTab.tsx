@@ -10,7 +10,6 @@ import {
   useState,
 } from 'react';
 import { toAppError } from '@canopy/protocol/app-errors';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import {
   reportClientAppError,
   resolveClientAppError,
@@ -29,7 +28,6 @@ import { inlineFailure, type InlineFailure } from '@/lib/inline-app-error';
 import { emitPreferencesUpdated } from '@/lib/preferences-events';
 import { useActivityStore } from '@/stores/activityStore';
 import { useChatStore } from '@/stores/chatStore';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import {
   SettingsGroup,
@@ -269,9 +267,6 @@ export function PerformanceTab(): JSX.Element {
   // requested before then would be refused as disabled.
   const [pendingMemoryDiagnosticsSaves, setPendingMemoryDiagnosticsSaves] =
     useState(0);
-  const cursorHarnessEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopCursorHarness.key),
-  );
   const setWorktreeSummaryEnabled = useActivityStore(
     (state) => state.setWorktreeSummaryEnabled,
   );
@@ -554,11 +549,7 @@ export function PerformanceTab(): JSX.Element {
             // RTK is the bundled helper that does the rewriting; the row
             // names what the person gets from it.
             label="Shorter command output"
-            description={
-              cursorHarnessEnabled
-                ? 'Rewrites shell commands in Claude and Cursor chats so they print less, which saves tokens.'
-                : 'Rewrites shell commands in Claude chats so they print less, which saves tokens.'
-            }
+            description="Rewrites shell commands in Claude and Cursor chats so they print less, which saves tokens."
             testId="settings-rtk-enabled"
             onChange={(next): void => {
               void save({ rtkEnabled: next });

@@ -296,6 +296,53 @@ export interface RemotePushSummary {
   };
 }
 
+/**
+ * What one controlling computer's requests cost a remote access host in one
+ * diagnostic window (about 30 s), recorded on the host only as the
+ * `remote_request_summary` app diagnostic. Durations and counts keyed by
+ * known method and channel names or well-formed core operation names: no
+ * device, session, chat, path or argument values.
+ */
+export interface RemoteRequestSummary {
+  /** Length of the window the summary covers. */
+  windowMs: number;
+  /** Most of this session's requests in flight at once during the window. */
+  maxInFlight: number;
+  /**
+   * Requests that settled in the window, heaviest total first. A row's key is
+   * the session method, `invoke:<channel>` or `core:<operation>`; a session
+   * snapshot adds its scope (`#overview`, `#workspace`, `#worktree`, `#chat`,
+   * `#notices`, with `+summaries`). Past the row limit, the lightest rows fold
+   * into one `other` row.
+   */
+  requests: RemoteRequestSummaryRow[];
+  /**
+   * Read phases that ran on this computer during the window, while any remote
+   * session was open, whoever asked for them: a tunneled IPC call loses its
+   * async context, so a phase cannot be tied to one session. With several
+   * sessions open, the first window to close reports them.
+   */
+  phases: RemoteReadPhaseSummaryRow[];
+}
+
+export interface RemoteRequestSummaryRow {
+  key: string;
+  calls: number;
+  /** Calls that threw, including refusals. */
+  failures: number;
+  totalMs: number;
+  maxMs: number;
+}
+
+export interface RemoteReadPhaseSummaryRow {
+  phase: string;
+  calls: number;
+  totalMs: number;
+  maxMs: number;
+  /** File bytes the phase read, where it reports them; otherwise 0. */
+  bytes: number;
+}
+
 export interface ObservabilityApi {
   loadSnapshot(): Promise<AgentObservabilitySnapshot>;
   loadHistory(

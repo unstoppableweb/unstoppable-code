@@ -42,7 +42,11 @@ import {
   setInvalidRemoteDefaultSink,
   type InvalidRemoteDefaultSource,
 } from '@canopy/core-runtime/node/git';
-import { prepareDaemonMigration } from './migration';
+import {
+  daemonDeviceKeyMigration,
+  MIGRATION_PRODUCTION_ENABLED,
+  prepareDaemonMigration,
+} from './migration';
 import {
   nodeDaemonLifetimeHost,
   runDaemonLifetime,
@@ -240,13 +244,15 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
     return { code: 0, message: '' };
   }
   absorbClosedStderr(process.stderr, os);
+  const peerIdentity = createPeerIdentityServices({
+    os,
+    nativePath: join(dirname(process.execPath), PEER_IDENTITY_FILE),
+  });
   const migration = prepareDaemonMigration({
     requested: parsed.migrationChannel === true,
     os,
-    peerIdentity: createPeerIdentityServices({
-      os,
-      nativePath: join(dirname(process.execPath), PEER_IDENTITY_FILE),
-    }),
+    peerIdentity,
+    enabled: MIGRATION_PRODUCTION_ENABLED,
     build: {
       buildId:
         typeof __CANOPY_DAEMON_BUILD_ID__ === 'string'
@@ -266,7 +272,11 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
           : '',
     },
   });
-  if (parsed.migrationChannel && migration.kind !== 'disabled')
+  if (
+    parsed.migrationChannel &&
+    migration.kind !== 'disabled' &&
+    migration.kind !== 'ready'
+  )
     throw new Error('Migration channel unavailable.');
   const { closureReceipt, gitReceipt, ...options } = parsed;
   if (closureReceipt) lifetime.requestClosureReceipt();
@@ -276,7 +286,21 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
     env: process.env,
     openStream: () => process.stdin,
   });
-  const { claimHandle, ownerSecret, ownerProcess } = handoff;
+  const { claimHandle, ownerSecret, ownerProcess, migrationAuth } = handoff;
+  const buildVersion =
+    typeof __CANOPY_DAEMON_BUILD_VERSION__ === 'string'
+      ? __CANOPY_DAEMON_BUILD_VERSION__
+      : '0.0.0-dev';
+  const deviceKeyMigration = daemonDeviceKeyMigration({
+    prepared: migration,
+    migrationAuth,
+    // shortcut: no production source for the identity facts yet; CAN-9055 5w-3d supplies them.
+    facts: undefined,
+    peerIdentity,
+    dataRoot: parsed.dataRoot,
+    brand: buildIdentity.brandId,
+    buildVersion,
+  });
   const cloudEndpoint = readDaemonCloudEndpoint(
     e2eCloudEndpoint() ??
       (typeof __CANOPY_DAEMON_CLOUD_ENDPOINT__ === 'undefined'
@@ -343,10 +367,8 @@ async function main(lifetime: DaemonLifetime): Promise<DaemonOutcome> {
     cloudAccount: {
       cloud: cloudEndpoint,
     },
-    buildVersion:
-      typeof __CANOPY_DAEMON_BUILD_VERSION__ === 'string'
-        ? __CANOPY_DAEMON_BUILD_VERSION__
-        : '0.0.0-dev',
+    buildVersion,
+    ...(deviceKeyMigration && { migration: deviceKeyMigration }),
   }).finally(() => ownerSecret?.fill(0));
   let e2eCompositionReceipt: string | undefined;
   let e2eReceiptFailure: { readonly error: unknown } | undefined;

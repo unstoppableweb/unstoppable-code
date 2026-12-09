@@ -139,6 +139,7 @@ const ARGUMENT_CHECKED_INVOKES: ReadonlySet<string> = new Set([
   REMOTE_IPC_CHANNELS.installedItemsListStatus,
   REMOTE_IPC_CHANNELS.automationsListArchiveImpact,
   REMOTE_IPC_CHANNELS.activityReadChatWorkflowRun,
+  REMOTE_IPC_CHANNELS.activityReadChatWorkflowAgentTranscript,
   REMOTE_IPC_CHANNELS.chatCommand,
 ]);
 

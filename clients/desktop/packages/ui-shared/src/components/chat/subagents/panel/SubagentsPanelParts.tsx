@@ -287,14 +287,22 @@ export function SubagentsFocusBar({
       data-testid="subagents-focus-bar"
       className="flex shrink-0 items-center gap-2 border-b bg-secondary px-2 py-1.5"
     >
-      <HeaderActionButton
-        iconOnly
-        tone="neutral"
-        aria-label={subagentsFocusUpAccessibleLabel(parentTitle)}
-        onClick={onFocusUp}
-      >
-        <ChevronLeftMediumIcon size={14} aria-hidden />
-      </HeaderActionButton>
+      {/* Its label and tooltip name the parent, so both are masked (CAN-9507). */}
+      <span className={`${REPLAY_MASK_CLASS} contents`}>
+        <HeaderActionButton
+          iconOnly
+          tone="neutral"
+          aria-label={subagentsFocusUpAccessibleLabel(parentTitle)}
+          tooltipLabel={
+            <span className={REPLAY_MASK_CLASS}>
+              {subagentsFocusUpAccessibleLabel(parentTitle)}
+            </span>
+          }
+          onClick={onFocusUp}
+        >
+          <ChevronLeftMediumIcon size={14} aria-hidden />
+        </HeaderActionButton>
+      </span>
       <span className="flex min-w-0 flex-1 items-center gap-1.5 text-xs">
         {focusedNode.kind === 'workflow-run' ? (
           <SubagentWorkflowMark size={12} />
@@ -306,7 +314,7 @@ export function SubagentsFocusBar({
         <span className={`${REPLAY_MASK_CLASS} shrink-0 fg-primary`}>
           {focusedNode.title}
         </span>
-        <span className="min-w-0 truncate fg-tertiary">
+        <span className={`${REPLAY_MASK_CLASS} min-w-0 truncate fg-tertiary`}>
           {subagentsFocusContextLabel(parentTitle, focusedNode.depth)}
         </span>
       </span>

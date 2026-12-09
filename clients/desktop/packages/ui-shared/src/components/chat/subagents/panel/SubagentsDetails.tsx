@@ -249,9 +249,12 @@ function SubagentsTaskDetailsBody({
           </span>
         </Fact>
         <Fact label={SUBAGENTS_INSPECTOR_STARTED}>
-          {children.length > 0
-            ? children.join(', ')
-            : SUBAGENTS_INSPECTOR_STARTED_NONE_CLASSIC}
+          {children.length > 0 ? (
+            // Child task titles stay out of session replay (CAN-9507).
+            <span className={REPLAY_MASK_CLASS}>{children.join(', ')}</span>
+          ) : (
+            SUBAGENTS_INSPECTOR_STARTED_NONE_CLASSIC
+          )}
         </Fact>
       </FactList>
     </>

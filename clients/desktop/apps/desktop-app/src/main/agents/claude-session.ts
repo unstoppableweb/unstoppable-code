@@ -1,6 +1,5 @@
 import { isWatchDelegatesCompatibilityName } from '@canopy/desktop-shared/node/delegation/watch-delegates-tombstone';
 import { bindInMemoryAttachments } from '../pipeline-editor/workflow-turn-attachments';
-import { isAgentSecretRequestsEnabled } from '../agent-secrets/feature-gate';
 import { secretFileReadRedirect } from '../agent-secrets/secret-files';
 import {
   ambientSecretDenyRules,
@@ -4011,10 +4010,9 @@ export class ClaudeCodeProvider implements AgentProvider {
           // CAN-8019: the automation turn's republish context.
           ...artifactRepublishRuntimeFields(opts),
           // RequestSecrets: interactive root chats only (a background run
-          // carries an executionContext), and only while the flag is on.
+          // carries an executionContext).
           ...((opts.providerType ?? 'claude') === 'claude' &&
-          opts.executionContext === undefined &&
-          isAgentSecretRequestsEnabled()
+          opts.executionContext === undefined
             ? { secretRequests: true, getApprovalMode }
             : {}),
           cwd: opts.cwd,

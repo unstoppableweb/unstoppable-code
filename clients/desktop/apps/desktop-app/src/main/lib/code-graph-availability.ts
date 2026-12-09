@@ -1,5 +1,4 @@
 import type { CodeGraphPreferences } from '@canopy/desktop-shared/types';
-import { isCodeGraphFeatureEnabled } from './code-graph-feature-flag';
 
 export const CODE_GRAPH_UNAVAILABLE_MESSAGE =
   'Code graph tools are not available for this project.';
@@ -78,10 +77,7 @@ export function isCodeGraphPreferenceEnabledForWorkspace(
 }
 
 export function isCodeGraphAvailableForWorkspace(workspaceId: string): boolean {
-  return (
-    isCodeGraphFeatureEnabled() &&
-    isCodeGraphPreferenceEnabledForWorkspace(workspaceId)
-  );
+  return isCodeGraphPreferenceEnabledForWorkspace(workspaceId);
 }
 
 export function getCodeGraphGenerationTimeoutMinutes(): number {
@@ -112,7 +108,8 @@ export function reconcileCodeGraphAvailability(): Promise<void> {
     await Promise.all([
       scheduler.reconcileCodeGraphSchedulerAvailability(),
       baseManager.reconcileCodeGraphBaseAvailability(),
-      // The daemon never sees the flag, so its builds stop here (CAN-5840).
+      // The daemon never sees the preference, so its builds stop here
+      // (CAN-5840).
       daemonRoute.cancelUnavailableDaemonCodeGraphBuilds(
         isCodeGraphAvailableForWorkspace,
       ),

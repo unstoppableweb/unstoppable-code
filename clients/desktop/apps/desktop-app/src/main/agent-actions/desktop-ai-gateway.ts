@@ -35,7 +35,6 @@ import {
   readCanopyCloudAccountWithStatus,
   subscribeCanopyCloudAccountChanges,
 } from '../lib/canopy-cloud-account-store';
-import { aiGatewaySettingsAvailable } from '../services/ai-gateway-availability';
 import {
   authorizeDesktopGatewayScope,
   connectDesktopGateway,
@@ -324,8 +323,6 @@ export async function executeDesktopAiGateway(
   action: AiGatewayAction,
   call: AgentActionCall<CanopyInjectedToolRuntime>,
 ): Promise<AgentJson> {
-  if (!aiGatewaySettingsAvailable())
-    throw new Error('AI gateway setup unavailable');
   const read = await readCanopyCloudAccountWithStatus();
   if (read.status !== 'ok') throw new Error('Signed-in account required');
   // Only the Personal scope can be the device gateway. An organization's

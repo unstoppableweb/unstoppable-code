@@ -94,8 +94,8 @@ import {
 } from '../canopy-cloud/client';
 import { openStrictAuthenticatedCloudPage } from '../canopy-cloud/authenticated-cloud-page';
 import { saveMessagingChannelListening } from '../lib/messaging-channel-listening';
+import { messagingChannelEnabled } from './messaging-channel-enabled';
 import {
-  MESSAGING_CHANNEL_FLAG_KEYS,
   isMessagingChannelId,
   type MessagingChannelId,
 } from '@canopy/protocol/messaging-channels';
@@ -1092,8 +1092,7 @@ function thisComputerSetupDeps(
   service: RemoteControlService,
 ): ThisComputerSetupDeps {
   return {
-    channelEnabled: (channel: MessagingChannelId): boolean =>
-      getFeatureFlagService().isEnabled(MESSAGING_CHANNEL_FLAG_KEYS[channel]),
+    channelEnabled: messagingChannelEnabled,
     signedInCredentials:
       async (): Promise<CanopyCloudCredentialContext | null> => {
         const snapshot = await loadCanopyCloudAccount();

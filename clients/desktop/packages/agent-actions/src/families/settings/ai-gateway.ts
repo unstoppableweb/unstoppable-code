@@ -88,7 +88,6 @@ export const aiGatewayActionCatalog: readonly AgentActionCatalogEntry[] =
   AI_GATEWAY_ACTION_TYPES.map((type) => ({
     type,
     category: 'settings',
-    requiredFeatureFlag: 'canopy-ai-gateway-settings-enabled',
     summary:
       type === 'settings.ai_gateway.get'
         ? 'Read AI gateway configuration without credentials.'

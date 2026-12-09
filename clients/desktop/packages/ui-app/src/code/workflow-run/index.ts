@@ -5,6 +5,10 @@ export {
   type WorkflowAgentTranscriptRenderer,
 } from './WorkflowRunView';
 export { ChatWorkflowStep } from './ChatWorkflowStep';
+export {
+  WorkflowAgentTranscriptViewContext,
+  type WorkflowAgentTranscriptViewProps,
+} from './agent-transcript-view';
 export { useChatWorkflowRun } from './use-chat-workflow-run';
 export {
   useWorkflowRunPoll,

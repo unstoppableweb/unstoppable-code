@@ -1,5 +1,4 @@
 import { isWatchDelegatesCompatibilityName } from '@canopy/desktop-shared/node/delegation/watch-delegates-tombstone';
-import { isAgentSecretRequestsEnabled } from '../agent-secrets/feature-gate';
 import {
   artifactRepublishRuntimeFields,
   unattendedPluginOptions,
@@ -983,13 +982,11 @@ export class CopilotProvider implements AgentProvider {
           repoId: opts.selectedRepoId,
           sdkSessionId: sessionId ?? key,
           providerType: 'copilot',
-          // RequestSecrets on the `_ui` server: interactive root chats only,
-          // while the flag is on (re-checked per call). Tools only: this
+          // RequestSecrets on the `_ui` server: interactive root chats only.
+          // Tools only: this
           // provider has no live environment for ambient secrets
           // (agent-secrets/ambient-env.ts).
-          ...(serverMode === 'default' &&
-          opts.executionContext === undefined &&
-          isAgentSecretRequestsEnabled()
+          ...(serverMode === 'default' && opts.executionContext === undefined
             ? {
                 secretRequests: true,
                 getApprovalMode: (): ApprovalMode => approvalMode,

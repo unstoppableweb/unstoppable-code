@@ -89,7 +89,6 @@ import {
   createDesktopVoiceFeatures,
   createDesktopVoiceModeClient,
 } from '@/lib/voice/desktop-voice-features';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { createDesktopBotsClient } from '@/lib/bots/desktop-bots-client';
@@ -196,6 +195,8 @@ const LOCAL_ONLY_DESKTOP_CAPABILITY_OVERRIDES = {
   marketplaceOwnedAutomationShares: false,
   marketplaceOwnedShares: false,
   marketplaceSharedCollectionEdit: false,
+  // Organization projects live with the hosted organization.
+  orgProjects: false,
   // Feed sync is hosted; this device's own Ledger stays on (ledgerLocal).
   ledgerFeed: false,
   remoteImages: false,
@@ -233,6 +234,10 @@ function createNormalDesktopCapabilities(
     bots:
       typeof window !== 'undefined' &&
       window.api?.remoteControl?.getContext().mode !== 'remote',
+    // Organization projects (CAN-2944) are stored with the hosted
+    // organization; a local-only build turns them off. Main and the server
+    // re-check at every operation boundary.
+    orgProjects: true,
     feedbackDiagnostics: true,
     workspaceRecovery: true,
     sharedMultiRepo: true,
@@ -278,9 +283,7 @@ function createNormalDesktopCapabilities(
     terminalHistoryRefresh: true,
     fileSystemAccess: 'read-write',
     voice: isVoiceDictationPlatform(platform),
-    // Read aloud, voice mode and the Voice tab (CAN-8467, CAN-8468);
-    // `client.voiceFeatures` and `client.voiceMode` follow the voice flag
-    // while the app runs.
+    // Read aloud, voice mode and the Voice tab (CAN-8467, CAN-8468).
     voiceFeatures: true,
     voiceMode: true,
     settingsScope: 'full',
@@ -1067,22 +1070,16 @@ function pairedScopeCapabilities(
 
 /**
  * Read aloud, voice mode and the voices over `window.api.voice` and
- * `window.api.voiceCall`, gated by the voice flag. Voice mode is also
+ * `window.api.voiceCall`. Voice mode is also
  * `client.voiceMode`, the composers' view of the same session.
  */
 function desktopVoiceClients(
   voiceCall: VoiceCallApi,
   platform: NodeJS.Platform,
 ): Pick<CanopyClient, 'voiceFeatures' | 'voiceMode'> {
-  const enabled = (): boolean =>
-    useFeatureFlagsStore
-      .getState()
-      .isEnabled(CLIENT_FEATURE_FLAGS.canopyVoiceFeatures.key);
   const voiceFeatures = createDesktopVoiceFeatures({
     api: window.api.voice,
     voiceCall,
-    enabled,
-    subscribeEnabled: (listener) => useFeatureFlagsStore.subscribe(listener),
     loadPreferences: () => window.api.loadPreferences(),
     savePreferences: (patch) => window.api.savePreferences(patch),
     newSessionId: () => crypto.randomUUID(),

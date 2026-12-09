@@ -91,6 +91,8 @@ export interface ShellCommandDeps {
   readonly appAdvisorSurface: ChannelClient | null;
   /** Whether the computer announced Bot targets; absent, the default Bot only. */
   readonly botsSupport?: () => 'supported' | 'unsupported' | 'unknown';
+  /** The host takes a plan approval's revision guard (CAN-9483). */
+  readonly planApprovalRevisionSupported?: () => boolean;
   readonly randomId: () => string;
   readonly now: () => string;
   /**
@@ -526,6 +528,9 @@ export function createShellCommandHandlers(deps: ShellCommandDeps): {
     now: deps.now,
     chatCommand,
     ...(deps.plans !== undefined ? { plans: deps.plans } : {}),
+    ...(deps.planApprovalRevisionSupported !== undefined
+      ? { planApprovalRevisionSupported: deps.planApprovalRevisionSupported }
+      : {}),
   });
 
   /** One revisioned chat change, as a receipt. */

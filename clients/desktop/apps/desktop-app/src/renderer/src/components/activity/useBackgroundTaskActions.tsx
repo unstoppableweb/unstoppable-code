@@ -10,8 +10,16 @@ import type { BackgroundProcess } from '@canopy/desktop-shared/types';
 import { useWorkflowRun } from '@/hooks/useWorkflowRun';
 import { reportNativeTaskStopFailure } from '../chat/native-task-stop';
 import { PairedWorkflowRunView, WorkflowRunView } from './WorkflowRunView';
-import { usePairedWorkflowRunReads } from './usePairedActivityReads';
+import {
+  usePairedBackgroundOutputReads,
+  usePairedWorkflowRunReads,
+} from './usePairedActivityReads';
+import { PairedActivityUpdateNotice } from './PairedActivityUpdateNotice';
 import { pairedWorkflowRunSource } from '@/stores/chat/paired-computer/workflow-run-seam';
+import {
+  pairedOutputGeneration,
+  readPairedBackgroundOutput,
+} from '@/stores/chat/paired-computer/background-output-seam';
 import { CHAT_MARKDOWN_OPTIONS } from '../chat/ChatBlockRenderer';
 import { isTerminalStatus } from './utils';
 import { subscribeWorkflowRunProgress } from './workflow-progress';
@@ -21,6 +29,7 @@ import { useChatStore } from '@/stores/chatStore';
 function backgroundProcessDetail(
   process: BackgroundProcess,
   paired: boolean,
+  pairedOutputServed: boolean,
 ): BackgroundTaskDetail {
   return {
     providerTaskId: process.taskId,
@@ -30,7 +39,17 @@ function backgroundProcessDetail(
     // A `wf_` id, which a paired task's run is read by on its computer.
     runId: process.runId,
     ...(paired
-      ? {}
+      ? {
+          // That computer's own path isn't shown; its output is read there
+          // by the task's ids (CAN-8752), under this row's id as a handle.
+          outputLocationLabel: null,
+          ...(pairedOutputServed
+            ? {
+                outputSource: process.id,
+                outputGeneration: pairedOutputGeneration(process),
+              }
+            : {}),
+        }
       : {
           outputLocationLabel: process.outputFile,
           outputSource: process.outputFile,
@@ -94,6 +113,8 @@ export function useBackgroundTaskActions({
   // A paired task's workflow runs are read on its computer, by its chat's
   // ids, where that computer serves them (CAN-9219).
   const pairedRunsServed = usePairedWorkflowRunReads(projectId) === 'served';
+  // Its background output is read there too, by ids (CAN-8752).
+  const pairedOutputReads = usePairedBackgroundOutputReads(projectId);
   // A paired row read from its computer's live tasks before its chat's
   // transcript loaded has no run id yet; its chat's launch receipt names it
   // once that arrives.
@@ -128,13 +149,39 @@ export function useBackgroundTaskActions({
         : undefined,
       getDetail: (task): BackgroundTaskDetail | null => {
         const process = findProcess(task);
-        return process ? backgroundProcessDetail(process, paired) : null;
+        return process
+          ? backgroundProcessDetail(
+              process,
+              paired,
+              pairedOutputReads === 'served',
+            )
+          : null;
       },
     };
     if (paired) {
-      if (!pairedRunsServed) return baseActions;
-      return {
+      const pairedActions: BackgroundTaskHostActions = {
         ...baseActions,
+        // Read under the provider's task id, else its launch receipt's;
+        // output that computer withholds shows as unavailable. Stop stays
+        // on that computer.
+        readFullOutput: (outputSource) => {
+          const process = processes.find((row) => row.id === outputSource);
+          return readPairedBackgroundOutput(
+            { projectId, worktreeId, chatId: process?.chatId ?? '' },
+            process ? [process.taskId, process.outputTaskId] : [],
+          );
+        },
+        ...(pairedOutputReads === 'update'
+          ? {
+              renderOutputUnavailable: (): ReactNode => (
+                <PairedActivityUpdateNotice projectId={projectId} />
+              ),
+            }
+          : {}),
+      };
+      if (!pairedRunsServed) return pairedActions;
+      return {
+        ...pairedActions,
         renderWorkflowRun: (task): ReactNode => {
           const process = findProcess(task);
           return process?.runId ? (
@@ -229,6 +276,7 @@ export function useBackgroundTaskActions({
     };
   }, [
     onSelectedTaskIdChange,
+    pairedOutputReads,
     pairedRunsServed,
     pairedTabs,
     processes,

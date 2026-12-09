@@ -4,6 +4,12 @@ import {
   ELECTRON_MIGRATION_ROLE,
   createElectronMigrationLaunch,
 } from './migration-channel';
+import {
+  createMigrationDeviceKeySource,
+  REMOTE_CONTROL_DEVICE_ID_RECORD,
+} from '../remote-control/remote-access-store';
+import { getDataDir } from '../lib/paths';
+import { getSecretStoragePolicy } from '../lib/secure-storage-policy';
 import { mkdir, realpath } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
@@ -42,7 +48,13 @@ import {
   hostPlatformServices,
   WINDOWS_PROCESS_FILE,
   windowsPrincipalObserver,
+  type PeerIdentityServices,
 } from '@canopy/core-platform';
+import {
+  REMOTE_CONTROL_DEVICE_ID_FILE,
+  REMOTE_CONTROL_DEVICE_KEY_FILE,
+  type MigrationDaemonExpectation,
+} from '@canopy/core-runtime/node/vault';
 import type { PlatformPermissionResult } from '@canopy/core-runtime';
 import {
   createCanopyStartupClaimPort,
@@ -448,6 +460,14 @@ export interface ElectronDaemonHostInputs {
    * `beforeSpawn` where the platform has a startup claim.
    */
   readonly w5?: { readonly beforeSpawn?: CanopyDaemonBeforeSpawn };
+  /**
+   * Trusted composition only (CAN-9055): what a migration launch
+   * authenticates the daemon by. Production has no source yet and passes none.
+   */
+  readonly migration?: {
+    readonly peerIdentity: PeerIdentityServices;
+    readonly expected: MigrationDaemonExpectation;
+  };
 }
 const unavailable = (
   message: string,
@@ -561,6 +581,19 @@ export function getLinuxDaemonStartDiagnostics(
 
 export function disposeLinuxDaemonStartDiagnostics(): void {
   linuxDiagnostics?.dispose();
+}
+
+/** The key file and public record Remote Control's store uses (electron-remote-control.ts). */
+function deviceKeySource(): ReturnType<typeof createMigrationDeviceKeySource> {
+  const dataDir = getDataDir();
+  return createMigrationDeviceKeySource({
+    identityPath: join(dataDir, REMOTE_CONTROL_DEVICE_KEY_FILE),
+    secretStorage: getSecretStoragePolicy(),
+    deviceIdRecord: {
+      enabled: REMOTE_CONTROL_DEVICE_ID_RECORD.enabled,
+      path: join(dataDir, REMOTE_CONTROL_DEVICE_ID_FILE),
+    },
+  });
 }
 
 /** Uses the H1 shared launch policy and the staged opaque native ownership adapter. */
@@ -802,14 +835,22 @@ export async function createElectronDaemonHost(
           process: { pid: process.pid, startIdentity: ownerSelf.startIdentity },
         }
       : undefined;
-  const migration = createElectronMigrationLaunch({
-    enabled: ELECTRON_MIGRATION_ROLE.enabled,
-  });
   const beforeSpawn = inputs.w5?.beforeSpawn;
   const ownedChildren = createOwnedChildServices({
     os,
     nativePath: ownedChildPath ?? '',
   });
+  // Darwin only, so Linux's diagnostics wrap never sits under it.
+  const migration = createElectronMigrationLaunch(
+    ELECTRON_MIGRATION_ROLE.enabled && inputs.migration
+      ? {
+          enabled: true,
+          children: ownedChildren,
+          ...inputs.migration,
+          deviceKey: deviceKeySource(),
+        }
+      : { enabled: false },
+  );
   const diagnostics =
     os === 'linux'
       ? getLinuxDaemonStartDiagnostics(inputs.diagnosticsDirectory)

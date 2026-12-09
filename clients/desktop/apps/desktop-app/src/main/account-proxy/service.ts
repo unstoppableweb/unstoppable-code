@@ -56,10 +56,6 @@ import {
 import { logMainProcessInfo } from '../lib/main-process-logging';
 import { openExternalGuarded } from '../lib/open-external';
 import { sendToAllWindows } from '../lib/window-send';
-import {
-  isAccountProxyFlagEnabled,
-  isAccountProxyFlagSettled,
-} from './feature-flag';
 import type {
   AccountProxyRemoteSignInTarget,
   AccountProxySignInCallback,
@@ -283,8 +279,7 @@ let localLifecycle = 0;
 /**
  * Why the proxy on this device should run in this launch: it is set to start
  * with the app, or the user started it, and it has not been stopped, turned
- * off, or replaced since. Null when it should not. The flag served off stops
- * the proxy but keeps this, so it starts again once the flag is served on.
+ * off, or replaced since. Null when it should not.
  */
 let localStartWanted: 'with-app' | 'user' | null = null;
 /** The start {@link publishAccountProxyStatus} made, until it ends. */
@@ -301,7 +296,6 @@ type LocalStopReason =
   | 'disconnect'
   | 'replaced-by-server'
   | 'turned-off'
-  | 'flag-off'
   | 'not-the-connection'
   | 'turned-off-while-starting';
 
@@ -373,15 +367,8 @@ function errorOf(error: unknown): AccountProxyError {
 }
 
 interface Settings {
-  readonly available: boolean;
   /** The proxy is turned on: on unless the user turned it off. */
   readonly optedIn: boolean;
-  /**
-   * LaunchDarkly served the flag off. A fallback while it starts, changes
-   * account, or cannot be reached is not this, though the feature is not
-   * available then either.
-   */
-  readonly flagServedOff: boolean;
   readonly connection: AccountProxyConnection | null;
   readonly keepChatOnOneAccount: boolean;
   readonly routeClaude: boolean;
@@ -402,10 +389,7 @@ async function readSettings(options?: {
     const read = await readPreferencesFileDetailed();
     if (read.authority === 'unreadable') {
       return {
-        available: false,
         optedIn: false,
-        flagServedOff:
-          !isAccountProxyFlagEnabled() && isAccountProxyFlagSettled(),
         connection: null,
         keepChatOnOneAccount: true,
         routeClaude: true,
@@ -419,11 +403,8 @@ async function readSettings(options?: {
     preferences = await readPreferencesFile();
   }
   const optedIn = preferences.accountProxyEnabled === true;
-  const flagEnabled = isAccountProxyFlagEnabled();
   const nextSettings: Settings = {
-    available: flagEnabled && optedIn,
     optedIn,
-    flagServedOff: !flagEnabled && isAccountProxyFlagSettled(),
     connection: preferences.accountProxyConnection ?? null,
     keepChatOnOneAccount:
       preferences.accountProxyKeepChatOnOneAccount !== false,
@@ -442,7 +423,7 @@ async function readSettings(options?: {
       previousConnection?.kind !== nextConnection?.kind ||
       previousConnection?.url !== nextConnection?.url);
   const availabilityChanged =
-    previous !== null && previous.available !== nextSettings.available;
+    previous !== null && previous.optedIn !== nextSettings.optedIn;
   const providerRoutingChanged =
     previous !== null &&
     (previous.routeClaude !== nextSettings.routeClaude ||
@@ -453,13 +434,9 @@ async function readSettings(options?: {
   return lastSettings;
 }
 
-/**
- * Whether the feature is off for certain: the user opted out, or the flag was
- * served off. The proxy on this device stops only then, never on a flag
- * fallback, which would leave it stopped until someone started it again.
- */
+/** Whether the user turned the proxy off; the proxy on this device stops. */
 function isTurnedOff(settings: Settings): boolean {
-  return !settings.optedIn || settings.flagServedOff;
+  return !settings.optedIn;
 }
 
 function stringField(
@@ -601,9 +578,7 @@ function currentUsageSnapshot(): Snapshot | null {
   const connection = settings?.connection;
   const current = snapshot;
   if (
-    !settings?.available ||
-    !settings.optedIn ||
-    !isAccountProxyFlagEnabled() ||
+    !settings?.optedIn ||
     !connection ||
     !current ||
     current.connectionId !== connection.id ||
@@ -656,11 +631,8 @@ export function getAccountProxyUsageProjectionInventory(): AccountProxyUsageProj
   if (connection === null) {
     return { state: 'not_configured', observedAt: null, accounts: [] };
   }
-  if (!settings.optedIn || settings.flagServedOff) {
+  if (!settings.optedIn) {
     return { state: 'not_configured', observedAt: null, accounts: [] };
-  }
-  if (!settings.available) {
-    return { state: 'unavailable', observedAt: null, accounts: [] };
   }
 
   const current = snapshot;
@@ -905,7 +877,7 @@ async function hasStoredKey(
 
 async function buildStatus(settings: Settings): Promise<AccountProxyStatus> {
   const base = {
-    available: settings.available,
+    available: settings.optedIn,
     connection: settings.connection,
     keepChatOnOneAccount: settings.keepChatOnOneAccount,
     routeClaude: settings.routeClaude,
@@ -1017,7 +989,7 @@ async function readServer(
 
 async function refreshSnapshot(settings: Settings): Promise<void> {
   const connection = settings.connection;
-  if (!settings.available || !connection) return;
+  if (!settings.optedIn || !connection) return;
   // The proxy on this device is read only while it runs: its port is free
   // otherwise, and whatever takes it must not be sent the key.
   if (!isLocalConnectionRunning(connection)) return;
@@ -1152,7 +1124,7 @@ export async function getAccountProxyStatus(
   } = {},
 ): Promise<AccountProxyStatus> {
   const settings = await readSettings();
-  if (options.refresh && settings.available && settings.connection) {
+  if (options.refresh && settings.optedIn && settings.connection) {
     // Background callers share successful snapshots and failed attempts. A
     // manual refresh still bypasses the cache; rejected keys remain latched.
     const current =
@@ -1200,7 +1172,7 @@ export async function connectAccountProxy(
   connectAttempt += 1;
   const attempt = connectAttempt;
   const settings = await readSettings();
-  if (!settings.available) return connectError('unexpected');
+  if (!settings.optedIn) return connectError('unexpected');
   const url = normalizeAccountProxyUrl(request.url);
   if (!url.ok) return connectError(url.code);
   const managementKey = request.managementKey.trim();
@@ -1380,7 +1352,7 @@ export async function refreshAccountProxyRouteForPreflight(
 ): Promise<boolean> {
   const settings = await readSettings({ allowRecovery: false });
   const connection = settings.connection;
-  if (!settings.available || !connection) return false;
+  if (!settings.optedIn || !connection) return false;
   if (!(harness === 'claude' ? settings.routeClaude : settings.routeCodex))
     return false;
   if (!isLocalConnectionRunning(connection)) return false;
@@ -1408,7 +1380,7 @@ export async function refreshAccountProxyRouteForPreflight(
 
 /**
  * The proxy this device routes `harness` sessions through, or null when it
- * should not: the flag or opt-in is off, nothing is connected, the user
+ * should not: the opt-in is off, nothing is connected, the user
  * turned routing off for this harness, or the server rejects the key.
  */
 export async function getAccountProxyRouteTarget(
@@ -1418,7 +1390,7 @@ export async function getAccountProxyRouteTarget(
   const allowRepair = options?.allowRepair !== false;
   const settings = await readSettings({ allowRecovery: allowRepair });
   const connection = settings.connection;
-  if (!settings.available || !connection) return null;
+  if (!settings.optedIn || !connection) return null;
   if (!(harness === 'claude' ? settings.routeClaude : settings.routeCodex))
     return null;
   // A stopped proxy on this device takes no sessions; they use their usual
@@ -1543,8 +1515,7 @@ export function accountProxySettingsSignature(
 ): string {
   const settings = lastSettings;
   const connection = settings?.connection;
-  if (!isAccountProxyFlagEnabled() || !settings?.available || !connection)
-    return '';
+  if (!settings?.optedIn || !connection) return '';
   const routes =
     harness === 'claude' ? settings.routeClaude : settings.routeCodex;
   const signature = `account-proxy:${connection.id}:${routes ? 'on' : 'off'}:${
@@ -1707,7 +1678,7 @@ interface ManagementTarget {
 /** The connection a management change goes to, once it may be sent. */
 async function managementConnection(): Promise<AccountProxyConnection> {
   const settings = await readSettings();
-  if (!settings.available || !settings.connection) {
+  if (!settings.optedIn || !settings.connection) {
     throw new Error('Connect to an account proxy first.');
   }
   if (!isLocalConnectionRunning(settings.connection)) {
@@ -1871,12 +1842,11 @@ export function setAccountProxyRoutingStrategy(
 
 /**
  * Status reconciliations, one at a time, so each sees the stop before it
- * finished: a flag served on while the proxy stops for it being served off
- * starts the proxy again.
+ * finished.
  */
 let localReconcile: Promise<unknown> = Promise.resolve();
 
-/** Re-publish after the opt-in, the flag, or the routing preference change. */
+/** Re-publish after the opt-in or the routing preference change. */
 export async function publishAccountProxyStatus(): Promise<void> {
   const run = localReconcile.then(reconcileLocalProxy, reconcileLocalProxy);
   localReconcile = run.catch(() => undefined);
@@ -1897,23 +1867,15 @@ async function reconcileLocalProxy(): Promise<LocalAutoStart | null> {
   const local =
     settings.connection?.kind === 'local' ? settings.connection : null;
   // The proxy on this device runs only while it is the connection and the
-  // feature is on. A flag on its fallback, while LaunchDarkly starts or
-  // changes account, leaves it as it is.
+  // user has it turned on.
   if (!local || isTurnedOff(settings)) {
-    // Opting out or another connection ends the start with the app; the
-    // flag served off does not, so the proxy comes back when it is served on.
-    if (!local || !settings.optedIn) localStartWanted = null;
+    // Opting out or another connection ends the start with the app.
+    localStartWanted = null;
     // A sign-in waiting on, or starting with, that proxy ends with it.
     endSignIn();
     if (getLocalAccountProxyPort() !== null || isLocalAccountProxyStarting()) {
       // Refreshes in flight drop the key before the port is released.
-      await releaseLocalProxy(
-        !local
-          ? 'not-the-connection'
-          : settings.optedIn
-            ? 'flag-off'
-            : 'turned-off',
-      );
+      await releaseLocalProxy(!local ? 'not-the-connection' : 'turned-off');
     } else {
       // A start still reading its keys does not launch the proxy.
       localLifecycle += 1;
@@ -1921,9 +1883,8 @@ async function reconcileLocalProxy(): Promise<LocalAutoStart | null> {
     return null;
   }
   if (
-    settings.available &&
-    (localStartWanted === 'user' ||
-      (localStartWanted === 'with-app' && settings.startWithApp))
+    localStartWanted === 'user' ||
+    (localStartWanted === 'with-app' && settings.startWithApp)
   ) {
     return startWantedLocalProxy(local, settings.startWithApp);
   }
@@ -1932,7 +1893,7 @@ async function reconcileLocalProxy(): Promise<LocalAutoStart | null> {
 
 /**
  * Start the proxy on this device when this launch wants it and it is not
- * running: the flag arrived after the app opened, or was served on again.
+ * running, such as after the user turned it on again.
  * One that failed or exited keeps its error until the user starts it.
  */
 async function startWantedLocalProxy(
@@ -1964,7 +1925,7 @@ async function startWantedLocalProxy(
       if (localAutoStart?.start !== start) return;
       localAutoStart = null;
       // Stopped while it started: the settings may want it running again,
-      // such as a flag served off and then on before this start ended.
+      // such as turned off and on again before this start ended.
       if (lifecycle !== localLifecycle) {
         void publishAccountProxyStatus().catch(() => undefined);
       }
@@ -2087,7 +2048,7 @@ export async function setUpLocalAccountProxy(): Promise<AccountProxyConnectResul
   // start this setup ends with.
   const lifecycle = localLifecycle;
   const settings = await readSettings();
-  if (!settings.available) return connectError('unexpected');
+  if (!settings.optedIn) return connectError('unexpected');
   if ((await getLocalAccountProxyRuntime(true)).phase === 'unsupported') {
     return connectError('local-unsupported');
   }
@@ -2149,7 +2110,7 @@ export async function controlLocalAccountProxy(
   let lifecycle = localLifecycle;
   const settings = await readSettings();
   const connection = settings.connection;
-  if (!settings.available || connection?.kind !== 'local') {
+  if (!settings.optedIn || connection?.kind !== 'local') {
     throw new Error('The proxy on this device is not set up.');
   }
   // A start a later stop superseded does not ask for the proxy again.
@@ -2217,12 +2178,8 @@ export async function initializeLocalAccountProxy(): Promise<void> {
     connection?.kind === 'local' &&
     settings.startWithApp
   ) {
-    // Kept when the flag is not available yet, such as LaunchDarkly not
-    // answering at launch: the proxy starts once it is.
     localStartWanted = 'with-app';
-    if (settings.available) {
-      await startLocalConnection(connection, lifecycle).catch(() => undefined);
-    }
+    await startLocalConnection(connection, lifecycle).catch(() => undefined);
   }
 }
 
@@ -2318,7 +2275,7 @@ async function runningLocalTarget(): Promise<{
   const signal = accountProxyServingSignal();
   const settings = await readSettings();
   const connection = settings.connection;
-  if (!settings.available || connection?.kind !== 'local') {
+  if (!settings.optedIn || connection?.kind !== 'local') {
     throw new Error(
       'Accounts can be added here only to the proxy on this device.',
     );

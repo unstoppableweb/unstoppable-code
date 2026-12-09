@@ -44,7 +44,7 @@ import {
   standaloneMcpTransportDigest,
 } from './agent-mcp-fingerprint';
 import {
-  accountMcpConnectionsEnabled,
+  accountMcpConnectionsAvailable,
   loadAccountMcpRefConnections,
 } from '../../mcp/account-catalog';
 import { resolveAccountMcpProxyTarget } from '../../canopy-cloud/mcp-connections';
@@ -192,7 +192,7 @@ async function liveSelections(
     | undefined;
   for (const selection of selections) {
     if (selection.source === 'account') {
-      if (!accountMcpConnectionsEnabled())
+      if (!accountMcpConnectionsAvailable())
         throw new DelegationAgentCapabilityError('unsupported_capability');
       accountConnections ??= loadAccountMcpRefConnections();
       const connection = accountMcpConnectionForRef(

@@ -1,8 +1,7 @@
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { toAppError, type AppErrorCode } from '@canopy/protocol/app-errors';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import { useCloudAccountAvailable } from '@/lib/cloud-account';
 import { ShowTipsAgainRow } from './ShowTipsAgainRow';
 import {
   type JSX,
@@ -40,6 +39,7 @@ import {
   Skeleton,
   Surface,
   Tooltip,
+  TextLink,
   WindowPage,
   InlineCode,
 } from '@canopy/ui-shared/components';
@@ -61,10 +61,11 @@ import {
 } from '@/components/settings/SettingsLayout';
 import { useGitHubCliStatus } from '@/hooks/useGitHubCliStatus';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
+import { useLinuxPackageStatus } from '@/hooks/useLinuxPackageStatus';
 import { useUpdateState } from '@/hooks/useUpdateState';
 import { formatVersionLabel } from '@/lib/version-label';
 import { isLocalOnlyBuild } from '@/lib/local-only-build';
-import { pt } from '@/lib/platform-text';
+import { resolvePlatformText } from '@/lib/platform-text';
 import { brand, brandText } from '@/lib/brand';
 import {
   openLinuxUpdateTerminal,
@@ -109,7 +110,7 @@ function getManualUpdateStatus(
       };
     case 'available':
       if (
-        window.platform === 'linux' &&
+        window.localPlatform === 'linux' &&
         updateState.info?.manualDownload &&
         linuxUpdateCopy(brand, __CANOPY_RELEASE_FLAVOR__).apt
       ) {
@@ -275,6 +276,7 @@ export function CanopyTab({
   );
   const localContext = window.api.remoteControl.getContext().mode === 'local';
   const terminalAvailable =
+    window.localPlatform === 'linux' &&
     localContext &&
     selectedWorktree !== null &&
     !isWebCoreScope(selectedWorktree.worktreeId) &&
@@ -292,6 +294,35 @@ export function CanopyTab({
       __CANOPY_RELEASE_FLAVOR__ === 'rc');
   const ghStatus = useGitHubCliStatus();
   const { appVersion, state: updateState } = useUpdateState();
+  const linuxPackageStatus = useLinuxPackageStatus();
+  const archCopy = linuxPackageStatus
+    ? linuxUpdateCopy(brand, linuxPackageStatus.channel).pacman
+    : null;
+  // CAN-6964 Q1 (Anna, 2026-12-01): only when Update available, as on Ubuntu.
+  const showArchUpdateCommand = updateState.phase === 'available';
+  const aptCopy =
+    window.localPlatform === 'linux' && updateState.info?.manualDownload
+      ? linuxCopy.apt
+      : null;
+  const terminalCopy = archCopy
+    ? showArchUpdateCommand
+      ? archCopy
+      : null
+    : updateState.phase === 'available'
+      ? aptCopy
+      : null;
+  const hasSystemUpdater = archCopy
+    ? linuxPackageStatus?.systemUpdater === 'pamac-manager'
+    : updateState.info?.systemUpdater === 'update-manager';
+  const archChannel = linuxPackageStatus?.channel;
+  const archLock = linuxPackageStatus?.lock;
+  const lockSince = archLock?.present ? new Date(archLock.since) : null;
+  const staleLockSince =
+    lockSince && Date.now() - lockSince.getTime() >= 10 * 60_000
+      ? lockSince.toLocaleString()
+      : null;
+  const archHelpUrl =
+    'https://unstoppable.ai/support/getting-started/install-on-arch-linux#database-lock-left-behind';
   const updateOffer = `${updateState.phase}:${updateState.info?.version ?? ''}`;
   const currentUpdateOffer = useRef<string | null>(null);
   const systemUpdaterRequestId = useRef(0);
@@ -309,9 +340,8 @@ export function CanopyTab({
   useEffect(() => {
     setSystemUpdaterPending(false);
   }, [updateOffer]);
-  const releaseNotesEnabled = useFeatureFlagsStore((state) =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopySharedReleaseNotesEnabled.key),
-  );
+  // Release notes come from the hosted app; a local-only build has none.
+  const releaseNotesEnabled = useCloudAccountAvailable();
   const releaseEntries = useReleaseHighlightsStore((state) => state.entries);
   useEffect(() => {
     if (releaseNotesEnabled)
@@ -665,180 +695,197 @@ export function CanopyTab({
                 </p>
               )}
 
-              {updateState.phase === 'available' && (
+              {(updateState.phase === 'available' || archCopy) && (
                 <div
                   className={
-                    window.platform === 'linux'
+                    window.localPlatform === 'linux'
                       ? 'flex flex-col gap-2 text-xs fg-secondary select-text break-words'
                       : 'text-xs fg-secondary'
                   }
                   data-testid={
-                    window.platform === 'linux'
+                    window.localPlatform === 'linux'
                       ? 'settings-linux-update-guidance'
                       : undefined
                   }
                 >
-                  {window.platform === 'linux' &&
-                    updateState.info?.manualDownload &&
-                    linuxCopy.apt && (
-                      <Stack gap="item">
-                        {updateState.info.systemUpdater ===
-                          'update-manager' && (
-                          <>
+                  {terminalCopy && (
+                    <Stack gap="item">
+                      {hasSystemUpdater && (
+                        <>
+                          <p className="text-pretty">
+                            {terminalCopy.alternativesIntroduction}
+                          </p>
+                          <Stack gap="inline">
+                            <Heading level={4} variant="label">
+                              {archCopy?.pamacTitle ??
+                                aptCopy?.softwareUpdaterTitle}
+                            </Heading>
                             <p className="text-pretty">
-                              {linuxCopy.apt.alternativesIntroduction}
+                              {archCopy?.pamacDescription ??
+                                aptCopy?.softwareUpdaterDescription}
                             </p>
-                            <Stack gap="inline">
-                              <Heading level={4} variant="label">
-                                {linuxCopy.apt.softwareUpdaterTitle}
-                              </Heading>
-                              <p className="text-pretty">
-                                {linuxCopy.apt.softwareUpdaterDescription}
-                              </p>
-                              <div>
-                                <Button
-                                  variant="primary"
-                                  size="compact"
-                                  data-testid="settings-linux-update-open-updater"
-                                  disabled={systemUpdaterPending}
-                                  onClick={(): void => {
-                                    const requestId =
-                                      ++systemUpdaterRequestId.current;
-                                    const isCurrentRequest = (): boolean =>
-                                      requestId ===
-                                        systemUpdaterRequestId.current &&
-                                      currentUpdateOffer.current ===
-                                        updateOffer;
-                                    const isLatestAction =
-                                      beginLinuxUpdateAction((): void => {
-                                        if (isCurrentRequest())
-                                          setSystemUpdaterPending(false);
-                                      }, updateState.info?.version);
-                                    setSystemUpdaterPending(true);
-                                    setUpdateActionError(null);
-                                    const message =
-                                      "Couldn't open Software Updater. Use the terminal or copy the command.";
-                                    void window.api.update
-                                      .openSystemUpdater()
-                                      .then(({ opened }): void => {
-                                        if (
-                                          !opened &&
-                                          isLatestAction() &&
-                                          isCurrentRequest()
-                                        )
-                                          setUpdateActionError({ message });
-                                      })
-                                      .catch((error: unknown): void => {
-                                        const classified = toAppError(error);
-                                        if (
-                                          isLatestAction() &&
-                                          isCurrentRequest()
-                                        ) {
-                                          setUpdateActionError({
-                                            message,
-                                            code: classified?.code,
-                                          });
-                                        }
-                                      })
-                                      .finally((): void => {
-                                        if (isCurrentRequest())
-                                          setSystemUpdaterPending(false);
-                                      });
-                                  }}
-                                >
-                                  {linuxCopy.softwareUpdater}
-                                </Button>
-                              </div>
-                            </Stack>
-                            <Inline gap="inline" align="center">
-                              <Divider className="flex-1" aria-hidden />
-                              <span>{linuxCopy.apt.alternativeSeparator}</span>
-                              <Divider className="flex-1" aria-hidden />
-                            </Inline>
+                            <div>
+                              <Button
+                                variant="primary"
+                                size="compact"
+                                data-testid={
+                                  archCopy
+                                    ? 'settings-linux-update-open-pamac'
+                                    : 'settings-linux-update-open-updater'
+                                }
+                                disabled={systemUpdaterPending}
+                                onClick={(): void => {
+                                  const requestId =
+                                    ++systemUpdaterRequestId.current;
+                                  const isCurrentRequest = (): boolean =>
+                                    requestId ===
+                                      systemUpdaterRequestId.current &&
+                                    currentUpdateOffer.current === updateOffer;
+                                  const isLatestAction = beginLinuxUpdateAction(
+                                    (): void => {
+                                      if (isCurrentRequest())
+                                        setSystemUpdaterPending(false);
+                                    },
+                                    updateState.info?.version,
+                                  );
+                                  setSystemUpdaterPending(true);
+                                  setUpdateActionError(null);
+                                  const message =
+                                    archCopy?.pamacUnavailable ??
+                                    "Couldn't open Software Updater. Use the terminal or copy the command.";
+                                  void window.api.update
+                                    .openSystemUpdater()
+                                    .then(({ opened }): void => {
+                                      if (
+                                        !opened &&
+                                        isLatestAction() &&
+                                        isCurrentRequest()
+                                      )
+                                        setUpdateActionError({ message });
+                                    })
+                                    .catch((error: unknown): void => {
+                                      const classified = toAppError(error);
+                                      if (
+                                        isLatestAction() &&
+                                        isCurrentRequest()
+                                      ) {
+                                        setUpdateActionError({
+                                          message,
+                                          code: classified?.code,
+                                        });
+                                      }
+                                    })
+                                    .finally((): void => {
+                                      if (isCurrentRequest())
+                                        setSystemUpdaterPending(false);
+                                    });
+                                }}
+                              >
+                                {archCopy?.pamacAction ??
+                                  linuxCopy.softwareUpdater}
+                              </Button>
+                            </div>
+                          </Stack>
+                          <Inline gap="inline" align="center">
+                            <Divider className="flex-1" aria-hidden />
+                            <span>{aptCopy?.alternativeSeparator ?? 'or'}</span>
+                            <Divider className="flex-1" aria-hidden />
+                          </Inline>
+                        </>
+                      )}
+                      <Stack gap="inline">
+                        {hasSystemUpdater ? (
+                          <>
+                            <Heading level={4} variant="label">
+                              {terminalCopy.terminalTitle}
+                            </Heading>
+                            <p className="text-pretty">
+                              {terminalCopy.terminalDescription}
+                            </p>
                           </>
+                        ) : (
+                          <p>{terminalCopy.introduction}</p>
                         )}
-                        <Stack gap="inline">
-                          {updateState.info.systemUpdater ===
-                          'update-manager' ? (
-                            <>
-                              <Heading level={4} variant="label">
-                                {linuxCopy.apt.terminalTitle}
-                              </Heading>
-                              <p className="text-pretty">
-                                {linuxCopy.apt.terminalDescription}
-                              </p>
-                            </>
-                          ) : (
-                            <p>{linuxCopy.apt.introduction}</p>
-                          )}
+                        <div className={POSTHOG_REPLAY_BLOCK_CLASS}>
                           <CodeBlock
                             variant="snippet"
                             selectable
                             data-testid="settings-linux-update-command"
                           >
-                            {linuxCopy.apt.command}
+                            {terminalCopy.command}
                           </CodeBlock>
-                          <div className="flex flex-wrap items-center gap-2">
-                            <CopyButton
-                              value={linuxCopy.apt.command}
-                              size="compact"
-                              dataTestId="settings-linux-update-copy"
-                            />
-                            <Tooltip
-                              label={
-                                terminalAvailable
-                                  ? null
-                                  : !localContext
-                                    ? 'For remote computers, copy the command instead.'
-                                    : linuxCopy.openInTerminalUnavailable
-                              }
-                            >
-                              <Button
-                                size="compact"
-                                disabled={!terminalAvailable}
-                                data-testid="settings-linux-update-open-terminal"
-                                onClick={(): void => {
-                                  systemUpdaterRequestId.current += 1;
-                                  setSystemUpdaterPending(false);
-                                  setUpdateActionError(null);
-                                  void openLinuxUpdateTerminal(
-                                    undefined,
-                                    updateState.info?.version,
-                                  );
-                                }}
-                              >
-                                {linuxCopy.openInTerminal}
-                              </Button>
-                            </Tooltip>
-                          </div>
-                          <ErrorBanner
-                            errorSource="settings-linux-update-terminal"
-                            error={terminalError?.message}
-                            details={terminalError?.details}
-                            displayErrorCode={terminalError?.code}
-                            onDismiss={clearLinuxUpdateTerminalError}
-                            testId="settings-linux-update-terminal-error"
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <CopyButton
+                            value={terminalCopy.command}
+                            size="compact"
+                            dataTestId="settings-linux-update-copy"
                           />
-                        </Stack>
-                        <p className="text-pretty">
-                          {linuxCopy.administratorAccess}
-                        </p>
+                          <Tooltip
+                            label={
+                              terminalAvailable
+                                ? null
+                                : !localContext
+                                  ? 'For remote computers, copy the command instead.'
+                                  : linuxCopy.openInTerminalUnavailable
+                            }
+                          >
+                            <Button
+                              size="compact"
+                              disabled={!terminalAvailable}
+                              data-testid="settings-linux-update-open-terminal"
+                              onClick={(): void => {
+                                systemUpdaterRequestId.current += 1;
+                                setSystemUpdaterPending(false);
+                                setUpdateActionError(null);
+                                void openLinuxUpdateTerminal(
+                                  archCopy ? 'pacman' : 'deb',
+                                  undefined,
+                                  updateState.info?.version,
+                                );
+                              }}
+                            >
+                              {linuxCopy.openInTerminal}
+                            </Button>
+                          </Tooltip>
+                        </div>
+                        <ErrorBanner
+                          errorSource="settings-linux-update-terminal"
+                          error={terminalError?.message}
+                          details={terminalError?.details}
+                          displayErrorCode={terminalError?.code}
+                          onDismiss={clearLinuxUpdateTerminalError}
+                          testId="settings-linux-update-terminal-error"
+                        />
                       </Stack>
-                    )}
-                  {!(
-                    window.platform === 'linux' &&
-                    updateState.info?.manualDownload &&
-                    linuxCopy.apt
-                  ) && (
+                      {archCopy && (
+                        <>
+                          <p className="text-pretty">{archCopy.packages}</p>
+                          <p className="text-pretty">
+                            {archCopy.terminalPassword}
+                          </p>
+                        </>
+                      )}
+                      <p className="text-pretty">
+                        {linuxCopy.administratorAccess}
+                      </p>
+                      {archCopy && hasSystemUpdater && (
+                        <p className="text-pretty">{archCopy.pamacPassword}</p>
+                      )}
+                    </Stack>
+                  )}
+                  {showArchUpdateCommand && !archCopy && !aptCopy && (
                     <p>
-                      {window.platform === 'linux'
+                      {window.localPlatform === 'linux'
                         ? (updateState.info?.packageManagerUpdate?.guidance ??
                           updateState.info?.manualDownload?.guidance ??
                           'Check for updates again to get the official Linux download and checksum.')
                         : 'Use “Update available” in the sidebar to start the download.'}
                     </p>
                   )}
-                  {window.platform === 'linux' &&
+                  {showArchUpdateCommand &&
+                    !archCopy &&
+                    window.localPlatform === 'linux' &&
                     updateState.info?.packageManagerUpdate && (
                       <code
                         className={`block font-mono select-text break-all ${POSTHOG_REPLAY_BLOCK_CLASS}`}
@@ -847,7 +894,9 @@ export function CanopyTab({
                         {updateState.info.packageManagerUpdate.command}
                       </code>
                     )}
-                  {window.platform === 'linux' &&
+                  {showArchUpdateCommand &&
+                    !archCopy &&
+                    window.localPlatform === 'linux' &&
                     !linuxCopy.apt &&
                     updateState.info?.manualDownload && (
                       <>
@@ -871,30 +920,136 @@ export function CanopyTab({
                         </code>
                       </>
                     )}
+                  {archCopy?.channel &&
+                    archChannel &&
+                    archChannel !== 'stable' && (
+                      <Stack
+                        gap="inline"
+                        data-testid="settings-linux-update-channel"
+                      >
+                        <p className="text-pretty">
+                          {archCopy.channel.repositoryIntroduction(archChannel)}
+                        </p>
+                        <div className={POSTHOG_REPLAY_BLOCK_CLASS}>
+                          <CodeBlock variant="snippet" selectable>
+                            {linuxPackageStatus?.repositoryLine}
+                          </CodeBlock>
+                        </div>
+                        <p className="text-pretty">
+                          {archCopy.channel.reason[archChannel]}
+                        </p>
+                        <p className="text-pretty">
+                          {archCopy.channel.backToStableIntroduction}
+                        </p>
+                        <div className={POSTHOG_REPLAY_BLOCK_CLASS}>
+                          <CodeBlock variant="snippet" selectable>
+                            {archCopy.channel.switchCommand(archChannel)}
+                          </CodeBlock>
+                        </div>
+                        <div>
+                          <CopyButton
+                            value={archCopy.channel.switchCommand(archChannel)}
+                            size="compact"
+                            dataTestId="settings-linux-update-copy-switch"
+                          />
+                        </div>
+                        <div className={POSTHOG_REPLAY_BLOCK_CLASS}>
+                          <CodeBlock variant="snippet" selectable>
+                            {archCopy.channel.downgradeCommand}
+                          </CodeBlock>
+                        </div>
+                        <div>
+                          <CopyButton
+                            value={archCopy.channel.downgradeCommand}
+                            size="compact"
+                            dataTestId="settings-linux-update-copy-downgrade"
+                          />
+                        </div>
+                        <p className="text-pretty">
+                          {archCopy.channel.downgradeWarning}
+                        </p>
+                      </Stack>
+                    )}
+                  {archCopy && linuxPackageStatus?.keyring === 'missing' && (
+                    <Stack
+                      gap="inline"
+                      data-testid="settings-linux-update-keyring"
+                    >
+                      <Notice intent="attention" shape="settings">
+                        {archCopy.keyring.missing}
+                      </Notice>
+                      <div className={POSTHOG_REPLAY_BLOCK_CLASS}>
+                        <CodeBlock variant="snippet" selectable>
+                          {archCopy.keyring.command}
+                        </CodeBlock>
+                      </div>
+                      <div>
+                        <CopyButton
+                          value={archCopy.keyring.command}
+                          size="compact"
+                          dataTestId="settings-linux-update-copy-keyring"
+                        />
+                      </div>
+                      <p className="text-pretty">
+                        {archCopy.keyring.trustHint}
+                      </p>
+                    </Stack>
+                  )}
+                  {archCopy && staleLockSince && (
+                    <Notice
+                      intent="attention"
+                      shape="settings"
+                      data-testid="settings-linux-update-stale-lock"
+                    >
+                      {archCopy.staleLock.message(staleLockSince)}{' '}
+                      <TextLink
+                        href={archHelpUrl}
+                        variant="inline"
+                        data-testid="settings-linux-update-stale-lock-help"
+                        onClick={(event): void => {
+                          event.preventDefault();
+                          void window.api.browser
+                            .openExternal({ url: archHelpUrl })
+                            .catch(reportClientAppError);
+                        }}
+                      >
+                        {archCopy.staleLock.link}
+                      </TextLink>
+                    </Notice>
+                  )}
                 </div>
               )}
             </SettingsRow>
             {updateState.phase === 'downloaded' &&
-              (window.platform !== 'linux' ||
+              (window.localPlatform !== 'linux' ||
                 updateState.info?.installedByPackageManager) && (
                 <SettingsRow
-                  label={pt({
-                    default: 'Update ready',
-                    linux: linuxCopy.installed.label,
-                  })}
+                  label={resolvePlatformText(
+                    {
+                      default: 'Update ready',
+                      linux: linuxCopy.installed.label,
+                    },
+                    window.localPlatform,
+                  )}
                   dataTestId="settings-update-ready"
                   description={
                     updateState.installPending
-                      ? pt({
-                          default:
-                            'This update will install when all agents are idle.',
-                          linux: linuxCopy.installed.queued,
-                        })
-                      : pt({
-                          default:
-                            'Restart now or install the update when all agents are idle.',
-                          linux: linuxCopy.installed.title,
-                        })
+                      ? resolvePlatformText(
+                          {
+                            default:
+                              'This update will install when all agents are idle.',
+                            linux: linuxCopy.installed.queued,
+                          },
+                          window.localPlatform,
+                        )
+                      : resolvePlatformText(
+                          {
+                            default:
+                              'Restart now or install the update when all agents are idle.',
+                            linux: linuxCopy.installed.title,
+                          },
+                          window.localPlatform,
+                        )
                   }
                   control={
                     <>
@@ -917,10 +1072,13 @@ export function CanopyTab({
                       >
                         {updateState.installPending
                           ? 'Cancel scheduled update'
-                          : pt({
-                              default: 'Install when idle',
-                              linux: linuxCopy.installed.relaunchWhenIdle,
-                            })}
+                          : resolvePlatformText(
+                              {
+                                default: 'Install when idle',
+                                linux: linuxCopy.installed.relaunchWhenIdle,
+                              },
+                              window.localPlatform,
+                            )}
                       </Button>
                       <Button
                         size="compact"
@@ -939,12 +1097,15 @@ export function CanopyTab({
                         }}
                         data-testid="settings-update-install-now"
                       >
-                        {pt({
-                          default: updateState.installPending
-                            ? 'Restart now'
-                            : 'Restart to update',
-                          linux: linuxCopy.installed.relaunchNow,
-                        })}
+                        {resolvePlatformText(
+                          {
+                            default: updateState.installPending
+                              ? 'Restart now'
+                              : 'Restart to update',
+                            linux: linuxCopy.installed.relaunchNow,
+                          },
+                          window.localPlatform,
+                        )}
                       </Button>
                     </>
                   }

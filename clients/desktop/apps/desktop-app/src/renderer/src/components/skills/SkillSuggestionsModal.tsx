@@ -14,7 +14,6 @@ import {
   reportSkillSuggestionResolution,
   useOpenSkillSuggestions,
   useSkillSuggestionStore,
-  useSkillSuggestionsFlagEnabled,
 } from '@/stores/skillSuggestionStore';
 
 function toListItem(suggestion: SkillSuggestion): SkillSuggestionListItem {
@@ -40,8 +39,7 @@ function toListItem(suggestion: SkillSuggestion): SkillSuggestionListItem {
 export function SkillSuggestionsModal(): JSX.Element | null {
   const open = useSkillSuggestionStore((state) => state.modalOpen);
   const setOpen = useSkillSuggestionStore((state) => state.setModalOpen);
-  const flagEnabled = useSkillSuggestionsFlagEnabled();
-  const suggestions = useOpenSkillSuggestions(open && flagEnabled);
+  const suggestions = useOpenSkillSuggestions(open);
   const create = useCreateSkillFromSuggestion();
   const byId = useMemo(
     () => new Map((suggestions ?? []).map((s) => [s.id, s])),
@@ -56,7 +54,7 @@ export function SkillSuggestionsModal(): JSX.Element | null {
     [create.pendingId],
   );
 
-  if (!open || !flagEnabled) return null;
+  if (!open) return null;
 
   const close = (): void => setOpen(false);
   return (

@@ -3546,6 +3546,18 @@ export class ChatStateV2Repository {
     });
   }
 
+  /** Whether a delegate generation has a registered stream (CAN-9561). */
+  public async hasRegisteredChildStream(
+    scope: ChatScopeKey,
+    target: TranscriptTarget,
+  ): Promise<boolean> {
+    const entry = this.entry(scope);
+    return this.serialized(entry, async () => {
+      await this.load(scope, entry);
+      return entry.backend.hasRegisteredChildStream(target);
+    });
+  }
+
   /** Return the journal-projected descriptor, or the checkpointed descriptor. */
   public async getChildStreamState(
     scope: ChatScopeKey,

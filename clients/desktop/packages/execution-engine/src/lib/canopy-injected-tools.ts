@@ -33,7 +33,7 @@
  *   - CompareChangeImpact
  *   - GetReviewContext
  *   - RequestSecrets, RunWithSecrets, WriteSecretsFile (offered only to
- *     root local chats with `canopy-shared-agent-secret-requests` on)
+ *     root local chats)
  *
  * Provider-accurate raw names:
  *   - Claude (MCP): all tool names are derived from `BRAND.tools.namespace`.
@@ -119,7 +119,7 @@ export type CanopyInjectedToolKey =
  * The agent secret request tools (RequestSecrets, RunWithSecrets,
  * WriteSecretsFile). Every host names and recognizes them alike; the Claude
  * native surfaces list them, and a route offers them only for a session
- * started with `canopy-shared-agent-secret-requests` on (`secretRequests`).
+ * started with them (`secretRequests`).
  */
 export const AGENT_SECRET_INJECTED_TOOL_KEYS: readonly CanopyInjectedToolKey[] =
   ['request_secrets', 'run_with_secrets', 'write_secrets_file'];

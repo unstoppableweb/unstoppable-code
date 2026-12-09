@@ -20,6 +20,7 @@ import { isOneWindowCreateTargetRegistered } from '../remote-control/host/remote
 import {
   TerminalServiceError,
   closeTerminal,
+  closeTerminalSettled,
   resizeTerminal,
   spawnTerminalForRenderer,
   validateTerminalProfileId,
@@ -35,6 +36,7 @@ import {
   type TerminalOutputDemandTarget,
 } from '../terminal/output-demand';
 import { workerTerminal } from '../terminal/worker-terminal';
+import { PAIRED_READ_DEADLINE_MS } from '../remote-control/client/paired-invoke-deadlines';
 import { validateId } from '../lib/validation';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import { registerIpcHandler } from './register';
@@ -43,6 +45,10 @@ const MAX_READ_BYTES = 64 * 1024;
 const TARGET = ['projectId', 'worktreeId', 'terminalId'];
 const SPAWN = ['projectId', 'worktreeId', 'selectedRepoId', 'relativeCwd'];
 
+// A close still queued when its controller stops waiting (the paired read
+// deadline) must never run: that controller has given the terminal back
+// (CAN-9478).
+const KILL_QUEUE_DEADLINE_MS = PAIRED_READ_DEADLINE_MS - 5_000;
 const refused = (message: string): Error =>
   classifyError(new Error(message), 'input.not_accepted');
 // One answer for an unknown terminal and for one this caller may not use,
@@ -492,22 +498,33 @@ export function registerTerminalTaskHandlers(
     },
   );
 
-  registerIpcHandler<[TerminalTaskTarget], void>(
+  registerIpcHandler<[TerminalTaskTarget], Promise<void>>(
     IPC_CHANNELS.terminalTaskKill,
-    (event, raw) => {
+    async (event, raw) => {
       const guard = pairing(event);
       const request = taskRequest(raw, TARGET);
       const terminalId = taskShell(request, request.terminalId);
       commit(guard);
-      try {
-        // The hold stays until the exit: the shell's last output may come
-        // before the queued close reaches it.
-        closeTerminal({ terminalId }, guard);
-      } catch (error) {
+      // The hold stays until the exit: the shell's last output may come
+      // before the queued close reaches it. The answer waits for the close
+      // itself, so one dropped before it ran brings the tab back there
+      // (CAN-9478).
+      const deadline = Date.now() + KILL_QUEUE_DEADLINE_MS;
+      const sendable = (): boolean => guard() && Date.now() < deadline;
+      const outcome = await closeTerminalSettled(
+        { terminalId },
+        sendable,
+      ).catch((error: unknown) => {
         if (error instanceof RemoteTerminalBusy)
           throw classifyError(error, 'external.service_unavailable');
         throw error;
-      }
+      });
+      if (outcome === 'closed') return;
+      commit(guard);
+      throw classifyError(
+        new Error("Couldn't close this terminal."),
+        'external.service_unavailable',
+      );
     },
   );
 

@@ -181,3 +181,56 @@ test('canceling a blank second setup retires the completed checklist', async () 
     await expect(dialog.getByTestId(`${prefix}-team-created`)).toHaveCount(0);
   });
 });
+
+// CAN-8598: closing a finished setup clears the saved recovery record only
+// when it is the dismissed run's own. A run whose save storage rejected keeps
+// the older run's record and its own progress in memory only.
+const recoveryKeyPrefix = 'canopy.personal-organization-upgrade.v1:';
+for (const saveFails of [true, false]) {
+  const title = saveFails
+    ? "dismissing a setup whose save failed keeps the older run's record"
+    : 'dismissing a setup clears its own saved record';
+  test(title, async () => {
+    await withPersonalAccount(async (page) => {
+      await openCreateTeam(page);
+      await createTeam(page, 'First team');
+      const older = await page.evaluate((keyPrefix) => {
+        const key = Object.keys(localStorage).find((name) =>
+          name.startsWith(keyPrefix),
+        );
+        return key ? { key, value: localStorage.getItem(key) } : null;
+      }, recoveryKeyPrefix);
+      expect(older).not.toBeNull();
+      const dialog = page.getByTestId(`${prefix}-modal`);
+      await dialog.getByTestId(`${prefix}-create-another`).click();
+      await expect(dialog.getByTestId(`${prefix}-team-name`)).toHaveValue('');
+
+      // The first run's record comes back as an older run's leftover, and
+      // storage then refuses this run's writes.
+      await page.evaluate(
+        ({ key, value, failSaves }) => {
+          localStorage.setItem(key, value);
+          if (!failSaves) return;
+          const setItem = Storage.prototype.setItem;
+          Storage.prototype.setItem = function (name, data) {
+            if (name === key)
+              throw new DOMException('Storage is full', 'QuotaExceededError');
+            return setItem.call(this, name, data);
+          };
+        },
+        { ...older, failSaves: saveFails },
+      );
+      await createTeam(page, 'Second team');
+      await expect(page.getByTestId('sidebar-context-row')).toContainText(
+        'Second team',
+      );
+      await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+      await expect(dialog).toBeHidden();
+      const stored = await page.evaluate(
+        (key) => localStorage.getItem(key),
+        older.key,
+      );
+      expect(stored).toBe(saveFails ? older.value : null);
+    });
+  });
+}

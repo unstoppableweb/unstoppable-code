@@ -194,12 +194,7 @@ export function mainAdvisorCatalogActionHost(options: {
       return listDesktopPublisherSkills();
     },
     listSkillSuggestions: async () => {
-      const [{ isSkillSuggestionsFlagEnabled }, { skillSuggestionSurfacing }] =
-        await Promise.all([
-          import('../skill-suggestions/feature-gate'),
-          import('../skill-suggestions'),
-        ]);
-      if (!isSkillSuggestionsFlagEnabled()) return null;
+      const { skillSuggestionSurfacing } = await import('../skill-suggestions');
       return skillSuggestionSurfacing.list();
     },
     readGlobalSelections: async () => {

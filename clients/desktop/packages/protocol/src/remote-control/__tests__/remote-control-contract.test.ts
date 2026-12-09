@@ -27,6 +27,10 @@ import {
 } from '../channels';
 import { buildPairingLink, parsePairingFragment } from '../pairing-link';
 import {
+  isPortableAgentArtifactTarget,
+  serializeAgentArtifactReceipts,
+} from '../../agent-artifacts';
+import {
   HostedDelegationSchema,
   decodeCanonicalBase64url,
   hostedDelegationSigningBytes,
@@ -606,6 +610,7 @@ it("refuses a workflow assistant's sealed scope on every guard that names a task
       'activity:read-chat-workflow-agent-transcript',
       { chatId: 'chat-1', runId: 'wf_9469-run', agentId: 'agent-7_b' },
     ],
+    ['activity:read-task-output', { chatId: 'chat-1', taskId: 'task-9469' }],
   ];
   for (const [channel, rest] of invokes) {
     for (const scope of sealed)
@@ -1363,7 +1368,11 @@ it('holds every one-window call that changes something to a field allowlist (CAN
           channel,
         ) ||
         // images: each read held to its block's ids (CAN-9186).
-        new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.images).has(channel),
+        new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.images).has(channel) ||
+        // backgroundOutput: each read held to its task's ids (CAN-8752).
+        new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.backgroundOutput).has(
+          channel,
+        ),
     ).toBe(true);
   }
   // Every allowlist names a channel on the list, so none is dead.
@@ -1916,6 +1925,51 @@ it("reads a chat's workflow run only under its own capability, by ids alone (CAN
     ).toBe(false);
 });
 
+it("reads a background process's output only under its own capability, by its task's ids alone (CAN-8752)", () => {
+  const channel = 'activity:read-task-output';
+  expect([...oneWindowChannelsFor(['backgroundOutput'])]).toEqual([channel]);
+  // The reads that name a path, the polling, the push and Stop stay off
+  // (CAN-8580).
+  for (const off of [
+    'activity:read-full-output',
+    'activity:start-output-polling',
+    'activity:stop-output-polling',
+    'activity:stop-bg-process',
+    'activity:bg-process-output',
+  ])
+    expect(oneWindowChannelAllowed(off)).toBe(false);
+  const older = new Set(
+    ONE_WINDOW_CAPABILITIES.filter((name) => name !== 'backgroundOutput'),
+  );
+  const read = {
+    projectId: 'shop',
+    worktreeId: 'release',
+    chatId: 'chat-1',
+    taskId: 'toolu_01AbC.task-2',
+  };
+  for (const args of [[read], [{ ...read, fromOffset: 4096 }]])
+    expect(oneWindowInvocationAllowed(channel, args)).toBe(true);
+  expect(oneWindowInvocationAllowed(channel, [read], older)).toBe(false);
+  expect(oneWindowSendAllowed(channel, [read])).toBe(false);
+  const refused: unknown[][] = [
+    [],
+    [read, read],
+    [{ ...read, outputFile: '/private/tmp/claude/tasks/task-2.output' }],
+    [{ projectId: 'shop', worktreeId: 'release', taskId: 'task-2' }],
+    [{ ...read, taskId: '../task-2' }],
+    [{ ...read, taskId: '.hidden' }],
+    [{ ...read, taskId: 'x'.repeat(129) }],
+    [{ ...read, fromOffset: -1 }],
+    [{ ...read, fromOffset: 1.5 }],
+    [{ ...read, fromOffset: '0' }],
+    [{ ...read, chatId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:chat-1' }],
+    [{ ...read, projectId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:shop' }],
+    [{ ...read, projectId: 'app-advisor' }],
+  ];
+  for (const args of refused)
+    expect(oneWindowInvocationAllowed(channel, args)).toBe(false);
+});
+
 it("reads a delegated agent's transcript only under its own capability, by ids alone (CAN-9185)", () => {
   expect([...oneWindowChannelsFor(['delegationReads'])]).toEqual([
     'managed-delegation:transcript-page',
@@ -2262,6 +2316,125 @@ it("reads a tool result's visual only under its own capability, by ids and its r
   ];
   for (const args of refused)
     expect(oneWindowInvocationAllowed('chat:read-visual', args)).toBe(false);
+});
+
+it('lets a chat on another computer open only a receipt that names the same item on every computer, and fails closed (CAN-9383)', () => {
+  const portable: unknown[] = [
+    { kind: 'shared_skill', skillId: 'skill-1' },
+    { kind: 'shared_agent', agentId: 'agent-1' },
+    {
+      kind: 'pipeline_editor',
+      pipelineId: 'release-notes',
+      source: 'shared',
+      sharedRemoteId: 'remote-1',
+    },
+    {
+      kind: 'capability_entry',
+      entry: {
+        type: 'marketplace-plugin',
+        marketplaceId: 'team',
+        pluginName: 'lint',
+      },
+    },
+    { kind: 'external_url', url: 'https://example.com/guide' },
+  ];
+  for (const target of portable)
+    expect([target, isPortableAgentArtifactTarget(target)]).toEqual([
+      target,
+      true,
+    ]);
+  const local: unknown[] = [
+    // The computer the chat ran on: its own skills, workflows, chats and runs.
+    { kind: 'installed_skill', sourceId: 'local', skillName: 'deploy' },
+    { kind: 'pipeline_editor', pipelineId: 'release-notes', source: 'user' },
+    // A workflow saved on that computer, even one carrying a shared id.
+    {
+      kind: 'pipeline_editor',
+      pipelineId: 'release-notes',
+      source: 'user',
+      sharedRemoteId: 'remote-1',
+    },
+    { kind: 'pipeline_editor', pipelineId: 'release-notes', source: 'shared' },
+    { kind: 'worktree_chat', projectId: 'shop', worktreeId: 'release' },
+    {
+      kind: 'pipeline_execution',
+      executionId: 'run-1',
+      projectId: 'shop',
+      worktreeId: 'release',
+    },
+    { kind: 'automation_editor', activityId: 'nightly' },
+    { kind: 'agent_editor', agentId: 'agent-1' },
+    // Links that aren't plain https.
+    { kind: 'external_url', url: 'http://example.com/guide' },
+    { kind: 'external_url', url: 'javascript:alert(1)' },
+    { kind: 'external_url', url: 'https://user:pw@example.com/' },
+    // A link to a loopback host would open this computer, not that one.
+    { kind: 'external_url', url: 'https://localhost/admin' },
+    { kind: 'external_url', url: 'https://app.localhost/' },
+    { kind: 'external_url', url: 'https://127.0.0.1:8443/' },
+    { kind: 'external_url', url: 'https://127.5.6.7/' },
+    { kind: 'external_url', url: 'https://[::1]/' },
+    { kind: 'external_url', url: 'https://0.0.0.0/' },
+    { kind: 'external_url', url: 'https://[::]/' },
+    { kind: 'external_url', url: 'https://127.1/' },
+    // A fully qualified name (trailing dot) is still loopback.
+    { kind: 'external_url', url: 'https://localhost./' },
+    { kind: 'external_url', url: 'https://dev.localhost./' },
+    { kind: 'external_url', url: 'https://[::ffff:127.0.0.1]/' },
+    // Unknown or malformed.
+    { kind: 'capability_entry', entry: { type: 'unknown-entry', key: 'x' } },
+    // A type naming an inherited property is no entry, and doesn't throw.
+    { kind: 'capability_entry', entry: { type: 'toString' } },
+    { kind: 'capability_entry', entry: { type: 'constructor' } },
+    { kind: 'shell_command', command: 'rm -rf /' },
+    { kind: 'shared_skill' },
+    'shared_skill',
+    null,
+  ];
+  for (const target of local)
+    expect([target, isPortableAgentArtifactTarget(target)]).toEqual([
+      target,
+      false,
+    ]);
+});
+
+it("drops a paired computer's receipt whose enum fields aren't strings, without throwing (CAN-9383)", () => {
+  // Valid JSON from the wire: an object whose toString is null throws when
+  // coerced to a string.
+  const notAString = '{"toString":null}';
+  const receipts: unknown = JSON.parse(`[
+    {
+      "version": 1, "kind": "automation_run", "operation": "run",
+      "dedupeKey": "canopy:automation_run:run:run-1",
+      "createdAt": "2026-12-07T10:00:00.000Z",
+      "activityId": "nightly", "runId": "run-1", "name": "Nightly",
+      "scheduledFor": "2026-12-07T10:00:00.000Z",
+      "startedAt": "2026-12-07T10:00:00.000Z",
+      "status": ${notAString}, "trigger": "manual",
+      "navigationTarget": { "kind": "automation_editor", "activityId": "nightly", "section": "runs", "runId": "run-1" }
+    },
+    {
+      "version": 1, "kind": "automation_run", "operation": "run",
+      "dedupeKey": "canopy:automation_run:run:run-2",
+      "createdAt": "2026-12-07T10:00:00.000Z",
+      "activityId": "nightly", "runId": "run-2", "name": "Nightly",
+      "scheduledFor": "2026-12-07T10:00:00.000Z",
+      "startedAt": "2026-12-07T10:00:00.000Z",
+      "status": "running", "trigger": ${notAString},
+      "navigationTarget": { "kind": "automation_editor", "activityId": "nightly", "section": "runs", "runId": "run-2" }
+    },
+    {
+      "version": 1, "kind": "capability_reference", "operation": "found",
+      "dedupeKey": "canopy:capability_reference:skill:deploy-check",
+      "createdAt": "2026-12-07T10:00:00.000Z",
+      "itemKind": "skill", "name": "Deploy check", "source": "installed",
+      "sourceId": "local", "sourceLabel": "Local", "state": ${notAString},
+      "relation": "found",
+      "navigationTarget": { "kind": "installed_skill", "sourceId": "local", "skillName": "deploy-check" }
+    }
+  ]`);
+  expect(() => serializeAgentArtifactReceipts(receipts)).not.toThrow();
+  expect(serializeAgentArtifactReceipts(receipts)).toEqual([]);
 });
 
 it("reads a chat's saved image only under its own capability, by ids alone (CAN-9186)", () => {

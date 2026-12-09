@@ -7,7 +7,6 @@ import {
   useState,
   type JSX,
 } from 'react';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
 import type {
   AccountMcpConnectionSummary,
@@ -39,7 +38,7 @@ import {
   type UseDetectedMcpServersResult,
 } from '@/hooks/useDetectedMcpServers';
 import type { McpRowDestination } from '@canopy/ui-shared/components';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import { useCloudAccountAvailable } from '@/lib/cloud-account';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { setMcpHttpAuthPreference } from '@canopy/execution-engine/lib/mcp-http-auth';
 import { pluginSelectionsEqual } from '@canopy/desktop-shared/lib/effective-plugin-selections';
@@ -259,9 +258,7 @@ export function useSelectedMcpSignIn({
   onSelectionsChange,
   canChangeRoute,
 }: SelectedMcpSignInOptions): SelectedMcpSignInResult {
-  const accountEnabled = useFeatureFlagsStore((state): boolean =>
-    state.isEnabled(CLIENT_FEATURE_FLAGS.canopySharedMcpAccountConnections.key),
-  );
+  const accountEnabled = useCloudAccountAvailable();
   const latest = useRef({
     selections,
     ownerKey,

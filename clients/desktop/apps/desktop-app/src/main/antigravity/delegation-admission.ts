@@ -1,6 +1,5 @@
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { getRawAntigravityModelId } from '@canopy/execution-engine/lib/antigravity-models';
-import { isAntigravityHarnessEnabled } from './feature-flag';
 
 export type AntigravityChildAdmission =
   | { readonly admitted: true }
@@ -40,11 +39,6 @@ export function antigravityNativeDiscoveryIsolation(): AntigravityNativeDiscover
 
 /** Fail-closed admission for Antigravity as a managed child. */
 export function antigravityChildAdmission(): AntigravityChildAdmission {
-  if (!isAntigravityHarnessEnabled())
-    return {
-      admitted: false,
-      reason: 'Antigravity is unavailable. Choose another model.',
-    };
   if (hostOperatingSystem() !== 'darwin')
     return {
       admitted: false,

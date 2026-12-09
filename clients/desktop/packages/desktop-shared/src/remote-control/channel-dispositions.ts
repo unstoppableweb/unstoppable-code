@@ -830,6 +830,7 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     updateCancelScheduled: 'local',
     // Software Updater opens on the computer in use, never the remote host.
     updateOpenSystemUpdater: 'local',
+    updateGetLinuxPackageStatus: 'local',
     // app updater/version of machine in use
     updateReportBusy: 'local',
     // app updater/version of machine in use
@@ -1290,6 +1291,9 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     // so only this computer's own windows reach it; main refuses bridges too.
     // A browser create route is a separate decision (parity registry).
     botsCreate: 'blocked',
+    // CAN-9555: migrating a legacy Orchestrator task creates a Bot and
+    // archives the task as this computer's person, as `botsCreate` does.
+    botsMigrateLegacyTask: 'blocked',
     // CAN-7405: Bot settings edit, delete and read a custom Bot as this
     // computer's person, so only this computer's own windows reach them; main
     // refuses bridges too. The web shows Bot settings read-only.

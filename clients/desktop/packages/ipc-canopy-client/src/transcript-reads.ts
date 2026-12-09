@@ -100,7 +100,7 @@ function readBlocks(
  * `unavailable` without sending anything.
  */
 async function read<T>(
-  channels: ChannelClient,
+  channels: Pick<ChannelClient, 'invoke'>,
   channel: RemoteIpcChannel,
   source: TranscriptReadSource,
   request: Record<string, unknown>,
@@ -129,8 +129,8 @@ async function read<T>(
  * a primary target's content is never read here.
  */
 export function createChannelTranscriptReadClient(
-  channels: ChannelClient,
-  capabilities: () => CanopyCapabilities,
+  channels: Pick<ChannelClient, 'invoke'>,
+  capabilities: () => Pick<CanopyCapabilities, 'delegationBlockReads'>,
 ): TranscriptReadClient {
   return {
     delegationPage: (request, signal) =>

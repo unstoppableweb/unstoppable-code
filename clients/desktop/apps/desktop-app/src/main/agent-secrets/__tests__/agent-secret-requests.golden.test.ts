@@ -23,7 +23,6 @@ import {
 import { IPC_REMOTE_DISPOSITIONS } from '@canopy/desktop-shared/remote-control/channel-dispositions';
 
 jest.mock('../feature-gate', () => ({
-  isAgentSecretRequestsEnabled: jest.fn(() => true),
   isRunWithSecretsSupported: jest.fn(() => true),
 }));
 let ambientDir = '';
@@ -71,7 +70,6 @@ jest.mock('../../chat-questions/respond', () => ({
   respondToChatQuestion: jest.fn(),
 }));
 
-import { isAgentSecretRequestsEnabled } from '../feature-gate';
 import { requestAnswersFromRenderer } from '../../canopy-tools/session-runtime';
 import { getChatStateCommandPort } from '../../ipc/chat-state';
 import {
@@ -117,6 +115,8 @@ const scope: ChatSecretScope = {
   worktreeId: 'worktree-1',
   chatId: 'chat-1',
 };
+
+let auditSpy: jest.SpiedFunction<ChatSecretStore['audit']>;
 
 let dir: string;
 let now: number;
@@ -215,17 +215,24 @@ function host(mode: 'ask' | 'full-access' = 'ask'): RequestSecretsHost {
 }
 
 beforeEach(() => {
+  auditSpy = jest.spyOn(ChatSecretStore.prototype, 'audit');
   jest.clearAllMocks();
   dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'agent-secrets-'));
   now = Date.parse('2026-11-16T12:00:00.000Z');
   encryptionAvailable = true;
   waits.isOpen.mockReset();
   waits.isOpen.mockReturnValue(true);
-  jest.mocked(isAgentSecretRequestsEnabled).mockReturnValue(true);
   setChatSecretStoreForTests(newStore());
 });
 
-afterEach(() => {
+afterEach(async () => {
+  // RequestSecrets returns before its audit writes finish.
+  await Promise.all(
+    auditSpy.mock.results.flatMap((result) =>
+      result.type === 'return' ? [result.value] : [],
+    ),
+  );
+  auditSpy.mockRestore();
   setChatSecretStoreForTests(null);
   rmSync(dir, { recursive: true, force: true });
 });
@@ -1012,17 +1019,7 @@ describe('secretRequest.submit and decline', () => {
     expect(await store.listNames(scope)).toEqual([]);
   });
 
-  it('refuses when the flag is off or the wait closed, and declines with names only', async () => {
-    jest.mocked(isAgentSecretRequestsEnabled).mockReturnValueOnce(false);
-    expect(
-      (
-        await submitSecretRequest({
-          requestId,
-          values: { STRIPE_SECRET_KEY: CANARY },
-          useHeld: [],
-        })
-      ).accepted,
-    ).toBe(false);
+  it('refuses when the wait closed, and declines with names only', async () => {
     waits.isOpen.mockReturnValueOnce(false);
     expect(
       (
