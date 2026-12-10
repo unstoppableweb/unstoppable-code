@@ -113,7 +113,8 @@ export async function loadCloudModels(
   )(verifiedOwner ?? { kind: 'personal' });
   return loadCloudModelCatalogForUser(auth.user.id, {
     // Own-key rows only for a caller that asks: an older client would show a
-    // `byok/` row as an ordinary credits model. Desktop never asks.
+    // `byok/` row as an ordinary credits model. Web and desktop ask through
+    // the web core's catalog at revision 6.
     providerKeyModels:
       searchParams.get(CLOUD_MODELS_PROVIDER_KEY_PARAM) === '1',
     // Any locked owner runs the allowlisted default when no

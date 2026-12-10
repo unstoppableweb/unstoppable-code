@@ -25,6 +25,8 @@ export interface WorkspaceContextOrganizations {
   switcherEnabled: boolean;
   /** Organization digests are on: the switcher offers an organization's Digests. */
   organizationDigestsEnabled?: boolean;
+  /** Your own digests are on: the switcher offers Personal's Digests. */
+  personalDigestsEnabled?: boolean;
   loaded: boolean;
   organizations: readonly WorkspaceContextOrganization[];
   /**

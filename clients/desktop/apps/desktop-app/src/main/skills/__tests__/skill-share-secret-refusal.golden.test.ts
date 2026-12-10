@@ -16,6 +16,9 @@
  * any read or request, so a refused share or update makes no network call.
  */
 import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { CatalogHostRefusedError } from '@canopy/core-runtime/node/catalog';
 import { COLLECTIONS_CHANNELS } from '@canopy/desktop-shared/constants/collection-channels';
 import { SKILLS_CHANNELS } from '@canopy/desktop-shared/constants/skill-channels';
@@ -30,7 +33,17 @@ import {
   type InstalledSkillInfo,
   type SharedSkillDetail,
 } from '@canopy/protocol/skills';
+import type {
+  PipelinePackageManifestV1,
+  PipelinePackageSummary,
+} from '@canopy/protocol/pipelines';
+import type { ShareRemoteMetadata } from '@canopy/protocol/sharing';
 import { requestCanopyCloudJson } from '../../canopy-cloud/client';
+import type * as CloudClientModule from '../../canopy-cloud/client';
+import {
+  CloudCopyConsentStore,
+  type CloudCopyConsent,
+} from '../cloud-copy-consents';
 
 // Every other cloud request a collection share could make is recorded, so a
 // refusal can show it made none at all.
@@ -124,8 +137,11 @@ import { createSharedSkill, updateSharedSkill } from '../canopy-server-client';
 import { SkillSecretDetectedError } from '../../sharing/share-operation-result';
 import {
   publishSkillToCloud,
+  type KeepInStepDeps,
+  type KeepInStepOutcome,
   type PublishSkillDeps,
 } from '../publish-skill-to-cloud';
+import type * as PublishSkillModule from '../publish-skill-to-cloud';
 
 // Built at runtime so no secret-shaped literal is committed.
 const SENTINEL = `gh${'p'}_${'Q'.repeat(30)}`;
@@ -306,6 +322,30 @@ describe('desktop single-skill share refuses secret-looking text before upload (
     expect(body).not.toHaveProperty('committedPackageUploadId');
   });
 
+  it('an update names the package it expects to replace, or none, and omits it when not given', async () => {
+    request.mockResolvedValue(detail(PLACEHOLDER_SKILL));
+    const bodies: unknown[] = [];
+    for (const expectedCurrentPackageDigest of ['pp:v1:old', null, undefined]) {
+      request.mockClear();
+      await updateSharedSkill({
+        skillId: 'remote-1',
+        rawSkill: PLACEHOLDER_SKILL,
+        ...(expectedCurrentPackageDigest === undefined
+          ? {}
+          : { expectedCurrentPackageDigest }),
+      });
+      const init = request.mock.calls[0]?.[1];
+      bodies.push(
+        typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
+      );
+    }
+    expect(bodies[0]).toMatchObject({
+      expectedCurrentPackageDigest: 'pp:v1:old',
+    });
+    expect(bodies[1]).toMatchObject({ expectedCurrentPackageDigest: null });
+    expect(bodies[2]).not.toHaveProperty('expectedCurrentPackageDigest');
+  });
+
   it('never blocks a takedown: stored text made private still updates', async () => {
     request.mockResolvedValue(detail(SECRET_SKILL));
     await expect(
@@ -429,7 +469,7 @@ describe('publishing a skill to the cloud (core.catalog.entry.publish) refuses a
       writeLink: () => Promise.resolve(),
       writeConsent: () => Promise.resolve(),
       now: () => AT,
-      linkedCopyAudience: () => Promise.resolve('private'),
+      linkedCopy: () => Promise.resolve(null),
     };
     return { deps, commits, creates };
   }
@@ -875,5 +915,626 @@ describe('desktop collection share refuses an inline custom skill holding secret
     expect(JSON.stringify(error)).not.toContain(npmToken);
     expect(consoleLines.join('\n')).not.toContain(npmToken);
     expectNoRequest();
+  });
+});
+
+/**
+ * CAN-7733: an exit at any step of publishing a skill to the cloud leaves a
+ * state the next publish or cloud chat send finishes, never a link stuck at
+ * an old version, another package overwritten, or a wider consent than the
+ * person last gave. Here because this file already drives publishSkillToCloud
+ * with injected deps. The cloud is faked, as the external boundary; consents
+ * are the real store on a temporary skills root, so write order is evidence.
+ * The link store stays an in-memory map: its writer is the skill service,
+ * which this file mocks for the CAN-7226 cases. A fresh module load stands
+ * for a restart (it drops queued link writes).
+ */
+describe('Skill crash recovery (CAN-7733)', () => {
+  type PublishModule = typeof PublishSkillModule;
+  type ClientModule = typeof CloudClientModule;
+  type Step =
+    | 'afterCreate'
+    | 'afterUpdate'
+    | 'link'
+    | 'consent'
+    | 'updateFails'
+    | 'commitFails'
+    | 'packageRace'
+    | 'commit';
+  interface World {
+    sourceId: string;
+    raw: string;
+    fingerprint: string;
+    copy: SharedSkillDetail | null;
+    createdIds: string[];
+    updates: number;
+    link: ShareRemoteMetadata | undefined;
+    consents: CloudCopyConsentStore;
+    commits: string[][];
+    /** The analysed package's resources; the twin rows add a Codex copy. */
+    resources: PipelinePackageManifestV1['resources'];
+    /** The package each update named as the one it replaces. */
+    sent: (string | null | undefined)[];
+    exitAt?: Step;
+    fired: Step[];
+  }
+
+  const CUSTOM = 'custom:app';
+  const INSTALLED = 'github:acme:skills';
+  const V1 = '---\nname: helper\n---\nOne.\n';
+  const V2 = '---\nname: helper\n---\nTwo.\n';
+  const V3 = '---\nname: helper\n---\nThree.\n';
+  const SKILL_FILE = 'skill|claude|helper/SKILL.md';
+  const R_FILE = 'res-r|claude|helper/r.md';
+  const roots: string[] = [];
+  afterAll(() => {
+    for (const root of roots) rmSync(root, { recursive: true, force: true });
+  });
+
+  // The cloud error class the latest fresh module sees, so instanceof holds.
+  let CloudError: ClientModule['CanopyCloudClientError'];
+  const restarted = (): PublishModule => {
+    let loaded: PublishModule | undefined;
+    jest.isolateModules(() => {
+      loaded = jest.requireActual<PublishModule>('../publish-skill-to-cloud');
+      CloudError = jest.requireMock<ClientModule>(
+        '../../canopy-cloud/client',
+      ).CanopyCloudClientError;
+    });
+    if (loaded === undefined) throw new Error('publish module not loaded');
+    return loaded;
+  };
+
+  class Exit extends Error {}
+  function exitIf(world: World, step: Step): void {
+    if (world.exitAt !== step) return;
+    world.fired.push(step);
+    world.exitAt = undefined;
+    throw new Exit(step);
+  }
+
+  /** The package a selection commits to: its digest names the selection. */
+  const digestFor = (selected: readonly string[]): string =>
+    `pp:v1:${selected.length > 0 ? selected.join(',') : 'none'}`;
+  type Resource = PipelinePackageManifestV1['resources'][number];
+  /** A skill packaged for one provider; same root and kind make twins. */
+  const resourceOf = (id: string, provider: 'claude' | 'codex'): Resource => ({
+    id,
+    kind: 'standalone_skill',
+    displayName: id,
+    sourceLabel: 'Custom',
+    sourceVisibility: 'local',
+    invocationKeys: [],
+    dependencyResourceIds: [],
+    trees: [
+      {
+        provider,
+        runtimeKind: 'standalone_skill',
+        rootName: id.replace(/-codex$/, ''),
+        entries: [],
+      },
+    ],
+  });
+  const listedAs = (
+    id: string,
+  ): PipelinePackageSummary['resources'][number] => ({
+    id,
+    displayName: id,
+    kind: 'standalone_skill',
+    sourceLabel: 'Custom',
+    fileCount: 1,
+    totalBytes: 1,
+    affectedSteps: [],
+  });
+  /** The cloud's summary of a package: it lists the selection it names. */
+  const packageOf = (digest: string): PipelinePackageSummary => ({
+    digest,
+    version: 1,
+    resources: digest.endsWith(':none')
+      ? []
+      : digest.slice('pp:v1:'.length).split(',').map(listedAs),
+    environmentRequirements: [],
+    totalFiles: 0,
+    totalBytes: 0,
+  });
+  const copyOf = (
+    raw: string,
+    id: string,
+    digest: string,
+    over: Partial<SharedSkillDetail> = {},
+  ): SharedSkillDetail => ({
+    ...detail(raw),
+    id,
+    name: 'helper',
+    package: packageOf(digest),
+    ...over,
+  });
+  const localOf = (world: World): string => `${world.sourceId}/helper`;
+  const consentOf = (world: World): CloudCopyConsent | null =>
+    world.consents.get(localOf(world));
+
+  function freshWorld(sourceId: string, raw: string, exitAt?: Step): World {
+    const root = mkdtempSync(join(tmpdir(), 'can-7733-'));
+    roots.push(root);
+    return {
+      sourceId,
+      raw,
+      fingerprint: 'folder-1',
+      copy: null,
+      createdIds: [],
+      updates: 0,
+      link: undefined,
+      consents: CloudCopyConsentStore.inSkillsRoot(root),
+      commits: [],
+      resources: [resourceOf('res-r', 'claude')],
+      sent: [],
+      fired: [],
+      ...(exitAt === undefined ? {} : { exitAt }),
+    };
+  }
+
+  /** Linked to remote-1 at `raw`, with a kept-in-step consent for `selected`. */
+  function linkedWorld(
+    raw: string,
+    selected: string[] = [],
+    sourceId = CUSTOM,
+  ): World {
+    const linked = freshWorld(sourceId, raw);
+    linked.copy = copyOf(raw, 'remote-1', digestFor(selected));
+    linked.createdIds.push('remote-1');
+    linked.link = {
+      accountId: 'acct-1',
+      remoteId: 'remote-1',
+      contentHash: linked.copy.contentHash,
+      shareScope: linked.copy.shareScope,
+      sharedAt: linked.copy.updatedAt,
+    };
+    linked.consents.set(localOf(linked), {
+      accountId: 'acct-1',
+      remoteId: 'remote-1',
+      keepInStep: sourceId === CUSTOM,
+      consentedAt: AT,
+      selectedOptionalResourceIds: selected,
+      files: [SKILL_FILE, ...(selected.length > 0 ? [R_FILE] : [])],
+      withheld: [],
+      audience: 'private',
+      ...(sourceId === CUSTOM ? {} : { sourceFingerprint: 'folder-0' }),
+    });
+    return linked;
+  }
+
+  function depsFor(world: World): PublishSkillDeps & KeepInStepDeps {
+    return {
+      loadSkills: () =>
+        Promise.resolve([
+          {
+            name: 'helper',
+            sourceId: world.sourceId,
+            description: '',
+            source: world.sourceId === CUSTOM ? 'Custom' : 'GitHub',
+            installedAt: AT,
+            updatedAt: AT,
+            updateAvailable: false,
+            ...(world.sourceId === CUSTOM ? { custom: true } : {}),
+            ...(world.link === undefined ? {} : { remote: world.link }),
+          },
+        ]),
+      readRawSkill: () => Promise.resolve(world.raw),
+      installedSkillsEnabled: () => Promise.resolve(true),
+      readInstalledSkill: () => Promise.resolve(world.raw),
+      fingerprintInstalledSkill: () => Promise.resolve(world.fingerprint),
+      assertCreateAudienceSupported: () => Promise.resolve(),
+      analysisSubject: () =>
+        Promise.resolve({
+          sourceId: world.sourceId,
+          skillName: 'helper',
+          contentHash: sha256(world.raw),
+          cloudCopy: true,
+          audience: 'private',
+          accountId: 'acct-1',
+        }),
+      analysisFacts: (_analysisId, selected) =>
+        Promise.resolve({
+          contentHash: sha256(world.raw),
+          ready: true,
+          files: [SKILL_FILE, ...(selected.length > 0 ? [R_FILE] : [])],
+          withheld: [],
+        }),
+      analyzeSkill: () => Promise.resolve('analysis-keep'),
+      analysisResources: () => Promise.resolve(world.resources),
+      readConsent: (localId) => Promise.resolve(world.consents.get(localId)),
+      credentials: () =>
+        Promise.resolve({
+          accountId: 'acct-1',
+          context: { baseUrl: 'https://cloud.example.test', apiKey: 'k' },
+        }),
+      commitPackage: (pkg) => {
+        if (world.exitAt === 'commit') {
+          world.fired.push('commit');
+          world.exitAt = undefined;
+          return Promise.reject(new Exit('commit'));
+        }
+        if (world.exitAt === 'commitFails') {
+          world.fired.push('commitFails');
+          world.exitAt = undefined;
+          return Promise.reject(new CloudError('network-error', 'offline'));
+        }
+        world.commits.push([...pkg.selectedOptionalResourceIds]);
+        return Promise.resolve({
+          capabilityPackage: {
+            version: 1,
+            digest: digestFor(pkg.selectedOptionalResourceIds),
+          },
+          committedPackageUploadId: 'upload-1',
+        });
+      },
+      linkedCopy: (skillId) => {
+        const read = world.copy?.id === skillId ? world.copy : null;
+        if (read !== null && world.exitAt === 'packageRace') {
+          // Another publish of the same SKILL.md attaches its package just
+          // after this read.
+          world.fired.push('packageRace');
+          world.exitAt = undefined;
+          world.copy = { ...read, package: packageOf(digestFor(['res-r'])) };
+        }
+        return Promise.resolve(read);
+      },
+      createSharedSkill: (createRequest) => {
+        // Content-addressed: the same text answers with the same row; any
+        // other text is a new row with its own id.
+        if (world.copy?.contentHash !== sha256(createRequest.rawSkill)) {
+          const id = `remote-${world.createdIds.length + 1}`;
+          world.createdIds.push(id);
+          world.copy = copyOf(
+            createRequest.rawSkill,
+            id,
+            createRequest.capabilityPackage.digest,
+          );
+        }
+        const created = world.copy;
+        exitIf(world, 'afterCreate');
+        return Promise.resolve(created);
+      },
+      updateSharedSkill: (updateRequest) => {
+        if (world.exitAt === 'updateFails') {
+          world.fired.push('updateFails');
+          world.exitAt = undefined;
+          return Promise.reject(new CloudError('network-error', 'offline'));
+        }
+        if (world.copy?.id !== updateRequest.skillId)
+          return Promise.reject(new CloudError('http-error', 'gone', 404));
+        world.sent.push(updateRequest.expectedCurrentPackageDigest);
+        if (
+          world.copy.contentHash !== updateRequest.expectedContentHash ||
+          (updateRequest.expectedCurrentPackageDigest !== undefined &&
+            updateRequest.expectedCurrentPackageDigest !==
+              (world.copy.package?.digest ?? null))
+        )
+          return Promise.reject(new CloudError('http-error', 'moved', 409));
+        world.updates += 1;
+        world.copy = copyOf(
+          updateRequest.rawSkill,
+          updateRequest.skillId,
+          updateRequest.capabilityPackage.digest,
+        );
+        const updated = world.copy;
+        exitIf(world, 'afterUpdate');
+        return Promise.resolve(updated);
+      },
+      // Async, as the real writers are: an exit rejects, never throws in place.
+      writeLink: async (_localId, remote) => {
+        await Promise.resolve();
+        exitIf(world, 'link');
+        world.link = remote;
+      },
+      writeConsent: async (localId, consent) => {
+        await Promise.resolve();
+        exitIf(world, 'consent');
+        world.consents.set(localId, consent);
+      },
+      now: () => AT,
+    };
+  }
+
+  const publish = (
+    mod: PublishModule,
+    world: World,
+    selected: string[] = [],
+  ): Promise<unknown> =>
+    mod
+      .publishSkillToCloud(
+        `skill:${localOf(world)}`,
+        {
+          analysisId: 'analysis-1',
+          selectedOptionalResourceIds: selected,
+          keepInStep: true,
+        },
+        depsFor(world),
+        { expectedAccountId: 'acct-1' },
+      )
+      .catch((error: unknown) => error);
+
+  const keepInStep = (
+    mod: PublishModule,
+    world: World,
+  ): Promise<KeepInStepOutcome> =>
+    mod.keepCloudSkillsInStep(['remote-1'], {}, depsFor(world));
+
+  it('an exit after a new copy is created, before its link: the next publish links that one copy', async () => {
+    const created = freshWorld(CUSTOM, V1, 'afterCreate');
+    expect(await publish(restarted(), created)).toBeInstanceOf(Error);
+    expect(created.fired).toEqual(['afterCreate']);
+    expect(created.link).toBeUndefined();
+    expect(await publish(restarted(), created)).toMatchObject({
+      publicationId: 'remote-1',
+    });
+    expect(created.createdIds).toEqual(['remote-1']);
+    expect(created.link).toMatchObject({
+      remoteId: 'remote-1',
+      contentHash: sha256(V1),
+    });
+    expect(consentOf(created)).toMatchObject({ remoteId: 'remote-1' });
+  });
+
+  it('an exit after an update, before its link: the next publish ends linked at the new version', async () => {
+    const linked = linkedWorld(V1);
+    linked.raw = V2;
+    linked.exitAt = 'afterUpdate';
+    expect(await publish(restarted(), linked)).toBeInstanceOf(Error);
+    expect(linked.fired).toEqual(['afterUpdate']);
+    expect(linked.link?.contentHash).toBe(sha256(V1));
+    expect(linked.copy?.contentHash).toBe(sha256(V2));
+    expect(await publish(restarted(), linked)).toMatchObject({
+      publicationId: 'remote-1',
+      revision: sha256(V2),
+    });
+    expect(linked.link?.contentHash).toBe(sha256(V2));
+  });
+
+  it('a copy the cloud holds at other text is still refused as moved', async () => {
+    const linked = linkedWorld(V1);
+    linked.copy = copyOf(V3, 'remote-1', digestFor([]));
+    linked.raw = V2;
+    expect(await publish(restarted(), linked)).toMatchObject({
+      refusal: 'publish-revision-moved',
+    });
+    expect(linked.link?.contentHash).toBe(sha256(V1));
+  });
+
+  it('a copy at this text with another package is refused as moved and keeps its package', async () => {
+    // Another desktop, or a publish meanwhile, put the same SKILL.md there
+    // with another package.
+    const linked = linkedWorld(V1);
+    linked.copy = copyOf(V2, 'remote-1', digestFor(['res-r']));
+    linked.raw = V2;
+    expect(await publish(restarted(), linked)).toMatchObject({
+      refusal: 'publish-revision-moved',
+    });
+    expect(linked.updates).toBe(0);
+    expect(linked.copy.package?.digest).toBe(digestFor(['res-r']));
+  });
+
+  it.each(['publish', 'send'] as const)(
+    'a package another publish attaches between the read and the update is kept: the %s is refused',
+    async (path) => {
+      // An interrupted update left this text and package in the cloud.
+      const linked = linkedWorld(V1);
+      linked.copy = copyOf(V2, 'remote-1', digestFor([]));
+      linked.raw = V2;
+      linked.exitAt = 'packageRace';
+      const mod = restarted();
+      if (path === 'publish')
+        expect(await publish(mod, linked)).toMatchObject({
+          refusal: 'publish-revision-moved',
+        });
+      else
+        expect((await keepInStep(mod, linked)).usedLastCopy).toEqual([
+          { name: 'helper', reason: 'changed_elsewhere' },
+        ]);
+      expect(linked.fired).toEqual(['packageRace']);
+      expect(linked.sent).toEqual([digestFor([])]);
+      expect(linked.updates).toBe(0);
+      expect(linked.copy?.package?.digest).toBe(digestFor(['res-r']));
+    },
+  );
+
+  it('a copy at this text but shared more widely since is refused and left as it is', async () => {
+    const linked = linkedWorld(V1);
+    linked.copy = copyOf(V2, 'remote-1', digestFor([]), {
+      shareScope: 'team',
+    });
+    linked.raw = V2;
+    expect(await publish(restarted(), linked)).toMatchObject({
+      refusal: 'publish-package-stale',
+    });
+    expect(linked.updates).toBe(0);
+    expect(linked.link?.contentHash).toBe(sha256(V1));
+  });
+
+  it("an exit that loses a cloud chat send's queued link write: the next send republishes and links it", async () => {
+    const linked = linkedWorld(V1);
+    linked.raw = V2;
+    linked.exitAt = 'link';
+    expect((await keepInStep(restarted(), linked)).republished).toEqual([
+      'helper',
+    ]);
+    expect(linked.fired).toEqual(['link']);
+    expect(linked.link?.contentHash).toBe(sha256(V1));
+    const mod = restarted();
+    const next = await keepInStep(mod, linked);
+    expect(next.usedLastCopy).toEqual([]);
+    expect(next.republished).toEqual(['helper']);
+    // Its link write is queued; the next send waits for it to land.
+    await mod.keepCloudSkillsInStep([], {}, depsFor(linked));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(linked.link?.contentHash).toBe(sha256(V2));
+  });
+
+  it('a send whose consent predates a narrower publish of the same text keeps that narrower package', async () => {
+    // The send read the consent before a publish dropped the optional file
+    // and put the same SKILL.md in the cloud without it.
+    const linked = linkedWorld(V1, ['res-r']);
+    linked.copy = copyOf(V2, 'remote-1', digestFor([]));
+    linked.raw = V2;
+    await keepInStep(restarted(), linked);
+    expect(linked.commits.flat()).not.toContain('res-r');
+    expect(linked.copy.package?.digest).toBe(digestFor([]));
+  });
+
+  it('a send after a narrower publish from elsewhere never reattaches the file it removed', async () => {
+    // Another desktop republished the same SKILL.md without the optional file.
+    const linked = linkedWorld(V1, ['res-r']);
+    linked.copy = copyOf(V1, 'remote-1', digestFor([]));
+    linked.raw = V2;
+    expect((await keepInStep(restarted(), linked)).republished).toEqual([
+      'helper',
+    ]);
+    expect(linked.commits).toEqual([[]]);
+    expect(linked.copy?.package?.digest).toBe(digestFor([]));
+  });
+
+  it('a send after a publish the race refused leaves the winning package', async () => {
+    const linked = linkedWorld(V1);
+    linked.exitAt = 'packageRace';
+    expect(await publish(restarted(), linked, [])).toMatchObject({
+      refusal: 'publish-revision-moved',
+    });
+    expect(linked.fired).toEqual(['packageRace']);
+    linked.commits.length = 0;
+    await keepInStep(restarted(), linked);
+    expect(linked.commits).toEqual([]);
+    expect(linked.copy?.package?.digest).toBe(digestFor(['res-r']));
+  });
+
+  it('a send uploads both copies of a twin pair the cloud lists once, by its lead', async () => {
+    const both = digestFor(['res-r', 'res-r-codex']);
+    const linked = linkedWorld(V1, ['res-r', 'res-r-codex']);
+    linked.resources = [
+      resourceOf('res-r', 'claude'),
+      resourceOf('res-r-codex', 'codex'),
+    ];
+    linked.copy = copyOf(V1, 'remote-1', both, {
+      package: { ...packageOf(both), resources: [listedAs('res-r')] },
+    });
+    linked.raw = V2;
+    expect((await keepInStep(restarted(), linked)).republished).toEqual([
+      'helper',
+    ]);
+    expect(linked.commits).toEqual([['res-r', 'res-r-codex']]);
+  });
+
+  it('a send drops a consented resource the cloud package carries no copy of', async () => {
+    const linked = linkedWorld(V1, ['res-r-codex', 'res-s']);
+    linked.resources = [
+      resourceOf('res-r', 'claude'),
+      resourceOf('res-r-codex', 'codex'),
+      resourceOf('res-s', 'claude'),
+    ];
+    // The cloud lists res-s, but neither copy of the res-r pair.
+    linked.copy = copyOf(V1, 'remote-1', digestFor(['res-s']));
+    linked.raw = V2;
+    await keepInStep(restarted(), linked);
+    expect(linked.commits).toEqual([['res-s']]);
+  });
+
+  it('an exit after a new copy is linked, before its consent: no send keeps it in step', async () => {
+    const created = freshWorld(CUSTOM, V1, 'consent');
+    expect(await publish(restarted(), created)).toBeInstanceOf(Exit);
+    expect(created.fired).toEqual(['consent']);
+    expect(created.link?.remoteId).toBe('remote-1');
+    created.raw = V2;
+    created.commits.length = 0;
+    expect((await keepInStep(restarted(), created)).republished).toEqual([]);
+    expect(created.commits).toEqual([]);
+  });
+
+  it.each(['afterUpdate', 'link', 'consent'] as const)(
+    'a publish that drops an optional file and exits at %s never uploads it again from a send',
+    async (step) => {
+      const linked = linkedWorld(V1, ['res-r']);
+      linked.raw = V2;
+      linked.exitAt = step;
+      expect(await publish(restarted(), linked, [])).toBeInstanceOf(Error);
+      expect(linked.fired).toEqual([step]);
+      // The person edits SKILL.md again, and a cloud chat send keeps it in step.
+      linked.raw = V3;
+      linked.commits.length = 0;
+      await keepInStep(restarted(), linked);
+      expect(linked.commits.flat()).not.toContain('res-r');
+    },
+  );
+
+  it.each(['commitFails', 'updateFails'] as const)(
+    'a publish that drops an optional file and %s leaves the consent and the cloud copy as they were',
+    async (step) => {
+      const linked = linkedWorld(V1, ['res-r']);
+      linked.raw = V2;
+      linked.exitAt = step;
+      expect(await publish(restarted(), linked, [])).toMatchObject({
+        refusal: 'publish-remote-unavailable',
+      });
+      expect(linked.fired).toEqual([step]);
+      expect(linked.updates).toBe(0);
+      expect(consentOf(linked)?.selectedOptionalResourceIds).toEqual(['res-r']);
+      expect(linked.copy?.package?.digest).toBe(digestFor(['res-r']));
+    },
+  );
+
+  it.each(['commitFails', 'updateFails', 'packageRace'] as const)(
+    'a publish that widens the selection and is refused (%s) leaves the consent untouched and the next send narrow',
+    async (step) => {
+      const linked = linkedWorld(V1);
+      linked.raw = V2;
+      linked.exitAt = step;
+      expect(await publish(restarted(), linked, ['res-r'])).toBeInstanceOf(
+        Error,
+      );
+      expect(linked.fired).toEqual([step]);
+      expect(consentOf(linked)?.selectedOptionalResourceIds).toEqual([]);
+      linked.commits.length = 0;
+      await keepInStep(restarted(), linked);
+      expect(linked.commits.flat()).not.toContain('res-r');
+    },
+  );
+
+  it.each(['commit', 'updateFails'] as const)(
+    'a narrowing-only publish interrupted at %s leaves the consent and the cloud copy as they were',
+    async (step) => {
+      const linked = linkedWorld(V1, ['res-r']);
+      linked.exitAt = step;
+      expect(await publish(restarted(), linked, [])).toBeInstanceOf(Error);
+      expect(linked.fired).toEqual([step]);
+      expect(consentOf(linked)?.selectedOptionalResourceIds).toEqual(['res-r']);
+      expect(linked.copy?.package?.digest).toBe(digestFor(['res-r']));
+      expect(linked.link?.contentHash).toBe(sha256(V1));
+    },
+  );
+
+  it('known limit: a widening whose consent write an exit loses leaves later sends on the earlier selection', async () => {
+    const linked = linkedWorld(V1);
+    linked.raw = V2;
+    linked.exitAt = 'consent';
+    expect(await publish(restarted(), linked, ['res-r'])).toBeInstanceOf(Exit);
+    expect(linked.fired).toEqual(['consent']);
+    // The wider package landed; the consent still names the earlier one.
+    expect(linked.copy?.package?.digest).toBe(digestFor(['res-r']));
+    expect(consentOf(linked)?.selectedOptionalResourceIds).toEqual([]);
+    linked.raw = V3;
+    linked.commits.length = 0;
+    await keepInStep(restarted(), linked);
+    // Fails closed: nothing outside the earlier consent goes up.
+    expect(linked.commits).toEqual([[]]);
+  });
+
+  it('an installed skill whose update fails keeps the folder fingerprint of its last upload', async () => {
+    const linked = linkedWorld(V1, [], INSTALLED);
+    linked.fingerprint = 'folder-1';
+    linked.exitAt = 'updateFails';
+    expect(await publish(restarted(), linked)).toMatchObject({
+      refusal: 'publish-remote-unavailable',
+    });
+    expect(linked.fired).toEqual(['updateFails']);
+    // Not the new folder's, so the skill still offers "Update in cloud".
+    expect(consentOf(linked)?.sourceFingerprint).toBe('folder-0');
   });
 });

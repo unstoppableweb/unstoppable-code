@@ -4,6 +4,7 @@ import { stableStringify } from '@canopy/protocol/plans';
 import {
   APP_ADVISOR_BOT_ID,
   APP_ADVISOR_PROJECT_ID,
+  botIdForProjectId,
   isBotProjectId,
 } from '@canopy/protocol/chat-targets';
 import { BOT_INSTRUCTIONS_MAX_LENGTH } from '@canopy/agent-actions/families/bots/actions';
@@ -28,6 +29,7 @@ import {
   BotProposalError,
   type BotProposalAutoApply,
   type BotProposalChange,
+  type BotProposalChangeRequest,
   type BotProposalFailure,
   type BotProposalNotice,
   type BotProposalRecord,
@@ -36,6 +38,14 @@ import {
   type BotProposalTransaction,
   type BotProposer,
 } from './proposal-store';
+import { botArchiveLifecycle } from './registry-store';
+import { screenWakeCheckCommand } from '@canopy/protocol/bot-wake-check';
+import {
+  wakeCheckCommandSha256,
+  wakeCheckWriteOutcome,
+  type BotWakeCheckIo,
+  type BotWakeCheckRoutine,
+} from './wake-check';
 
 /** A proposal lapses this long after it was made. */
 export const BOT_PROPOSAL_TTL_MS = 24 * 60 * 60 * 1000;
@@ -88,6 +98,11 @@ export interface BotProposalServiceDependencies {
    * proposals that change instructions are refused.
    */
   instructions?: BotInstructionsIo;
+  /**
+   * Main's routines, for a Bot's wake check proposals (CAN-9816). Absent,
+   * wake check proposals are refused.
+   */
+  wakeChecks?: BotWakeCheckIo;
 }
 
 export interface BotProposalAcceptResult {
@@ -215,7 +230,7 @@ export interface BotProposalService {
   /** Records a proposal; changes no Bot. */
   propose(input: {
     proposer: BotProposer;
-    change: BotProposalChange;
+    change: BotProposalChangeRequest;
     /** The host's tool call id: a retry of the same call returns its proposal. */
     requestKey?: string;
     /** The caller's Bot-effect admission, re-checked just before the write. */
@@ -389,6 +404,64 @@ export function createBotProposalService(
     return dependencies.instructions;
   }
 
+  function requireWakeChecks(): BotWakeCheckIo {
+    if (dependencies.wakeChecks === undefined)
+      throw new BotProposalError('invalid_input');
+    return dependencies.wakeChecks;
+  }
+
+  /**
+   * CAN-9816: a wake check is proposed by the Bot's own chat, for a routine
+   * this computer runs that is the Bot's, with no secret in the command.
+   * A fresh proposal must change the check; an accept also needs the routine
+   * as the proposal read it.
+   */
+  async function checkWakeCheck(
+    change: Extract<
+      BotProposalChangeRequest | BotProposalChange,
+      { kind: 'wake_check' }
+    >,
+    proposer: BotProposer,
+  ): Promise<BotWakeCheckRoutine> {
+    if (botIdForProjectId(proposer.projectId) !== change.botId)
+      throw new BotProposalError('not_own_routine');
+    // Rules S‴ and D at propose: the one screen, before the routine is
+    // read. An accept screens inside `wakeCheckWriteOutcome` (rule W), so
+    // a check that already landed still finishes.
+    const screen =
+      'base' in change || change.ifCommand === null
+        ? null
+        : screenWakeCheckCommand(change.ifCommand);
+    if (screen?.allowed === false)
+      throw new BotProposalError(
+        screen.reason === 'secret'
+          ? 'wake_check_secret'
+          : 'wake_check_invisible',
+      );
+    let routine: BotWakeCheckRoutine | null;
+    try {
+      routine = await requireWakeChecks().read(
+        change.automationId,
+        change.botId,
+      );
+    } catch (error) {
+      if (error instanceof BotProposalError) throw error;
+      throw new BotProposalError('storage_failed');
+    }
+    if (routine === null || !routine.local)
+      throw new BotProposalError('unknown_routine');
+    if (!routine.ownedByBot) throw new BotProposalError('not_own_routine');
+    if (!('base' in change)) {
+      if (routine.ifCommand === change.ifCommand)
+        throw new BotProposalError('wake_check_unchanged');
+      return routine;
+    }
+    const outcome = wakeCheckWriteOutcome(routine, change);
+    if (outcome !== 'applied' && outcome !== 'already_applied')
+      throw new BotProposalError(outcome);
+    return routine;
+  }
+
   /**
    * Checks a change against the registry now, as its proposer sees it, and
    * returns the Bot it changes (undefined for a create). It reads live Bot
@@ -396,9 +469,13 @@ export function createBotProposalService(
    * decided from what was stored first (CAN-8702).
    */
   async function validate(
-    change: BotProposalChange,
+    change: BotProposalChangeRequest | BotProposalChange,
     proposer: BotProposer,
-  ): Promise<BotRecord | undefined> {
+  ): Promise<{
+    target: BotRecord | undefined;
+    /** The routine a wake check changes, as read now (CAN-9816). */
+    routine?: BotWakeCheckRoutine;
+  }> {
     const bots = await dependencies.readVisibleBots();
     const target =
       change.kind === 'create'
@@ -406,6 +483,8 @@ export function createBotProposalService(
         : bots.find((bot) => bot.botId === change.botId);
     if (change.kind !== 'create' && target === undefined)
       throw new BotProposalError('unknown_bot');
+    if (change.kind === 'wake_check')
+      return { target, routine: await checkWakeCheck(change, proposer) };
     if (change.kind === 'instructions') {
       // The edit must apply to the instructions as they are now.
       let current: string;
@@ -425,7 +504,7 @@ export function createBotProposalService(
       }
       if (next.length > BOT_INSTRUCTIONS_MAX_LENGTH)
         throw new BotProposalError('instructions_too_long');
-      return target;
+      return { target };
     }
     const name =
       change.kind === 'create' ? change.draft.name : change.patch.name;
@@ -449,7 +528,7 @@ export function createBotProposalService(
             ...(change.patch.pins?.add ?? []),
             ...(change.patch.pins?.remove ?? []),
           ];
-    if (pins.length === 0) return target;
+    if (pins.length === 0) return { target };
     let visible: ReadonlySet<string>;
     try {
       visible = await dependencies.proposerProjectIds(proposer);
@@ -464,7 +543,7 @@ export function createBotProposalService(
       )
         throw new BotProposalError('unknown_project');
     }
-    return target;
+    return { target };
   }
 
   /**
@@ -493,6 +572,39 @@ export function createBotProposalService(
       )}`,
     });
     const change = record.change;
+    if (change.kind === 'wake_check') {
+      // Rule A′ (CAN-9816): the write's own queue admits the Apply, on the
+      // first attempt and every retry, before the routine is read, with the
+      // full Bots gate every answer uses: Bots still on (`requireEnabled`,
+      // which core.bots.get alone doesn't check: with Bots off it still
+      // returns App Advisor), the Bot still there and active. The result
+      // names the revision that admission saw. The routine and the command
+      // (rule W: screened again, retries included) are checked again.
+      // A holder: the admission below sets it inside the write's queue.
+      const admitted: { bot: BotRecord | null } = { bot: null };
+      const outcome = await requireWakeChecks().write(change, async () => {
+        requireEnabled();
+        const { bot } = await runtime.query(
+          'core.bots.get',
+          { botId: change.botId },
+          { caller: PERSON_CALLER },
+        );
+        if (botArchiveLifecycle(bot) !== 'active')
+          throw new BotProposalError('unknown_bot');
+        admitted.bot = bot;
+      });
+      if (outcome !== 'applied' && outcome !== 'already_applied')
+        throw new BotProposalError(outcome);
+      // A write that reports an outcome ran its admission first.
+      const { bot } = admitted;
+      if (bot === null)
+        throw new BotProposalError('storage_failed', { outcomeUnknown: true });
+      return {
+        proposalId: record.proposalId,
+        botId: bot.botId,
+        revision: bot.revision,
+      };
+    }
     if (change.kind === 'instructions') {
       await saveBotInstructionsEdit(
         requireInstructions(),
@@ -661,7 +773,7 @@ export function createBotProposalService(
       }
       let target: BotRecord | undefined;
       try {
-        target = await validate(record.change, record.proposer);
+        ({ target } = await validate(record.change, record.proposer));
       } catch (error) {
         if (error instanceof BotProposalError && refusalReason(error) !== null)
           await tx
@@ -810,14 +922,30 @@ export function createBotProposalService(
         // now, at the write: a Bot deleted, Bots turned off or the caller's
         // access lost since the call began stores nothing.
         let target: BotRecord | undefined;
+        let routine: BotWakeCheckRoutine | undefined;
         try {
-          target = await validate(change, proposer);
+          ({ target, routine } = await validate(change, proposer));
         } catch (error) {
           // Bots turned off during the reads hide every Bot: say so instead.
           requireEnabled();
           throw error;
         }
         requireEnabled();
+        // CAN-9816: a wake check keeps the routine as it was read here; the
+        // accept writes only while it is still so.
+        let stored: BotProposalChange;
+        if (change.kind !== 'wake_check') stored = change;
+        else if (routine === undefined)
+          throw new BotProposalError('unknown_routine');
+        else
+          stored = {
+            ...change,
+            // Rule S: a digest of the check it replaces, never its text.
+            base: {
+              ifCommandSha256: wakeCheckCommandSha256(routine.ifCommand),
+              definitionSha256: routine.definitionSha256,
+            },
+          };
         // A name, description or avatar change applies only to the Bot its
         // proposer read; a stale revision is refused now, with the current
         // one, so the agent can read the Bot again and propose in the same
@@ -845,7 +973,7 @@ export function createBotProposalService(
           proposer,
           requestKey: scopedKey,
           fingerprint,
-          change,
+          change: stored,
           createdAt: tx.now.toISOString(),
           expiresAt: new Date(
             tx.now.getTime() + BOT_PROPOSAL_TTL_MS,
@@ -863,7 +991,7 @@ export function createBotProposalService(
           standingChoiceFor(
             tx.autoApply,
             target,
-            botProposalStandingScope(change),
+            botProposalStandingScope(stored),
           ) === undefined
         )
           return { proposalId: record.proposalId, applied: null };

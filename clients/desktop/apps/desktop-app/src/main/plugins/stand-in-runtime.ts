@@ -2,7 +2,6 @@ import type {
   HarnessCompatibilityHarness,
   ItemHarnessInstalls,
 } from '@canopy/protocol/plugins';
-import { isCustomizeDiscoveryEnabledInMain } from '../lib/customize-discovery-enabled';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import type { ItemStandInHooks, StagedPlugin } from './harness-installs';
 import {
@@ -38,8 +37,6 @@ async function refresh(
   token: number,
 ): Promise<void> {
   try {
-    // New Customize only, whoever calls (a remote controller too).
-    if (!(await isCustomizeDiscoveryEnabledInMain())) return;
     await refreshPluginStandIn(
       pluginStandInDeps,
       key,

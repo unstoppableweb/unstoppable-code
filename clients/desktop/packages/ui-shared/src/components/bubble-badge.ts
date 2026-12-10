@@ -27,7 +27,8 @@ export const BUBBLE_SURFACE_CLASS = `rounded-xl bg-quaternary px-3 py-2 ${BUBBLE
 /**
  * Flat variant of {@link BUBBLE_SURFACE_CLASS}: the muted fill, with no
  * elevation or hairline, for a chat that sits on a raised surface of its own
- * (the App Advisor panel). The inset stays the same.
+ * (the App Advisor panel), and the gray of a steer the running turn hasn't
+ * taken yet (CAN-7354). The inset stays the same.
  */
 export const BUBBLE_MUTED_SURFACE_CLASS = 'rounded-xl bg-muted px-3 py-2';
 

@@ -764,10 +764,22 @@ function createDesktopSettingsHost(
   };
 }
 
+const NO_SETTINGS_SEARCH_PARAMS: SettingsSearchParams = new URLSearchParams();
+
+/**
+ * Outside Settings there is no settings location to read, so a shared
+ * control's settings links, such as a run's `?workflowWebhook=` link, open
+ * only in Settings (CAN-9848).
+ */
+function useStandaloneSettingsSearchParams(): SettingsSearchParams {
+  return NO_SETTINGS_SEARCH_PARAMS;
+}
+
 /**
  * Settings host ports for one shared settings control shown outside the
- * Settings overlay, such as first run's AI gateway setup. It has no settings
- * store, so only controls that read the client and host ports belong here.
+ * Settings overlay, such as first run's AI gateway setup or a workflow's
+ * Trigger tab webhooks. It has no settings store, so only controls that read
+ * the client and host ports belong here.
  */
 export function useDesktopStandaloneSettingsHost(
   client: AccountOrganizationSettingsClient,
@@ -775,7 +787,10 @@ export function useDesktopStandaloneSettingsHost(
   const webOrigin = useConfiguredWebOrigin();
   const storage = useMemo(createDesktopSettingsSelectionStorage, []);
   return useMemo(
-    () => createDesktopSettingsHost(client, storage, webOrigin),
+    () => ({
+      ...createDesktopSettingsHost(client, storage, webOrigin),
+      useSearchParams: useStandaloneSettingsSearchParams,
+    }),
     [client, storage, webOrigin],
   );
 }

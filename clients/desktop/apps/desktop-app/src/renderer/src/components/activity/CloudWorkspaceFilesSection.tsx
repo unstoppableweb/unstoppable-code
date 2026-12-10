@@ -6,7 +6,11 @@ import {
   type JSX,
 } from 'react';
 import { WorkspaceFilesCard } from '@canopy/ui-app/workspace-files';
-import { HeaderActionButton } from '@canopy/ui-shared/components';
+import {
+  ActivityCardNote,
+  HeaderActionButton,
+  useInActivityCard,
+} from '@canopy/ui-shared/components';
 import {
   AttachmentIcon,
   PlusMediumIcon,
@@ -71,6 +75,7 @@ export function CloudWorkspaceFilesSection({
 }: ActivitySectionRenderProps): JSX.Element {
   const list = useCloudWorkspaceFileList(projectId);
   const chrome = useCloudWorkspaceFilesHeaderChrome(projectId);
+  const inCard = useInActivityCard();
   const workspaceId = webCoreLocalId(projectId);
   const capabilities = useScopeCapabilities({ projectId });
   const writable =
@@ -116,7 +121,11 @@ export function CloudWorkspaceFilesSection({
         ) : undefined
       }
     >
-      {list?.kind === 'unavailable' ? (
+      {list?.kind === 'unavailable' && inCard ? (
+        <ActivityCardNote>
+          Workspace files aren't available for this project.
+        </ActivityCardNote>
+      ) : list?.kind === 'unavailable' ? (
         <p className="text-xs fg-secondary">
           Workspace files aren't available for this project.
         </p>
@@ -133,6 +142,7 @@ export function CloudWorkspaceFilesSection({
             id: row.id,
             name: row.name,
             meta: `${formatByteSize(row.sizeBytes)} · Added ${formatDate(row.createdAt)}`,
+            size: formatByteSize(row.sizeBytes),
             ...(row.versionId === undefined
               ? {}
               : { versionId: row.versionId }),

@@ -1,8 +1,28 @@
 import { execFile, spawn } from 'node:child_process';
+import { realpath } from 'node:fs/promises';
 import { posix, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { app, shell, type HandlerDetails } from 'electron';
+import {
+  getEnhancedEnv,
+  getLoginShellPath,
+} from '@canopy/execution-engine/pipelines/config-paths';
+import { linuxExecutable } from './linux-desktop-files';
+import { linuxDesktopEntryId } from './linux-desktop-identity';
+import {
+  resolveLinuxBrowserTarget,
+  snapLaunchArgs,
+  type LinuxSnapBrowserOptions,
+} from './linux-default-browser';
+import {
+  captureSnapPageSource,
+  stageSnapBrowserPage,
+  SnapPageTooLargeError,
+  verifySnapPageSource,
+  type SnapPageStagingOptions,
+  type SnapPageSource,
+} from './linux-snap-page-staging';
 import { isE2eBuild } from './e2e-gate';
 import { getE2eExternalOpenCaptureUrl } from './e2e-mock-control-plane';
 import { logMainProcessError } from './main-process-logging';
@@ -179,7 +199,10 @@ export function openExternalGuarded(url: string): Promise<void> {
 }
 
 const NO_DEFAULT_WEB_BROWSER_MESSAGE =
-  "Couldn't find a default web browser to open this file.";
+  "Couldn't open this file in a web browser. Set a default web browser in your system settings, then try again.";
+// A smaller folder fixes a copy-limit refusal; changing the default browser does not.
+const SNAP_PAGE_TOO_LARGE_MESSAGE =
+  "This page's folder is too large to open in your web browser. Move the page to a smaller folder, then try again.";
 // Resolve the http(s) handler rather than the file type's handler, which may
 // be an editor or preview app. Same probe shape as default-browser
 // registration.
@@ -271,14 +294,162 @@ async function openFileInWindowsWebBrowser(href: string): Promise<void> {
   await spawnWindowsBrowser(edgeExePath, href);
 }
 
+function linuxChildEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...getEnhancedEnv({ includeCanopySecrets: false, environment: false }),
+    PATH: getLoginShellPath(),
+  };
+  delete env.CHROME_DESKTOP;
+  return env;
+}
+
+const LINUX_PROBE_TIMEOUT_MS = 5000;
+const LINUX_PROBE_MAX_OUTPUT_BYTES = 4096;
+
+/**
+ * Run an `xdg-mime` probe in its own process group. xdg-mime is a shell
+ * script that starts desktop helpers, so a timeout or oversized output kills
+ * the whole group rather than leaving those helpers running. Resolves to the
+ * probe's output, or '' when it fails.
+ */
+function runLinuxProbe(
+  command: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+): Promise<string> {
+  return new Promise<string>((resolve) => {
+    const child = spawn(command, args, {
+      detached: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      env,
+    });
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    let settled = false;
+    const finish = (output: string, killGroup: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (killGroup && child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch (error) {
+          // ESRCH: the group already exited.
+          if (
+            !(error instanceof Error && 'code' in error) ||
+            error.code !== 'ESRCH'
+          )
+            logMainProcessError('Failed to stop the xdg-mime probe', error);
+        }
+      }
+      child.stdout?.destroy();
+      resolve(output);
+    };
+    const timer = setTimeout(() => finish('', true), LINUX_PROBE_TIMEOUT_MS);
+    child.stdout?.on('data', (chunk: Buffer) => {
+      bytes += chunk.length;
+      if (bytes > LINUX_PROBE_MAX_OUTPUT_BYTES) finish('', true);
+      else chunks.push(chunk);
+    });
+    child.once('error', () => finish('', true));
+    child.once('close', (code) =>
+      finish(code === 0 ? Buffer.concat(chunks).toString('utf8') : '', false),
+    );
+  });
+}
+
+async function queryLinuxDefaultBrowserId(
+  probe: string,
+  env: NodeJS.ProcessEnv,
+): Promise<string> {
+  for (const scheme of ['https', 'http']) {
+    const output = await runLinuxProbe(
+      probe,
+      ['query', 'default', `x-scheme-handler/${scheme}`],
+      env,
+    );
+    const first = output.split(/\r?\n/, 1)[0];
+    if (/^[A-Za-z0-9][A-Za-z0-9._+-]*\.desktop$/.test(first)) return first;
+  }
+  throw new Error('No Linux HTTP(S) browser association.');
+}
+
+function spawnLinuxBrowser(
+  command: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const child = spawn(command, args, {
+      detached: true,
+      stdio: 'ignore',
+      env,
+    });
+    child.once('error', reject);
+    child.once('spawn', () => {
+      child.unref();
+      resolve();
+    });
+  });
+}
+
+export async function openFileInLinuxWebBrowser(
+  fileUrl: URL,
+  options: {
+    readonly source?: SnapPageSource;
+    readonly snap?: LinuxSnapBrowserOptions;
+    readonly staging?: SnapPageStagingOptions;
+  } = {},
+): Promise<void> {
+  const requestedPath = fileURLToPath(fileUrl);
+  const source = options.source ?? (await captureSnapPageSource(requestedPath));
+  const probe = await linuxExecutable('xdg-mime');
+  if (!probe) throw new Error('xdg-mime is unavailable.');
+  const env = linuxChildEnv();
+  const desktopId = await queryLinuxDefaultBrowserId(probe.command, env);
+  const target = await resolveLinuxBrowserTarget(
+    {
+      desktopId,
+      ownDesktopId: linuxDesktopEntryId(),
+      absolutePath: source.page,
+    },
+    options.snap,
+  );
+  if (target.kind === 'native') {
+    // Browser discovery is async, so re-check the binding right before the
+    // native browser opens the canonical path by name.
+    if ((await realpath(requestedPath)) !== source.page)
+      throw new Error('The requested page no longer resolves to its source.');
+    await verifySnapPageSource(source);
+    await spawnLinuxBrowser(target.command, target.args, env);
+  } else
+    await stageSnapBrowserPage(target.snapName, source.page, {
+      ...options.staging,
+      source,
+      handoff: (stagedPath): Promise<void> =>
+        spawnLinuxBrowser(
+          target.command,
+          snapLaunchArgs(target, stagedPath),
+          env,
+        ),
+    });
+}
+
 /**
  * Open a local `file:` page in the user's default web browser, never in the
- * file type's registered handler. Fails closed: no `file:` URL is ever handed
+ * file type's registered handler. Linux snap browsers receive a bounded copy
+ * under their own snap data directory. Fails closed: no `file:` URL is ever handed
  * to `shell.openExternal` or `shell.openPath`. Callers must already have bound
- * the URL to a page the user loaded; this only re-checks the scheme.
+ * the URL to a page the user loaded; this only re-checks the scheme. On Linux
+ * the page is bound to its canonical source after the E2E capture check, and
+ * `authorizeSourcePath` re-checks that canonical path. Its errors are rethrown
+ * unchanged so a denial stays distinct from a launch failure.
  */
 export async function openFileInDefaultWebBrowser(
   fileUrl: string,
+  options: {
+    readonly authorizeSourcePath?: (canonicalPath: string) => Promise<void>;
+  } = {},
 ): Promise<void> {
   let parsed: URL;
   try {
@@ -290,18 +461,33 @@ export async function openFileInDefaultWebBrowser(
   const capture = captureE2eExternalOpen(parsed.href);
   if (capture) return capture;
   const os = hostOperatingSystem();
-  if (os !== 'darwin' && os !== 'win32') throw noDefaultWebBrowserError();
+  if (os !== 'darwin' && os !== 'win32' && os !== 'linux')
+    throw noDefaultWebBrowserError();
+  let source: SnapPageSource | undefined;
+  if (os === 'linux') {
+    try {
+      source = await captureSnapPageSource(fileURLToPath(parsed));
+    } catch (error) {
+      throw fileBrowserLaunchError(error);
+    }
+    await options.authorizeSourcePath?.(source.page);
+  }
   try {
     if (os === 'darwin') {
       await openFileInMacWebBrowser(parsed);
+    } else if (os === 'linux') {
+      await openFileInLinuxWebBrowser(parsed, { source });
     } else {
       await openFileInWindowsWebBrowser(parsed.href);
     }
   } catch (error) {
-    logMainProcessError(
-      'Failed to open a local file in the web browser',
-      error,
-    );
-    throw noDefaultWebBrowserError();
+    throw fileBrowserLaunchError(error);
   }
+}
+
+function fileBrowserLaunchError(error: unknown): Error {
+  logMainProcessError('Failed to open a local file in the web browser', error);
+  return error instanceof SnapPageTooLargeError
+    ? new Error(SNAP_PAGE_TOO_LARGE_MESSAGE)
+    : noDefaultWebBrowserError();
 }

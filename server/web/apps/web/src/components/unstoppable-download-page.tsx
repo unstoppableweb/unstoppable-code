@@ -13,7 +13,6 @@ import {
   ControlButton,
   CopyStatusRegion,
   Notice,
-  TextLink,
   useAnnouncedCopy,
 } from '@canopy/ui-shared/components';
 import {
@@ -193,16 +192,15 @@ function VersionEyebrow({
       )}
       {releasesUrl !== null && (
         <span className={styles.badgeLink}>
-          <TextLink
+          <a
             data-dd-action-name="Open all releases"
             href={releasesUrl}
             rel="noopener noreferrer"
             target="_blank"
-            variant="inherited"
           >
             All versions
             <ArrowUpRightIcon aria-hidden size="xs" />
-          </TextLink>
+          </a>
         </span>
       )}
     </p>
@@ -283,15 +281,14 @@ function NoteLink({
 }): JSX.Element {
   return (
     <span className={styles.noteLink}>
-      <TextLink
+      <a
         data-dd-action-name={actionName}
         href={href}
         rel={external ? 'noopener noreferrer' : undefined}
         target={external ? '_blank' : undefined}
-        variant="inherited"
       >
         <span className={styles.underline}>{children}</span>
-      </TextLink>
+      </a>
     </span>
   );
 }
@@ -323,7 +320,7 @@ function Row({
 }): JSX.Element {
   return (
     <li className={styles.row} data-testid={testId}>
-      <TextLink
+      <a
         aria-label={ariaLabel}
         data-dd-action-name={actionName}
         data-kind={kind}
@@ -331,7 +328,6 @@ function Row({
         onClick={onClick}
         rel={external ? 'noopener noreferrer' : undefined}
         target={external ? '_blank' : undefined}
-        variant="inherited"
       >
         <span className={styles.rowLabel}>{label}</span>
         {kind === 'download' ? (
@@ -339,7 +335,7 @@ function Row({
         ) : (
           <ArrowUpRightIcon aria-hidden size="md" />
         )}
-      </TextLink>
+      </a>
     </li>
   );
 }

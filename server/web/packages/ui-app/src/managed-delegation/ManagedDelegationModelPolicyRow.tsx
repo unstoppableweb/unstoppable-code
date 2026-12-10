@@ -263,8 +263,8 @@ export function ManagedDelegationModelPolicyRow({
     >
       <Stack gap="group">
         {delegationOff ? (
-          <Notice role="none" intent="neutral" title="Delegation is off.">
-            These choices apply when delegation is enabled.
+          <Notice role="none" intent="neutral" title="Helper agents are off.">
+            These choices apply when helper agents are on.
           </Notice>
         ) : null}
         {!allowed ? (

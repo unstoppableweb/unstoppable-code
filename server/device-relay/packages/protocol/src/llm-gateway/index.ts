@@ -232,6 +232,13 @@ export type CanopyProxyErrorCode =
   | 'guest_model_not_allowed'
   | 'model_locked'
   | 'invalid_request'
+  /**
+   * Desktop only, never sent by the hosted proxy (CAN-9084): the harness side
+   * of the local loopback closed mid-stream while the gateway was still
+   * sending, so something on the computer running the chat (a proxy, VPN or
+   * security app) cut the connection.
+   */
+  | 'local_connection_interrupted'
   | 'no_billing_source'
   | 'proxy_internal_error'
   | 'session_budget_exhausted'
@@ -258,6 +265,7 @@ const PROXY_ERROR_CODES: ReadonlySet<string> = new Set([
   'guest_model_not_allowed',
   'model_locked',
   'invalid_request',
+  'local_connection_interrupted',
   'no_billing_source',
   'proxy_internal_error',
   'session_budget_exhausted',

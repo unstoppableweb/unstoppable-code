@@ -21,6 +21,7 @@ import {
 } from '@canopy/protocol/remote-control/shell';
 import { codexAgentState } from './agent-block-state';
 import type { TurnSummaryCounts } from '@canopy/desktop-shared/lib/turn-utils';
+import { RECENT_STEP_COUNT } from '@canopy/protocol/chat-detail';
 import {
   isAskUserQuestionToolName,
   SHOW_VISUAL_TOOL_ALIASES,
@@ -80,9 +81,6 @@ export function stepPieceOf(message: DisplayMessage): StepPiece {
     }
   );
 }
-
-/** Steps the live step window shows while a turn is still running. */
-export const LIVE_STEP_WINDOW_SIZE = 3;
 
 /** Thinking counts as a step once it has text; an empty shell does not. */
 function isThinkingStep(block: DisplayBlock): block is ThinkingBlock {
@@ -431,7 +429,7 @@ function trimmedFrom(message: DisplayMessage, from: number): DisplayMessage {
  */
 export function liveStepWindow(
   messages: readonly DisplayMessage[],
-  size: number = LIVE_STEP_WINDOW_SIZE,
+  size: number = RECENT_STEP_COUNT,
 ): DisplayMessage[] {
   let remaining = size;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -459,7 +457,7 @@ export function liveStepWindow(
  */
 export function stepsBeforeLiveWindow(
   messages: readonly DisplayMessage[],
-  size: number = LIVE_STEP_WINDOW_SIZE,
+  size: number = RECENT_STEP_COUNT,
 ): DisplayMessage[] {
   let remaining = size;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -507,6 +505,8 @@ export const TURN_COUNT_KINDS: Record<
   read: 'read',
   readLines: 'read',
   writeEdit: 'edit',
+  // The plan comment tools (RespondToComment and friends), not a written
+  // plan: the run line counts them as tools too.
   plan: 'other',
   fileEdit: 'edit',
   fileAdd: 'edit',
@@ -514,15 +514,16 @@ export const TURN_COUNT_KINDS: Record<
   search: 'search',
   grep: 'search',
   web: 'web',
-  agent: 'other',
-  workflow: 'other',
+  // Helper agents and workflows read as agents, as the run line counts them.
+  agent: 'agent',
+  workflow: 'agent',
   tasks: 'tasks',
   taskStop: 'other',
   skills: 'other',
   monitor: 'other',
   claude: 'other',
   scheduleWakeup: 'other',
-  askUser: 'other',
+  askUser: 'question',
   scriptOutput: 'command',
   watcher: 'other',
   canopy: 'other',

@@ -38,8 +38,12 @@
 // ---------------------------------------------------------------------------
 
 import 'server-only';
+import type {
+  ChannelAmbientLimits,
+  ChannelAmbientReservation,
+} from '@/lib/messaging-channels/core/ports';
 import type { SlackDispatchSource } from './dispatch-store';
-import type { SlackEventKey } from './event-store';
+import type { SlackEventKey, SlackMessageOwner } from './event-store';
 
 /** What the one final post is. */
 export type SlackReplyFinalKind =
@@ -190,6 +194,8 @@ export interface SlackReplyRow extends SlackEventKey {
   readonly finalMessageTs: string | null;
   readonly approvalReservedAt: Date | null;
   readonly approvalPostedAt: Date | null;
+  /** When a follow-up's pending mark was added (CAN-9846). */
+  readonly pendingMarkedAt: Date | null;
   /** Set when the final reply promised a result a watcher brings back. */
   readonly resultExpectedAt: Date | null;
   readonly resultMessageId: string | null;
@@ -205,6 +211,10 @@ export interface SlackReplyRow extends SlackEventKey {
   readonly senderTeamId: string | null;
   /** From the event: the Enterprise Grid id; null outside Enterprise Grid. */
   readonly enterpriseId: string | null;
+  /** From the event: an ambient row's owner (CAN-9801); null otherwise. */
+  readonly owner: SlackMessageOwner | null;
+  /** From the event: Slack's `event_time` of the message. */
+  readonly eventTime: Date;
   /** Null on a row that never tracked its work. */
   readonly trackingState: SlackTrackingState | null;
   readonly trackingStartedAt: Date | null;
@@ -262,6 +272,17 @@ export interface SlackReplyStore {
     kind: SlackReplyFinalKind,
     now: Date,
   ): Promise<SlackReplyFinalReservation>;
+  /**
+   * Reserves an ambient row's final reply slot (CAN-9801) only while every
+   * ambient gate holds, under one lock per channel; see
+   * `ChannelReplyStore.reserveAmbientFinal`.
+   */
+  reserveAmbientFinal(
+    key: SlackEventKey,
+    token: string,
+    limits: ChannelAmbientLimits,
+    now: Date,
+  ): Promise<ChannelAmbientReservation>;
   /** Moves an unconfirmed reservation to `now`, right before a re-send. */
   restampFinal(
     key: SlackEventKey,
@@ -295,6 +316,12 @@ export interface SlackReplyStore {
     token: string,
     reservedAt: Date,
   ): Promise<SlackReplyWrite>;
+  /** Records a follow-up's pending mark before it is added (CAN-9846). */
+  reservePendingMark(
+    key: SlackEventKey,
+    token: string,
+    now: Date,
+  ): Promise<SlackReplyApprovalReservation>;
   /** Marks the row as waiting for a result after its final reply. */
   expectResult(
     key: SlackEventKey,

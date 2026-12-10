@@ -1,5 +1,9 @@
 import { useState, type JSX, type ReactNode } from 'react';
 import {
+  ActivityCardItem,
+  ActivityCardLinkAction,
+  ActivityCardNote,
+  ActivityCardState,
   DelayedLoadingPlaceholder,
   EmptyState,
   ErrorBanner,
@@ -8,8 +12,11 @@ import {
   RowActionButton,
   RowActionTray,
   Skeleton,
+  useInActivityCard,
+  type ActionMenuItem,
 } from '@canopy/ui-shared/components';
-import { MentionIcon } from '@canopy/ui-shared/icons';
+import { FileTypeIcon, MentionIcon } from '@canopy/ui-shared/icons';
+import { ActivityCardRowMenu } from './ActivityCardRowMenu';
 import {
   AttachmentIcon,
   DownloadIcon,
@@ -24,6 +31,8 @@ export interface WorkspaceFilesListRow {
   readonly name: string;
   /** The line under the name. */
   readonly meta: string;
+  /** The file's size alone (`2.1 MB`), the Activity card's fact. */
+  readonly size?: string;
   /** Its saved copy is gone; the row says so. */
   readonly unavailable?: boolean;
 }
@@ -136,6 +145,31 @@ export function WorkspaceFilesList({
   onRemove,
 }: WorkspaceFilesListProps): JSX.Element {
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  const inCard = useInActivityCard();
+  if (inCard) {
+    return (
+      <WorkspaceFilesCardRows
+        phase={phase}
+        rows={rows}
+        onRetry={onRetry}
+        emptySubtitle={emptySubtitle}
+        notice={notice}
+        error={error}
+        busy={busy}
+        busyLabel={busyLabel}
+        afterError={afterError}
+        confirmingId={confirmingId}
+        onConfirmingChange={setConfirmingId}
+        {...(onOpen === undefined ? {} : { onOpen })}
+        {...(onMention === undefined ? {} : { onMention })}
+        {...(onDownload === undefined ? {} : { onDownload })}
+        {...(onReplace === undefined ? {} : { onReplace })}
+        {...(onRemove === undefined ? {} : { onRemove })}
+      >
+        {children}
+      </WorkspaceFilesCardRows>
+    );
+  }
   const hasActions =
     onOpen !== undefined ||
     onMention !== undefined ||
@@ -280,6 +314,170 @@ export function WorkspaceFilesList({
           );
         })}
       </ul>
+    </div>
+  );
+}
+
+/**
+ * The list inside the Activity card: one plain row per file (its type icon,
+ * name and size, or `Unavailable`), Show more past five. A click opens the
+ * file where the host can; Mention, Download, Replace and Remove are on the
+ * row's right-click menu, and Remove asks on the row before it runs.
+ */
+function WorkspaceFilesCardRows({
+  phase,
+  rows,
+  onRetry,
+  emptySubtitle,
+  notice,
+  error,
+  busy,
+  busyLabel,
+  children,
+  afterError,
+  confirmingId,
+  onConfirmingChange,
+  onOpen,
+  onMention,
+  onDownload,
+  onReplace,
+  onRemove,
+}: Omit<WorkspaceFilesListProps, 'error' | 'busy'> & {
+  readonly error: string | null;
+  readonly busy: boolean;
+  readonly confirmingId: string | null;
+  readonly onConfirmingChange: (id: string | null) => void;
+}): JSX.Element {
+  const visible = rows;
+  return (
+    <div className="flex flex-col" data-testid="remote-control-workspace-files">
+      {children}
+      {phase === 'loading' ? (
+        <ActivityCardNote testId="workspace-files-skeleton">
+          Loading workspace files…
+        </ActivityCardNote>
+      ) : null}
+      {phase === 'error' ? (
+        <ActivityCardItem
+          label="Couldn't load workspace files."
+          actions={
+            <ActivityCardLinkAction onClick={onRetry}>
+              Try again
+            </ActivityCardLinkAction>
+          }
+        />
+      ) : null}
+      {notice}
+      {phase === 'ready' && rows.length === 0 && notice == null ? (
+        <ActivityCardNote>
+          No shared files yet. {emptySubtitle}
+        </ActivityCardNote>
+      ) : null}
+      {error === null ? null : (
+        <ActivityCardNote tone="warning">{error}</ActivityCardNote>
+      )}
+      {afterError}
+      {busy && busyLabel !== undefined ? (
+        <p role="status" className="sr-only">
+          {busyLabel}
+        </p>
+      ) : null}
+      {visible.map((row) => {
+        const confirming = confirmingId === row.id && onRemove !== undefined;
+        const items: ActionMenuItem[] = [
+          ...(onMention === undefined
+            ? []
+            : [
+                {
+                  key: 'mention',
+                  label: 'Mention in chat',
+                  icon: <MentionIcon />,
+                  testId: 'workspace-file-mention',
+                  onSelect: (): void => onMention(row.id),
+                },
+              ]),
+          ...(onDownload === undefined
+            ? []
+            : [
+                {
+                  key: 'download',
+                  label: 'Download',
+                  icon: <DownloadIcon size={12} />,
+                  testId: 'workspace-file-download',
+                  onSelect: (): void => onDownload(row.id),
+                },
+              ]),
+          ...(onReplace === undefined
+            ? []
+            : [
+                {
+                  key: 'replace',
+                  label: 'Replace',
+                  icon: <PlusMediumIcon size={12} />,
+                  disabled: busy,
+                  testId: 'workspace-file-replace',
+                  onSelect: (): void => onReplace(row.id),
+                },
+              ]),
+          ...(onRemove === undefined
+            ? []
+            : [
+                {
+                  key: 'remove',
+                  label: 'Remove',
+                  icon: <TrashIcon size={12} />,
+                  tone: 'destructive' as const,
+                  separatorBefore: true,
+                  disabled: busy,
+                  testId: 'workspace-file-remove',
+                  onSelect: (): void => onConfirmingChange(row.id),
+                },
+              ]),
+        ];
+        return (
+          <div
+            key={row.id}
+            data-testid="workspace-file-row"
+            data-file-id={row.id}
+          >
+            <ActivityCardRowMenu items={items}>
+              <ActivityCardItem
+                icon={<FileTypeIcon filename={row.name} size="sm" />}
+                label={row.name}
+                title={row.name}
+                {...(onOpen === undefined
+                  ? {}
+                  : { onClick: (): void => onOpen(row.id) })}
+                actions={
+                  confirming && onRemove !== undefined ? (
+                    <InlineDeleteConfirm
+                      onConfirm={(): void => {
+                        void onRemove(row.id).then((removed) => {
+                          if (removed) onConfirmingChange(null);
+                        });
+                      }}
+                      onCancel={(): void => onConfirmingChange(null)}
+                      deleting={busy}
+                      confirmTestId="workspace-file-remove-confirm"
+                      cancelTestId="workspace-file-remove-cancel"
+                      focusRing
+                      autoFocusConfirm
+                    />
+                  ) : undefined
+                }
+              >
+                {confirming ? null : row.unavailable === true ? (
+                  <ActivityCardState tone="warning">
+                    Unavailable
+                  </ActivityCardState>
+                ) : row.size === undefined ? null : (
+                  <ActivityCardState>{row.size}</ActivityCardState>
+                )}
+              </ActivityCardItem>
+            </ActivityCardRowMenu>
+          </div>
+        );
+      })}
     </div>
   );
 }

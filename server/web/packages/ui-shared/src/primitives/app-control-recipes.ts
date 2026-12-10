@@ -58,10 +58,12 @@ export const APP_CONTROL_RECIPES = {
     'focus-ring flex w-full min-w-0 items-center gap-2.5 rounded-row px-2 py-2 text-left hover:bg-subtle aria-expanded:bg-subtle pointer-coarse:min-h-11',
   'sidebar-account-picker':
     'focus-ring flex h-full min-w-0 flex-1 items-center gap-2 rounded-row text-left',
+  // `aria-current="page"`: the switcher stands for the page on screen (its
+  // context's Timeline, Statistics or Digests), with a selected row's fill.
   'sidebar-context-picker-row':
-    'focus-ring flex h-8 w-full min-w-0 items-center gap-2 overflow-hidden whitespace-nowrap rounded-row px-2 text-left text-s font-normal fg-primary hover:bg-subtle disabled:cursor-not-allowed disabled:opacity-40 pointer-coarse:min-h-11',
+    'focus-ring flex h-8 w-full min-w-0 items-center gap-2 overflow-hidden whitespace-nowrap rounded-row px-2 text-left text-s font-normal fg-primary hover:bg-subtle aria-[current=page]:bg-muted disabled:cursor-not-allowed disabled:opacity-40 pointer-coarse:min-h-11',
   'sidebar-context-picker-top':
-    'focus-ring flex h-8 w-full min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap rounded-row py-0 pl-1 pr-2 text-left text-m font-bold fg-primary hover:bg-subtle focus-visible:bg-subtle aria-expanded:bg-subtle disabled:cursor-not-allowed disabled:opacity-40 pointer-coarse:min-h-11',
+    'focus-ring flex h-8 w-full min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap rounded-row py-0 pl-1 pr-2 text-left text-m font-bold fg-primary hover:bg-subtle focus-visible:bg-subtle aria-expanded:bg-subtle aria-[current=page]:bg-muted disabled:cursor-not-allowed disabled:opacity-40 pointer-coarse:min-h-11',
   'sidebar-project-reorder':
     'focus-ring relative inline-flex h-5 w-5 shrink-0 cursor-default items-center justify-center rounded-md',
   'sidebar-section-disclosure':

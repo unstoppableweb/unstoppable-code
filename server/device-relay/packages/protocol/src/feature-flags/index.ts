@@ -137,12 +137,15 @@ export const CLIENT_FEATURE_FLAGS = {
   },
   canopyDesktopLabsCustomizeDiscovery: {
     key: 'canopy-desktop-labs-customize-discovery',
-    // Off until opted in: Customize keeps its current tabs (CAN-6809).
+    // No reader: New Customize graduated (CAN-9812) and has no Labs entry.
+    // Kept registered so remote-control protocol 32 feature-flag snapshots
+    // stay readable; retire it with the next protocol bump.
     launchDarklyDisabledDefaultValue: 'offered',
     launchDarklyEnabledUnavailableValue: 'offered',
     localOnlyDefaultValue: 'offered',
     ownership: 'both',
-    description: 'Availability of the New Customize Labs experiment.',
+    description:
+      'Retired New Customize Labs experiment (graduated); no longer read.',
   },
   canopyDesktopLabsSteerByDefault: {
     key: 'canopy-desktop-labs-steer-by-default',

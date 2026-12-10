@@ -32,6 +32,7 @@ import {
   createSlackRepliesNoteBinding,
 } from './replies-budget';
 import {
+  addReaction,
   findKeyedBotMessage,
   postMessage,
   removeReaction,
@@ -101,6 +102,7 @@ export function createSlackReplyConsumer(
       },
       setAgentSessionStatus: (token, target) =>
         setAgentSessionStatus(token, target, slackOptions),
+      addReaction: (token, target) => addReaction(token, target, slackOptions),
       removeReaction: (token, target) =>
         removeReaction(token, target, slackOptions),
     },

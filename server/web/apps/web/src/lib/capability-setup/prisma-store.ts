@@ -14,6 +14,7 @@ import { resolveTrackedWorkspaceAccess } from '@/lib/tracked-workspaces/tracked-
 import { isUuid } from '@/lib/uuid';
 import { visibleMembershipWhere } from '@/lib/teams/personal-organization';
 import { Prisma } from '../../../generated/client';
+import { CAPABILITY_SETUP_SUGGESTED_BOT_CANDIDATE_LIMIT } from '@canopy/protocol/canopy-core';
 import { listConnectionStatuses } from '@/lib/mcp-connections/service';
 import { connectionBrandListsServer } from '@/lib/capabilities/connection-brand-eligibility';
 import {
@@ -262,6 +263,23 @@ export function createPrismaCapabilitySetupStore(
       return membership?.role ?? null;
     },
 
+    async lockRole(organizationId, userId) {
+      // Only a transaction holds the rows until its write commits. The
+      // organization row comes first: the first defaults insert takes its
+      // key-share lock for the foreign key, and a demotion locks it before
+      // the membership row, so every path takes them in that order.
+      await db.$queryRaw`
+        SELECT id FROM organizations WHERE id = ${organizationId} FOR KEY SHARE`;
+      const rows = await db.$queryRaw<{ role: string }[]>`
+        SELECT role FROM organization_users
+        WHERE organization_id = ${organizationId} AND user_id = ${userId}
+        FOR SHARE`;
+      const role = rows[0]?.role;
+      if (role === 'OWNER' || role === 'ADMIN' || role === 'MEMBER')
+        return role;
+      return null;
+    },
+
     async projectAccess(userId, projectExternalId) {
       const actor = { id: userId };
       const [read, administer] = await Promise.all([
@@ -305,6 +323,7 @@ export function createPrismaCapabilitySetupStore(
           items: true,
           connectorItems: true,
           recommendedConnectorItems: true,
+          suggestedBotItems: true,
           revision: true,
         },
       });
@@ -313,9 +332,59 @@ export function createPrismaCapabilitySetupStore(
           items: [],
           connectorItems: [],
           recommendedConnectorItems: [],
+          suggestedBotItems: [],
           revision: 0,
         }
       );
+    },
+
+    async organizationBots(organizationId, viewer, refs) {
+      const wanted = refs?.filter((ref) => isUuid(ref.botId));
+      if (wanted !== undefined && wanted.length === 0) return [];
+      // One statement decides which Bots a caller sees (CAN-9817):
+      // rule K joins the caller's membership row, so a membership revoked
+      // after an earlier role check, even in another statement of the same
+      // request, returns no Bot; rule S matches each ref's share version, so
+      // a Bot whose share stopped, moved or started again since the ref was
+      // approved is not returned for it.
+      const rows = await db.customBot.findMany({
+        where: {
+          ownerType: 'ORGANIZATION',
+          ownerOrganizationId: organizationId,
+          ownerOrganization: {
+            deletedAt: null,
+            users: {
+              some: viewer.editor
+                ? { userId: viewer.userId, role: { in: ['OWNER', 'ADMIN'] } }
+                : { userId: viewer.userId },
+            },
+          },
+          ...(wanted === undefined
+            ? {}
+            : {
+                OR: wanted.map((ref) => ({
+                  externalId: ref.botId,
+                  shareVersion: ref.shareVersion,
+                })),
+              }),
+        },
+        orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
+        take: wanted?.length ?? CAPABILITY_SETUP_SUGGESTED_BOT_CANDIDATE_LIMIT,
+        select: {
+          externalId: true,
+          name: true,
+          description: true,
+          contentHash: true,
+          shareVersion: true,
+        },
+      });
+      return rows.map((row) => ({
+        id: row.externalId,
+        name: row.name,
+        description: row.description,
+        contentHash: row.contentHash,
+        shareVersion: row.shareVersion,
+      }));
     },
 
     async writeDefaults(organizationId, defaults, expectedRevision, userId) {
@@ -337,6 +406,7 @@ export function createPrismaCapabilitySetupStore(
         items: [...defaults.items],
         connectorItems: [...defaults.connectorItems],
         recommendedConnectorItems: [...defaults.recommendedConnectorItems],
+        suggestedBotItems: [...defaults.suggestedBotItems],
         updatedByUserId: userId,
       };
       const updated = await db.organizationCapabilityDefaults.updateMany({

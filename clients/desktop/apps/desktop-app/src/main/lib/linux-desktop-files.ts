@@ -163,3 +163,21 @@ export async function linuxExecutable(
   }
   return undefined;
 }
+
+export function desktopValues(raw: string): Map<string, string> {
+  const values = new Map<string, string>();
+  let inEntry = false;
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('[')) {
+      inEntry = trimmed === '[Desktop Entry]';
+      continue;
+    }
+    if (!inEntry || trimmed.startsWith('#')) continue;
+    const match = /^([A-Za-z0-9-]+(?:\[[A-Za-z0-9_@.-]+\])?)\s*=(.*)$/.exec(
+      trimmed,
+    );
+    if (match) values.set(match[1], match[2].trim());
+  }
+  return values;
+}

@@ -1089,6 +1089,12 @@ async function includePipelineDiagnostics(
     });
     return;
   }
+  // Only a size-limited collection needs the budget; an unbounded one (a
+  // direct download, the legacy first attempts) keeps every execution.
+  if (builder.bounded) {
+    await includeBudgetedPipelineExecutions(builder, executionsDir, entries);
+    return;
+  }
 
   await Promise.all(
     entries.map(async (entry) => {
@@ -1119,6 +1125,114 @@ async function includePipelineDiagnostics(
       }
     }),
   );
+}
+
+/**
+ * Saved pipeline executions, each a state file and an output folder, share
+ * these budgets. Every saved run of a busy install reaches gigabytes and a
+ * hundred thousand files, past the bounded archive's expanded and entry
+ * limits, which failed every diagnostics preview from the Pipelines page, so
+ * the newest executions fill it.
+ */
+const PIPELINE_EXECUTIONS_BUDGET_BYTES = 16 * 1024 * 1024;
+const PIPELINE_EXECUTIONS_BUDGET_FILES = 1000;
+
+/**
+ * Whole executions, newest first by start time, inside the pipeline budgets.
+ * A state file is charged at its sanitized size, and an output folder for
+ * exactly the files the archive would admit: the same `addDirectoryIfSafe`
+ * call runs on an unbounded probe builder, as for the observability logs. Once
+ * an execution does not fit, it and every older one are left out and listed
+ * as too large, so the bundle carries an unbroken run of complete recent
+ * executions. State files that do not parse as an execution and folders
+ * without a state file come after every dated execution, by name.
+ */
+async function includeBudgetedPipelineExecutions(
+  builder: FeedbackBundleBuilder,
+  executionsDir: string,
+  entries: Dirent<string>[],
+): Promise<void> {
+  const dataDir = getDataDir();
+  const stateFiles = new Set<string>();
+  const folders = new Set<string>();
+  for (const entry of entries) {
+    if (entry.isFile() && entry.name === 'index.json') {
+      await builder.addFileIfSafe(
+        join(executionsDir, entry.name),
+        posix.join('pipeline-executions', entry.name),
+        { sourceRoot: dataDir },
+      );
+    } else if (entry.isFile() && entry.name.endsWith('.json')) {
+      stateFiles.add(entry.name.slice(0, -'.json'.length));
+    } else if (entry.isDirectory()) {
+      folders.add(entry.name);
+    }
+  }
+  const names = new Set<string>();
+  for (const snapshot of await readPipelineExecutionSnapshots())
+    names.add(snapshot.executionDirName);
+  for (const name of [...stateFiles, ...folders].sort()) names.add(name);
+
+  let usedBytes = 0;
+  let usedFiles = 0;
+  let full = false;
+  for (const name of names) {
+    const statePath = join(executionsDir, `${name}.json`);
+    const stateZipPath = posix.join('pipeline-executions', `${name}.json`);
+    const folderPath = join(executionsDir, name);
+    const folderZipPath = posix.join('pipeline-executions', name);
+    const hasState = stateFiles.has(name);
+    const hasFolder = folders.has(name);
+    if (!full) {
+      // null: unreadable, recorded as such when its execution fits.
+      const state = hasState
+        ? await readSanitizedPipelineExecutionState(statePath)
+        : undefined;
+      const stateBytes =
+        state === undefined || state === null
+          ? 0
+          : Buffer.byteLength(`${JSON.stringify(state, null, 2)}\n`, 'utf8');
+      let bytes = stateBytes;
+      let files = stateBytes > 0 ? 1 : 0;
+      if (hasFolder) {
+        // The folder itself takes an archive entry even when it admits no
+        // file, so an empty folder still counts toward the file budget.
+        files += 1;
+        const probe = new FeedbackBundleBuilder();
+        await probe.addDirectoryIfSafe(
+          folderPath,
+          folderZipPath,
+          { sourceRoot: dataDir },
+          'process-output',
+        );
+        for (const size of probe.includedFileSizes().values()) {
+          bytes += size;
+          files += 1;
+        }
+      }
+      if (
+        usedBytes + bytes <= PIPELINE_EXECUTIONS_BUDGET_BYTES &&
+        usedFiles + files <= PIPELINE_EXECUTIONS_BUDGET_FILES
+      ) {
+        usedBytes += bytes;
+        usedFiles += files;
+        if (state === null) builder.recordSkipped(stateZipPath, 'inaccessible');
+        else if (state !== undefined)
+          builder.addGeneratedJson(stateZipPath, state);
+        if (hasFolder)
+          await builder.addDirectoryIfSafe(
+            folderPath,
+            folderZipPath,
+            { sourceRoot: dataDir },
+            'process-output',
+          );
+        continue;
+      }
+      full = true;
+    }
+    if (hasState) builder.recordSkipped(stateZipPath, 'too-large');
+    if (hasFolder) builder.recordSkipped(folderZipPath, 'too-large');
+  }
 }
 
 async function includeWorktreePipelineDiagnostics(
@@ -1228,14 +1342,22 @@ async function readPipelineExecutionSnapshots(): Promise<
       (snapshot): snapshot is PipelineExecutionSnapshot => snapshot !== null,
     )
     .sort((left, right) => {
-      const startedDiff =
-        new Date(right.startedAt).getTime() -
-        new Date(left.startedAt).getTime();
-      if (startedDiff !== 0) {
-        return startedDiff;
+      const leftStarted = startedAtTime(left);
+      const rightStarted = startedAtTime(right);
+      if (leftStarted !== rightStarted) {
+        return rightStarted > leftStarted ? 1 : -1;
       }
       return right.id.localeCompare(left.id);
     });
+}
+
+/**
+ * An execution's start time for newest-first ordering; an unparseable one
+ * sorts last, so it never takes the bounded budget ahead of dated runs.
+ */
+function startedAtTime(snapshot: PipelineExecutionSnapshot): number {
+  const time = new Date(snapshot.startedAt).getTime();
+  return Number.isNaN(time) ? Number.NEGATIVE_INFINITY : time;
 }
 
 async function readPipelineExecutionSnapshot(
@@ -1754,18 +1876,25 @@ async function addSanitizedPipelineExecutionState(
   sourcePath: string,
   zipPath: string,
 ): Promise<void> {
+  const state = await readSanitizedPipelineExecutionState(sourcePath);
+  if (state === null) {
+    builder.recordSkipped(zipPath, 'inaccessible');
+    return;
+  }
+  builder.addGeneratedJson(zipPath, state);
+}
+
+/** The sanitized execution state, or null when it is unreadable. */
+async function readSanitizedPipelineExecutionState(
+  sourcePath: string,
+): Promise<Record<string, unknown> | null> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(await readFile(sourcePath, 'utf8'));
   } catch {
-    builder.recordSkipped(zipPath, 'inaccessible');
-    return;
+    return null;
   }
-  if (!isRecord(parsed)) {
-    builder.recordSkipped(zipPath, 'inaccessible');
-    return;
-  }
-  builder.addGeneratedJson(zipPath, sanitizePipelineExecutionState(parsed));
+  return isRecord(parsed) ? sanitizePipelineExecutionState(parsed) : null;
 }
 
 function sanitizePipelineExecutionState(

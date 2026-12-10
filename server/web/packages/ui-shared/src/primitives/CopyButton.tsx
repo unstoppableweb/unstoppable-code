@@ -11,6 +11,7 @@ export { copyTextToClipboard } from './copy-to-clipboard';
 
 /** Glyph size per button size, matching the icon-only buttons elsewhere. */
 const GLYPH_SIZE: Record<ButtonSize, IconSize> = {
+  xs: 'sm',
   sm: 'sm',
   md: 'sm',
   lg: 'xl',

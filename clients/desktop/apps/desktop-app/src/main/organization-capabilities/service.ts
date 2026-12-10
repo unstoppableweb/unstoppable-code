@@ -29,6 +29,7 @@ import {
   bumpProjectPluginDefaultsRevision,
   pluginDefaultsWorkspaceId,
 } from '../plugins/plugin-defaults-revision';
+import { refreshOrganizationSuggestedBots } from './suggested-bots-host';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import { readCanopyCloudAccountWithStatus } from '../lib/canopy-cloud-account-store';
 import {
@@ -1087,6 +1088,8 @@ export function cachedOrganizationLayerForWorkspace(
 export function refreshOrganizationCapabilities(
   organizationId: string,
 ): Promise<void> {
+  // Its suggested Bots (CAN-9817) are read again too; they install nothing.
+  refreshOrganizationSuggestedBots(organizationId);
   return productionService().refreshOrganization(organizationId);
 }
 

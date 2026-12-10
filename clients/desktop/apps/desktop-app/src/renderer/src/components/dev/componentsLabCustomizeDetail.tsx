@@ -742,7 +742,7 @@ function CatalogPluginPage(): JSX.Element {
  */
 export function CustomizeDetailPagesSpecimen(): JSX.Element {
   return (
-    <CustomizeDiscoveryProvider enabled>
+    <CustomizeDiscoveryProvider>
       <SpecimenPanel title="Customize detail pages (New Customize)">
         <SpecimenGrid min={640}>
           <SpecimenCell label="Layout parts (update available, row error)" wide>

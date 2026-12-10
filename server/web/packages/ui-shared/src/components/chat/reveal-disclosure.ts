@@ -62,13 +62,13 @@ export function revealDisclosure(
 }
 
 /**
- * The turn a header belongs to: its `group/turn` wrapper (web) or its
- * `data-chat-turn-group` wrapper (desktop). A header the desktop transcript
+ * The turn a header belongs to: its `data-chat-turn-group` wrapper, on web
+ * and desktop alike. A header the desktop transcript
  * pins in its section head sits outside that wrapper; the head names the
  * turn by its user message, and the turn is a sibling in the same section.
  */
 function turnRoot(trigger: HTMLElement): Element | null {
-  const own = trigger.closest('.group\\/turn, [data-chat-turn-group]');
+  const own = trigger.closest('[data-chat-turn-group]');
   if (own) return own;
   const head = trigger.closest<HTMLElement>('[data-sticky-user-message-id]');
   const id = head?.dataset.stickyUserMessageId;

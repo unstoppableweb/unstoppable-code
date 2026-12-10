@@ -860,13 +860,15 @@ export interface StartCanopyDaemonOptions extends CanopyDaemonArguments {
    * owner-flip activation defers on (7b-2), and `readinessMs` how long the
    * start waits for that activation; production uses
    * PREFERENCE_ACTIVATION_READINESS_MS. `os` replaces the host platform for
-   * the annotation writer row; main never supplies it.
+   * the annotation writer row; main never supplies it. `activationRetryMs`
+   * replaces the least time between retries of a deferred flip.
    */
   readonly annotations?: {
     readonly ownership: readonly StorageOwnershipRow[];
     readonly peers?: () => Promise<readonly string[]>;
     readonly readinessMs?: number;
     readonly os?: PlatformOperatingSystem;
+    readonly activationRetryMs?: number;
   };
   /**
    * Trusted test composition only (CAN-8106): ownership rows that replace the
@@ -1190,6 +1192,9 @@ export function sealDaemonClosure(
 /** Past phase 7's 5 s; CAN-8314's 60 s wait still covers the stop. */
 const PREFERENCE_STOP_SETTLE_MS = 10_000;
 
+/** The least time between file_annotations owner flip retries, as preferences'. */
+const ANNOTATION_FLIP_RETRY_MS = 10_000;
+
 /**
  * Waits for `work`, at most `ms` or until `signal` aborts; past either the
  * work goes on in the background (CAN-8592).
@@ -1358,6 +1363,9 @@ async function startOwnedDaemon(
   let startupFailed = false;
   let cancellingStartup = false;
   let stopAfterStartup: (() => Promise<ShutdownReport>) | undefined;
+  // Set once the annotation flip runs: a failed or cancelled start switches
+  // its retries off before it awaits anything.
+  let haltAnnotationRetries = (): void => undefined;
   let startupQuiet = (): void => undefined;
   const quiet = new Promise<void>((resolve) => {
     startupQuiet = resolve;
@@ -1405,6 +1413,7 @@ async function startOwnedDaemon(
     }));
   };
   ownCancellation(() => {
+    haltAnnotationRetries();
     cancellingStartup = true;
     endpoint.withdrawn = true;
     return seal();
@@ -1709,12 +1718,17 @@ async function startOwnedDaemon(
       options.annotations?.os ?? os,
     );
     let annotationWritesOpen = false;
+    // Set where the flip first runs; a refused write retries a deferred one.
+    let retryAnnotationFlip = (): void => undefined;
     const annotationHost = createDaemonAnnotationReadHost({
       dataRoot: canonicalDataRoot,
       resolveScope,
       ...(annotationWriter && {
         writeOwnership: annotationOwnership,
-        writesOpen: (): boolean => annotationWritesOpen,
+        writesOpen: (): boolean => {
+          if (!annotationWritesOpen) retryAnnotationFlip();
+          return annotationWritesOpen;
+        },
       }),
     });
     const annotationReads = createCoreAnnotationReadModule(annotationHost);
@@ -2260,9 +2274,23 @@ async function startOwnedDaemon(
     // The file_annotations flip writes the root too, so the endpoint stays
     // until it has settled as well.
     let annotationActivation: Promise<void> | undefined;
-    const annotationsSettled = async (): Promise<boolean> =>
-      !annotationActivation ||
-      (await settlesWithin(annotationActivation, settleMs));
+    let annotationRetriesStopped = false;
+    let annotationRetryTimer: ReturnType<typeof setTimeout> | undefined;
+    // Every retry trigger (lease change, refused write, interval timer, an
+    // attempt's queued rerun) asks this flag first.
+    const stopAnnotationRetries = (): void => {
+      annotationRetriesStopped = true;
+      clearTimeout(annotationRetryTimer);
+    };
+    haltAnnotationRetries = stopAnnotationRetries;
+    // Stops retries first, so no attempt starts after the one it waits for.
+    const annotationsSettled = async (): Promise<boolean> => {
+      stopAnnotationRetries();
+      return (
+        !annotationActivation ||
+        (await settlesWithin(annotationActivation, settleMs))
+      );
+    };
     // Past a bound the endpoint stays: a failed start exits like a crash.
     undo.push(async () => {
       if (
@@ -2288,44 +2316,91 @@ async function startOwnedDaemon(
     // daemon that published flips file_annotations; one that lost the
     // endpoint threw above. Writes are refused until it opens them, and past
     // the readiness bound it finishes in the background. Never rejects.
+    // A deferred flip retries as preferences' does (CAN-8139): on a new or
+    // ended connection and a refused write, one attempt at a time, at most
+    // once per interval; a trigger held back runs once later.
     if (annotationWriter) {
-      annotationActivation = activateFileAnnotationsOwnerFlip({
-        dataRoot: canonicalDataRoot,
-        ownership: annotationOwnership,
-        // A peer whose presence says it writes annotations through the
-        // daemon is no pre-flip writer; every other live peer but a daemon
-        // defers the flip.
-        preFlipWriters: async () =>
-          options.annotations?.peers
-            ? options.annotations.peers()
-            : (
-                await listW5RootPresencePeerRecords({
-                  dataRoot: canonicalDataRoot,
-                  inspect: (pid) =>
-                    platform.supervision.inspectProcess({ pid }),
-                })
-              )
-                .filter(
-                  ({ hostKind, daemonAnnotationsOwner }) =>
-                    hostKind !== 'daemon' && !daemonAnnotationsOwner,
+      const retryMs =
+        options.annotations?.activationRetryMs ?? ANNOTATION_FLIP_RETRY_MS;
+      let deferred = false;
+      let attempting = false;
+      let triggeredDuringAttempt = false;
+      let lastAttemptAt = Number.NEGATIVE_INFINITY;
+      const flipAnnotations = (): Promise<void> => {
+        attempting = true;
+        deferred = false;
+        lastAttemptAt = performance.now();
+        annotationActivation = activateFileAnnotationsOwnerFlip({
+          dataRoot: canonicalDataRoot,
+          ownership: annotationOwnership,
+          // A peer whose presence says it writes annotations through the
+          // daemon is no pre-flip writer; every other live peer but a daemon
+          // defers the flip.
+          preFlipWriters: async () =>
+            options.annotations?.peers
+              ? options.annotations.peers()
+              : (
+                  await listW5RootPresencePeerRecords({
+                    dataRoot: canonicalDataRoot,
+                    inspect: (pid) =>
+                      platform.supervision.inspectProcess({ pid }),
+                  })
                 )
-                .map(({ hostKind }) => hostKind),
-        syncDirectory: (folder) => flushDirectory(folder, { os }),
-        flushRequiresWriteHandle: os === 'win32',
-        log: DAEMON_PREFERENCE_LOG,
-      }).then(
-        (outcome) => {
-          annotationWritesOpen = opensFileAnnotationWrites(outcome);
-        },
-        (error: unknown) => {
-          DAEMON_PREFERENCE_LOG.error(
-            'The file annotations owner flip failed; writes stay closed and the next launch retries.',
-            error,
-          );
-        },
-      );
+                  .filter(
+                    ({ hostKind, daemonAnnotationsOwner }) =>
+                      hostKind !== 'daemon' && !daemonAnnotationsOwner,
+                  )
+                  .map(({ hostKind }) => hostKind),
+          syncDirectory: (folder) => flushDirectory(folder, { os }),
+          flushRequiresWriteHandle: os === 'win32',
+          log: DAEMON_PREFERENCE_LOG,
+        })
+          .then(
+            (outcome) => {
+              annotationWritesOpen = opensFileAnnotationWrites(outcome);
+              deferred = outcome.kind === 'deferred';
+            },
+            (error: unknown) => {
+              DAEMON_PREFERENCE_LOG.error(
+                'The file annotations owner flip failed; writes stay closed and the next launch retries.',
+                error,
+              );
+            },
+          )
+          .finally(() => {
+            attempting = false;
+            if (!triggeredDuringAttempt) return;
+            triggeredDuringAttempt = false;
+            retryAnnotationFlip();
+          });
+        return annotationActivation;
+      };
+      retryAnnotationFlip = (): void => {
+        if (annotationRetriesStopped) return;
+        if (attempting) {
+          triggeredDuringAttempt = true;
+          return;
+        }
+        if (!deferred) return;
+        const wait = lastAttemptAt + retryMs - performance.now();
+        if (wait > 0) {
+          annotationRetryTimer ??= setTimeout(() => {
+            annotationRetryTimer = undefined;
+            retryAnnotationFlip();
+          }, wait);
+          annotationRetryTimer.unref?.();
+          return;
+        }
+        clearTimeout(annotationRetryTimer);
+        annotationRetryTimer = undefined;
+        DAEMON_PREFERENCE_LOG.info(
+          'The file annotations owner flip is retried.',
+          {},
+        );
+        void flipAnnotations();
+      };
       await withinReadiness(
-        annotationActivation,
+        flipAnnotations(),
         options.startupSignal,
         options.annotations?.readinessMs ?? PREFERENCE_ACTIVATION_READINESS_MS,
       );
@@ -2537,6 +2612,11 @@ async function startOwnedDaemon(
       ? controlPlane.leases.onChange(() => preferenceRetry.retryActivation())
       : undefined;
     undo.push(() => Promise.resolve(offPreferenceRetry?.()));
+    // CAN-4735: so does a deferred file_annotations owner flip.
+    const offAnnotationRetry = annotationWriter
+      ? controlPlane.leases.onChange(() => retryAnnotationFlip())
+      : undefined;
+    undo.push(() => Promise.resolve(offAnnotationRetry?.()));
     if (options.migration) {
       migration = await options.migration({
         obligations: controlPlane.obligations,
@@ -2547,6 +2627,8 @@ async function startOwnedDaemon(
     }
     let stopping: Promise<ShutdownReport> | undefined;
     const stop = async (reason: string): Promise<ShutdownReport> => {
+      // Before any await: no annotation flip starts while the daemon stops.
+      stopAnnotationRetries();
       native?.closeAdmission();
       await migration?.close();
       const report = await runtime.shutdown(reason);
@@ -2594,6 +2676,7 @@ async function startOwnedDaemon(
       });
     return running;
   } catch (error) {
+    haltAnnotationRetries();
     endpoint.withdrawn = true;
     startupFailed = true;
     startupQuiet();

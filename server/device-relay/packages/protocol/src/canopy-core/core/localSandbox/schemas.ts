@@ -126,9 +126,17 @@ export type CoreLocalSandboxFingerprint =
     }
   | { kind: 'other' };
 
-export const CoreLocalSandboxFingerprintSchema: z.ZodType<CoreLocalSandboxFingerprint> =
-  z.lazy(() =>
-    z.discriminatedUnion('kind', [
+/** The most entries one directory fingerprint in a request may list (CAN-9223). */
+export const CORE_LOCAL_SANDBOX_FINGERPRINT_MAX_ENTRIES = 10_000;
+
+function fingerprintSchema(
+  maxEntries: number | undefined,
+): z.ZodType<CoreLocalSandboxFingerprint> {
+  const schema: z.ZodType<CoreLocalSandboxFingerprint> = z.lazy(() => {
+    const entries = z.array(
+      z.strictObject({ name: entryName, fingerprint: schema }),
+    );
+    return z.discriminatedUnion('kind', [
       z.strictObject({ kind: z.literal('absent') }),
       z.strictObject({
         kind: z.literal('regular'),
@@ -138,16 +146,23 @@ export const CoreLocalSandboxFingerprintSchema: z.ZodType<CoreLocalSandboxFinger
       z.strictObject({ kind: z.literal('symlink'), targetSha256: sha256 }),
       z.strictObject({
         kind: z.literal('directory'),
-        entries: z.array(
-          z.strictObject({
-            name: entryName,
-            fingerprint: CoreLocalSandboxFingerprintSchema,
-          }),
-        ),
+        entries: maxEntries === undefined ? entries : entries.max(maxEntries),
       }),
       z.strictObject({ kind: z.literal('other') }),
-    ]),
-  );
+    ]);
+  });
+  return schema;
+}
+
+export const CoreLocalSandboxFingerprintSchema = fingerprintSchema(undefined);
+
+/**
+ * A fingerprint as a request carries it. Review lists keep the uncapped
+ * fingerprint, so a large protected directory still lists.
+ */
+const CoreLocalSandboxFingerprintInputSchema = fingerprintSchema(
+  CORE_LOCAL_SANDBOX_FINGERPRINT_MAX_ENTRIES,
+);
 
 export const CoreLocalSandboxProtectedFileReviewListResultSchema =
   z.strictObject({
@@ -167,7 +182,7 @@ export const CoreLocalSandboxProtectedFileReviewResolveParamsSchema =
     ...keyed,
     environmentId: id,
     ...reviewId,
-    displayedFingerprint: CoreLocalSandboxFingerprintSchema,
+    displayedFingerprint: CoreLocalSandboxFingerprintInputSchema,
     decision: reviewDecision,
   });
 export const CoreLocalSandboxProtectedFileReviewResolveResultSchema =

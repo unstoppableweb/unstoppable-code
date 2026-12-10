@@ -246,6 +246,8 @@ const WEB_SETTINGS_HOST: SettingsUiHost = {
   useTopUpFeePercent,
   useWorkspaceContext: useWebSettingsWorkspaceContext,
   useDownloadFile: useWebDownloadFile,
+  // The server still gates Cloud chats' API keys section on its own flag.
+  providerApiKeys: true,
 };
 
 export function WebSettingsHostProvider({

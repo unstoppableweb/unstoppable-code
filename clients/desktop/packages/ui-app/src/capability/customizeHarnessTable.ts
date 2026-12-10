@@ -48,8 +48,31 @@ export function customizeHarnessTableRows(
         installation: row.installation,
         support: row.support,
         ...(row.note !== undefined ? { note: row.note } : {}),
+        ...(row.failureDetail !== undefined
+          ? { failureDetail: row.failureDetail }
+          : {}),
       };
-      if (row.copy === undefined) return base;
+      if (row.copy === undefined) {
+        // A harness the item can't serve, that a native copy its one Add
+        // brings along would (`addsWithItem`, the rule main's Add installs
+        // by, never a copy already installed for it): say so before the Add.
+        // Any other copy stays under Other versions.
+        const promised =
+          row.installation === 'Not supported'
+            ? alternatives?.find((copy) =>
+                copy.addsWithItem?.some((harness) => harness === row.id),
+              )
+            : undefined;
+        // Only a host that runs the one Add (`onAddCopies`) promises it: the
+        // Portal never installs copies.
+        if (promised === undefined || onAddCopies === undefined) return base;
+        usedCopies.add(promised.entryId);
+        return {
+          ...base,
+          note: `Adds ${promised.copyBase?.name ?? promised.label} for ${row.name}`,
+          alternative: { label: 'Add', onOpen: onAddCopies },
+        };
+      }
       const { entryId } = row.copy;
       // Not installed yet: say what Add brings, and offer it here so the
       // item needs no second Add. Only a copy the item's Add brings along is

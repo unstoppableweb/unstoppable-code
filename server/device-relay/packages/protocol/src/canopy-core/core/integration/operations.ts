@@ -131,7 +131,9 @@ export const CORE_INTEGRATION_RESOURCE_KINDS = [
 
 export const CoreIntegrationResourceListParamsSchema = z.strictObject({
   integrationId: OpaqueIdSchema,
-  kinds: z.array(z.enum(CORE_INTEGRATION_RESOURCE_KINDS)),
+  kinds: z
+    .array(z.enum(CORE_INTEGRATION_RESOURCE_KINDS))
+    .max(CORE_INTEGRATION_RESOURCE_KINDS.length),
   query: z.string().max(1024).nullable(),
   cursor: OpaqueIdSchema.nullable(),
   limit: z.number().int().min(1).max(200),

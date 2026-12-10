@@ -220,6 +220,12 @@ export interface UpdateSharedSkillRequest {
    * omitted, the update keeps its old behaviour.
    */
   expectedAudience?: 'private' | 'public_link' | 'team' | 'organization';
+  /**
+   * The package digest the caller read on the copy, or null for none. The
+   * cloud checks it under the skill's row lock and answers 409 when another
+   * package was attached since; omitted, the update keeps its old behaviour.
+   */
+  expectedCurrentPackageDigest?: string | null;
 }
 
 export interface DeleteSharedSkillRequest {

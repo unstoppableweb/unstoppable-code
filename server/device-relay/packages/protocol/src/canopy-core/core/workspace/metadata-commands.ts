@@ -9,6 +9,12 @@ import {
   CanopyJsonValueSchema,
   CanopyKeyedRetryDirectiveSchema,
 } from '../../errors';
+import { boundedRecord } from '../../bounded-record';
+import {
+  CORE_WORKSPACE_DEV_SERVER_PATTERNS_MAX_ITEMS,
+  CORE_WORKSPACE_REPOSITORY_LIST_MAX_ITEMS,
+  CORE_WORKSPACE_SCRIPT_MAP_MAX_ENTRIES,
+} from './guarded-commands';
 
 /*
  * The W5 workspace metadata commands the desktop core owns (W7a, CAN-5523):
@@ -170,7 +176,12 @@ export const CoreWorkspaceScriptValueSchema = z.union([
     interactive: z.boolean().optional(),
     timeoutSeconds: z.int().min(1).max(2_000_000).nullable().optional(),
     devServerPattern: z
-      .union([devServerPatternEntry, z.array(devServerPatternEntry)])
+      .union([
+        devServerPatternEntry,
+        z
+          .array(devServerPatternEntry)
+          .max(CORE_WORKSPACE_DEV_SERVER_PATTERNS_MAX_ITEMS),
+      ])
       .optional(),
     shell: z
       .strictObject({
@@ -182,7 +193,10 @@ export const CoreWorkspaceScriptValueSchema = z.union([
   }),
 ]);
 
-const scriptMap = z.record(scriptMapKey, CoreWorkspaceScriptValueSchema);
+const scriptMap = boundedRecord(
+  z.record(scriptMapKey, CoreWorkspaceScriptValueSchema),
+  CORE_WORKSPACE_SCRIPT_MAP_MAX_ENTRIES,
+);
 
 export const CoreWorkspaceScriptsChangeSchema = z.discriminatedUnion('kind', [
   z.strictObject({
@@ -191,13 +205,16 @@ export const CoreWorkspaceScriptsChangeSchema = z.discriminatedUnion('kind', [
   }),
   z.strictObject({
     kind: z.literal('merge-commands'),
-    commands: z.record(scriptMapKey, z.string()),
+    commands: boundedRecord(
+      z.record(scriptMapKey, z.string()),
+      CORE_WORKSPACE_SCRIPT_MAP_MAX_ENTRIES,
+    ),
   }),
   z.strictObject({
     kind: z.literal('repositories'),
-    repos: z.array(
-      z.strictObject({ repoId: slug, scripts: scriptMap.optional() }),
-    ),
+    repos: z
+      .array(z.strictObject({ repoId: slug, scripts: scriptMap.optional() }))
+      .max(CORE_WORKSPACE_REPOSITORY_LIST_MAX_ITEMS),
   }),
   z.strictObject({
     kind: z.literal('definition'),

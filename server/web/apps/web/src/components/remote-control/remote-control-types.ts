@@ -5276,6 +5276,7 @@ function projectPlanField(raw: unknown): RemoteControlPlanEntity | null {
     worktreeLocalId: pickString(raw, 'worktreeLocalId'),
     steps: steps.length > 0 ? steps : undefined,
     latestRevisionNumber: pickNumber(raw, 'latestRevisionNumber'),
+    revisionNumber: pickNumber(raw, 'revisionNumber'),
   };
 }
 

@@ -34,12 +34,6 @@ import {
   useActivityCardStore,
 } from '@/stores/activityCardStore';
 import {
-  openActivityInSidePanel,
-  openActivitySectionInSidePanel,
-} from './activity-section-panel-open';
-import { openActivityCardBesideChat } from './open-activity-card';
-import { getActivitySectionDefinition } from '@/components/activity/activity-sections';
-import {
   openContentPanel,
   type ContentPanelIntent,
   type ContentPanelOpenResult,
@@ -435,13 +429,9 @@ const PIPELINE_RUNS_SECTION_ID: ActivitySectionId = 'pipeline-runs';
  * Reveal where the owning worktree's pipeline runs appear (after a plan
  * started one): its Pipeline Runs section tab when one exists, else its
  * Activity panel (expanding a collapsed group and a collapsed Pipeline runs
- * section), else the Activity panel opened in Minimal's Side Panel when
- * Activity is placed there, else a new Pipeline Runs tab in that Side Panel,
- * else the Activity card on the chat that hosts it, revealing that chat (a
- * maximized plan panel would hide it). With Workflow runs hidden from the card, that
- * last step opens the section as a tab beside the chat. `false` when the
- * worktree has no chat, or Activity is placed in a Side Panel that can't
- * take it.
+ * section), else the Activity card on the chat that hosts it, revealing that
+ * chat (a maximized plan panel would hide it). `false` when the worktree has no
+ * chat.
  */
 export function revealWorktreeActivityPanel(scope: PlanPanelScope): boolean {
   const worktreeKey = worktreeKeyOf(scope);
@@ -468,26 +458,6 @@ export function revealWorktreeActivityPanel(scope: PlanPanelScope): boolean {
     return true;
   }
   const cardStore = useActivityCardStore.getState();
-  // Activity placed in the Side Panel: open it there, at the runs.
-  if (
-    cardStore.placement === 'side-panel' &&
-    openActivityInSidePanel(worktreeKey)
-  ) {
-    useActivitySectionRevealStore
-      .getState()
-      .requestSectionExpand(worktreeKey, PIPELINE_RUNS_SECTION_ID);
-    return true;
-  }
-  if (openActivitySectionInSidePanel(worktreeKey, PIPELINE_RUNS_SECTION_ID)) {
-    return true;
-  }
-  // Placed in the Side Panel, Minimal has no card to fall back on.
-  if (
-    cardStore.placement === 'side-panel' &&
-    getWorkspaceLayoutMode(worktreeKey) === 'minimal'
-  ) {
-    return false;
-  }
   const layout = usePanelLayoutStore.getState().layouts[worktreeKey];
   // No chat shows (the main group shows a plan, say): its first chat will.
   const firstMainChat = layout?.groups[DEFAULT_CHAT_GROUP_ID]?.tabs.find(
@@ -503,19 +473,6 @@ export function revealWorktreeActivityPanel(scope: PlanPanelScope): boolean {
           chatTabId: firstMainChat.instance.chatTabId,
         });
   if (host === null) return false;
-  const runsSection = getActivitySectionDefinition(PIPELINE_RUNS_SECTION_ID);
-  if (
-    cardStore.hiddenSections.has(PIPELINE_RUNS_SECTION_ID) &&
-    runsSection !== undefined
-  ) {
-    // Hidden from the card: open the section as its own tab beside the chat.
-    void openActivityCardBesideChat(
-      worktreeKey,
-      { id: PIPELINE_RUNS_SECTION_ID, title: runsSection.title },
-      host.chatTabId,
-    );
-    return true;
-  }
   // Shown for the run, not as the person's choice.
   cardStore.revealForSession(worktreeKey);
   revealPanel({

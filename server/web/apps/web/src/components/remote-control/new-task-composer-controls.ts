@@ -531,7 +531,7 @@ export function newTaskChatInputControls(
 /** What the composer around New Task's controls holds besides their data. */
 export interface NewTaskComposerContext extends Omit<
   ComposerPlaceholderInput,
-  'planMode'
+  'planMode' | 'runningTurn'
 > {
   readonly commandsDisabled: boolean;
   /** Auto is offered and the visitor chose it. */
@@ -564,6 +564,7 @@ export function newTaskComposerView(
     pluginSelections: controls.effectivePluginSelections,
     queuedWhileReconnecting: context.queuedWhileReconnecting,
     planMode: controls.planMode,
+    runningTurn: undefined,
     placeholderOverride: context.placeholderOverride,
     commandsAvailable: context.commandsAvailable,
     fileMentionsAvailable: context.fileMentionsAvailable,

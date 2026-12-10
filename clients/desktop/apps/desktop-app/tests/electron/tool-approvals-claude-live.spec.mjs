@@ -283,7 +283,7 @@ test.describe('live tool-approval round trip (Claude)', () => {
         .first();
       await expect(blockedRow).toBeVisible();
       await blockedRow.locator('button').first().click();
-      await expect(blockedRow).toContainText('blocked by safety rule');
+      await expect(blockedRow).toContainText(/blocked by safety rule/i);
       await expect(blockedRow).not.toContainText('user denied');
       await expect(blockedRow).not.toContainText('PreToolUse:');
       expect(

@@ -1,11 +1,13 @@
 'use client';
 
 import { Surface } from '@canopy/ui-shared/primitives/Surface';
+import { buildImplementPlanMessage } from '@canopy/ui-shared/lib';
 
 import { useGuestGate } from '@/components/guest-gate';
 import { workspaceFilesSurfaceEnabled } from '@/lib/cloud-client/cloud-workspace-files';
 import { RemoteControlWorkspaceFilesSection } from './remote-control-workspace-files-section';
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -16,6 +18,7 @@ import {
 import {
   isActivitySectionVisibleForTarget,
   useActivityStore,
+  useOptionalCanopyClient,
   useWorkspaceCapabilities,
   type ActivitySectionId,
 } from '@canopy/app-state';
@@ -77,7 +80,6 @@ import {
 } from './remote-control-cloud-attachments-count';
 import { RemoteControlCloudAttachmentsSection } from './remote-control-cloud-attachments-section';
 import { renderRemoteControlFilesStatus } from './remote-control-files-status';
-import { buildPlanGetRequest } from './remote-control-plans-panel';
 import { useRemoteControlFileTree } from './use-remote-control-file-tree';
 import { useBrandOptional } from '@/components/brand-provider';
 import {
@@ -562,6 +564,7 @@ export function RemoteControlActivityCardBody({
     cloudScope && sectionId === 'mcp-servers' && !commandsDisabled,
   );
   const onRunPlanPipeline = planPipeline.onRunPlanPipeline;
+  const onGetPlan = useGetPairedPlan(target);
   // Body-only rendering skips section chrome, so onReviewChanges cannot render here.
   const hostActions = useMemo<ActivityPanelHostActions>(() => {
     if (commandsDisabled) {
@@ -580,7 +583,7 @@ export function RemoteControlActivityCardBody({
         toggleHookPause(hook, target, onSendCommand),
       onToggleAllHooksPause: (paused): void =>
         toggleAllHooksPause(paused, target, onSendCommand),
-      onGetPlan: (plan): void => getPlan(plan, target, onSendCommand),
+      ...(onGetPlan ? { onGetPlan } : {}),
       onImplementPlan: (plan): void => {
         void implementPlan(plan, target, onSendCommand).catch(
           (): void => undefined,
@@ -588,7 +591,14 @@ export function RemoteControlActivityCardBody({
       },
       ...(onRunPlanPipeline ? { onRunPlanPipeline } : {}),
     };
-  }, [commandsDisabled, onOpenCode, onRunPlanPipeline, onSendCommand, target]);
+  }, [
+    commandsDisabled,
+    onGetPlan,
+    onOpenCode,
+    onRunPlanPipeline,
+    onSendCommand,
+    target,
+  ]);
 
   // Body-only rendering bypasses the rail's hidden-section override.
   if (cloudScope && sectionId === 'terminals') return null;
@@ -1040,6 +1050,7 @@ export function RemoteControlSharedActivityPanel({
   // The chat's servers that need no sign-in turn on by themselves, for a chat
   // this session can change (REG-3030).
   useCoworkMcpAutoStart(mcpServers, cloudScope && !commandsDisabled);
+  const onGetPlan = useGetPairedPlan(target);
   const hostActions: ActivityPanelHostActions = commandsDisabled
     ? {
         onOpenCode,
@@ -1082,7 +1093,7 @@ export function RemoteControlSharedActivityPanel({
             },
           });
         },
-        onGetPlan: (plan): void => getPlan(plan, target, onSendCommand),
+        ...(onGetPlan ? { onGetPlan } : {}),
         onImplementPlan: (plan): void => {
           void sendPlan(plan, target, onSendCommand)
             .then(() => approvePlan(plan, target, onSendCommand))
@@ -1640,31 +1651,46 @@ function toggleAllHooksPause(
   sendActivityCommand(buildToggleAllHooksPauseCommand(paused, target), send);
 }
 
-function getPlan(
-  plan: RemoteControlPlan,
+function useGetPairedPlan(
   target: WorktreeTarget,
-  send: SendCommand,
-): void {
-  if (!plan.localId) return;
-  const request = buildPlanGetRequest({
-    workspaceLocalId: target.workspaceLocalId,
-    worktreeLocalId: target.worktreeLocalId,
-    planId: plan.localId,
-  });
-  if (request) void send(request).catch((): void => undefined);
+): ActivityPanelHostActions['onGetPlan'] {
+  const client = useOptionalCanopyClient();
+  const { workspaceLocalId, worktreeLocalId } = target;
+  const getPlan = useCallback<
+    NonNullable<ActivityPanelHostActions['onGetPlan']>
+  >(
+    async (planId) => {
+      if (client === null) throw new Error('Plan read is unavailable.');
+      return client.query('plan.get', {
+        projectId: workspaceLocalId,
+        worktreeId: worktreeLocalId,
+        planId,
+      });
+    },
+    [client, workspaceLocalId, worktreeLocalId],
+  );
+  return client !== null && !isCloudLocalId(workspaceLocalId)
+    ? getPlan
+    : undefined;
 }
 
 export function buildSendPlanCommand(
   plan: RemoteControlPlan,
   target: WorktreeTarget,
 ): Parameters<SendCommand>[0] {
+  // The number and body come from the same plan, with the selection the
+  // Plans card labels Implement with; an invalid revision falls back to the
+  // generic message rather than borrowing another number.
   return {
     type: 'portal.chat.send',
     target: toCommandTarget(target),
     payload: {
       projectId: target.workspaceLocalId,
       worktreeId: target.worktreeLocalId,
-      text: `Implement this plan:\n\n${plan.content ?? ''}`,
+      text: buildImplementPlanMessage(
+        plan.content ?? '',
+        plan.revisionNumber ?? plan.latestRevisionNumber,
+      ),
     },
   };
 }

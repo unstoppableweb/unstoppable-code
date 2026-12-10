@@ -252,13 +252,16 @@ export type CustomizeLiveHarnesses = Partial<
 /**
  * A detail page's Works with rows, from the same selector as the tile's
  * chips: the entry's harness rows when it has them, else every harness with
- * whether this item works there (installed items read Installed). Without
- * compatibility metadata, a harness `live` reports reachable works too: the
- * published fallback cannot know a custom server reaches Cursor.
+ * whether this item works there (installed items read Installed; an MCP
+ * server reads its install record and the harnesses `live` reads as set up,
+ * see `mcpServerInstallEvidence`). Without compatibility metadata, a harness
+ * `live` reports reachable works too: the published fallback cannot know a
+ * custom server reaches Cursor.
  */
 export function customizeWorksWithRows(
   entry: Parameters<typeof CustomizeWorksWithChips>[0]['entry'] &
-    Pick<UnifiedPluginEntry, 'state' | 'harnessInstalls'>,
+    Pick<UnifiedPluginEntry, 'state' | 'harnessInstalls'> &
+    Partial<Pick<UnifiedPluginEntry, 'ref' | 'integration' | 'surface'>>,
   live?: CustomizeLiveHarnesses,
   /**
    * Whether the host knows this item is not added, when its state says
@@ -348,6 +351,7 @@ export function customizeWorksWithRows(
       (listing) =>
         listing.harnessCompatibility?.harnesses[harness] !== undefined,
     );
+  const serverInstalls = mcpServerInstallEvidence(entry, live);
   return CUSTOMIZE_DISCOVERY_HARNESS_OPTIONS.map(({ value }) => ({
     id: value,
     name: CHIP_NAMES[value],
@@ -358,10 +362,73 @@ export function customizeWorksWithRows(
         : verified(value)
           ? 'Not supported'
           : 'Unknown until added'
-      : installedVia.has(value) || (!notAddedYet && !failedLive.has(value))
-        ? 'Installed'
-        : 'Not installed',
+      : // Not added: a copy's installs count only once this item is added.
+        notAddedYet
+        ? 'Not installed'
+        : serverInstalls !== undefined
+          ? serverInstalls(value, installedVia.has(value))
+          : installedVia.has(value) || !failedLive.has(value)
+            ? 'Installed'
+            : 'Not installed',
   }));
+}
+
+/**
+ * An added MCP server's installation in one harness (CAN-9843), or
+ * `undefined` for any other item, which keeps the rule above. Sessions load
+ * a selected server in every set-up harness whose adapter accepts it; One
+ * Add records exactly that per harness, so the server's own record is the
+ * evidence where it exists. Without one (an account connection, which every
+ * harness reaches through the account proxy, or a server saved before
+ * records), every supported harness has it. Either way a harness the host
+ * reads as not set up can't load it.
+ */
+function mcpServerInstallEvidence(
+  entry: Pick<UnifiedPluginEntry, 'harnessInstalls'> &
+    Partial<Pick<UnifiedPluginEntry, 'ref' | 'integration' | 'surface'>>,
+  live: CustomizeLiveHarnesses | undefined,
+):
+  | ((
+      harness: CustomizeDiscoveryHarness,
+      viaCopy: boolean,
+    ) => PluginWorksWithRow['installation'])
+  | undefined {
+  const ref = entry.ref?.type;
+  if (ref !== 'curated-mcp' && ref !== 'local-mcp') return undefined;
+  // A folded plugin's results are merged into `harnessInstalls`; only the
+  // server's own record speaks for the server.
+  const own =
+    entry.integration?.plugin !== undefined
+      ? entry.integration.mcpHarnessInstalls
+      : entry.harnessInstalls;
+  const record =
+    own !== undefined &&
+    (own.records?.some((item) => 'serverId' in item) === true ||
+      own.installed.length > 0 ||
+      own.failed.length > 0)
+      ? own
+      : undefined;
+  // An account connection on the card reaches every set-up harness through
+  // the account proxy, whatever this device's own server recorded. A
+  // desktop-only card's leftover account connection reaches nothing: the
+  // cloud never runs that server (REG-3035), so only its record counts.
+  const accountReach =
+    entry.surface !== 'desktop' &&
+    entry.integration?.connections.some(
+      (connection) => connection.binding === 'account',
+    ) === true;
+  // Every set-up harness reaches a server without a record, or one the card
+  // also connects through the account.
+  const reachesSetUp = record === undefined || accountReach;
+  return (harness, viaCopy) => {
+    const setUp = live?.[harness];
+    if (setUp === false) return 'Not installed';
+    // A recorded install stands while the set-up reading loads.
+    if (viaCopy || record?.installed.includes(harness) === true)
+      return 'Installed';
+    if (!reachesSetUp) return 'Not installed';
+    return setUp === null ? 'Checking…' : 'Installed';
+  };
 }
 
 /** The Works with table for an entry, as its tile's chips read it. */

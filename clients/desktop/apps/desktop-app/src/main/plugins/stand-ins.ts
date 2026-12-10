@@ -18,9 +18,8 @@ import { getPluginStandInsFilePath } from '../lib/paths';
 import { harnessCopy, type StagedPlugin } from './harness-installs';
 
 // ---------------------------------------------------------------------------
-// The publisher's MCP server standing in for a plugin's ChatGPT app (CAN-6818,
-// behind the `customize-discovery` Labs experiment; the renderer only sends a
-// candidate while it is on).
+// The publisher's MCP server standing in for a plugin's ChatGPT app (CAN-6818;
+// the renderer sends a candidate with an Add).
 //
 // After one Add records a plugin for every harness (CAN-6816), each harness
 // where its ChatGPT app doesn't run is checked: when the copy that harness's

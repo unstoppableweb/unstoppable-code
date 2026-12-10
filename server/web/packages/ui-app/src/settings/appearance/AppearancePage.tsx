@@ -19,6 +19,11 @@ import {
 import { useSettingsClient } from '../host';
 import { useSettingsErrorCopy } from '../errors';
 import type { SettingsFailure } from '../errors';
+import {
+  SendWhileRunningAccountRow,
+  useSendWhileRunningAccountSetting,
+  type SendWhileRunningAccountSetting,
+} from './SendWhileRunningAccountRow';
 
 const ACCOUNT_APPEARANCE_ERROR_SCOPE = 'settings.account.appearance';
 
@@ -32,16 +37,19 @@ const noop = (): void => undefined;
 
 /**
  * The chat detail row: its label and the level picker, in the same row
- * and box desktop's Settings → Appearance draws.
+ * and box desktop's Settings → Appearance draws. Below it, "When a turn is
+ * running" while Labs "Steer by default" is on.
  */
 function ChatsCard({
   value,
   onChange,
   error,
+  sendWhileRunning = null,
 }: {
   readonly value: ChatDetail;
   readonly onChange: (chatDetail: ChatDetail) => void;
   readonly error: SettingsFailure | null;
+  readonly sendWhileRunning?: SendWhileRunningAccountSetting | null;
 }): JSX.Element {
   return (
     <SettingsRowsGroup dataTestId="account-appearance-chats">
@@ -60,21 +68,27 @@ function ChatsCard({
           />
         )}
       </SettingsRowsRow>
+      {sendWhileRunning !== null && (
+        <SendWhileRunningAccountRow setting={sendWhileRunning} />
+      )}
     </SettingsRowsGroup>
   );
 }
 
 /**
- * `/account/appearance`: how chats look, saved on the account. Today it
- * holds "Chat detail", the same picture tiles desktop shows under Settings →
- * Appearance. The level shows its requested value while the save runs and
- * goes back if the save fails. Chats read it when they load.
+ * `/account/appearance`: how chats look and behave, saved on the account.
+ * It holds "Chat detail", the same picture tiles desktop shows under
+ * Settings → Appearance, and, while Labs "Steer by default" is on, "When a
+ * turn is running" (CAN-7352), which loads on its own. The chat detail
+ * level shows its requested value while the save runs and goes back if the
+ * save fails. Chats read it when they load.
  */
 // `account.appearance` page data is empty, so the page takes no props (it
 // still satisfies the registry's `SettingsPageProps` component type).
 export function AppearancePage(): JSX.Element {
   const client = useSettingsClient();
   const errorCopy = useSettingsErrorCopy(ACCOUNT_APPEARANCE_ERROR_SCOPE);
+  const sendWhileRunning = useSendWhileRunningAccountSetting();
   const [saved, setSaved] = useState<ChatDetail | null>(null);
   const [requested, setRequested] = useState<ChatDetail | null>(null);
   const [loadError, setLoadError] = useState<SettingsFailure | null>(null);
@@ -174,7 +188,12 @@ export function AppearancePage(): JSX.Element {
           </Skeleton>
         </DelayedLoadingPlaceholder>
       ) : (
-        <ChatsCard value={shown} onChange={onChange} error={error} />
+        <ChatsCard
+          value={shown}
+          onChange={onChange}
+          error={error}
+          sendWhileRunning={sendWhileRunning}
+        />
       )}
     </div>
   );

@@ -31,8 +31,11 @@ import {
   HOSTED_CHAT_COMMAND_CHANNEL,
   HOSTED_CONTROLLER_CHANNELS,
   HOSTED_MESSAGING_TURN_STATUS_CHANNEL,
+  HOSTED_SLACK_AMBIENT_TURN,
+  HOSTED_SLACK_RELEVANCE_CHANNEL,
   HOSTED_SLACK_TURN_STATUS_CHANNEL,
   hostedInvocationAllowed,
+  parseHostedSlackRelevanceReply,
   parseHostedSlackTurnStatus,
   type HostedInvocationProfile,
   type HostedSlackTurnStatus,
@@ -136,6 +139,11 @@ export interface ChannelOrchestratorMessage {
   /** The app message's id; a resend never starts a second turn. */
   readonly userMessageId: string;
   readonly text: string;
+  /**
+   * An ambient turn (CAN-9801): the computer runs it restricted, or refuses
+   * it. Only Slack's profile admits it.
+   */
+  readonly turn?: typeof HOSTED_SLACK_AMBIENT_TURN;
 }
 
 export interface ChannelOrchestratorSendReply extends HostedChatCommandReply {
@@ -199,6 +207,12 @@ export interface ChannelOrchestratorSession {
     readonly chatId: string;
     readonly userMessageId: string;
   }): Promise<readonly RemoteControlChatMessage[] | null>;
+  /**
+   * How relevant an untagged post is to the computer's owner (CAN-9803), 0
+   * to 100, or null when it can't score. Only Slack's profile admits it; a
+   * computer that predates it refuses the call, which rejects.
+   */
+  scoreRelevance(text: string): Promise<number | null>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -340,6 +354,7 @@ export function createChannelOrchestratorSession(
             chatId: message.chatId,
             userMessageId: message.userMessageId,
             text: message.text,
+            ...(message.turn === undefined ? {} : { turn: message.turn }),
           },
         }),
       ),
@@ -362,6 +377,14 @@ export function createChannelOrchestratorSession(
       return messages === null
         ? null
         : replyAfter(messages, target.userMessageId);
+    },
+    scoreRelevance: async (text) => {
+      const reply = parseHostedSlackRelevanceReply(
+        await guarded.invoke(HOSTED_SLACK_RELEVANCE_CHANNEL, { text }),
+      );
+      if (reply === null)
+        throw new Error('The computer returned an unreadable relevance score.');
+      return reply.score;
     },
     readFollowing: async (target) => {
       const messages = await readThrough(target);

@@ -165,11 +165,11 @@ export function toolDenialHeading(denial: ToolDenial): string {
 }
 
 /**
- * A clean step's detail naming the source in lowercase ("blocked by safety
- * rule · force-push", "denied by you").
+ * A step row's status naming who stopped the call, in sentence case
+ * ("Blocked by safety rule · force-push", "Denied by you").
  */
 export function toolDenialDetail(denial: ToolDenial): string {
-  const source = toolDenialHeading(denial).toLowerCase();
+  const source = toolDenialHeading(denial);
   if (denial.safetyLabel != null) return `${source} · ${denial.safetyLabel}`;
   if (denial.savedRuleScope != null) {
     return `${source} · ${denial.savedRuleScope} scope`;

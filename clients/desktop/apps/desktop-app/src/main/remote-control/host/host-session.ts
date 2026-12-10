@@ -1783,6 +1783,9 @@ export class RemoteHostSession {
     ) {
       hello.features.bots = true;
       hello.features.botsArchive = true;
+      // An agent's Slack interest terms and their removal (CAN-9847), for its
+      // Slack tab, under the same controller kinds.
+      hello.features.slackInterestTerms = true;
     }
     // A desktop window may start MCP sign-ins here, which open in its own
     // browser (CAN-7788); a one-window session has no window for them.

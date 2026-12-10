@@ -1269,6 +1269,10 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     organizationCapabilitiesLayerChanged: 'tunnel',
     recommendedConnectorsList: 'local',
     recommendedConnectorsDismiss: 'local',
+    // The signed-in account's own organization's suggested Bots (CAN-9817):
+    // hosted state each host reads for itself, never this computer's.
+    organizationSuggestedBotsList: 'local',
+    organizationSuggestedBotsChanged: 'local',
     // Use here writes this computer's project defaults for the signed-in
     // account's Needs you (CAN-8460); a paired browser's Use here is 04c.
     recommendedConnectorsUseHere: 'local',
@@ -1284,6 +1288,10 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     botsArchive: 'tunnel',
     botsArchiveProgress: 'tunnel',
     botsUnarchive: 'tunnel',
+    // CAN-9847: the controlled computer's agents' Slack interest terms are
+    // that computer's, as is the block list a removal writes.
+    slackInterestListTerms: 'tunnel',
+    slackInterestRemoveTerm: 'tunnel',
     // CAN-8304: re-reads this computer's own Bot list after a registry commit;
     // Remote Control reads `bots:list` on demand and has no Bots list client.
     botsChanged: 'blocked',
@@ -1295,6 +1303,7 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     // archives the task as this computer's person, as `botsCreate` does.
     botsMigrateLegacyTask: 'blocked',
     botsLegacyTaskMigrationState: 'blocked',
+    botsLegacyTaskMigrations: 'blocked',
     // CAN-7405: Bot settings edit, delete and read a custom Bot as this
     // computer's person, so only this computer's own windows reach them; main
     // refuses bridges too. The web shows Bot settings read-only.
@@ -1307,6 +1316,9 @@ export const IPC_REMOTE_DISPOSITIONS: RemoteDispositions<typeof IPC_CHANNELS> =
     botsShareGetState: 'blocked',
     botsSharePublish: 'blocked',
     botsShareStop: 'blocked',
+    // CAN-9527: adding a shared Bot writes a Bot and installs plugins.
+    botsShareInspectImport: 'blocked',
+    botsShareImport: 'blocked',
     experimentsGetSnapshot: 'tunnel',
     experimentsSetChoice: 'tunnel',
     experimentsSnapshotChanged: 'tunnel',

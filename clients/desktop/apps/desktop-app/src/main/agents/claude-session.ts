@@ -149,6 +149,7 @@ import {
   readClaudeQuotaResetsAt,
   detectAiCreditsNoBillingSource,
   markProviderQuotaReached,
+  startQuotaObservation,
 } from './ai-credits-quota-state';
 import { recordUsageLimitedChat } from '../lib/usage-limited-chats-registry';
 import {
@@ -2304,7 +2305,7 @@ export class ClaudeCodeProvider implements AgentProvider {
         detectClaudeQuotaReached(data)
       ) {
         const resetsAt = lastClaudeRejectedResetsAt ?? resume?.resetsAt;
-        markProviderQuotaReached('claude', resetsAt);
+        markProviderQuotaReached('claude', resetsAt, startQuotaObservation());
         trackSideAdmission(
           emitAiCreditsUsageLimitReached(emitDerivedNotice, 'claude', resetsAt),
         );

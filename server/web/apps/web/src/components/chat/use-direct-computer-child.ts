@@ -163,6 +163,9 @@ export function useDirectComputerChild({
       uploadFile: (fileName, bytes) => client.upload(deviceId, fileName, bytes),
       settleSecretRequest: (params) =>
         client.settleSecretRequest(deviceId, params),
+      // Directory listings go over core.call when the computer lists them
+      // (CAN-8398 4b-1).
+      core: client.core(deviceId),
       // The host's Bot targets fact, read from the owner's current state at
       // call time: the child outlives reconnects and is created before its
       // session opens (CAN-7400).
@@ -187,6 +190,11 @@ export function useDirectComputerChild({
           .getState()
           ?.computers.find((listed) => listed.deviceId === deviceId)
           ?.chatWorkflowRuns === true,
+      slackInterestTermsSupported: () =>
+        client
+          .getState()
+          ?.computers.find((listed) => listed.deviceId === deviceId)
+          ?.slackInterestTerms === true,
       chatWorkflowAgentTranscriptsSupported: () =>
         client
           .getState()

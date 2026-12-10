@@ -1316,6 +1316,13 @@
       "class": "direct",
       "note": "Lucide mic, 2px stroke. Replaces mic; regular 20px, compact 14px."
     },
+    "microphoneOff": {
+      "source": "lucide",
+      "name": "mic-off",
+      "fill": 0,
+      "class": "direct",
+      "note": "Lucide mic-off, 2px stroke. The muted microphone in voice mode; regular 20px, compact 14px."
+    },
     "minimax": {
       "source": "simple-icons",
       "name": "minimax",

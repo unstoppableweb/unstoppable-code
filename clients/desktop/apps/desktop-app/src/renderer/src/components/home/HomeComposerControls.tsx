@@ -740,6 +740,17 @@ export function HomeComposerControls({
     pendingAttachmentImportIds.length > 0 ||
     !workspaceId ||
     !isHomeSendEnabled(mode, text, attachments);
+  // Nothing typed or attached: voice mode takes Send's slot (see the
+  // trailing controls below), as in the chat composer. This holds in chat
+  // mode too, where an empty draft can still start a work area: by design
+  // (Daniil, 2026-12-09) Home matches the chat composer, so that blank start
+  // is Enter's alone while the box is empty.
+  const voiceModePrimary =
+    text.trim().length === 0 &&
+    attachments.length === 0 &&
+    pendingAttachmentImportIds.length === 0 &&
+    !isSending &&
+    !targetPending;
 
   // Reload discovery (slash commands, MCP servers) whenever the workspace,
   // branch target, working directory, model provider, or plugin selections
@@ -1399,34 +1410,52 @@ export function HomeComposerControls({
                 ) : null}
               </>
             )}
-            {voiceSupported && voiceEnabledPref && (
-              <VoiceInputButton
-                state={voice.state}
-                error={voice.error}
-                onStart={(): void => {
-                  if (!speechModelPrompt.interceptStart()) void voice.start();
-                }}
-                onStop={(): void => void voice.stop()}
-                disabled={disabled}
-                capsule
-                shortcut={DICTATION_SHORTCUT_LABEL}
-                preparing={speechModelPrompt.preparing}
-              />
-            )}
-            {voiceMode !== null ? (
+            {/* As in the chat composer: with an empty box voice mode is the
+                primary action, in Send's slot and Send's look, and typing
+                swaps only that slot to Send. The microphone stays quiet in
+                place. No gap inside the quiet pair: the buttons carry their
+                own padding, so the icons sit as far apart as the second is
+                from the filled button. */}
+            <div className="flex shrink-0 items-center empty:hidden">
+              {voiceSupported && voiceEnabledPref && (
+                <VoiceInputButton
+                  state={voice.state}
+                  error={voice.error}
+                  onStart={(): void => {
+                    if (!speechModelPrompt.interceptStart()) void voice.start();
+                  }}
+                  onStop={(): void => void voice.stop()}
+                  disabled={disabled}
+                  capsule
+                  shortcut={DICTATION_SHORTCUT_LABEL}
+                  preparing={speechModelPrompt.preparing}
+                />
+              )}
+              {voiceMode !== null && !voiceModePrimary ? (
+                <ComposerVoiceModeButton
+                  voiceMode={voiceMode}
+                  disabled={disabled}
+                />
+              ) : null}
+            </div>
+            {voiceMode !== null && voiceModePrimary ? (
               <ComposerVoiceModeButton
                 voiceMode={voiceMode}
                 disabled={disabled}
+                primary
               />
-            ) : null}
-            <ComposerSendButton
-              kind="send"
-              onSend={onSend}
-              disabled={sendDisabled}
-              pending={targetPending}
-              {...(targetPending ? { blockedReason: 'Setting up Chats…' } : {})}
-              dataTestId="home-send-button"
-            />
+            ) : (
+              <ComposerSendButton
+                kind="send"
+                onSend={onSend}
+                disabled={sendDisabled}
+                pending={targetPending}
+                {...(targetPending
+                  ? { blockedReason: 'Setting up Chats…' }
+                  : {})}
+                dataTestId="home-send-button"
+              />
+            )}
           </div>
         </div>
       )}

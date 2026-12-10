@@ -26,14 +26,12 @@ import {
 import type { AiCreditsLedgerEntry } from '@canopy/protocol';
 import type { InvoiceListItem } from '@canopy/protocol/settings/billing';
 import {
-  BillingStatusPill,
   BusyLabel,
   Button,
   DelayedLoadingPlaceholder,
   DialogModal,
   EmptyState,
   ErrorBanner,
-  SettingsButtonRow,
   SettingsLoadMoreRow,
   SettingsRowsGroup,
   SettingsRowsRow,
@@ -42,15 +40,7 @@ import {
   Skeleton,
 } from '@canopy/ui-shared/components';
 import { CoinsIcon } from '@canopy/ui-shared/icons/AppIcons';
-import {
-  CURRENT_INVOICE_LABEL,
-  formatCredits,
-  formatDate,
-  formatUsdExact,
-  formatUtcDateRange,
-  humanizeInvoiceStatus,
-  invoiceStatusTone,
-} from '@canopy/ui-shared/lib';
+import { formatCredits, formatDate } from '@canopy/ui-shared/lib';
 import {
   useSettingsClient,
   useSettingsHost,
@@ -59,6 +49,8 @@ import {
 import { logSettingsError } from '../errors';
 import { getCreditsLedger } from '../organization/team-api';
 import { INVOICES_PAGE_LIMIT } from './invoices-section';
+import { InvoiceRowView } from './invoice-row';
+import { InvoiceRowsSkeleton } from './account-billing-skeleton';
 
 type HistorySource = 'credits' | 'invoices';
 
@@ -338,6 +330,10 @@ function HistoryListBody({
         </SettingsRowsGroup>
       ) : state.status === 'ready' ? (
         empty
+      ) : state.status === 'loading' ? (
+        <DelayedLoadingPlaceholder>
+          <InvoiceRowsSkeleton />
+        </DelayedLoadingPlaceholder>
       ) : null}
       {list.loadMoreFailed ? (
         <ErrorBanner
@@ -536,50 +532,24 @@ function CreditHistoryDialog({
   );
 }
 
-/** An invoice: a document, so the whole row opens it. */
+/** An invoice row that opens its invoice in Settings. */
 function InvoiceRow({
   invoice,
 }: {
   readonly invoice: InvoiceListItem;
 }): JSX.Element {
   const navigation = useSettingsNavigation();
-  // One badge a row (Daniil, 2026-11-26): the open period reads Current,
-  // unless it is unpaid, which matters more and reads Payment due; a closed
-  // period reads its status.
-  const due = invoice.isCurrent && invoice.status === 'DUE';
   return (
-    <SettingsButtonRow
-      trailing="open"
-      // The section is titled Invoices, so a row is its number alone, on one
-      // line. The badge, total and chevron sit centered on the row's two
-      // lines, and the number needs no tooltip: it is short and opens whole
-      // in the invoice (Daniil, 2026-11-30).
-      label={<span className="block truncate-fade">{invoice.number}</span>}
-      description={formatUtcDateRange(invoice.periodStart, invoice.periodEnd)}
-      meta={
-        <span className="flex items-center gap-3">
-          {invoice.isCurrent && !due ? (
-            <BillingStatusPill label={CURRENT_INVOICE_LABEL} tone="accent" />
-          ) : (
-            <BillingStatusPill
-              label={humanizeInvoiceStatus(invoice.status)}
-              tone={invoiceStatusTone(invoice.status)}
-            />
-          )}
-          {/* The whole amount: totals are compared, never shortened. */}
-          <SettingsRowsValue numeric emphasis="title">
-            {formatUsdExact(invoice.totalUsd)}
-          </SettingsRowsValue>
-        </span>
-      }
-      onClick={() =>
+    <InvoiceRowView
+      invoice={invoice}
+      onOpen={() =>
         navigation.navigate({
           scope: 'account',
           page: 'billing',
           invoiceId: invoice.id,
         })
       }
-      data-testid={`billing-invoice-${invoice.id}`}
+      testId={`billing-invoice-${invoice.id}`}
     />
   );
 }

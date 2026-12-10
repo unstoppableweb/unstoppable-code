@@ -10,6 +10,9 @@ import {
 
 const id = z.string().min(1).max(512);
 
+/** The most paths one git request may name (CAN-9223). */
+export const WORKER_GIT_PATHS_MAX_ITEMS = 10_000;
+
 export const WorkerGitStatusGetParamsSchema = z.strictObject({
   scope: CanopyWorkspaceScopeSchema,
   repoId: id,
@@ -84,7 +87,7 @@ export const WorkerGitDiffGetParamsSchema = z.strictObject({
   /** Omitted: the base the host recorded for the repository, if it records one. */
   base: z.string().optional(),
   head: z.string(),
-  paths: z.array(z.string()).optional(),
+  paths: z.array(z.string()).max(WORKER_GIT_PATHS_MAX_ITEMS).optional(),
   contextLines: z.number().int().min(0).max(100).optional(),
   /**
    * Revision 2 output, sent only when the runtime advertises it; revision 3

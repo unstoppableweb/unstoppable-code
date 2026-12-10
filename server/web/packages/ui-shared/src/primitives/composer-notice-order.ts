@@ -111,10 +111,15 @@ export const COMPOSER_NOTICE_ORDER = [
   // Waits instead of dropping: a failed draft save is reported once per
   // session, so a drop would hide it until the app restarts.
   waits('turn', 'draft-save-failed'),
+  // A Bot's handoff that didn't fit beside the draft (CAN-9556): it stays
+  // queued, so it waits rather than drops.
+  waits('turn', 'draft-handoff-waiting'),
   waits('turn', 'empty-completion'),
   waits('turn', 'interrupted-resume'),
   waits('turn', 'stopped-resume'),
   waits('turn', 'catching-up'),
+  // A send now waits: the running reply keeps its old settings (CAN-7356).
+  waits('turn', 'settings-next-turn'),
   waits('turn', 'stuck-agent'),
   // Web cloud chat: the agent stopped replying on its own to background work.
   waits('turn', 'wake-parked'),

@@ -1,5 +1,7 @@
 import {
+  createContext,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -11,6 +13,7 @@ import {
   type RefObject,
 } from 'react';
 import { createPortal } from 'react-dom';
+
 import {
   focusableWithin,
   isCoarsePointer,
@@ -30,6 +33,15 @@ import { floatingSurfaceAnchor } from './Menu';
 import { useOverlayEscape } from './useOverlayEscape';
 import { ComposerNoticeOverlayBoundary } from './composer-notice-slot';
 import { CloseIcon as AppCatalogCloseIcon } from '../icons/AppIcons';
+
+/**
+ * True inside a subtree kept mounted but hidden, such as a page `Activity`
+ * hides. A portaled modal escapes the hidden DOM, so it draws nothing there;
+ * its owner's state is kept, and it shows again when the subtree does. State
+ * held inside the dialog's own children (an uncontrolled input, its scroll)
+ * starts over.
+ */
+export const HiddenSubtreeContext = createContext(false);
 
 /**
  * Is this element still a real focus target in `doc`?
@@ -955,7 +967,8 @@ export function DialogModal({
   keepTouchKeyboardClosed = false,
   restoreFocusRef,
   restoreFocusWhen,
-}: DialogModalProps): JSX.Element {
+}: DialogModalProps): JSX.Element | null {
+  const hidden = useContext(HiddenSubtreeContext);
   // A unique fallback, so a dialog stacked over another is never named by
   // the heading underneath it.
   const generatedTitleId = useId();
@@ -1055,9 +1068,10 @@ export function DialogModal({
   // A mounted dialog must remain the top Escape boundary even when it is not
   // dismissible. Dropping it from the shared overlay stack would expose a
   // dialog underneath, so one Escape could close the parent and unmount this
-  // pending operation indirectly.
+  // pending operation indirectly. A hidden one draws nothing, so it leaves the
+  // stack rather than take Escape from the page on screen.
   useOverlayEscape(
-    true,
+    !hidden,
     (): void => {
       if (closeOnEscape) onClose();
     },
@@ -1217,6 +1231,7 @@ export function DialogModal({
   const bounded = (
     <ComposerNoticeOverlayBoundary>{overlay}</ComposerNoticeOverlayBoundary>
   );
+  if (hidden) return null;
   if (containment === 'parent') return bounded;
   const targetContainer = portalContainer ?? targetDocument?.body;
   return targetContainer ? createPortal(bounded, targetContainer) : bounded;

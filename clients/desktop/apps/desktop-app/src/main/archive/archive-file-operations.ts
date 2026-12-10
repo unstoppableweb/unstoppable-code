@@ -294,7 +294,7 @@ export async function copyArchivePayload(args: {
           resolve(entry.destination, child.name),
           {
             recursive: true,
-            force: true,
+            force: entry.keepExisting !== true,
             verbatimSymlinks: true,
           },
         );
@@ -307,7 +307,7 @@ export async function copyArchivePayload(args: {
       });
       await cp(entry.source, entry.destination, {
         recursive: entry.kind === 'directory',
-        force: true,
+        force: entry.keepExisting !== true,
         verbatimSymlinks: true,
       });
       copiedBytes = await pathBytes(entry.destination);

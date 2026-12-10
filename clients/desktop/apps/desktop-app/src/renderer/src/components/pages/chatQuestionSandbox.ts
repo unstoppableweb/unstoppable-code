@@ -179,8 +179,10 @@ export function createQuestionSandbox(): QuestionSandbox {
       request(id, { type: 'submit', answers }),
     dismissMcpQuestionAndWait: (id) => request(id, { type: 'dismiss' }),
     getTabDraft: (id) => store.getState().tabDrafts[id],
-    saveTabDraft: (id, content) =>
-      store.setState((s) => ({ tabDrafts: { ...s.tabDrafts, [id]: content } })),
+    saveTabDraft: (id, content) => {
+      store.setState((s) => ({ tabDrafts: { ...s.tabDrafts, [id]: content } }));
+      return true;
+    },
     scheduleTabDraftWrite: () => {},
     clearTabDraft: (id) =>
       store.setState((s) => {

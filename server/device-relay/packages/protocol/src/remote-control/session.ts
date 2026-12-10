@@ -642,6 +642,12 @@ export const HelloResultSchema = z.object({
        */
       chatWorkflowAgentTranscripts: z.boolean().optional(),
       /**
+       * The host serves `slack-interest:list-terms` and
+       * `slack-interest:remove-term`, an agent's Slack interest terms
+       * (CAN-9847). Absent means unsupported.
+       */
+      slackInterestTerms: z.boolean().optional(),
+      /**
        * The host takes a browser plan approval's `expectedTrackedPlanRevision`
        * guard (CAN-9483). Absent means unsupported: send it without.
        */

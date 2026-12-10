@@ -13,6 +13,7 @@ import {
   useOrchestratorSettingsDraft,
 } from '@canopy/app-state';
 import { OrchestratorSettingsModal } from '@canopy/ui-app/orchestrator/OrchestratorSettingsModal';
+import { ORCHESTRATOR_SLACK_AGENT } from '@canopy/ui-app/orchestrator/SlackInterestTermsPanel';
 import { InsertOrchestrationGuidance } from '@canopy/ui-app/orchestrator/InsertOrchestrationGuidance';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
@@ -151,6 +152,7 @@ export function AppAdvisorSettingsModal({
     <OrchestratorSettingsModal
       onClose={onClose}
       testIdPrefix="app-advisor"
+      slackAgent={ORCHESTRATOR_SLACK_AGENT}
       formLayout="stack"
       {...(workflowCount === undefined ? {} : { workflowCount })}
       defaults={

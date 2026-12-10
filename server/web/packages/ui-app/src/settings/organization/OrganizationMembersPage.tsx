@@ -8,7 +8,7 @@ import { searchFlagIsSet, teamPagePropsFromData } from './team-page-props';
 
 /**
  * `/organization/[orgId]/members`: the members list, viewable by any member.
- * `?invite=1` (the post-create redirect, the empty feed's "Invite people")
+ * `?invite=1` (the post-create redirect, the empty feed's "Invite teammates")
  * opens the invite dialog on arrival; the page checks who may invite.
  */
 export function OrganizationMembersPage({

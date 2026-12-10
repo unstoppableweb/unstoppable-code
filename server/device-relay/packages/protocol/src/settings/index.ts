@@ -6,6 +6,7 @@ export * from './bootstrap';
 export * from './events';
 export * from './account';
 export * from './account-delegation';
+export * from './account-send-while-running';
 export * from './account-slack-link';
 export * from './account-telegram-link';
 export * from './account-digests';

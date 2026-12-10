@@ -38,6 +38,8 @@ export const WORKER_AGENT_HELPER_KINDS = [
   'pr_generation',
   'pr_split_planning',
   'skill_suggestion_scan',
+  'slack_agent_routing',
+  'slack_relevance',
   'worktree_plan_diagram',
   'worktree_summary',
 ] as const;
@@ -136,7 +138,10 @@ export const WORKER_AGENT_HELPER_INSTRUCTION_DEFINITIONS =
     'worker.agent.helper.run': defineCanopyInstruction({
       plane: 'worker',
       domain: 'agent',
-      version: 1,
+      // 2 (CAN-9804): the `slack_agent_routing` kind, which a version 1
+      // reader rejects. 3 (CAN-9803): the `slack_relevance` kind, which a
+      // version 2 reader rejects.
+      version: 3,
       placement: 'target-selectable',
       idempotency: 'keyed',
       requiredGrants: [WORKER_AGENT_GRANTS.execute],

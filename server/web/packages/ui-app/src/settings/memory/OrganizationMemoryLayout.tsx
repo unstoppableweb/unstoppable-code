@@ -1,33 +1,22 @@
 'use client';
 
 import type { JSX, ReactNode } from 'react';
-import { EmptyState, TabBar } from '@canopy/ui-shared/components';
+import { EmptyState } from '@canopy/ui-shared/components';
 import { PageHeader } from '@canopy/ui-shared/primitives/PageHeader';
 import type { OrganizationTeamPageData } from '@canopy/protocol/settings';
 import { canEditOrgEnforcedSettings } from '@canopy/protocol/settings/organization-permissions';
-import { SettingsLink, useSettingsRouter } from '../host';
+import { useSettingsRouter } from '../host';
 import { SettingsPageColumn } from '../layout/SettingsPageColumn';
 import { teamNavItem } from '../navigation/organization-nav-items';
 import { TeamPage } from '../organization/team-page';
 import { teamPagePropsFromData } from '../organization/team-page-props';
+import {
+  MemoryViewFrame,
+  memoryViewHref,
+  type MemoryView,
+} from './memory-views';
 
-export type MemoryView = 'facts' | 'graph' | 'ops';
-
-const VIEWS: ReadonlyArray<{
-  readonly key: MemoryView;
-  readonly label: string;
-  readonly suffix: string;
-}> = [
-  { key: 'facts', label: 'Facts', suffix: '' },
-  { key: 'graph', label: 'Graph', suffix: '/graph' },
-  { key: 'ops', label: 'Operations', suffix: '/ops' },
-];
-
-/** The list page of a Memory view. */
-export function memoryViewHref(orgId: string, view: MemoryView): string {
-  const suffix = VIEWS.find((entry) => entry.key === view)?.suffix ?? '';
-  return `/organization/${orgId}/memory${suffix}`;
-}
+export type { MemoryView };
 
 /**
  * Where the empty Facts view sends a viewer to choose who contributes to
@@ -51,47 +40,6 @@ export function MemoryNotEnabledState(): JSX.Element {
       testId="memory-not-enabled"
       title="Memory not enabled"
       subtitle="Organization memory is not enabled for this organization."
-    />
-  );
-}
-
-/** The "← Facts" link a drill-down under the Facts view leads with. */
-export function MemoryFactsBackLink({
-  orgId,
-}: {
-  readonly orgId: string;
-}): JSX.Element {
-  return (
-    <SettingsLink
-      href={memoryViewHref(orgId, 'facts')}
-      data-testid="memory-fact-back"
-      className="self-start text-s font-medium fg-secondary transition-colors hover:fg-primary"
-    >
-      ← Facts
-    </SettingsLink>
-  );
-}
-
-function MemoryViewsNav({
-  orgId,
-  view,
-}: {
-  readonly orgId: string;
-  readonly view: MemoryView;
-}): JSX.Element {
-  const router = useSettingsRouter();
-  return (
-    <TabBar
-      items={VIEWS.map((entry) => ({
-        id: entry.key,
-        label: entry.label,
-        dataTestId: `memory-views-tab-${entry.key}`,
-      }))}
-      value={view}
-      onChange={(next): void => router.push(memoryViewHref(orgId, next))}
-      label="Memory views"
-      scrollable
-      dataTestId="memory-views-tabs"
     />
   );
 }
@@ -123,11 +71,14 @@ export function OrganizationMemoryLayout({
   enabled,
   children,
 }: OrganizationMemoryLayoutProps): JSX.Element {
+  const router = useSettingsRouter();
   const content = enabled ? (
-    <div className="flex flex-col gap-6" data-testid="memory-view">
-      <MemoryViewsNav orgId={orgId} view={view} />
+    <MemoryViewFrame
+      view={view}
+      onViewChange={(next): void => router.push(memoryViewHref(orgId, next))}
+    >
       {children}
-    </div>
+    </MemoryViewFrame>
   ) : (
     <MemoryNotEnabledState />
   );

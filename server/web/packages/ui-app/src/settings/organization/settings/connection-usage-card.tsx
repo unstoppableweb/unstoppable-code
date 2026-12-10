@@ -8,6 +8,7 @@ import type {
 import {
   Badge,
   Button,
+  DelayedLoadingPlaceholder,
   EmptyStateRow,
   ErrorBanner,
   SettingsSelect,
@@ -22,6 +23,12 @@ import {
 } from '@canopy/ui-shared/lib/replay-privacy';
 import { useSettingsClient } from '../../host';
 import { useSettingsLoadFailure, type SettingsFailure } from '../../errors';
+import {
+  CONNECTION_USAGE_EMPTY,
+  CONNECTION_USAGE_SUBTITLE,
+  CONNECTION_USAGE_TITLE,
+  ConnectionUsageSkeleton,
+} from './connectors-skeleton';
 
 const USAGE_ERROR_SCOPE = 'settings.organization.connectors.usage';
 const PAGE = 50;
@@ -148,8 +155,8 @@ export function ConnectionUsageCard({
 
   return (
     <SettingsCard
-      title="Usage"
-      subtitle="Calls to the organization’s connections in the last 180 days. Their content isn’t kept."
+      title={CONNECTION_USAGE_TITLE}
+      subtitle={CONNECTION_USAGE_SUBTITLE}
       testId="organization-connectors-usage"
     >
       <div
@@ -214,13 +221,18 @@ export function ConnectionUsageCard({
           setAttempt((current) => current + 1);
         }}
       />
+      {uses === null && error === null && (
+        <DelayedLoadingPlaceholder>
+          <ConnectionUsageSkeleton />
+        </DelayedLoadingPlaceholder>
+      )}
       {uses !== null && uses.length === 0 && (
         <div className={SETTINGS_CARD_ROW_CLASS}>
           <EmptyStateRow
             title={
               filtered
                 ? 'Nothing matches these filters'
-                : 'The organization’s connections haven’t been used yet'
+                : CONNECTION_USAGE_EMPTY
             }
             testId="organization-connectors-usage-empty"
           />

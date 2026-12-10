@@ -1,13 +1,6 @@
 'use client';
 
-import {
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  type JSX,
-  type ReactNode,
-} from 'react';
+import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import {
   Badge,
   Button,
@@ -17,10 +10,8 @@ import {
   ErrorBanner,
   Notice,
   NoticeButton,
-  OverlayScrollArea,
   PageSearchField,
   PageSearchRow,
-  Skeleton,
 } from '@canopy/ui-shared/components';
 import {
   SETTINGS_CARD_ROW_CLASS,
@@ -43,6 +34,16 @@ import {
   type ConnectionProjectsSummary,
 } from './connection-projects-model';
 import { ConnectionUsageCard } from './connection-usage-card';
+import {
+  CatalogToolRow,
+  CONNECT_A_TOOL_SUBTITLE,
+  CONNECT_A_TOOL_TITLE,
+  ConnectorRowsScroller,
+  ConnectorsSkeleton,
+  SHARED_CONNECTIONS_EMPTY,
+  SHARED_CONNECTIONS_SUBTITLE,
+  SHARED_CONNECTIONS_TITLE,
+} from './connectors-skeleton';
 import { OrganizationRecommendedConnectorsCard } from './recommended-connectors-card';
 import { matchesRecommendedConnectorSearch } from './recommended-connector-projects-model';
 import {
@@ -394,13 +395,13 @@ export function ConnectorsSection({
         )}
         <div className="flex flex-col gap-10">
           <SettingsCard
-            title="Shared connections"
-            subtitle="Signed in as the organization. People on its projects use them without the login."
+            title={SHARED_CONNECTIONS_TITLE}
+            subtitle={SHARED_CONNECTIONS_SUBTITLE}
             testId="organization-connectors-connections"
           >
             {state.connections.length === 0 ? (
               <EmptyStateRow
-                title="The organization doesn't hold any connections yet"
+                title={SHARED_CONNECTIONS_EMPTY}
                 testId="organization-connectors-empty"
               />
             ) : connections.length === 0 ? (
@@ -442,8 +443,8 @@ export function ConnectorsSection({
             onItemsChange={setRecommendedItems}
           />
           <SettingsCard
-            title="Connect a tool"
-            subtitle="Log in as the organization, then choose the projects that can use it."
+            title={CONNECT_A_TOOL_TITLE}
+            subtitle={CONNECT_A_TOOL_SUBTITLE}
             testId="organization-connectors-catalog"
           >
             {signingIn && signInUrl !== null && (
@@ -470,34 +471,17 @@ export function ConnectorsSection({
                 {signingIn && signInUrl !== null && <Divider />}
                 <ConnectorRowsScroller testId="organization-connectors-catalog-list">
                   {catalog.map((entry) => (
-                    <div
+                    <CatalogToolRow
                       key={entry.serverKey}
-                      className={SETTINGS_CARD_ROW_CLASS}
-                      data-testid={`organization-connectors-catalog-${entry.serverKey}`}
-                    >
-                      <div className="flex min-w-0 flex-col gap-0.5">
-                        <p className="truncate text-s font-medium fg-primary">
-                          {entry.name}
-                        </p>
-                        {!entry.available && (
-                          <p className="text-xs text-pretty fg-secondary">
-                            Connects as a bot, which isn&apos;t set up yet.
-                          </p>
-                        )}
-                      </div>
-                      <Button
-                        size="compact"
-                        variant="secondary"
-                        disabled={busy || !entry.available}
-                        onClick={() => {
-                          setActionError(null);
-                          setConfirming({ kind: 'connect', entry });
-                        }}
-                        data-testid={`organization-connectors-connect-${entry.serverKey}`}
-                      >
-                        Connect
-                      </Button>
-                    </div>
+                      name={entry.name}
+                      available={entry.available}
+                      disabled={busy}
+                      testKey={entry.serverKey}
+                      onConnect={() => {
+                        setActionError(null);
+                        setConfirming({ kind: 'connect', entry });
+                      }}
+                    />
                   ))}
                 </ConnectorRowsScroller>
               </>
@@ -536,33 +520,6 @@ export function ConnectorsSection({
       )}
       <ConnectionUsageCard organizationId={orgId} />
     </div>
-  );
-}
-
-/**
- * A card's rows, capped at five and a half: an organization can hold, and
- * connect, many tools, and the page has more below. The cap cuts the sixth
- * row through its middle, so the list reads as scrollable and never ends on
- * a row's hairline just above the box's own edge. The scroller spans the
- * box's side inset so its overlay thumb rides the box's edge while the rows
- * keep theirs.
- */
-function ConnectorRowsScroller({
-  children,
-  testId,
-}: {
-  children: ReactNode;
-  testId: string;
-}): JSX.Element {
-  return (
-    <OverlayScrollArea
-      className="-mx-4 max-h-88"
-      contentClassName="px-4"
-      edgeFadeSize={24}
-      viewportProps={{ 'data-testid': testId }}
-    >
-      {children}
-    </OverlayScrollArea>
   );
 }
 
@@ -786,52 +743,5 @@ function ConnectionRow({
         </Button>
       </div>
     </div>
-  );
-}
-
-const SAMPLE_CONNECTION: OrganizationConnection = {
-  id: 'sample',
-  serverKey: 'sample',
-  configId: 'org-sample',
-  name: 'Sample connection',
-  serviceName: 'Sample',
-  label: null,
-  identityKind: 'user',
-  status: 'connected',
-  connectedBy: { name: 'Sample person' },
-  connectedAt: null,
-  organizationDefault: false,
-  projects: [],
-};
-
-const noop = (): void => undefined;
-
-function ConnectorsSkeleton(): JSX.Element {
-  return (
-    <Skeleton
-      loading
-      label="Loading connections"
-      testId="settings-skeleton-form"
-      className="w-full"
-    >
-      <SettingsCard title="Shared connections" subtitle="">
-        <ConnectionRow
-          connection={SAMPLE_CONNECTION}
-          disabled
-          onChooseProjects={noop}
-          onReconnect={noop}
-          onDisconnect={noop}
-          onRemove={noop}
-        />
-        <ConnectionRow
-          connection={{ ...SAMPLE_CONNECTION, id: 'sample-2' }}
-          disabled
-          onChooseProjects={noop}
-          onReconnect={noop}
-          onDisconnect={noop}
-          onRemove={noop}
-        />
-      </SettingsCard>
-    </Skeleton>
   );
 }

@@ -22,6 +22,8 @@ export interface SetUpHarnesses {
   readonly harnesses: readonly HarnessCompatibilityHarness[];
   /** Claude Code and Codex sign-in, credits and account-proxy reads have answered. */
   readonly settled: boolean;
+  /** Claude Code or Codex while its own reads have not answered yet. */
+  readonly pending: readonly HarnessCompatibilityHarness[];
 }
 
 export function useSetUpHarnesses(enabled: boolean): SetUpHarnesses {
@@ -39,7 +41,7 @@ export function useSetUpHarnesses(enabled: boolean): SetUpHarnesses {
       !proxyRefreshing &&
       !(proxy.connection && proxy.refreshedAt === null));
   return useMemo(() => {
-    if (!enabled) return { harnesses: [], settled: true };
+    if (!enabled) return { harnesses: [], settled: true, pending: [] };
     const setUp: Record<HarnessCompatibilityHarness, boolean> = {
       claude:
         !availability.claude.loading &&
@@ -64,9 +66,13 @@ export function useSetUpHarnesses(enabled: boolean): SetUpHarnesses {
           read.creditsInconclusive !== true)
       );
     };
+    const pending = DISCOVERY_PENDING_HARNESSES.filter(
+      (harness) => !answered(harness),
+    );
     return {
       harnesses: MCP_INSTALL_HARNESSES.filter((harness) => setUp[harness]),
-      settled: answered('claude') && answered('codex'),
+      settled: pending.length === 0,
+      pending,
     };
   }, [availability, cursor, enabled, proxySettled]);
 }
@@ -75,7 +81,7 @@ export function useSetUpHarnesses(enabled: boolean): SetUpHarnesses {
 export const HARNESS_DISCOVERY_WAIT_MS = 15_000;
 
 /** The harnesses whose setup the renderer's `settled` read covers. */
-const DISCOVERY_PENDING_HARNESSES: readonly HarnessCompatibilityHarness[] = [
+const DISCOVERY_PENDING_HARNESSES: readonly ('claude' | 'codex')[] = [
   'claude',
   'codex',
 ];

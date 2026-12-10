@@ -12,12 +12,14 @@ export { TeamPanel, type TeamPanelProps } from './team-panel';
 export {
   OrganizationSettingsPlaceholder,
   PersonalOverviewHeader,
-  organizationHeaderModel,
   organizationTabForRoute,
-  useOrganizationHeaderModel,
-  type OrganizationHeaderModel,
   type OrganizationSettingsPlaceholderProps,
 } from './organization-header';
+export {
+  organizationHeaderModel,
+  useOrganizationHeaderModel,
+  type OrganizationHeaderModel,
+} from './organization-header-model';
 export {
   teamPagePropsFromData,
   type TeamPageDataProps,

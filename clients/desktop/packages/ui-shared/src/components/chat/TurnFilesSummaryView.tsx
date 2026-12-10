@@ -14,12 +14,16 @@ import {
   useVirtualizer,
   type Range,
 } from '@tanstack/react-virtual';
-import { ChevronDownIcon, ChevronRightIcon } from '../../icons';
+import { ChevronRightIcon } from '../../icons';
 import { FileDiff } from '../../icons/AppIcons';
 import { DisclosureToggle } from '../../primitives/Disclosure';
 import { OverlayScrollArea } from '../../primitives/OverlayScrollArea';
 import { HAIRLINE_INSET_RING_CLASS } from '../../lib/row-chips';
 import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
+
+/** The card's file glyph tile, on the one subtle fill. */
+const FILE_TILE_CLASS =
+  'flex size-9 shrink-0 items-center justify-center rounded-sm bg-subtle fg-secondary [&_svg]:size-4';
 
 /** Git rows the list renders by index, so a long list mounts only those in view. */
 export interface TurnChangedFileRows {
@@ -243,10 +247,7 @@ function SummaryToggle({
       onClick={onToggle}
       aria-label={expanded ? 'Collapse changed files' : 'Expand changed files'}
     >
-      <span
-        aria-hidden="true"
-        className="flex size-9 shrink-0 items-center justify-center rounded-sm bg-fg-primary/[0.06] fg-secondary [&_svg]:size-4"
-      >
+      <span aria-hidden="true" className={FILE_TILE_CLASS}>
         <FileDiff size="md" />
       </span>
       <span className="flex min-w-0 flex-1 flex-col justify-center gap-1">
@@ -257,11 +258,13 @@ function SummaryToggle({
           <span className="truncate text-2xs fg-tertiary">{detail}</span>
         )}
       </span>
+      {/* The step rows' one chevron: right when closed, turned down open. */}
       <span
         aria-hidden="true"
-        className="absolute right-1 top-3 flex size-7 shrink-0 items-center justify-center fg-secondary [&_svg]:size-4"
+        className={`absolute right-1 top-3 flex size-7 shrink-0 items-center justify-center fg-tertiary transition-transform [&_svg]:size-3.5${expanded ? ' rotate-90' : ''}`}
+        data-turn-files-chevron=""
       >
-        {expanded ? <ChevronDownIcon /> : <ChevronRightIcon />}
+        <ChevronRightIcon />
       </span>
     </DisclosureToggle>
   );
@@ -345,10 +348,7 @@ export function TurnFilesSummaryView({
           }
         >
           {singleOutput && (
-            <span
-              aria-hidden="true"
-              className="flex size-9 shrink-0 items-center justify-center rounded-sm bg-fg-primary/[0.06] fg-secondary [&_svg]:size-4"
-            >
+            <span aria-hidden="true" className={FILE_TILE_CLASS}>
               {fileIcon ? (
                 <span className={`inline-flex ${REPLAY_BLOCK_CLASS}`}>
                   {fileIcon}
@@ -362,10 +362,7 @@ export function TurnFilesSummaryView({
             <span
               className={`flex min-w-0 flex-1 items-center gap-3 px-2 py-2 ${actions ? 'basis-full @min-[32rem]/turn-files:basis-0' : ''}`}
             >
-              <span
-                aria-hidden="true"
-                className="flex size-9 shrink-0 items-center justify-center rounded-sm bg-fg-primary/[0.06] fg-secondary [&_svg]:size-4"
-              >
+              <span aria-hidden="true" className={FILE_TILE_CLASS}>
                 {fileIcon ? (
                   <span className={`inline-flex ${REPLAY_BLOCK_CLASS}`}>
                     {fileIcon}

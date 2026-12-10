@@ -1,6 +1,7 @@
 import { BRAND } from '@canopy/brand/current';
 import type { UpdateReleaseFlavor } from '@canopy/desktop-shared/types';
 import type { LinuxPackageArchitecture } from './linux-manual-update';
+import { readBoundedBody } from './bounded-response';
 
 export interface VerifiedLinuxRelease {
   version: string;
@@ -173,21 +174,13 @@ async function readLinuxReleaseBody(
 ): Promise<string> {
   if (!response.ok || !response.body)
     throw new Error('Linux update metadata is unavailable.');
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let text = '';
-  let bytes = 0;
   try {
-    for (;;) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      bytes += chunk.value.byteLength;
-      if (bytes > maxBytes)
-        throw new Error('Linux update metadata is too large.');
-      text += decoder.decode(chunk.value, { stream: true });
-    }
-    return text + decoder.decode();
-  } finally {
-    await reader.cancel();
+    return new TextDecoder().decode(
+      await readBoundedBody(response, maxBytes, new AbortController().signal),
+    );
+  } catch (error) {
+    if (error instanceof Error && error.message === 'body-too-large')
+      throw new Error('Linux update metadata is too large.');
+    throw error;
   }
 }

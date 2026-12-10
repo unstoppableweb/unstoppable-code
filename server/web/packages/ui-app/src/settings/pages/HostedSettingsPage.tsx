@@ -1,6 +1,6 @@
 'use client';
 
-import { Suspense, useState, type JSX, type ReactNode } from 'react';
+import { Suspense, useEffect, useState, type JSX, type ReactNode } from 'react';
 import {
   settingsRouteKey,
   useSettingsPage,
@@ -11,12 +11,18 @@ import {
   type OrganizationSettingsRoute,
   type SettingsErrorPayload,
   type SettingsPageData,
+  type SettingsPageDataKind,
   type SettingsRoute,
 } from '@canopy/protocol/settings';
 import {
   TRY_AGAIN_LABEL,
   useRetry,
 } from '@canopy/ui-shared/primitives/useRetry';
+import { LoadingHandoff } from '@canopy/ui-shared/components';
+import {
+  LOADING_PLACEHOLDER_DELAY_MS,
+  useDelayedFlag,
+} from '@canopy/ui-shared/lib';
 import {
   AppErrorBoundary,
   type AppErrorBoundaryHost,
@@ -33,10 +39,7 @@ import {
   HostedSettingsErrorState,
   type HostedSettingsErrorStateProps,
 } from './HostedSettingsStates';
-import {
-  HOSTED_SETTINGS_PAGE_SKELETONS,
-  settingsPageSkeleton,
-} from './loading-skeletons';
+import { settingsPageSkeleton } from './loading-skeletons';
 import { HOSTED_SETTINGS_PAGES } from './registry';
 import { useStalePage } from './use-stale-page';
 
@@ -100,6 +103,10 @@ function RenderHostedPage({
     }
     case 'account.model-providers': {
       const Page = HOSTED_SETTINGS_PAGES['account.model-providers'];
+      return <Page route={route} page={page} />;
+    }
+    case 'account.cloud-chats': {
+      const Page = HOSTED_SETTINGS_PAGES['account.cloud-chats'];
       return <Page route={route} page={page} />;
     }
     case 'account.ai-gateway': {
@@ -225,8 +232,60 @@ function organizationTabRoute(
 }
 
 /**
- * A route that is not ready yet: its page's loading skeleton (or centered
- * spinner) where the page's body will be.
+ * The route whose loading skeleton was last on screen, and when it left
+ * (`null` while it still shows). Module state because hosts draw the route
+ * skeleton on their own (desktop, while its account loads) as well as from
+ * {@link HostedSettingsPageContent}, and the page that replaces it must know.
+ * One slot is enough: only one settings page is on screen at a time, and a
+ * stale or shared record matches only the same route, where the worst case is
+ * that page's section skeletons showing without their delay.
+ */
+let shownRouteSkeleton: {
+  readonly routeKey: string;
+  readonly hiddenAt: number | null;
+} | null = null;
+
+/**
+ * How long after a route skeleton leaves its page still counts as taking
+ * over. The page mounts a render or two after its skeleton goes; the rest is
+ * margin for a slow frame. Unrelated to `LOADING_PLACEHOLDER_DELAY_MS`, which
+ * the handoff skips.
+ */
+const HANDOFF_WINDOW_MS = 1_000;
+
+/** Records the route skeleton once it is visible, and when it leaves. */
+function useRecordRouteSkeletonShown(
+  routeKey: string,
+  immediate: boolean,
+): void {
+  const shown =
+    useDelayedFlag(!immediate, LOADING_PLACEHOLDER_DELAY_MS) || immediate;
+  useEffect(() => {
+    if (!shown) return undefined;
+    shownRouteSkeleton = { routeKey, hiddenAt: null };
+    return (): void => {
+      if (shownRouteSkeleton?.routeKey === routeKey)
+        shownRouteSkeleton = { routeKey, hiddenAt: Date.now() };
+    };
+  }, [routeKey, shown]);
+}
+
+/** Whether `routeKey`'s skeleton is on screen or left it just now. */
+function routeSkeletonWasShown(routeKey: string): boolean {
+  if (shownRouteSkeleton?.routeKey !== routeKey) return false;
+  const { hiddenAt } = shownRouteSkeleton;
+  return hiddenAt === null || Date.now() - hiddenAt < HANDOFF_WINDOW_MS;
+}
+
+/** Drill-downs whose loaded page draws the wide column. */
+const WIDE_DRILL_DOWN_KINDS: ReadonlySet<SettingsPageDataKind> = new Set([
+  'organization.member',
+  'organization.transcripts.session',
+]);
+
+/**
+ * A route that is not ready yet: its page's loading skeleton where the
+ * page's body will be.
  *
  * - Account routes render inside the account frame, which already draws the
  *   page header, so only the body stands in. The skeleton keeps its own
@@ -251,18 +310,14 @@ export function HostedSettingsRouteLoading({
 }): JSX.Element {
   const kind = settingsPageDataKindForRoute(route);
   const delayMs = immediate ? 0 : undefined;
+  useRecordRouteSkeletonShown(settingsRouteKey(route), immediate);
   if (route.scope === 'account')
     return (
       <div
-        // Only a centered spinner stretches to fill the body.
-        className={
-          HOSTED_SETTINGS_PAGE_SKELETONS[kind] === 'spinner'
-            ? 'flex flex-1 flex-col'
-            : 'flex flex-col'
-        }
+        className="flex flex-col"
         data-testid="hosted-settings-route-loading"
       >
-        {settingsPageSkeleton(kind, undefined, delayMs)}
+        {settingsPageSkeleton(route, delayMs)}
       </div>
     );
   const tabRoute = organizationTabRoute(route);
@@ -274,10 +329,12 @@ export function HostedSettingsRouteLoading({
       />
     );
   return (
-    <SettingsPageColumn>
+    <SettingsPageColumn
+      width={WIDE_DRILL_DOWN_KINDS.has(kind) ? 'wide' : 'settings'}
+    >
       {route.scope === 'organizations' ? <OrganizationListHeader /> : null}
       <div className="contents" data-testid="hosted-settings-route-loading">
-        {settingsPageSkeleton(kind, undefined, delayMs)}
+        {settingsPageSkeleton(route, delayMs)}
       </div>
     </SettingsPageColumn>
   );
@@ -327,6 +384,19 @@ export function HostedSettingsPageContent({
   const retry = (): void => {
     void store.getState().loadPage(route, { force: true });
   };
+  // Decided once per page that comes on screen: whether its route skeleton
+  // was visible just before, so the page's own section skeletons take over
+  // without a blank pause.
+  const pageKey = view.status === 'page' && !view.held ? routeKey : null;
+  const [handoff, setHandoff] = useState<{
+    readonly routeKey: string | null;
+    readonly active: boolean;
+  }>({ routeKey: null, active: false });
+  if (handoff.routeKey !== pageKey)
+    setHandoff({
+      routeKey: pageKey,
+      active: pageKey !== null && routeSkeletonWasShown(pageKey),
+    });
   const renderFailure = (error: SettingsErrorPayload): JSX.Element => {
     const failure = (
       <HostedSettingsErrorState
@@ -393,7 +463,11 @@ export function HostedSettingsPageContent({
                 <Suspense
                   fallback={<HostedSettingsRouteLoading route={view.route} />}
                 >
-                  <RenderHostedPage route={view.route} page={view.data} />
+                  <LoadingHandoff
+                    active={handoff.routeKey === pageKey && handoff.active}
+                  >
+                    <RenderHostedPage route={view.route} page={view.data} />
+                  </LoadingHandoff>
                 </Suspense>
               </AppErrorBoundary>
             </div>,

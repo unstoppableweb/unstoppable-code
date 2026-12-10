@@ -112,6 +112,7 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { createCanopyDispatcher } from '@canopy/core-runtime';
 import { WORKER_FILESYSTEM_QUERY_DEFINITIONS } from '@canopy/protocol/canopy-core';
+import { REMOTE_IPC_CHANNELS } from '@canopy/protocol/remote-control/channels';
 import {
   ManualScheduler,
   MemoryRelayHub,
@@ -3075,6 +3076,14 @@ describe("a portable controller's core calls (CAN-8398 4a)", () => {
     scheduler: ManualScheduler;
     /** The searches the host's worker ran. */
     searches: unknown[];
+    /** The directory listings the host's worker ran, and as whom. */
+    directories: Array<{
+      params: unknown;
+      principalId: string;
+      grants: string[];
+    }>;
+    /** This controller's device id, as the host's relay saw it. */
+    controllerDeviceId: string;
     /** The host's clocks, which the test moves. */
     time: { wall: number; monotonic: number; resumes: number };
     /** This device's monotonic clock, which the test moves; the scheduler is its wall. */
@@ -3146,12 +3155,17 @@ describe("a portable controller's core calls (CAN-8398 4a)", () => {
     const hostKey = generateDeviceKeyPair();
     const controllerIdentity = await generateDeviceIdentity();
     const searches: unknown[] = [];
+    const directories: CoreHost['directories'] = [];
     const files = createCanopyDispatcher({
       profile: 'worker',
       definitions: {
         queries: {
           'worker.filesystem.search':
             WORKER_FILESYSTEM_QUERY_DEFINITIONS['worker.filesystem.search'],
+          'worker.filesystem.directory.list':
+            WORKER_FILESYSTEM_QUERY_DEFINITIONS[
+              'worker.filesystem.directory.list'
+            ],
         },
         instructions: {},
         streams: {},
@@ -3161,6 +3175,14 @@ describe("a portable controller's core calls (CAN-8398 4a)", () => {
           'worker.filesystem.search': (params) => {
             searches.push(params);
             return { matches: [], nextCursor: null, truncated: false };
+          },
+          'worker.filesystem.directory.list': (params, context) => {
+            directories.push({
+              params,
+              principalId: context.caller.principalId,
+              grants: [...context.caller.grants].sort(),
+            });
+            return { entries: [] };
           },
         },
         instructions: {},
@@ -3259,6 +3281,8 @@ describe("a portable controller's core calls (CAN-8398 4a)", () => {
       connection,
       scheduler,
       searches,
+      directories,
+      controllerDeviceId: controllerIdentity.deviceId,
       time,
       local,
       onHostClock: null,
@@ -3302,12 +3326,53 @@ describe("a portable controller's core calls (CAN-8398 4a)", () => {
     expect(h.searches).toHaveLength(1);
   });
 
+  // CAN-8398 4b-1: a browser's hello declares coreCalls, so it lists
+  // directories over core.call as its remote-device principal with only the
+  // read grant, and the host refuses it the directory channel.
+  it('lists a directory over core.call as remote-device:<id> with only the read grant, and loses the directory channel', async () => {
+    const h = await coreHost();
+    await h.connection.connect();
+    const params = {
+      scope: { workspaceId: 'project-1', worktreeId: 'worktree-1' },
+      fileRootId: 'project',
+      relativePath: 'src',
+    };
+    expect(
+      await h.connection.coreCall(
+        'worker.filesystem.directory.list',
+        1,
+        params,
+        { deadlineMs: 10_000 },
+      ),
+    ).toEqual({ ok: true, result: { entries: [] } });
+    expect(h.directories).toEqual([
+      {
+        params,
+        principalId: `remote-device:${h.controllerDeviceId}`,
+        grants: ['worker.filesystem.read'],
+      },
+    ]);
+    await expect(
+      h.connection
+        .transportFor('main')
+        .invoke(REMOTE_IPC_CHANNELS.fileTreeDirectory, {
+          projectId: 'project-1',
+          worktreeId: 'worktree-1',
+          repoId: 'project',
+          relativeDir: 'src',
+        }),
+    ).rejects.toMatchObject({ code: 'remote_channel_unavailable' });
+  });
+
   // R2: on the host's clock from the hello, read again after this device slept.
   it("stamps the expiry on the host's clock, and reads it again after a sleep", async () => {
     const h = await coreHost();
     const hello = await h.connection.connect();
     const clock = hello.clock;
     if (!clock) throw new Error('The host sent no session clock.');
+    // Awake time since the reading: both clocks move, and the expiry counts it.
+    h.local.monotonic += 1_500;
+    h.scheduler.advance(1_500);
     await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {
       deadlineMs: 10_000,
     });
@@ -3316,8 +3381,7 @@ describe("a portable controller's core calls (CAN-8398 4a)", () => {
       .object({ expiry: z.object({ at: z.number(), generation: z.number() }) })
       .parse(first?.params).expiry;
     expect(expiry.generation).toBe(clock.generation);
-    expect(expiry.at - clock.reading).toBeGreaterThan(0);
-    expect(expiry.at - clock.reading).toBeLessThanOrEqual(11_000);
+    expect(expiry.at).toBe(clock.reading + 1_500 + 10_000);
     // This device slept: its wall clock moved on, its monotonic one stood still.
     h.scheduler.advance(3_000);
     await h.connection.coreCall('worker.filesystem.search', 1, SEARCH, {

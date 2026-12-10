@@ -217,6 +217,24 @@ export const botProposalPatchSchema = z
     'A Bot patch names at least one field.',
   );
 
+/**
+ * CAN-9816: a routine's wake check (its If Command) is at most this long,
+ * the routine's own limit (`MAX_AUTOMATION_IF_COMMAND_CHARS`).
+ */
+export const BOT_WAKE_CHECK_MAX_LENGTH = 20_000;
+
+/** A proposed wake check, kept verbatim: never trimmed or rewritten. */
+export const botWakeCheckCommandSchema = z
+  .string()
+  .max(BOT_WAKE_CHECK_MAX_LENGTH)
+  .refine(
+    (command) => command.trim() !== '',
+    'A wake check is a command; use null to remove one.',
+  );
+
+/** A routine ID as automation.list returns it. */
+export const botWakeCheckAutomationIdSchema = z.string().min(1).max(200);
+
 export const botsProposeActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     type: z.literal('bots.propose'),
@@ -241,6 +259,16 @@ export const botsProposeActionSchema = z.discriminatedUnion('kind', [
     kind: z.literal('undo_instructions'),
     botId: botIdSchema,
     changeId: botInstructionsChangeIdSchema,
+  }),
+  /**
+   * CAN-9816: add, change or remove (null) the wake check of a routine the
+   * calling Bot owns. The Bot is the calling chat's, never the payload's.
+   */
+  z.strictObject({
+    type: z.literal('bots.propose'),
+    kind: z.literal('wake_check'),
+    automationId: botWakeCheckAutomationIdSchema,
+    ifCommand: botWakeCheckCommandSchema.nullable(),
   }),
 ]);
 

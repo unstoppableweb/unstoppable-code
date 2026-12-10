@@ -20,12 +20,7 @@ import {
   Button,
   buttonClassName,
   CenteredLoadingSpinner,
-  Chip,
   DelayedLoadingPlaceholder,
-  FilterDropdown,
-  PageSearchControls,
-  PageSearchField,
-  PageSearchRow,
   EmptyState,
   ErrorBanner,
   SearchEmptyState,
@@ -34,13 +29,11 @@ import {
   Tooltip,
 } from '@canopy/ui-shared/components';
 import type { FeedItem, FeedItemType } from '@canopy/protocol';
-import { FEED_ITEM_TYPES } from '@canopy/protocol';
 import type { OrganizationMember } from '@canopy/protocol/settings/organization';
 import { useSettingsFeedSubscription } from '@canopy/app-state/settings';
 import {
   SettingsLink,
   useSettingsClient,
-  useSettingsPrivacy,
   useSettingsScrollElement,
 } from '../host';
 import {
@@ -56,6 +49,7 @@ import {
 import { useSettingsLoadFailure } from '../errors';
 import { FeedActorProfileLinksProvider, FeedItemCard } from './team-feed-cards';
 import { TeamFeedSkeleton } from './team-feed-skeleton';
+import { TeamFeedToolbar } from './team-feed-toolbar';
 import { TeamPageHeaderActions } from './team-page-header-slot';
 import { useViewerDataSharing } from './use-viewer-data-sharing';
 import { OrganizationDataSharingOptIn } from './web-data-sharing-opt-in';
@@ -83,21 +77,6 @@ interface TeamFeedSectionProps {
    */
   personal?: boolean;
 }
-
-/** Friendly labels for the activity-type filter chips. */
-const FEED_TYPE_LABELS: Record<FeedItemType, string> = {
-  pr_opened: 'PR opened',
-  pr_merged: 'PR merged',
-  plan_approved: 'Plan started',
-  plan_shared: 'Plan shared',
-  plan_updated: 'Plan updated',
-  run_shared: 'Session shared',
-  worktree_started: 'Worktree started',
-  worktree_updated: 'Worktree updated',
-  agent_session: 'Agent session',
-  pipeline_run: 'Workflow run',
-  run_failed: 'Run failed',
-};
 
 const SEARCH_DEBOUNCE_MS = 300;
 
@@ -146,7 +125,6 @@ export function TeamFeedSection({
   const loadErrorCopy = useSettingsLoadFailure(
     'settings.organization.timeline',
   );
-  const { blockClassName } = useSettingsPrivacy();
   const [items, setItems] = useState<FeedItem[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [initialLoaded, setInitialLoaded] = useState(false);
@@ -538,7 +516,17 @@ export function TeamFeedSection({
   }, []);
 
   const header = (
-    <div className="flex flex-col gap-3" data-testid="team-feed-header">
+    <TeamFeedToolbar
+      searchInput={searchInput}
+      onSearchChange={setSearchInput}
+      members={personal ? [] : (members ?? [])}
+      selectedMember={selectedMember}
+      onMemberChange={setSelectedMember}
+      selectedTypes={selectedTypes}
+      onToggleType={toggleType}
+      hasActiveFilters={hasActiveFilters}
+      onClearFilters={clearFilters}
+    >
       {/* The page header above already names this page, so the toolbar
           leads with search and filters rather than an "Activity" title. Its
           live controls sit in the page header's actions. */}
@@ -604,73 +592,7 @@ export function TeamFeedSection({
           </Tooltip>
         )}
       </TeamPageHeaderActions>
-      <PageSearchRow>
-        <PageSearchField
-          value={searchInput}
-          onValueChange={setSearchInput}
-          placeholder="Search activity"
-          aria-label="Search activity"
-          data-testid="team-feed-search"
-          clearTestId="team-feed-search-clear"
-        />
-        {!personal && (members?.length ?? 0) > 0 && (
-          <PageSearchControls>
-            <FilterDropdown<string>
-              title="Member"
-              label={
-                members?.find((member) => member.id === selectedMember)?.name ??
-                'All members'
-              }
-              anyLabel="All members"
-              options={(members ?? []).map((member) => ({
-                value: member.id,
-                label: member.name,
-              }))}
-              selected={selectedMember === '' ? [] : [selectedMember]}
-              onToggle={(memberId): void =>
-                setSelectedMember(memberId === selectedMember ? '' : memberId)
-              }
-              onClear={(): void => setSelectedMember('')}
-              testId="team-feed-member-filter"
-              replayPrivacy={{ blockClassName }}
-            />
-          </PageSearchControls>
-        )}
-        {hasActiveFilters && (
-          <span className="shrink-0 whitespace-nowrap text-s">
-            <Button
-              onClick={clearFilters}
-              data-testid="team-feed-clear-filters"
-              variant="link"
-              data-settings-control="link"
-            >
-              Clear filters
-            </Button>
-          </span>
-        )}
-      </PageSearchRow>
-
-      <div
-        className="flex flex-wrap gap-1.5"
-        data-testid="team-feed-type-filter"
-        role="group"
-        aria-label="Filter by activity type"
-      >
-        {FEED_ITEM_TYPES.map((type) => {
-          const active = selectedTypes.has(type);
-          return (
-            <Chip
-              key={type}
-              onClick={() => toggleType(type)}
-              selected={active}
-              actionTestId={`team-feed-type-${type}`}
-            >
-              {FEED_TYPE_LABELS[type]}
-            </Chip>
-          );
-        })}
-      </div>
-    </div>
+    </TeamFeedToolbar>
   );
 
   let body: JSX.Element;
@@ -730,7 +652,7 @@ export function TeamFeedSection({
                     })}
                   >
                     <UserPlus size={14} />
-                    Invite people
+                    Invite teammates
                   </SettingsLink>
                 ) : undefined
               }

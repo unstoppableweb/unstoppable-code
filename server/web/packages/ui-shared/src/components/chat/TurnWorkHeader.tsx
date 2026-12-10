@@ -11,7 +11,6 @@ import { LoadingSpinner } from '../../primitives/LoadingSpinner';
 import { CHAT_META_TEXT_CLASS, StepRow } from './StepRow';
 import {
   TURN_WAITING_LABEL,
-  formatTurnElapsed,
   isTurnTimerPaused,
   useTurnElapsedSecond,
 } from '../TurnTimer';
@@ -37,7 +36,12 @@ export interface TurnWorkHeaderProps {
   expandable?: boolean;
   isOpen?: boolean;
   onToggle?: MouseEventHandler<HTMLButtonElement>;
-  ariaLabel?: string;
+  /**
+   * The toggle's accessible name, or a function of the visible label
+   * ("Worked for 3m") that builds it, so the name always holds the words on
+   * screen.
+   */
+  ariaLabel?: string | ((visibleLabel: string) => string);
   /** What the turn did, in words, shown on hover. */
   title?: string;
   /** Words after the label, inside the toggle, in a lighter ink. */
@@ -190,7 +194,7 @@ function headerLabel(
   if (state === 'paused')
     return seconds === null
       ? TURN_WAITING_LABEL
-      : `${TURN_WAITING_LABEL} · ${formatTurnElapsed(seconds)}`;
+      : `${TURN_WAITING_LABEL} · ${time}`;
   if (state === 'live') return time ? `Working for ${time}` : 'Working';
   if (completionStatus === 'failed')
     return time ? `Failed after ${time}` : 'Failed';
@@ -270,14 +274,14 @@ export const TurnWorkHeader = forwardRef<
           : 'done';
   const label = headerLabel(state, completionStatus, seconds);
   // One step row like every other, in the same text, starting at the step
-  // icons' left edge, with a hairline under it that closes the header. It
-  // sits apart from the prompt (24px of ink gap) and close to its hairline
-  // (12px), with 20px from the hairline to the reply, whether the prompt is
-  // in the turn or pinned above it (padding, not margin, so a pinned
-  // header's backdrop covers it). A `pinned` header ends at its hairline: its
-  // head supplies the space below, outside the backdrop, so content scrolling
-  // under it is cut at the line. A starting turn has no steps for the
-  // hairline to close yet, so it shows the working spinner and no hairline.
+  // icons' left edge, with a hairline under it that closes the header. The
+  // row is 32px (44px on touch) in every state, Starting, Working, Waiting
+  // and Worked alike, so nothing moves when the first output arrives or the
+  // turn finishes; 8px above it, 4px from it to the hairline and 4px below
+  // the hairline (padding, not margin, so a pinned header's backdrop covers
+  // it). A `pinned` header ends at its hairline: its head supplies the space
+  // below, outside the backdrop, so content scrolling under it is cut at the
+  // line. A starting turn shows the working spinner.
   // Its words are one polite status node whether they read setup or
   // "Starting…", so the hand-off is announced once; the setup clock sits
   // outside that node and is silent. A foldable header is one control: its
@@ -289,65 +293,75 @@ export const TurnWorkHeader = forwardRef<
       data-testid={dataTestId}
       data-turn-header={state}
     >
-      <div
-        className={`flex min-w-0 items-center gap-2 pb-1${starting ? '' : ' border-b'}`}
-      >
-        <StepRow
-          meta
-          ref={ref}
-          icon={
-            starting ? (
-              <LoadingSpinner
-                sizePx={14}
-                decorative
-                dataTestId="turn-starting-spinner"
-              />
-            ) : undefined
-          }
-          label={
-            // Proportional figures: nothing follows the ticking time, so its
-            // width changing moves nothing.
-            <Tooltip replayBlock label={title} clamp={false} disabled={!title}>
-              <span
-                tabIndex={!foldable && title ? 0 : undefined}
-                data-turn-step-count={stepCount}
+      <div className="flex min-w-0 items-center gap-2 border-b pb-1">
+        <span
+          className="flex min-h-8 min-w-0 items-center pointer-coarse:min-h-11"
+          data-turn-header-slot=""
+        >
+          <StepRow
+            meta
+            ref={ref}
+            icon={
+              starting ? (
+                <LoadingSpinner
+                  sizePx={14}
+                  decorative
+                  dataTestId="turn-starting-spinner"
+                />
+              ) : undefined
+            }
+            label={
+              // Proportional figures: nothing follows the ticking time, so its
+              // width changing moves nothing.
+              <Tooltip
+                replayBlock
+                label={title}
+                clamp={false}
+                disabled={!title}
               >
-                {starting ? (
-                  <>
-                    <span role="status" aria-live="polite">
-                      {inSetup ? (
-                        <>
-                          {TURN_SETUP_LABEL_PREFIX}
-                          <span className={REPLAY_MASK_CLASS}>
-                            {setup.projectName ??
-                              TURN_SETUP_FALLBACK_PROJECT_NAME}
-                          </span>
-                        </>
-                      ) : (
-                        label
-                      )}
-                    </span>
-                    {inSetup ? (
-                      <span aria-hidden="true" data-turn-setup-clock="">
-                        {` · ${formatTurnElapsed(seconds ?? 0)}`}
+                <span
+                  tabIndex={!foldable && title ? 0 : undefined}
+                  data-turn-step-count={stepCount}
+                >
+                  {starting ? (
+                    <>
+                      <span role="status" aria-live="polite">
+                        {inSetup ? (
+                          <>
+                            {TURN_SETUP_LABEL_PREFIX}
+                            <span className={REPLAY_MASK_CLASS}>
+                              {setup.projectName ??
+                                TURN_SETUP_FALLBACK_PROJECT_NAME}
+                            </span>
+                          </>
+                        ) : (
+                          label
+                        )}
                       </span>
-                    ) : null}
-                  </>
-                ) : (
-                  label
-                )}
-              </span>
-            </Tooltip>
-          }
-          detail={detail}
-          expandable={foldable}
-          stretched={foldable}
-          isOpen={isOpen}
-          onToggle={onToggle}
-          revealScope="turn"
-          ariaLabel={ariaLabel}
-          chevronAtRest
-        />
+                      {inSetup ? (
+                        <span aria-hidden="true" data-turn-setup-clock="">
+                          {` · ${formatWorkDuration(seconds ?? 0)}`}
+                        </span>
+                      ) : null}
+                    </>
+                  ) : (
+                    label
+                  )}
+                </span>
+              </Tooltip>
+            }
+            detail={detail}
+            expandable={foldable}
+            stretched={foldable}
+            isOpen={isOpen}
+            onToggle={onToggle}
+            revealScope="turn"
+            ariaLabel={
+              typeof ariaLabel === 'function' ? ariaLabel(label) : ariaLabel
+            }
+            chevronAtRest
+          />
+        </span>
         {outcome != null ? (
           // 6px after the chevron, as a step row's detail sits after its words.
           <span

@@ -1,9 +1,23 @@
 import { Stack } from '@canopy/ui-shared/components';
 import { useOrganizationLayer } from '@/stores/organizationLayerStore';
 import { flattenMcpServerRows } from '@canopy/desktop-shared/lib/mcp-server-rows';
-import { useEffect, useMemo, useRef, useState, type JSX } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type JSX,
+  type ReactNode,
+} from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { PluginsIcon, PlusMediumIcon } from '@canopy/ui-shared/icons/AppIcons';
+import {
+  PluginsIcon,
+  PlusMediumIcon,
+  SkillIcon,
+  TrashIcon,
+} from '@canopy/ui-shared/icons/AppIcons';
+import { ActivityCardRowMenu } from '@canopy/ui-app';
+import { unifiedEntryIdForRef } from '@canopy/ui-app/capability';
 import {
   ActivityItemRow,
   AddedPluginsList,
@@ -13,9 +27,18 @@ import {
   shareAudienceLabelText,
   type AddedPluginItem,
   Heading,
+  ActivityCardGroup,
+  ActivityCardItem,
+  ActivityCardLinkAction,
+  ActivityCardNote,
+  ActivityCardState,
+  useInActivityCard,
 } from '@canopy/ui-shared/components';
-import { SkillIcon } from '@canopy/ui-shared/icons';
 import { getDocument } from '@canopy/ui-shared/panels';
+import {
+  CURATED_PLUGIN_LOGOS,
+  isCuratedCatalogMarketplaceId,
+} from '@canopy/ui-shared/lib/curated-plugin-logos';
 import { shareTargetFromEnableRef } from '@canopy/desktop-shared/lib/skill-share-nudge';
 import { subtractPluginSelections } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
@@ -25,6 +48,7 @@ import { useGlobalPluginDefaultsStore } from '@/stores/globalPluginDefaultsStore
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useModelCatalogStore } from '@/stores/modelCatalogStore';
 import { useGitHubStore } from '@/stores/githubStore';
+import { useNavigationStore } from '@/stores/navigationStore';
 import {
   editChatPlugins,
   inheritedDefaultLayers,
@@ -95,7 +119,7 @@ function selectedRows(
   ];
 }
 
-type InheritedDefaultLayer = 'project' | 'global';
+export type InheritedDefaultLayer = 'project' | 'global';
 
 const INHERITED_DEFAULT_LABELS: Record<InheritedDefaultLayer, string> = {
   project: 'Project default',
@@ -298,11 +322,226 @@ function UsedInvocableRow({
   );
 }
 
+export type ChatPluginCardRow = AddedPluginItem & {
+  readonly inheritedLayer: InheritedDefaultLayer | undefined;
+};
+
+/**
+ * The Customize page of a selected item, from its row id: a plugin
+ * (`plugin:<marketplace>/<name>`) or a skill (`skill:<source>/<name>`).
+ */
+function pluginRowEntryId(id: string): string | null {
+  const colon = id.indexOf(':');
+  const slash = id.lastIndexOf('/');
+  if (colon < 0 || slash <= colon) return null;
+  const kind = id.slice(0, colon);
+  const scope = id.slice(colon + 1, slash);
+  const name = id.slice(slash + 1);
+  if (kind === 'plugin') {
+    return isCuratedCatalogMarketplaceId(scope)
+      ? unifiedEntryIdForRef({ type: 'curated-plugin', key: name })
+      : unifiedEntryIdForRef({
+          type: 'marketplace-plugin',
+          marketplaceId: scope,
+          pluginName: name,
+        });
+  }
+  if (kind === 'skill') {
+    return unifiedEntryIdForRef({
+      type: 'skill',
+      sourceId: scope,
+      skillName: name,
+    });
+  }
+  return null;
+}
+
+/**
+ * Opens a selected item in Customize: its own page where the id names one,
+ * else (an MCP server, whose page id depends on where it is configured)
+ * Customize searched for its name.
+ */
+function openPluginRow(row: ChatPluginCardRow): void {
+  const entryId = pluginRowEntryId(row.id);
+  useNavigationStore
+    .getState()
+    .openPluginsNavigation(
+      entryId === null
+        ? { kind: 'discovery', searchQuery: row.name }
+        : { kind: 'entry-detail', entryId },
+    );
+}
+
+/**
+ * The bundled logo of a curated catalog plugin (`plugin:curated/cloud/unslop`),
+ * so it shows its tile before, or without, the catalog's own logo URL.
+ */
+function curatedPluginRowLogo(id: string): string | undefined {
+  if (!id.startsWith('plugin:')) return undefined;
+  const slash = id.lastIndexOf('/');
+  if (slash < 0) return undefined;
+  const marketplaceId = id.slice('plugin:'.length, slash);
+  const name = id.slice(slash + 1);
+  return isCuratedCatalogMarketplaceId(marketplaceId) &&
+    Object.prototype.hasOwnProperty.call(CURATED_PLUGIN_LOGOS, name)
+    ? CURATED_PLUGIN_LOGOS[name]
+    : undefined;
+}
+
+/** The row's one short state: why it is here, or that it can't run. */
+function pluginRowState(row: ChatPluginCardRow): string | null {
+  if (row.locked) return 'Required';
+  if (row.installedDisabled) return 'Disabled';
+  if (row.inheritedLayer) return INHERITED_DEFAULT_LABELS[row.inheritedLayer];
+  return null;
+}
+
+/** A used skill or command in the card: its name, and Share where it can be. */
+function UsedInvocableCardRow({
+  target,
+  data,
+  hostAvailable,
+}: {
+  target: InvocableMentionTarget;
+  data: ChatShareData;
+  hostAvailable: boolean;
+}): JSX.Element {
+  const shareTarget = shareTargetFromEnableRef(target.entry.enableRef);
+  const shareable =
+    hostAvailable &&
+    shareTarget !== null &&
+    resolveShareTarget(shareTarget, data.installedSkills, data.marketplaces)
+      .status === 'resolved';
+  return (
+    <li data-testid="chat-used-invocable-row">
+      <ActivityCardItem
+        icon={
+          // Its first letter in a circle, like the selected rows above.
+          <McpServerLogo
+            size={16}
+            shape="circle"
+            fallback="monogram"
+            name={target.label.replace(/^\//, '')}
+            fallbackTestId="chat-used-invocable-icon"
+          />
+        }
+        label={
+          <span data-testid="chat-used-invocable-name">{target.label}</span>
+        }
+        title={target.entry.description || target.label}
+        actions={
+          shareable && shareTarget ? (
+            <ActivityCardLinkAction
+              testId="chat-used-invocable-share"
+              onClick={(event): void => {
+                requestShare(shareTarget, {
+                  source: 'activity_panel',
+                  ownerDocument: event.currentTarget.ownerDocument,
+                });
+              }}
+            >
+              Share
+            </ActivityCardLinkAction>
+          ) : undefined
+        }
+      />
+    </li>
+  );
+}
+
+/**
+ * Plugins inside the Activity card: one row per selected plugin, skill or
+ * MCP server with its short state, then what the chat used. Remove stays on
+ * a right-click menu.
+ */
+export function ChatPluginsCardBody({
+  rows,
+  used,
+  shareData,
+  hostAvailable,
+  disabled,
+  error,
+  onRemove,
+  renderIcon,
+}: {
+  rows: readonly ChatPluginCardRow[];
+  used: readonly InvocableMentionTarget[];
+  shareData: ChatShareData;
+  hostAvailable: boolean;
+  disabled: boolean;
+  error: string | null;
+  onRemove: (id: string) => void;
+  /** Each row's own picture: its logo, or its first letter in a circle. */
+  renderIcon: (row: ChatPluginCardRow) => ReactNode;
+}): JSX.Element {
+  const visible = rows;
+  return (
+    <>
+      {rows.length > 0 ? (
+        <ul className="flex flex-col" data-testid="chat-plugins-activity">
+          {visible.map((row) => {
+            const state = pluginRowState(row);
+            return (
+              <li key={row.id} data-inherited-default={row.inheritedLayer}>
+                <ActivityCardRowMenu
+                  items={
+                    row.locked || disabled
+                      ? []
+                      : [
+                          {
+                            key: 'remove',
+                            label: 'Remove from this chat',
+                            icon: <TrashIcon size="sm" />,
+                            tone: 'destructive',
+                            onSelect: (): void => onRemove(row.id),
+                          },
+                        ]
+                  }
+                >
+                  <ActivityCardItem
+                    icon={renderIcon(row)}
+                    onClick={(): void => openPluginRow(row)}
+                    label={row.name}
+                    title={`${row.name} · ${row.source}`}
+                  >
+                    {state === null ? undefined : (
+                      <ActivityCardState>{state}</ActivityCardState>
+                    )}
+                  </ActivityCardItem>
+                </ActivityCardRowMenu>
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
+      {error === null ? null : (
+        <ActivityCardNote tone="warning">{error}</ActivityCardNote>
+      )}
+      {used.length > 0 ? (
+        <div data-testid="chat-used-invocables">
+          <ActivityCardGroup>Used in this chat</ActivityCardGroup>
+          <ul className="flex flex-col">
+            {used.map((target) => (
+              <UsedInvocableCardRow
+                key={target.entry.id}
+                target={target}
+                data={shareData}
+                hostAvailable={hostAvailable}
+              />
+            ))}
+          </ul>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
 export function ChatPluginsSection({
   projectId,
   worktreeId,
 }: ActivitySectionRenderProps): JSX.Element {
   const installedStatus = useDesktopInstalledItemStatuses();
+  const inCard = useInActivityCard();
   const snapshot = useActiveChatTabRenderState(
     `${projectId}/${worktreeId}`,
     useShallow(({ tab }) => {
@@ -500,6 +739,7 @@ export function ChatPluginsSection({
         displayNames[row.id] ??
         row.name,
       locked: locked.has(row.id),
+      inheritedLayer,
       source: inheritedLayer
         ? `${row.source} · ${INHERITED_DEFAULT_LABELS[inheritedLayer]}`
         : row.source,
@@ -520,6 +760,52 @@ export function ChatPluginsSection({
         });
     }
   };
+  const removeRow = (id: string): void => {
+    const row = rows.find((item) => item.id === id);
+    if (!target || !row || row.locked || pending) return;
+    setPending(true);
+    setError(null);
+    void editChatPlugins(useChatStore.getState, target, (current) =>
+      subtractPluginSelections(current, row.selection),
+    )
+      .catch((reason: unknown) =>
+        setError(reason instanceof Error ? reason.message : String(reason)),
+      )
+      .finally(() => setPending(false));
+  };
+  // One picture per row in both the card and the panel: the item's logo
+  // (bundled for curated plugins, else the catalog's), or its first letter
+  // in a circle, so rows never repeat the section's own icon.
+  const renderPluginAvatar = (item: AddedPluginItem): JSX.Element => {
+    const bundledLogo = curatedPluginRowLogo(item.id);
+    const logoUrl = mcpMetadata[item.id]?.logoUrl ?? logoUrls[item.id];
+    return (
+      <span
+        data-testid="activity-plugin-avatar"
+        data-inherited-default={inheritedLayerById.get(item.id)}
+        className="flex size-4 shrink-0 items-center justify-center"
+      >
+        <McpServerLogo
+          key={
+            bundledLogo ??
+            mcpMetadata[item.id]?.curatedKey ??
+            logoUrl ??
+            'placeholder'
+          }
+          bundledLogo={bundledLogo}
+          curatedKey={mcpMetadata[item.id]?.curatedKey}
+          logoUrl={logoUrl}
+          size={16}
+          shape="circle"
+          fit="cover"
+          fallback="monogram"
+          name={item.name}
+          imgTestId="activity-plugin-logo"
+          fallbackTestId="activity-plugin-icon"
+        />
+      </span>
+    );
+  };
   return (
     <PanelSection
       title="Plugins"
@@ -539,73 +825,48 @@ export function ChatPluginsSection({
         </HeaderActionButton>
       }
     >
-      <Stack gap="item">
-        {used.length > 0 && rows.length === 0 && !error ? null : (
-          <AddedPluginsList
-            items={rows}
-            renderIcon={(item) => (
-              <span
-                data-testid="activity-plugin-avatar"
-                data-inherited-default={inheritedLayerById.get(item.id)}
-                className="flex size-4 shrink-0 items-center justify-center"
-              >
-                <McpServerLogo
-                  key={
-                    mcpMetadata[item.id]?.curatedKey ??
-                    mcpMetadata[item.id]?.logoUrl ??
-                    logoUrls[item.id] ??
-                    'placeholder'
-                  }
-                  curatedKey={mcpMetadata[item.id]?.curatedKey}
-                  logoUrl={mcpMetadata[item.id]?.logoUrl ?? logoUrls[item.id]}
-                  size={16}
-                  shape="circle"
-                  fit="cover"
-                  fallback="monogram"
-                  name={item.name}
-                  imgTestId="activity-plugin-logo"
-                  fallbackTestId="activity-plugin-icon"
+      {inCard ? (
+        <ChatPluginsCardBody
+          rows={rows}
+          used={used}
+          shareData={shareData}
+          hostAvailable={hostAvailable}
+          disabled={disabled}
+          error={error}
+          onRemove={removeRow}
+          renderIcon={renderPluginAvatar}
+        />
+      ) : (
+        <Stack gap="item">
+          {used.length > 0 && rows.length === 0 && !error ? null : (
+            <AddedPluginsList
+              items={rows}
+              renderIcon={renderPluginAvatar}
+              disabled={disabled}
+              error={error}
+              onDisable={removeRow}
+            />
+          )}
+          {used.length > 0 ? (
+            <div
+              data-testid="chat-used-invocables"
+              className="flex flex-col gap-1"
+            >
+              <Heading level={4} variant="label">
+                Used in this chat
+              </Heading>
+              {used.map((target) => (
+                <UsedInvocableRow
+                  key={target.entry.id}
+                  target={target}
+                  data={shareData}
+                  hostAvailable={hostAvailable}
                 />
-              </span>
-            )}
-            disabled={disabled}
-            error={error}
-            onDisable={(id) => {
-              const row = rows.find((item) => item.id === id);
-              if (!target || !row || row.locked || pending) return;
-              setPending(true);
-              setError(null);
-              void editChatPlugins(useChatStore.getState, target, (current) =>
-                subtractPluginSelections(current, row.selection),
-              )
-                .catch((reason: unknown) =>
-                  setError(
-                    reason instanceof Error ? reason.message : String(reason),
-                  ),
-                )
-                .finally(() => setPending(false));
-            }}
-          />
-        )}
-        {used.length > 0 ? (
-          <div
-            data-testid="chat-used-invocables"
-            className="flex flex-col gap-1"
-          >
-            <Heading level={4} variant="label">
-              Used in this chat
-            </Heading>
-            {used.map((target) => (
-              <UsedInvocableRow
-                key={target.entry.id}
-                target={target}
-                data={shareData}
-                hostAvailable={hostAvailable}
-              />
-            ))}
-          </div>
-        ) : null}
-      </Stack>
+              ))}
+            </div>
+          ) : null}
+        </Stack>
+      )}
     </PanelSection>
   );
 }

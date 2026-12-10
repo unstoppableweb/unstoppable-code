@@ -14,44 +14,14 @@ import { FactDetailDrawer } from './FactDetailDrawer';
 import { useMemoryErrorCopy } from './memory-error-copy';
 import type { SettingsFailure } from '../errors';
 import { memoryOrganizationId } from './memory-route';
+import { OrganizationMemoryLayout } from './OrganizationMemoryLayout';
 import {
+  MEMORY_FACT_PAGE_GRID_CLASS,
   MemoryFactsBackLink,
-  OrganizationMemoryLayout,
-} from './OrganizationMemoryLayout';
+} from './memory-views';
+import { SAMPLE_SOURCE_TRANSCRIPT } from './memory-skeleton';
 import { SourceTranscriptView } from './SourceTranscriptView';
 import { Surface } from '@canopy/ui-shared/components';
-
-/** A plain transcript the loading skeleton measures: two short messages. */
-const SAMPLE_TRANSCRIPT: ExplorerSourceTranscript = {
-  restricted: false,
-  evidenceQuote: null,
-  source: {
-    id: 'memory-source-skeleton',
-    transcriptTurnId: null,
-    referenceTime: '2026-01-01T12:00:00.000Z',
-    actor: { id: 'memory-source-skeleton', name: 'Sam Lee', email: '' },
-  },
-  messages: [
-    {
-      scope: 'worktree',
-      localChatId: 'memory-source-skeleton',
-      localMessageId: 'memory-source-skeleton-1',
-      role: 'user',
-      status: 'complete',
-      content: 'Which database do the integration tests use?',
-      occurredAt: '2026-01-01T12:00:00.000Z',
-    },
-    {
-      scope: 'worktree',
-      localChatId: 'memory-source-skeleton',
-      localMessageId: 'memory-source-skeleton-2',
-      role: 'assistant',
-      status: 'complete',
-      content: 'They run against the staging database on port 5433.',
-      occurredAt: '2026-01-01T12:01:00.000Z',
-    },
-  ],
-};
 
 type SelectedTranscript =
   | { status: 'ready'; transcript: ExplorerSourceTranscript | null }
@@ -139,7 +109,7 @@ export function OrganizationMemoryFactPage({
       {data.enabled && (
         <>
           <MemoryFactsBackLink orgId={orgId} />
-          <div className="grid items-start gap-5 xl:grid-cols-[minmax(320px,0.8fr)_minmax(0,1.2fr)]">
+          <div className={MEMORY_FACT_PAGE_GRID_CLASS}>
             <FactDetailDrawer orgId={orgId} detail={data.detail} embedded />
             <FactSourceTranscript
               orgId={orgId}
@@ -178,7 +148,7 @@ function FactSourceTranscript({
             label="Loading transcript"
             testId="memory-fact-transcript-loading"
           >
-            <SourceTranscriptView transcript={SAMPLE_TRANSCRIPT} />
+            <SourceTranscriptView transcript={SAMPLE_SOURCE_TRANSCRIPT} />
           </Skeleton>
         </DelayedLoadingPlaceholder>
       </div>

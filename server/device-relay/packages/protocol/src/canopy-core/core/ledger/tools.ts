@@ -500,18 +500,28 @@ function errorResult(
   extra: {
     readonly currentEntry?: LedgerEntryView;
     readonly openChildEntryIds?: readonly string[];
+    readonly limit?: number;
   } = {},
 ): LedgerToolTextResult {
+  // A capped list of open children says it is incomplete (CAN-9223).
+  const incomplete =
+    extra.openChildEntryIds !== undefined && extra.limit !== undefined;
   return {
     text: JSON.stringify({
       ok: false,
-      error: { code, message },
+      error: {
+        code,
+        message: incomplete
+          ? `${message} It lists the first ${String(extra.limit)} open children; more are open.`
+          : message,
+      },
       ...(extra.currentEntry === undefined
         ? {}
         : { currentEntry: extra.currentEntry }),
       ...(extra.openChildEntryIds === undefined
         ? {}
         : { openChildEntryIds: extra.openChildEntryIds }),
+      ...(extra.limit === undefined ? {} : { limit: extra.limit }),
     }),
     isError: true,
   };
@@ -612,9 +622,12 @@ export function ledgerFailureResult(
       return errorResult(
         details.reason,
         'This entry has open children. Review openChildEntryIds and retry with openChildren set to "complete", "fail" or "detach".',
-        details.openChildEntryIds === undefined
-          ? {}
-          : { openChildEntryIds: details.openChildEntryIds },
+        {
+          ...(details.openChildEntryIds === undefined
+            ? {}
+            : { openChildEntryIds: details.openChildEntryIds }),
+          ...(details.limit === undefined ? {} : { limit: details.limit }),
+        },
       );
     case 'SCOPE_RETIRED':
       return errorResult(

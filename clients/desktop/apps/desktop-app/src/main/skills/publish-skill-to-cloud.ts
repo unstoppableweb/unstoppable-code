@@ -9,7 +9,12 @@ import {
   CLOUD_CUSTOM_SKILL_SOURCE_ID,
   skillEntryId,
 } from '@canopy/protocol/canopy-core';
-import type { PipelinePackageRef } from '@canopy/protocol/pipelines';
+import {
+  groupCapabilityPackageProviderTwins,
+  type PipelinePackageManifestV1,
+  type PipelinePackageRef,
+  type PipelinePackageSummary,
+} from '@canopy/protocol/pipelines';
 import type { ShareRemoteMetadata } from '@canopy/protocol/sharing';
 import {
   scanSharedSkillForSecrets,
@@ -34,7 +39,8 @@ import {
 import type { CloudCopyAudience } from '@canopy/desktop-shared/types';
 import {
   cloudCopyAudience,
-  readLinkedCopyAudience,
+  linkedCopyAudience,
+  readLinkedCopy,
 } from '../cloud-copy/audience';
 import {
   CloudCopyConsentStore,
@@ -132,6 +138,8 @@ export interface PublishSkillDeps {
       committedPackageUploadId: string;
       expectedSourceSha256: string;
       expectedAudience: CloudCopyAudience;
+      /** The package the read copy held, or null for none. */
+      expectedCurrentPackageDigest: string | null;
     },
     context: CanopyCloudCredentialContext,
     /** Runs just before the copy is written; throwing stops it. */
@@ -148,20 +156,20 @@ export interface PublishSkillDeps {
   writeConsent: (localId: string, consent: CloudCopyConsent) => Promise<void>;
   now: () => string;
   /**
-   * Who sees the linked copy in the cloud now, from its own record; null
-   * when it no longer exists for this account.
+   * The linked copy's own record in the cloud: who sees it now, and the
+   * SKILL.md it holds. Null when it no longer exists for this account.
    */
-  linkedCopyAudience: (
+  linkedCopy: (
     skillId: string,
     context: CanopyCloudCredentialContext,
-  ) => Promise<CloudCopyAudience | null>;
+  ) => Promise<SharedSkillDetail | null>;
 }
 
 const consentStore = (): CloudCopyConsentStore =>
   CloudCopyConsentStore.inSkillsRoot(getSkillsRootDir());
 
 const defaultDeps: PublishSkillDeps = {
-  linkedCopyAudience: readLinkedCopyAudience,
+  linkedCopy: readLinkedCopy,
   loadSkills: async () => {
     const { loadSkills } = await import('./skill-service');
     const { filterStoredSkillContexts } =
@@ -258,8 +266,44 @@ const defaultDeps: PublishSkillDeps = {
 
 const CUSTOM_PREFIX = `skill:${CUSTOM_SOURCE_ID}/`;
 
+// shortcut: the pipeline path keeps its own copy of this twin rule (pipeline-package-service.ts updateSharedPipelinePreservingPackage), switch it to this helper once that rule has a test
+/**
+ * The local resources a cloud copy's package carries: those its summary
+ * lists, plus each one's provider twin, since the summary lists a skill
+ * packaged for Claude and Codex once, by its lead. No package carries none.
+ */
+function carriedResourceIds(
+  resources: PipelinePackageManifestV1['resources'],
+  summary: PipelinePackageSummary | null | undefined,
+): Set<string> {
+  const listed = new Set(summary?.resources.map((resource) => resource.id));
+  return new Set(
+    groupCapabilityPackageProviderTwins(resources)
+      .filter((group) => group.some((resource) => listed.has(resource.id)))
+      .flatMap((group) => group.map((resource) => resource.id)),
+  );
+}
+
 const sha256 = (text: string): string =>
   createHash('sha256').update(text).digest('hex');
+
+/**
+ * The version an update goes against: the linked copy's own when it already
+ * holds this exact SKILL.md and package, as an update whose link write an
+ * exit lost leaves it (CAN-7733); the link's otherwise, so any other change,
+ * including another package with the same SKILL.md, answers 409.
+ */
+const updateFrom = (
+  link: ShareRemoteMetadata,
+  copy: SharedSkillDetail | null,
+  sourceSha256: string,
+  packageDigest: string,
+): string =>
+  copy?.id === link.remoteId &&
+  copy.contentHash === sourceSha256 &&
+  copy.package?.digest === packageDigest
+    ? copy.contentHash
+    : link.contentHash;
 
 function cloudRefusal(error: unknown): CatalogHostRefusedError {
   if (error instanceof CatalogHostRefusedError) return error;
@@ -409,6 +453,19 @@ export async function publishSkillToCloud(
   let detail: SharedSkillDetail;
   // The audience of the copy this writes: private for a new one.
   let writtenAudience: CloudCopyAudience = consentedAudience;
+  const consentFor = (remoteId: string): CloudCopyConsent => ({
+    accountId,
+    remoteId,
+    // An installed-source copy is never kept in step: any change to the
+    // skill asks again (CAN-6943), whatever the request said.
+    keepInStep: installed === null && pkg.keepInStep,
+    consentedAt: deps.now(),
+    selectedOptionalResourceIds: [...pkg.selectedOptionalResourceIds],
+    files: facts.files,
+    withheld: facts.withheld,
+    audience: writtenAudience,
+    ...(sourceFingerprint === undefined ? {} : { sourceFingerprint }),
+  });
   try {
     // Every request below uses this one context, so an account switch
     // mid-publish cannot split the copy and its link across accounts.
@@ -428,12 +485,10 @@ export async function publishSkillToCloud(
     // An update reaches whoever sees the linked copy now. That must be the
     // audience the consent dialog named; a copy shared more widely since
     // (or never shown) uploads nothing, and the dialog asks again.
+    let copy: SharedSkillDetail | null = null;
     if (link !== undefined) {
-      const now = await deps.linkedCopyAudience(
-        link.remoteId,
-        credentials.context,
-      );
-      if (now !== null && now !== consentedAudience)
+      copy = await deps.linkedCopy(link.remoteId, credentials.context);
+      if (copy !== null && linkedCopyAudience(copy) !== consentedAudience)
         throw new CatalogHostRefusedError('publish-package-stale');
     }
     // Nothing uploads for an installed skill to a cloud that would ignore
@@ -496,12 +551,18 @@ export async function publishSkillToCloud(
                 sourceSkillId: localId,
                 skillId: link.remoteId,
                 rawSkill,
-                expectedContentHash: link.contentHash,
+                expectedContentHash: updateFrom(
+                  link,
+                  copy,
+                  checked,
+                  committed.capabilityPackage.digest,
+                ),
                 ...committed,
                 expectedSourceSha256: checked,
-                // The cloud checks this as it writes, closing the gap
+                // The cloud checks these as it writes, closing the gap
                 // after the read above.
                 expectedAudience: consentedAudience,
+                expectedCurrentPackageDigest: copy?.package?.digest ?? null,
               },
               credentials.context,
               undefined,
@@ -536,19 +597,7 @@ export async function publishSkillToCloud(
       },
       linkSince,
     );
-    await deps.writeConsent(localId, {
-      accountId,
-      remoteId: detail.id,
-      // An installed-source copy is never kept in step: any change to the
-      // skill asks again (CAN-6943), whatever the request said.
-      keepInStep: installed === null && pkg.keepInStep,
-      consentedAt: deps.now(),
-      selectedOptionalResourceIds: [...pkg.selectedOptionalResourceIds],
-      files: facts.files,
-      withheld: facts.withheld,
-      audience: writtenAudience,
-      ...(sourceFingerprint === undefined ? {} : { sourceFingerprint }),
-    });
+    await deps.writeConsent(localId, consentFor(detail.id));
   }
   return {
     publicationId: detail.id,
@@ -698,9 +747,13 @@ export interface KeepInStepDeps extends Pick<
   | 'updateSharedSkill'
   | 'writeLink'
   | 'writeConsent'
-  | 'linkedCopyAudience'
+  | 'linkedCopy'
 > {
   readConsent: (localId: string) => Promise<CloudCopyConsent | null>;
+  /** The analysed package's resources by local id; null once it expired. */
+  analysisResources: (
+    analysisId: string,
+  ) => Promise<PipelinePackageManifestV1['resources'] | null>;
   /** Analyses the skill's current SKILL.md; returns the analysis id. */
   analyzeSkill: (input: AnalyzeSkillCapabilityPackageInput) => Promise<string>;
 }
@@ -708,6 +761,10 @@ export interface KeepInStepDeps extends Pick<
 const defaultKeepInStepDeps: KeepInStepDeps = {
   ...defaultDeps,
   readConsent: (localId) => Promise.resolve(consentStore().get(localId)),
+  analysisResources: async (analysisId) =>
+    (
+      await import('../pipelines/pipeline-package-service')
+    ).packageAnalysisResources(analysisId),
   analyzeSkill: async (input) =>
     (
       await (
@@ -843,6 +900,8 @@ async function republishOne(
     rawSkill,
     cloudCopy: true,
   });
+  // Checked on the consented selection, a superset of what goes up, so a
+  // stop here never depends on the copy and nothing is read for it.
   const facts = await deps.analysisFacts(
     analysisId,
     consent.selectedOptionalResourceIds,
@@ -858,11 +917,19 @@ async function republishOne(
     throw new StaleCopyStop('needs_consent');
   // The update reaches whoever sees the copy now, which must still be the
   // audience the person agreed to; a copy shared more widely since asks again.
-  if (
-    (await deps.linkedCopyAudience(link.remoteId, context)) !==
-    consentedAudience
-  )
+  const copy = await deps.linkedCopy(link.remoteId, context);
+  if (copy === null || linkedCopyAudience(copy) !== consentedAudience)
     throw new StaleCopyStop('needs_consent');
+  const resources = await deps.analysisResources(analysisId);
+  if (resources === null) throw new StaleCopyStop('needs_consent');
+  // A send never uploads an optional resource the copy's package doesn't
+  // carry now (CAN-7733), so a narrower publish, from here or elsewhere,
+  // that landed without its consent stays narrow. The same read supplies the
+  // package the update expects to replace.
+  const carried = carriedResourceIds(resources, copy.package);
+  const selected = consent.selectedOptionalResourceIds.filter((id) =>
+    carried.has(id),
+  );
   // Checked again right before each write inside the helpers, so slow work
   // there can't land a write after the send stopped waiting.
   const stillInTime = (): void => {
@@ -874,7 +941,7 @@ async function republishOne(
     const committed = await deps.commitPackage(
       {
         analysisId,
-        selectedOptionalResourceIds: consent.selectedOptionalResourceIds,
+        selectedOptionalResourceIds: selected,
         keepInStep: true,
       },
       context,
@@ -886,11 +953,17 @@ async function republishOne(
         sourceSkillId: localId,
         skillId: link.remoteId,
         rawSkill,
-        expectedContentHash: link.contentHash,
+        expectedContentHash: updateFrom(
+          link,
+          copy,
+          sha256(rawSkill),
+          committed.capabilityPackage.digest,
+        ),
         ...committed,
         expectedSourceSha256: sha256(rawSkill),
-        // The cloud checks this as it writes, closing the gap after the read.
+        // The cloud checks these as it writes, closing the gap after the read.
         expectedAudience: consentedAudience,
+        expectedCurrentPackageDigest: copy.package?.digest ?? null,
       },
       context,
       stillInTime,

@@ -67,15 +67,25 @@ import { useWorkspaceIsReadOnly } from '@/lib/workspace-access';
 import { usePanelWorktreeSelection } from '@/lib/panels/panel-worktree-context';
 import {
   PlanCardPreview,
+  PlanCardRow,
+  PlansCardList,
   PlansEmptyMessage,
   SkippedPlansNotice,
 } from '@canopy/ui-app/plans';
 import {
+  ActivityCardNote,
+  ActivityCardShowMore,
+  useInActivityCard,
+  type ActionMenuItem,
+} from '@canopy/ui-shared/components';
+import {
+  ChatIcon,
   EyeIcon,
   EyeOffIcon,
   PipelineIcon,
   PlanModeIcon,
   PlusIcon,
+  ShareIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { Button, EmptyStateRow } from '@canopy/ui-shared/components';
 
@@ -267,6 +277,90 @@ function PlanCard({
 }
 
 /**
+ * One plan in the Activity card: its status glyph and title. A click opens
+ * the plan; Hide, Implement, Workflow and Share are on its right-click menu.
+ */
+function TrackedPlanCardRow({
+  plan,
+  readOnly,
+  onOpen,
+  onToggleHidden,
+  onChatFollowUp,
+  onPipelineFollowUp,
+  onShare,
+}: Pick<
+  PlanCardProps,
+  | 'plan'
+  | 'onOpen'
+  | 'onToggleHidden'
+  | 'onChatFollowUp'
+  | 'onPipelineFollowUp'
+  | 'onShare'
+> & { readonly readOnly: boolean }): JSX.Element {
+  const shareEntryVisible = useTeamOrgShareEntryVisible(
+    hasVisiblePlanShare(plan),
+  );
+  const implementation = usePlanImplementationState(plan);
+  const { executeDisabled } = planExecuteAvailability(plan, implementation);
+  const items: ActionMenuItem[] = readOnly
+    ? []
+    : [
+        ...(plan.hidden
+          ? []
+          : [
+              {
+                key: 'implement',
+                label: 'Implement',
+                icon: <ChatIcon />,
+                disabled: executeDisabled,
+                testId: `activity-plan-${plan.id}-implement`,
+                onSelect: onChatFollowUp,
+              },
+              {
+                key: 'workflow',
+                label: 'Run workflow',
+                icon: <PipelineIcon />,
+                disabled: executeDisabled,
+                testId: `activity-plan-${plan.id}-pipeline`,
+                onSelect: onPipelineFollowUp,
+              },
+              ...(shareEntryVisible && onShare !== undefined
+                ? [
+                    {
+                      key: 'share',
+                      label: 'Share',
+                      icon: <ShareIcon />,
+                      testId: `activity-plan-${plan.id}-share`,
+                      onSelect: onShare,
+                    },
+                  ]
+                : []),
+            ]),
+        {
+          key: 'hide',
+          label: plan.hidden ? 'Show plan' : 'Hide plan',
+          icon: plan.hidden ? <EyeIcon /> : <EyeOffIcon />,
+          separatorBefore: !plan.hidden,
+          testId: `activity-plan-toggle-hidden-${plan.id}`,
+          onSelect: onToggleHidden,
+        },
+      ];
+  // A plan from another computer keeps its title as text, so none of it
+  // reaches an attribute (CAN-7777).
+  return (
+    <PlanCardRow
+      title={plan.title}
+      status={implementation.status.kind}
+      menuItems={items}
+      titleAttribute={!isPairedComputerId(plan.projectId)}
+      testId={`activity-plan-row-${plan.id}`}
+      menuTestId={`activity-plan-menu-${plan.id}`}
+      {...(onOpen === undefined ? {} : { onOpen })}
+    />
+  );
+}
+
+/**
  * Reads a paired task's plans from its computer once that computer serves
  * them, and again on reconnect (CAN-7777); a local task's load elsewhere.
  */
@@ -421,6 +515,7 @@ export function PlansSection({
   const [sharingPlanId, setSharingPlanId] = useState<string | null>(null);
   const { requestShare, shareGateModal } = useShareAccess();
   const chrome = useActivitySectionChrome();
+  const inCard = useInActivityCard();
   const frameless = chrome === 'frameless';
   const sectionClassName = frameless ? 'flex min-h-0 flex-1 flex-col' : '';
   // In body-only chrome the shared section wrapper carries the container
@@ -658,6 +753,104 @@ export function PlansSection({
       </HeaderActionButton>
     ) : undefined;
 
+  // Both dialogs portal themselves through DialogModal.
+  const dialogs = (
+    <>
+      {pipelinePlan && (
+        <PlanReadyPipelineModal
+          projectId={selectedWorktree?.projectId}
+          worktreeId={selectedWorktree?.worktreeId}
+          onClose={(): void => {
+            if (pipelineRunning) {
+              return;
+            }
+            setPipelinePlan(null);
+            setPipelineRunError(null);
+          }}
+          onRun={handlePipelineRun}
+          isRunning={pipelineRunning}
+          runError={pipelineRunError}
+        />
+      )}
+
+      {liveSharePlan && (
+        <SharePlanModal
+          planId={liveSharePlan.id}
+          planTitle={liveSharePlan.title}
+          existingShare={liveSharePlan.share}
+          onClose={(): void => {
+            if (sharingPlanId) {
+              return;
+            }
+            setSharePlan(null);
+          }}
+          onShare={handleShareSubmit}
+          onUnshare={handleUnshare}
+        />
+      )}
+
+      {shareGateModal}
+    </>
+  );
+
+  if (inCard && selectedWorktree) {
+    const canOpen = reads === 'local' || reads === 'served';
+    const renderRow = (plan: TrackedPlanData): JSX.Element => (
+      <TrackedPlanCardRow
+        key={plan.id}
+        plan={plan}
+        readOnly={readOnly}
+        {...(canOpen ? { onOpen: (): void => handleOpenPlan(plan) } : {})}
+        onToggleHidden={(): void => void togglePlanHidden(plan)}
+        onChatFollowUp={(): void => void handleChatFollowUp(plan)}
+        onPipelineFollowUp={(): void => handlePipelineFollowUp(plan)}
+        onShare={(): void =>
+          requestShare(SHARE_PLAN_GATE_CONTEXT, () => handleShare(plan))
+        }
+      />
+    );
+    return (
+      <>
+        <SkippedPlansNotice count={skippedPlans} />
+        {reads === 'update' ? (
+          <PairedActivityUpdateNotice projectId={selectedWorktree.projectId} />
+        ) : null}
+        {plans.length > 0 ? (
+          <PlansCardList
+            shownPlans={visiblePlans}
+            hiddenPlans={hiddenPlans}
+            renderRow={renderRow}
+            testId="plans-primary-list"
+          />
+        ) : reads === 'update' ? null : (
+          <div data-testid="activity-plans-empty">
+            <ActivityCardNote>
+              {pairedRead === 'unread'
+                ? "Its plans show here once they're read from that computer."
+                : pairedRead === 'reading'
+                  ? 'Reading its plans from that computer…'
+                  : 'No tracked plans yet.'}
+            </ActivityCardNote>
+            {!readOnly && pendingSuggestionCount > 0 ? (
+              <ActivityCardShowMore
+                testId="activity-plans-suggestions-chip"
+                onClick={(): void =>
+                  openImportModal({
+                    projectId: selectedWorktree.projectId,
+                    worktreeId: selectedWorktree.worktreeId,
+                  })
+                }
+              >
+                {pendingSuggestionCount} found in chats
+              </ActivityCardShowMore>
+            ) : null}
+          </div>
+        )}
+        {dialogs}
+      </>
+    );
+  }
+
   if (!selectedWorktree) {
     return (
       <div data-testid={sectionTestId} className={sectionClassName}>
@@ -852,41 +1045,7 @@ export function PlansSection({
         </ActivitySection>
       </div>
 
-      {/* Both dialogs portal themselves through DialogModal. */}
-      {pipelinePlan && (
-        <PlanReadyPipelineModal
-          projectId={selectedWorktree?.projectId}
-          worktreeId={selectedWorktree?.worktreeId}
-          onClose={(): void => {
-            if (pipelineRunning) {
-              return;
-            }
-            setPipelinePlan(null);
-            setPipelineRunError(null);
-          }}
-          onRun={handlePipelineRun}
-          isRunning={pipelineRunning}
-          runError={pipelineRunError}
-        />
-      )}
-
-      {liveSharePlan && (
-        <SharePlanModal
-          planId={liveSharePlan.id}
-          planTitle={liveSharePlan.title}
-          existingShare={liveSharePlan.share}
-          onClose={(): void => {
-            if (sharingPlanId) {
-              return;
-            }
-            setSharePlan(null);
-          }}
-          onShare={handleShareSubmit}
-          onUnshare={handleUnshare}
-        />
-      )}
-
-      {shareGateModal}
+      {dialogs}
     </>
   );
 }

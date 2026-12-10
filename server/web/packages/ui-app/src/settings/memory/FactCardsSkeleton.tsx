@@ -44,6 +44,19 @@ interface FactCardsSkeletonProps {
   readonly layout: keyof typeof LIST_LAYOUT_CLASS;
 }
 
+/** The real cards with sample facts, for a skeleton to measure. */
+export function FactCardsSample({
+  layout,
+}: FactCardsSkeletonProps): JSX.Element {
+  return (
+    <div className={LIST_LAYOUT_CLASS[layout]}>
+      {SAMPLE_FACTS.map((fact) => (
+        <FactCard key={fact.id} fact={fact} />
+      ))}
+    </div>
+  );
+}
+
 /**
  * Fact cards while they load: the real cards with sample facts inside
  * `Skeleton`, so skullet measures them into bars and the loaded cards
@@ -59,11 +72,7 @@ export function FactCardsSkeleton({
       testId="settings-skeleton-list"
       className="w-full"
     >
-      <div className={LIST_LAYOUT_CLASS[layout]}>
-        {SAMPLE_FACTS.map((fact) => (
-          <FactCard key={fact.id} fact={fact} />
-        ))}
-      </div>
+      <FactCardsSample layout={layout} />
     </Skeleton>
   );
 }

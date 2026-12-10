@@ -1,8 +1,9 @@
 import {
   foldedRemoteControlToolOccurrenceIds,
   isFoldedRemoteControlToolResult,
-  pairToolResultOccurrences,
+  pairRemoteControlToolResults,
   remoteControlToolPartOccurrence,
+  remoteControlToolResultOutput,
   readRemoteControlChatPartVisual,
   readToolInterruption,
 } from '@canopy/protocol/remote-control/shell';
@@ -18,48 +19,6 @@ function partsOf(message: { parts?: unknown }): readonly unknown[] {
 
 function isPromptSourcePart(part: unknown): boolean {
   return isRecordPart(part) && (part.kind ?? part.type) === 'prompt_source';
-}
-
-function startsOwningTurn(message: unknown): boolean {
-  if (
-    !isRecordPart(message) ||
-    message.role !== 'user' ||
-    message.continuesTurn === true
-  )
-    return false;
-  const parts = partsOf(message);
-  if (
-    parts.some(
-      (part) =>
-        isRecordPart(part) &&
-        part.kind === 'steering' &&
-        isRecordPart(part.data) &&
-        part.data.startsTurn === false,
-    )
-  )
-    return false;
-  // Native tool responses can carry the user role and a prompt-source part.
-  return !(
-    parts.some(
-      (part) =>
-        isRecordPart(part) && (part.kind ?? part.type) === 'tool_result',
-    ) &&
-    parts.every(
-      (part) =>
-        isPromptSourcePart(part) ||
-        (isRecordPart(part) && (part.kind ?? part.type) === 'tool_result'),
-    )
-  );
-}
-
-function resultOutput(result: Record<string, unknown>): string {
-  return typeof result.output === 'string'
-    ? result.output
-    : typeof result.content === 'string'
-      ? result.content
-      : typeof result.text === 'string'
-        ? result.text
-        : '';
 }
 
 /**
@@ -123,38 +82,7 @@ export function foldToolResultsIntoToolUses<
           if (kept.length === parts.length) return [message];
           return kept.length === 0 ? [] : [{ ...message, parts: kept }];
         });
-  let turn = 0;
-  const occurrences = messages.flatMap((message) => {
-    if (startsOwningTurn(message)) turn++;
-    return partsOf(message).map((part) => ({ part, turn }));
-  });
-  const pairs = pairToolResultOccurrences(occurrences, ({ part, turn }) => {
-    if (!isRecordPart(part)) return undefined;
-    const kind = part.kind ?? part.type;
-    if (kind !== 'tool_use' && kind !== 'tool_result') return undefined;
-    const data = isRecordPart(part.data) ? part.data : part;
-    if (kind === 'tool_use' && data.result !== undefined) return undefined;
-    if (
-      kind === 'tool_result' &&
-      visualResultPart(part) &&
-      resultOutput(data).length === 0
-    )
-      return undefined;
-    const toolUseId =
-      typeof data.toolUseId === 'string'
-        ? data.toolUseId
-        : typeof data.tool_use_id === 'string'
-          ? data.tool_use_id
-          : undefined;
-    const occurrence = remoteControlToolPartOccurrence(part);
-    return toolUseId
-      ? {
-          kind,
-          toolUseId: JSON.stringify([turn, toolUseId]),
-          ...(occurrence ? { occurrenceId: occurrence.id } : {}),
-        }
-      : undefined;
-  });
+  const { occurrences, pairs } = pairRemoteControlToolResults(messages);
   if (
     pairs.size === 0 &&
     !occurrences.some(({ part }) => visualResultPart(part))
@@ -188,7 +116,7 @@ export function foldToolResultsIntoToolUses<
       const result = isRecordPart(resultPart.data)
         ? resultPart.data
         : resultPart;
-      const output = resultOutput(result);
+      const output = remoteControlToolResultOutput(result);
       const interruption = readToolInterruption(result.interruption);
       changed = true;
       const occurrence = remoteControlToolPartOccurrence(resultPart);

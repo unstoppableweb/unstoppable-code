@@ -180,6 +180,7 @@ export function TeamSettingsSection({
                 orgName={detail.name}
                 viewerRole={detail.viewerRole}
                 memoryEnabled={memoryEnabled}
+                memberCount={detail.members.length}
               />
             )}
           </>

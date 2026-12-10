@@ -1,6 +1,5 @@
 'use client';
 
-import { SettingsChartLoading } from '../../pages/loading-skeletons';
 import { useGlidingNumber } from './use-gliding-number';
 
 import {
@@ -29,6 +28,7 @@ import {
   CopyDetailsButton,
   Heading,
   DataTable,
+  Skeleton,
 } from '@canopy/ui-shared/components';
 import type {
   ModelRoutingBacktestEstimateV1,
@@ -85,6 +85,7 @@ const PairedCategoryBarChart = lazy(() =>
 );
 
 const POLL_INTERVAL_MS = 3_000;
+const noop = (): void => undefined;
 /** Logger scope for the routing estimate card. */
 const ROUTING_BACKTEST_ERROR_SCOPE = 'settings.routing-backtest';
 /** Consecutive failed polls before the card stops and offers a retry. */
@@ -281,7 +282,16 @@ export function RoutingBacktestCard({
       {loading && lookup === null ? (
         <div data-testid="routing-backtest-loading">
           <DelayedLoadingPlaceholder>
-            <SettingsChartLoading />
+            {/* The card's usual first state, an offer to estimate, measured
+                from its own markup. */}
+            <Skeleton loading label="Loading the estimate" className="w-full">
+              <RoutingBacktestStart
+                copy={copy}
+                estimate={null}
+                failed={null}
+                onStart={noop}
+              />
+            </Skeleton>
           </DelayedLoadingPlaceholder>
         </div>
       ) : errorMessage ? (

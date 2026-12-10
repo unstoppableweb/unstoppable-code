@@ -1,7 +1,4 @@
-import {
-  CUSTOMIZE_DISCOVERY_EXPERIMENT,
-  STEER_BY_DEFAULT_EXPERIMENT,
-} from '@canopy/protocol/experiments';
+import { STEER_BY_DEFAULT_EXPERIMENT } from '@canopy/protocol/experiments';
 import { labsListed } from './search-facts';
 import type { DesktopSettingsSearchEntry } from './types';
 
@@ -207,15 +204,6 @@ export const ADVANCED_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     keywords: 'Experiments history log',
     scrollTo: 'labs-experiment-toggle-audit-trail-page',
     shown: labsListed('audit-trail-page'),
-  },
-  {
-    id: 'labs-new-customize',
-    // The experiment's own name, as its Labs row shows it.
-    label: CUSTOMIZE_DISCOVERY_EXPERIMENT.name,
-    tabId: 'labs',
-    keywords: 'Experiments plugins skills',
-    scrollTo: 'labs-experiment-toggle-customize-discovery',
-    shown: labsListed('customize-discovery'),
   },
   {
     id: 'labs-steer-by-default',

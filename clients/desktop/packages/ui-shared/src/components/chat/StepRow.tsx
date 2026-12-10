@@ -36,13 +36,15 @@ import { ShimmerCopies } from './ShimmerCopies';
  * - work in progress shimmers its words instead of showing a spinner, a
  *   primary-ink band over words drawn a step lighter, so it reads at a glance
  *   in light and dark;
- * - icons keep the app's 14px compact size and default stroke;
+ * - icons are 16px at the default stroke, on the text's line;
  * - a chevron after the words appears on hover and turns down while open;
  * - nothing is clipped: one line, truncated with an ellipsis only when the
  *   row is wider than its column.
  *
  * No color at all: a failure is said in words, by the label itself
- * ("Couldn't run …") or by "error" after it.
+ * ("Couldn't run …") or by "Failed" after it. Any other state ("Blocked by
+ * …", "Interrupted", "Waiting for approval") takes that same slot after the
+ * words, in the detail's ink.
  */
 export interface StepRowProps {
   /** The step's kind, drawn at the text's size and in its color. */
@@ -57,6 +59,11 @@ export interface StepRowProps {
   running?: boolean;
   /** Name a failure after the words, for labels that don't say it. */
   failed?: boolean;
+  /**
+   * The step's state in words, after the words where "Failed" sits
+   * ("Blocked by safety rule", "Interrupted"). Replaces "Failed".
+   */
+  status?: ReactNode;
   /** Whether the row opens; draws the chevron and makes it a button. */
   expandable?: boolean;
   isOpen?: boolean;
@@ -80,8 +87,8 @@ export interface StepRowProps {
   /**
    * The row of one step (a tool call, a helper agent, a thought), not a turn
    * header or a run's line. At every chat detail level it takes the tool call
-   * row: message-sized text, a 14px icon at the default stroke, and its words
-   * and code badges on one line.
+   * row: message-sized text, a 16px icon at the default stroke, and its words
+   * on one line.
    */
   step?: boolean;
   /**
@@ -187,6 +194,7 @@ export const StepRow = forwardRef<HTMLButtonElement, StepRowProps>(
       prioritizeDetail = false,
       running = false,
       failed = false,
+      status,
       expandable = false,
       isOpen = false,
       onToggle,
@@ -267,13 +275,19 @@ export const StepRow = forwardRef<HTMLButtonElement, StepRowProps>(
           </span>
         )}
         {words}
-        {failed && (
-          <span
-            className="flex-shrink-0 fg-tertiary"
-            data-testid="tool-call-failed"
-          >
-            Failed
+        {status != null ? (
+          <span className={`flex-shrink-0 ${STEP_ROW_DETAIL_INK_CLASS}`}>
+            {status}
           </span>
+        ) : (
+          failed && (
+            <span
+              className={`flex-shrink-0 ${STEP_ROW_DETAIL_INK_CLASS}`}
+              data-testid="tool-call-failed"
+            >
+              Failed
+            </span>
+          )
         )}
         {expandable && (
           // 4px from the words, half the icon gap: the chevron belongs to

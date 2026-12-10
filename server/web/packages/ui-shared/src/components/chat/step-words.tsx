@@ -43,12 +43,13 @@ export type StepKind =
 /** A plan write whose result does not establish successful execution. */
 export type PlanWriteStatus = 'pending' | 'failed' | 'interrupted';
 type StepPhraseKind = StepKind | PlanWriteStatus;
-type StepCount = readonly [StepKind, number, PlanWriteStatus?];
+/** One kind of step and how many, with a plan write's unsettled status. */
+export type StepCount = readonly [StepKind, number, PlanWriteStatus?];
 
 const PLAN_STATUS_PHRASES: Record<PlanWriteStatus, (count: number) => string> =
   {
-    pending: (count) => `writing plan${timesSuffix(count)}`,
-    failed: (count) => `couldn't write plan${timesSuffix(count)}`,
+    pending: (count) => `writing a plan${timesSuffix(count)}`,
+    failed: (count) => `couldn't write a plan${timesSuffix(count)}`,
     interrupted: (count) => `plan write interrupted${timesSuffix(count)}`,
   };
 
@@ -60,27 +61,35 @@ function timesSuffix(count: number): string {
   return count === 1 ? '' : ` ${count} times`;
 }
 
+/**
+ * The one phrase table for counted steps: a finished turn's header (its hover
+ * words and accessible name) and every run line say a step the same way.
+ */
 const STEP_PHRASES: Record<StepPhraseKind, (count: number) => string> = {
   ...PLAN_STATUS_PHRASES,
-  thinking: (count) => `thought${timesSuffix(count)}`,
-  search: (count) => `searched ${countOf(count, 'time', 'times')}`,
+  thinking: () => 'thought',
+  search: (count) => `searched ${count === 1 ? 'once' : `${count} times`}`,
   read: (count) => `read ${countOf(count, 'file', 'files')}`,
   edit: (count) => `edited ${countOf(count, 'file', 'files')}`,
-  plan: (count) => `wrote plan${timesSuffix(count)}`,
+  plan: (count) =>
+    count === 1 ? 'wrote a plan' : `wrote the plan ${count} times`,
   command: (count) => `ran ${countOf(count, 'command', 'commands')}`,
-  graph: (count) => `checked the code graph${timesSuffix(count)}`,
-  web: (count) => `used the web${timesSuffix(count)}`,
-  tasks: (count) => `updated the task list${timesSuffix(count)}`,
+  graph: () => 'checked the code graph',
+  // A web search and a page fetch alike.
+  web: () => 'used the web',
+  tasks: () => 'updated the task list',
   agent: (count) => `ran ${countOf(count, 'agent', 'agents')}`,
-  question: (count) => `asked ${countOf(count, 'question', 'questions')}`,
+  question: (count) =>
+    `asked ${count === 1 ? 'a question' : `${count} questions`}`,
   secrets: (count) => `requested secrets${timesSuffix(count)}`,
   other: (count) => `used ${countOf(count, 'tool', 'tools')}`,
 };
 
 /**
  * Plain-words summary of agent steps, kinds in the order given: "Searched 3
- * times, read 4 files, checked the code graph". Live step groups and, under
- * the clean chat look, finished turns read the same way on every host.
+ * times, read 4 files, checked the code graph". Thinking only shows when the
+ * steps did nothing else ("Thought"). Run lines, live step groups and
+ * finished turns' headers read the same way on every host.
  */
 export function describeStepCounts(counts: Iterable<StepCount>): string {
   const merged = new Map<StepPhraseKind, number>();
@@ -88,6 +97,7 @@ export function describeStepCounts(counts: Iterable<StepCount>): string {
     const key = kind === 'plan' && status ? status : kind;
     if (count > 0) merged.set(key, (merged.get(key) ?? 0) + count);
   }
+  if (merged.size > 1) merged.delete('thinking');
   const sentence = Array.from(merged, ([kind, count]) =>
     STEP_PHRASES[kind](count),
   ).join(', ');
@@ -104,10 +114,11 @@ const STEP_KIND_PHRASES: Record<StepPhraseKind, (count: number) => string> = {
   search: () => 'searched the code',
   read: (count) => oneOrMany(count, 'read a file', 'read files'),
   edit: (count) => oneOrMany(count, 'edited a file', 'edited files'),
-  plan: (count) => `wrote plan${timesSuffix(count)}`,
+  plan: (count) =>
+    count === 1 ? 'wrote a plan' : `wrote the plan ${count} times`,
   command: (count) => oneOrMany(count, 'ran a command', 'ran commands'),
   graph: () => 'checked the code graph',
-  web: () => 'searched the web',
+  web: () => 'used the web',
   tasks: () => 'updated the task list',
   agent: (count) => oneOrMany(count, 'ran an agent', 'ran agents'),
   question: (count) => oneOrMany(count, 'asked a question', 'asked questions'),

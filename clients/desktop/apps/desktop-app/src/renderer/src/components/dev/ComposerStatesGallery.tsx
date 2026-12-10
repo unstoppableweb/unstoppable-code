@@ -414,7 +414,7 @@ function GalleryComposer({
   );
 
   const voiceAvailable = spec.voiceOff !== true;
-  const renderVoiceButton = (primary: boolean): JSX.Element | null =>
+  const renderVoiceButton = (): JSX.Element | null =>
     voiceAvailable ? (
       <VoiceInputButton
         state="idle"
@@ -423,7 +423,6 @@ function GalleryComposer({
         onStop={(): void => {}}
         disabled={terminal}
         capsule
-        primary={primary}
         shortcut={DICTATION_SHORTCUT_LABEL}
         preparing={spec.voicePreparing === true}
       />
@@ -482,7 +481,7 @@ function GalleryComposer({
     />
   ) : spec.streaming ? (
     <>
-      {renderVoiceButton(false)}
+      {renderVoiceButton()}
       <ComposerSendButton
         kind="stop"
         onStop={(): void => {}}
@@ -494,7 +493,7 @@ function GalleryComposer({
     </>
   ) : questionCard && question.skips(text) ? (
     <>
-      {renderVoiceButton(false)}
+      {renderVoiceButton()}
       <QuestionSkipButton
         busy={null}
         onSkip={(): void => setQuestionRound((round) => round + 1)}
@@ -502,7 +501,7 @@ function GalleryComposer({
     </>
   ) : questionSends ? (
     <>
-      {renderVoiceButton(false)}
+      {renderVoiceButton()}
       <ComposerSendButton
         kind="send"
         onSend={(): void => {
@@ -514,11 +513,9 @@ function GalleryComposer({
         pending={false}
       />
     </>
-  ) : voiceAvailable && !text.trim() && !pending ? (
-    renderVoiceButton(true)
   ) : (
     <>
-      {renderVoiceButton(false)}
+      {renderVoiceButton()}
       <ComposerSendButton
         kind="send"
         onSend={(): void => {}}

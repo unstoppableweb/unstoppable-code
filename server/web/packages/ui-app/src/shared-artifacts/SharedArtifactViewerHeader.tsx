@@ -295,7 +295,7 @@ export function SharedArtifactViewerFooter({
       {madeWith !== null && (
         <TextLink
           href={madeWith.homeHref}
-          variant="muted"
+          variant="quiet"
           size="xs"
           data-testid="shared-artifact-made-with"
         >

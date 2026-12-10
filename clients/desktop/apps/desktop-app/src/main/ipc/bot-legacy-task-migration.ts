@@ -13,11 +13,15 @@
  * - Rule M (CAN-9556): a call is `start` (no journal, with the fields) or
  *   `resume` (the journal's key only); the service refuses a call whose view
  *   main no longer holds, under the task's queue.
+ * - Rule A (CAN-9556 custody): `delivered` names the Bot of a `done` whose
+ *   handoff the Bot renderer's inbox now holds; only it removes the journal.
  */
 import type { IpcMainInvokeEvent } from 'electron';
 import { z } from 'zod';
 import { isValidId } from '@canopy/core-runtime/node/identifiers';
+import { BotIdSchema } from '@canopy/protocol/canopy-core';
 import type {
+  LegacyTaskMigrationListing,
   LegacyTaskMigrationResponse,
   LegacyTaskMigrationState,
   LegacyTaskMigrationStepName,
@@ -34,7 +38,10 @@ import { registerIpcHandler } from './register';
 const TaskIdSchema = z.string().max(256).refine(isValidId);
 const HandoffTextSchema = z.string().min(1).max(200_000);
 
-/** The dialog's request: a start the service journals, or a resume by key. */
+/**
+ * The dialog's request: a start the service journals, a resume by key, or
+ * the ack that the handoff is delivered.
+ */
 const LegacyTaskMigrationRequestSchema = z.discriminatedUnion('mode', [
   z.strictObject({
     taskId: TaskIdSchema,
@@ -46,6 +53,11 @@ const LegacyTaskMigrationRequestSchema = z.discriminatedUnion('mode', [
     taskId: TaskIdSchema,
     mode: z.literal('resume'),
     key: z.string().max(256),
+  }),
+  z.strictObject({
+    taskId: TaskIdSchema,
+    mode: z.literal('delivered'),
+    botId: BotIdSchema,
   }),
 ]);
 
@@ -73,6 +85,8 @@ export interface LegacyTaskMigrationHandlerDependencies {
   ) => Promise<LegacyTaskMigrationResult>;
   /** Reads only: none, unreadable, or the journal's key, request and Bot. */
   readJournal: (taskId: string) => Promise<LegacyTaskMigrationState>;
+  /** Reads only: each task with a readable journal, and its Bot's name. */
+  listJournals: () => Promise<readonly LegacyTaskMigrationListing[]>;
 }
 
 function toResponse(
@@ -80,6 +94,7 @@ function toResponse(
 ): LegacyTaskMigrationResponse {
   switch (result.status) {
     case 'done':
+    case 'delivered':
       return result;
     case 'failed':
       return { ...result, step: STEP_NAMES[result.step] };
@@ -131,6 +146,27 @@ export function createLegacyTaskMigrationStateHandler(
   };
 }
 
+/**
+ * The tasks main holds a migration journal for (CAN-9556 Rule P), so a
+ * window offers to finish each one even after its task row is gone. Same
+ * sender and Labs gate as the migrate call; takes no request and has no
+ * effects. Bots off lists none.
+ */
+export function createLegacyTaskMigrationListHandler(
+  dependencies: LegacyTaskMigrationHandlerDependencies,
+): (
+  event: IpcMainInvokeEvent,
+) => Promise<readonly LegacyTaskMigrationListing[]> {
+  return async (event) => {
+    if (!dependencies.isTrustedSender(event))
+      throw new Error(
+        'Migrate moves a task only in this computer’s app window.',
+      );
+    if (!dependencies.isEnabled()) return [];
+    return await dependencies.listJournals();
+  };
+}
+
 export function registerLegacyTaskMigrationHandler(
   dependencies: LegacyTaskMigrationHandlerDependencies,
 ): void {
@@ -143,5 +179,10 @@ export function registerLegacyTaskMigrationHandler(
   registerIpcHandler<[unknown], LegacyTaskMigrationState>(
     IPC_CHANNELS.botsLegacyTaskMigrationState,
     (event, request) => state(event, request),
+  );
+  const list = createLegacyTaskMigrationListHandler(dependencies);
+  registerIpcHandler<[], readonly LegacyTaskMigrationListing[]>(
+    IPC_CHANNELS.botsLegacyTaskMigrations,
+    (event) => list(event),
   );
 }

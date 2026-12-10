@@ -16,9 +16,9 @@
  * `archive_entry` command): its open chat moves to the next chat or the
  * Primary, and the chat lands in its Archived and deleted list. Pin,
  * rename, delete and groups are not offered here. Under the Bots section a
- * row's hover shows an Archive button instead of ••• (CAN-9556), disabled
- * with the reason while the chat has live work; the menu stays on
- * right-click and touch.
+ * row's hover shows Migrate into a Bot and an Archive button instead of •••
+ * (CAN-9556), both disabled with the reason while the chat has live work;
+ * the menu, with both, stays on right-click and touch.
  *
  * A custom Bot's row lists its Tasks the same way, from its own workspace,
  * and choosing one opens that Bot on it (CAN-8614).
@@ -48,12 +48,16 @@ import {
   WorkEntryRowMenuItems,
   type WorkEntryRowMenuContext,
 } from '@canopy/ui-shared/components';
+import { AgentIcon } from '@canopy/ui-shared/icons/AppIcons';
+import { MIGRATE_TO_BOT_COPY } from '@canopy/ui-app/bots';
 import {
   ARCHIVE_TOOLTIP,
   SidebarListMemoryContext,
 } from '@canopy/ui-app/sidebar';
+import { LegacyTaskMigrateMenuItem } from '@/components/bots/LegacyTaskMigrateMenuItem';
 import { WorkEntryRemovalConfirmDialog } from '@/components/standalone-chat/WorkEntryRemovalConfirmDialog';
 import { useWorkEntryRemovalConfirmation } from '@/components/sidebar/useWorkEntryRemovalConfirmation';
+import type { LegacyTask } from '@/components/bots/useLegacyTaskMigration';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import {
   useChatSidebarStore,
@@ -73,6 +77,18 @@ const ARCHIVE_SETTLE_LIMIT_MS = 20_000;
 const useEntryListRevision = create<{ readonly revision: number }>(() => ({
   revision: 0,
 }));
+
+/** The listed chats' reload count: it moves each time they reload. */
+export function useAppAdvisorEntryListRevision(): number {
+  return useEntryListRevision((state) => state.revision);
+}
+
+/** Reloads the listed chats now, as after a migration main archived. */
+export function refreshAppAdvisorSidebarEntries(): void {
+  useEntryListRevision.setState((state) => ({
+    revision: state.revision + 1,
+  }));
+}
 
 /**
  * Archives an Orchestrator chat in the Orchestrator page's renderer, the
@@ -97,9 +113,7 @@ async function archiveOrchestratorEntry(entryId: string): Promise<void> {
   } catch (error) {
     reportClientAppError(error);
   } finally {
-    useEntryListRevision.setState((state) => ({
-      revision: state.revision + 1,
-    }));
+    refreshAppAdvisorSidebarEntries();
   }
 }
 
@@ -237,16 +251,24 @@ function useEntryStatus(
   return { working, unread };
 }
 
+const MIGRATE_ACTION = {
+  label: MIGRATE_TO_BOT_COPY.action,
+  icon: AgentIcon,
+  testIdSuffix: '-migrate-button',
+} as const;
+
 function AppAdvisorSidebarEntryRow({
   botId,
   entry,
   selected,
   archiveOnHover,
+  onMigrate,
 }: {
   botId: BotId;
   entry: CoworkWorkEntryMeta;
   selected: boolean;
   archiveOnHover: boolean;
+  onMigrate?: (task: LegacyTask) => void;
 }): JSX.Element {
   const { working, unread } = useEntryStatus(botId, entry);
   const rowTestId = `sidebar-app-advisor-entry-${entry.id}`;
@@ -268,16 +290,33 @@ function AppAdvisorSidebarEntryRow({
     entryId: entry.id,
     onDelete: archiveOrchestratorEntry,
   });
+  // Migrate is offered on the Orchestrator's chats under the Bots section.
+  const migrate = useMemo(
+    () =>
+      archivable && onMigrate !== undefined
+        ? (): void => onMigrate({ id: entry.id, title: entry.title })
+        : undefined,
+    [archivable, entry.id, entry.title, onMigrate],
+  );
   const renderMenuItems = useCallback(
     (menu: WorkEntryRowMenuContext): ReactNode => (
       <WorkEntryRowMenuItems
         menu={menu}
+        afterPin={
+          migrate === undefined ? undefined : (
+            <LegacyTaskMigrateMenuItem
+              menu={menu}
+              disabledReason={removalDisabledReason}
+              onSelect={migrate}
+            />
+          )
+        }
         onArchive={(): void => begin('archive')}
         archiveTitle={ARCHIVE_TOOLTIP}
         removalDisabledReason={removalDisabledReason}
       />
     ),
-    [begin, removalDisabledReason],
+    [begin, migrate, removalDisabledReason],
   );
   return (
     <>
@@ -308,6 +347,17 @@ function AppAdvisorSidebarEntryRow({
               ...(removalDisabledReason === undefined
                 ? {}
                 : { archiveDisabledReason: removalDisabledReason }),
+              ...(migrate === undefined
+                ? {}
+                : {
+                    leadingAction: {
+                      ...MIGRATE_ACTION,
+                      onSelect: migrate,
+                      ...(removalDisabledReason === undefined
+                        ? {}
+                        : { disabledReason: removalDisabledReason }),
+                    },
+                  }),
             }
           : {})}
       />
@@ -339,6 +389,7 @@ export function AppAdvisorSidebarEntries({
   botId = APP_ADVISOR_BOT_ID,
   maxEntries,
   archiveOnHover = false,
+  onMigrate,
 }: {
   entries: readonly CoworkWorkEntryMeta[];
   /** This Bot's page shows in this window: its chat is selected. */
@@ -356,6 +407,11 @@ export function AppAdvisorSidebarEntries({
    * Bots section does (CAN-9556). Unset, rows keep their ••• on hover.
    */
   archiveOnHover?: boolean;
+  /**
+   * Offers Migrate into a Bot on the Orchestrator's chats, in the menu and,
+   * with `archiveOnHover`, on hover (CAN-9556). Unset, it is not offered.
+   */
+  onMigrate?: (task: LegacyTask) => void;
 }): JSX.Element | null {
   const activeWorkEntryId = useAppAdvisorActiveEntryId();
   const selectedId = useMemo(
@@ -390,6 +446,7 @@ export function AppAdvisorSidebarEntries({
           entry={entry}
           selected={entry.id === selectedId}
           archiveOnHover={archiveOnHover}
+          {...(onMigrate === undefined ? {} : { onMigrate })}
         />
       ))}
       {maxEntries !== undefined && (showAll || hiddenCount > 0) && (

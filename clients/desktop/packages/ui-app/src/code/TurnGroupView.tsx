@@ -1,6 +1,18 @@
 'use client';
 
-import { memo, useEffect, useMemo, type JSX, type ReactNode } from 'react';
+import {
+  memo,
+  useEffect,
+  useMemo,
+  type FocusEvent,
+  type JSX,
+  type MouseEvent,
+  type ReactNode,
+} from 'react';
+import {
+  setTurnHover,
+  TurnHoverScope,
+} from '@canopy/ui-shared/components/chat/TurnHoverScope';
 import {
   computeRemoteControlTurnOutcomes,
   countRemoteControlRecoveredFailures,
@@ -116,7 +128,7 @@ export function isFirstTurnHeldForSetup(
 
 /**
  * Renders one {@link RemoteControlChatTurnGroup}: the user prompt, the collapsed
- * "intermediate" tool/thinking steps behind a {@link CollapsedTurnSummary} chip
+ * "intermediate" tool/thinking steps behind a {@link CollapsedTurnSummary} header
  * (expandable), then the inline "final" assistant messages. Mirrors the desktop
  * `TurnGroupRenderer` / web collapsed-turn UX over the neutral store types.
  *
@@ -176,7 +188,7 @@ export interface TurnGroupViewProps {
  * Map the `*Count` wire summary onto the ui-shared camelCase {@link TurnSummary}.
  * Note: `TurnSummary.appAdvisor` / `pipelineEditor` are intentionally unset —
  * the shared protocol summary folds those tool families into `otherCount`, so
- * they render in the generic "other" chip. Add mappings here if the wire summary
+ * they count as tools ("used 2 tools"). Add mappings here if the wire summary
  * grows dedicated count fields.
  */
 function toTurnSummary(
@@ -687,9 +699,10 @@ function TurnGroupViewImpl({
   ) : undefined;
 
   return (
-    // `group/turn` scopes the hover/focus reveal of this turn's footer
-    // (CAN-4278) and feedback control (CAN-1521), matching the desktop
-    // per-turn wrapper.
+    // The pointer or focus anywhere in the turn reveals its footer (CAN-4278)
+    // and feedback control (CAN-1521). The wrapper reports them and only the
+    // footer's own `TurnHoverScope` restyles, as on desktop: a `group/turn`
+    // class here would restyle the whole turn on every hover.
     // Clean chat look: the desktop turn's 8px rhythm, with more room under
     // the prompt than between steps.
     <ToolTurnSettledContext.Provider
@@ -697,8 +710,13 @@ function TurnGroupViewImpl({
     >
       <ToolApprovalWaitProvider value={approvalWait}>
         <div
-          className="group/turn flex flex-col gap-2"
+          className="flex flex-col gap-2"
           data-testid="chat-turn-group"
+          data-chat-turn-group={turnGroup.userMessageId}
+          onMouseEnter={reportTurnPointerEnter}
+          onMouseLeave={reportTurnPointerLeave}
+          onFocus={reportTurnFocus}
+          onBlur={reportTurnBlur}
         >
           {leading.map((message) => (
             <ChatMessageView
@@ -742,17 +760,28 @@ function TurnGroupViewImpl({
             ) : (
               startingStatusSlot
             )
+          ) : !complete ? (
+            <TurnWorkHeader
+              startedAt={timer.startedAt}
+              finishedAt={null}
+              pausedAt={timer.pausedAt}
+              resumedAt={timer.resumedAt}
+              accumulatedPausedDurationMs={timer.accumulatedPausedDurationMs}
+              live
+              trailing={actionSlot}
+              dataTestId="turn-work-header"
+            />
           ) : (
-            !complete && (
+            !foldable && (
+              // A finished reply-only turn keeps its header, with nothing to
+              // fold, so the hairline and time stay where they were.
               <TurnWorkHeader
-                startedAt={timer.startedAt}
-                finishedAt={null}
-                pausedAt={timer.pausedAt}
-                resumedAt={timer.resumedAt}
-                accumulatedPausedDurationMs={timer.accumulatedPausedDurationMs}
-                live
-                trailing={actionSlot}
+                live={false}
+                completionStatus={outcome}
                 dataTestId="turn-work-header"
+                {...(timer.elapsedMs === undefined
+                  ? {}
+                  : { elapsedMs: timer.elapsedMs })}
               />
             )
           )}
@@ -763,7 +792,6 @@ function TurnGroupViewImpl({
                 summary={summary}
                 isExpanded={isExpanded}
                 onToggle={() => setCollapsed((value) => !value)}
-                appIcon={appIcon}
                 completionStatus={outcome}
                 outcomes={outcomes}
                 recoveredFailed={recoveredFailed}
@@ -823,7 +851,6 @@ function TurnGroupViewImpl({
                 outcomeEvidence,
                 settledOnly,
               );
-              if (settledOnly && done.label === '') return null;
               // A call reveal opens the folded line that holds the call.
               const holdsRevealedCall =
                 revealRequest !== undefined &&
@@ -835,6 +862,9 @@ function TurnGroupViewImpl({
                       part.data.toolUseId === revealRequest.toolUseId,
                   ),
                 );
+              // An empty line stays away, unless a reveal is opening it.
+              if (settledOnly && done.label === '' && !holdsRevealedCall)
+                return null;
               return (
                 <ChatToolStepGroup
                   key={`clean-steps-${segment.key}`}
@@ -889,66 +919,91 @@ function TurnGroupViewImpl({
             turnId={turnGroup.userMessageId}
           />
 
-          {!showStarting && showTrailingTimer && (
-            <ChatMessageView
-              key={trailingTimer.messageId}
-              message={trailingTimer}
-              appIcon={appIcon}
-              {...(inTimerRow
-                ? {
-                    turnTimerStampAccessory: feedback,
-                    // Like desktop, the turn actions follow the elapsed label.
-                    turnTimerTrailing: actions,
-                  }
-                : {})}
-              // ChatTranscript separates turns with an 8px column gap. Only the
-              // turn's last row borders that gap; a row below keeps the full margin.
-              turnTimerHostTurnGap={workingSlot == null}
-              turnTimerLiveLine={timerRowHoldsNoLine ? null : liveLine}
-              // Copy rides in the timer row only when it renders; otherwise the
-              // actions row below carries it, so a reply never shows two.
-              {...(inTimerRow && complete
-                ? planCopy !== undefined
-                  ? { turnTimerPlanCopy: planCopy }
-                  : { turnTimerCopyText: replyCopyText }
-                : {})}
-              {...(inTimerRow && readAloud !== null
-                ? { turnTimerReadAloud: readAloud }
-                : {})}
-              {...(outcome === undefined
-                ? {}
-                : { turnTimerCompletionStatus: outcome })}
-            />
-          )}
-
-          {!showStarting && workingSlot}
-
-          {/* Without a timer row, Copy, the actions and thumbs get a row of
-          their own. */}
-          {!inTimerRow &&
-            (actions || feedback || fallbackCopy) &&
-            !!complete && (
-              <TurnFooterRow variant="actions" data-testid="chat-turn-actions">
-                <>
-                  {fallbackCopy}
-                  {readAloud}
-                  <TurnFooterReveal
-                    completed={complete}
-                    completionStatus={outcome}
-                    alwaysVisible
-                  >
-                    <span className="flex items-center gap-0.5 pointer-coarse:gap-4">
-                      {feedback}
-                      {actions}
-                    </span>
-                  </TurnFooterReveal>
-                </>
-              </TurnFooterRow>
+          <TurnHoverScope>
+            {!showStarting && showTrailingTimer && (
+              <ChatMessageView
+                key={trailingTimer.messageId}
+                message={trailingTimer}
+                appIcon={appIcon}
+                {...(inTimerRow
+                  ? {
+                      turnTimerStampAccessory: feedback,
+                      // Like desktop, the turn actions follow the elapsed label.
+                      turnTimerTrailing: actions,
+                    }
+                  : {})}
+                // ChatTranscript separates turns with an 8px column gap. Only the
+                // turn's last row borders that gap; a row below keeps the full margin.
+                turnTimerHostTurnGap={workingSlot == null}
+                turnTimerLiveLine={timerRowHoldsNoLine ? null : liveLine}
+                // Copy rides in the timer row only when it renders; otherwise the
+                // actions row below carries it, so a reply never shows two.
+                {...(inTimerRow && complete
+                  ? planCopy !== undefined
+                    ? { turnTimerPlanCopy: planCopy }
+                    : { turnTimerCopyText: replyCopyText }
+                  : {})}
+                {...(inTimerRow && readAloud !== null
+                  ? { turnTimerReadAloud: readAloud }
+                  : {})}
+                {...(outcome === undefined
+                  ? {}
+                  : { turnTimerCompletionStatus: outcome })}
+              />
             )}
+
+            {!showStarting && workingSlot}
+
+            {/* Without a timer row, Copy, the actions and thumbs get a row of
+          their own. */}
+            {!inTimerRow &&
+              (actions || feedback || fallbackCopy) &&
+              !!complete && (
+                <TurnFooterRow
+                  variant="actions"
+                  data-testid="chat-turn-actions"
+                >
+                  <>
+                    {fallbackCopy}
+                    {readAloud}
+                    <TurnFooterReveal
+                      completed={complete}
+                      completionStatus={outcome}
+                      alwaysVisible
+                    >
+                      <span className="flex items-center gap-0.5 pointer-coarse:gap-4">
+                        {feedback}
+                        {actions}
+                      </span>
+                    </TurnFooterReveal>
+                  </>
+                </TurnFooterRow>
+              )}
+          </TurnHoverScope>
         </div>
       </ToolApprovalWaitProvider>
     </ToolTurnSettledContext.Provider>
   );
+}
+
+function reportTurnPointerEnter(event: MouseEvent<HTMLElement>): void {
+  setTurnHover(event.currentTarget, 'pointer', true);
+}
+
+function reportTurnPointerLeave(event: MouseEvent<HTMLElement>): void {
+  setTurnHover(event.currentTarget, 'pointer', false);
+}
+
+// Focus anywhere in the turn reveals its footer, as hover does; focus moving
+// within the turn keeps it revealed.
+function reportTurnFocus(event: FocusEvent<HTMLElement>): void {
+  setTurnHover(event.currentTarget, 'focus', true);
+}
+
+function reportTurnBlur(event: FocusEvent<HTMLElement>): void {
+  const next = event.relatedTarget;
+  if (next instanceof Node && event.currentTarget.contains(next)) return;
+  setTurnHover(event.currentTarget, 'focus', false);
 }
 
 /** A reply's text: its whole-message text, or else its text parts. */

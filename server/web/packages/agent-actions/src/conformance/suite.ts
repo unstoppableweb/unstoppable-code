@@ -1751,6 +1751,77 @@ export function runAgentActionConformance<H>(
     );
 
     t.it(
+      'names at most 1,000 open children and says when it named fewer than are open',
+      async () => {
+        const current = await session();
+        if (!offered(current)) return;
+        const operation = await add(current, {
+          type: 'OPERATION',
+          title: 'Parent',
+        });
+        const parentId = at(operation.json, 'entry', 'entryId');
+        const childIds: unknown[] = [];
+        for (let index = 0; index < 1_001; index += 1) {
+          const child = await add(current, {
+            type: 'TASK',
+            title: `Child ${String(index)}`,
+            parentEntryId: parentId,
+          });
+          childIds.push(at(child.json, 'entry', 'entryId'));
+        }
+        const refusedNamed = async (): Promise<{
+          named: number;
+          limit: unknown;
+          saysMoreAreOpen: boolean;
+        }> => {
+          const refused = await call(current, 'update_ledger_entry', {
+            entryId: parentId,
+            expectedRevision: 1,
+            status: 'COMPLETED',
+          });
+          checkEqual(errorCodeOf(refused), 'OPEN_CHILDREN', 'open children');
+          const named = at(refused.json, 'openChildEntryIds');
+          const message = at(refused.json, 'error', 'message');
+          return {
+            named: Array.isArray(named) ? named.length : -1,
+            limit: at(refused.json, 'limit'),
+            saysMoreAreOpen:
+              typeof message === 'string' && message.includes('more are open'),
+          };
+        };
+        checkEqual(
+          await refusedNamed(),
+          { named: 1_000, limit: 1_000, saysMoreAreOpen: true },
+          'past the cap, the refusal names 1,000, gives the limit and says more are open',
+        );
+        const completeChild = async (childId: unknown): Promise<void> => {
+          const done = await call(current, 'update_ledger_entry', {
+            entryId: childId,
+            expectedRevision: 1,
+            status: 'COMPLETED',
+          });
+          checkEqual(
+            at(done.json, 'entry', 'status'),
+            'COMPLETED',
+            'child done',
+          );
+        };
+        await completeChild(childIds[0]);
+        checkEqual(
+          await refusedNamed(),
+          { named: 1_000, limit: undefined, saysMoreAreOpen: false },
+          'at the cap, the refusal names every open child',
+        );
+        await completeChild(childIds[1]);
+        checkEqual(
+          await refusedNamed(),
+          { named: 999, limit: undefined, saysMoreAreOpen: false },
+          'under the cap, the refusal names every open child',
+        );
+      },
+    );
+
+    t.it(
       'hands an entry over with an eligibility token, then leaves it to its owner',
       async () => {
         const current = await session();

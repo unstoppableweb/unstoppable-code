@@ -40,7 +40,6 @@ import {
 } from '@canopy/protocol/settings/organization-permissions';
 import {
   SettingsConfirmDialog,
-  SettingsLink,
   useSettingsClient,
   useSettingsHost,
   useSettingsPrivacy,
@@ -48,9 +47,7 @@ import {
 } from '../host';
 import { useSettingsErrorCopy, type KnownSettingsError } from '../errors';
 import { changeMemberRole, leaveOrganization, removeMember } from './team-api';
-import { ROLE_LABEL } from './team-role-label';
-import { MemberAvatar } from './MemberAvatar';
-import { memberProfileHref } from './profile-links';
+import { MEMBER_LIST_COLUMNS_CLASS, TeamMemberRow } from './team-member-row';
 import { joinClassNames } from './join-class-names';
 import {
   SETTINGS_GROUP_GRID_CLASS,
@@ -138,13 +135,6 @@ const INVITE_KNOWN_ERRORS: readonly KnownSettingsError[] = [
     copy: "Couldn't add this member. They may already be in the organization or have a pending invitation.",
   },
 ];
-
-/**
- * The members and pending invitations lists: the person, then from `sm` a
- * role column and an action column, each as wide as its widest entry.
- */
-const MEMBER_LIST_COLUMNS_CLASS =
-  'grid-cols-1 sm:grid-cols-[minmax(0,1fr)_auto_auto] sm:gap-x-2';
 
 function titleCaseRole(role: OrganizationRole): string {
   return role.charAt(0) + role.slice(1).toLowerCase();
@@ -448,101 +438,52 @@ export function TeamMembersSection({
               : []),
           ];
           return (
-            <li
+            <TeamMemberRow
               key={member.id}
-              data-testid="team-member-row"
-              className={SETTINGS_GROUP_GRID_ROW_CLASS}
-            >
-              <SettingsLink
-                href={memberProfileHref(detail.id, member.id)}
-                data-testid="member-profile-link"
-                className="flex min-h-10 min-w-0 items-center gap-3 rounded-md transition-colors hover:bg-secondary/40"
-              >
-                <span className={joinClassNames('shrink-0', blockClassName)}>
-                  <MemberAvatar name={member.name} image={member.image} />
-                </span>
-                {/* Two lines at most: the name, then the email and the
-                    member's teams. A team every member belongs to says
-                    nothing about this one, so it is left out; the rest give
-                    way to the email when the line runs out. */}
-                <span className="flex min-w-0 flex-col gap-0.5">
-                  <span className="flex min-w-0 items-baseline gap-2">
-                    <span
-                      id={`${roleLabelPrefix}-name-${member.id}`}
-                      className={joinClassNames(
-                        'truncate text-s font-medium fg-primary',
-                        blockClassName,
-                      )}
-                    >
-                      {member.name}
-                    </span>
-                    {isViewer && (
-                      <span className="shrink-0 text-xs fg-tertiary">You</span>
-                    )}
-                  </span>
-                  <span
-                    className={joinClassNames(
-                      'truncate text-xs fg-secondary',
-                      blockClassName,
-                    )}
-                  >
-                    {[member.email, ...teamNames].join(' · ')}
-                  </span>
-                </span>
-              </SettingsLink>
-
-              {/* Phone width: one right-aligned line under the member. From
-                  `sm`, the role and the ⋯ menu are the list grid's own
-                  columns. */}
-              <div className="flex items-center justify-end gap-2 sm:contents">
-                {/* The role column is right-aligned against the ⋯ menu, so
-                    the roles end on one line (Daniil, 2026-11-30). */}
-                <div className="flex items-center justify-end">
-                  {canEditRole ? (
-                    <SettingsSelect
-                      appearance="quiet"
-                      value={member.role}
-                      disabled={busy}
-                      onValueChange={(next) => {
-                        if (
-                          next === 'OWNER' ||
-                          next === 'ADMIN' ||
-                          next === 'MEMBER'
-                        ) {
-                          void handleChangeRole(member, next);
-                        }
-                      }}
-                      // Named through ids: the menu renders outside the
-                      // replay-blocked page, so the member's name stays off it.
-                      aria-labelledby={`${roleLabelPrefix}-caption ${roleLabelPrefix}-name-${member.id}`}
-                      data-testid="team-member-role"
-                      options={roleOptions.map((role) => ({
-                        value: role,
-                        label: titleCaseRole(role),
-                      }))}
-                    />
-                  ) : (
-                    // Plain text where the role cannot change, inset like a
-                    // quiet dropdown's edge so the roles end on one line.
-                    <span className="px-3 text-xs fg-secondary">
-                      {ROLE_LABEL[member.role]}
-                    </span>
-                  )}
-                </div>
-                <div className="flex items-center justify-end">
-                  <DetailMoreMenu
-                    // Never the member's name: the trigger's label and the
-                    // menu, which renders at the page body, are recorded.
-                    name={isViewer ? 'your membership' : 'this member'}
-                    items={moreItems}
-                    variant="ghost"
-                    placement="bottom-right"
-                    triggerTestId="team-member-more"
-                    menuTestId="team-member-more-menu"
+              orgId={detail.id}
+              member={member}
+              isViewer={isViewer}
+              teamNames={teamNames}
+              nameId={`${roleLabelPrefix}-name-${member.id}`}
+              roleControl={
+                canEditRole ? (
+                  <SettingsSelect
+                    appearance="quiet"
+                    value={member.role}
+                    disabled={busy}
+                    onValueChange={(next) => {
+                      if (
+                        next === 'OWNER' ||
+                        next === 'ADMIN' ||
+                        next === 'MEMBER'
+                      ) {
+                        void handleChangeRole(member, next);
+                      }
+                    }}
+                    // Named through ids: the menu renders outside the
+                    // replay-blocked page, so the member's name stays off it.
+                    aria-labelledby={`${roleLabelPrefix}-caption ${roleLabelPrefix}-name-${member.id}`}
+                    data-testid="team-member-role"
+                    options={roleOptions.map((role) => ({
+                      value: role,
+                      label: titleCaseRole(role),
+                    }))}
                   />
-                </div>
-              </div>
-            </li>
+                ) : undefined
+              }
+              menu={
+                <DetailMoreMenu
+                  // Never the member's name: the trigger's label and the
+                  // menu, which renders at the page body, are recorded.
+                  name={isViewer ? 'your membership' : 'this member'}
+                  items={moreItems}
+                  variant="ghost"
+                  placement="bottom-right"
+                  triggerTestId="team-member-more"
+                  menuTestId="team-member-more-menu"
+                />
+              }
+            />
           );
         })}
       </ul>

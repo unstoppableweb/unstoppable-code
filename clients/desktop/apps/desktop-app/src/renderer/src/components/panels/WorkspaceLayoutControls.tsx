@@ -1,4 +1,5 @@
 import { Dot } from '@canopy/ui-shared/components';
+import { ActivityCardToggle } from '@/components/activity/ActivityCardControl';
 import { saveCurrentLayoutAsDefault } from '@/lib/panels/default-layout-save';
 import { useScopeCapabilities } from '@/hooks/useScopeCapabilities';
 import { pairedTaskBlocksCommand } from '@/lib/panels/paired-computer-support';
@@ -317,6 +318,9 @@ export function WorkspaceLayoutControls({
       // end padding, so the last control sits 8px from the window edge.
       className={`electron-no-drag inline-flex items-center${' -mr-px'}`}
     >
+      {/* Activity first: the panel toggles stay together at the end, nearest
+          their panels. */}
+      <ActivityCardToggle projectId={projectId} worktreeId={worktreeId} />
       <span
         className="workspace-layout-toggle-reveal"
         data-open={mode === 'minimal'}

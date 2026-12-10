@@ -45,6 +45,7 @@ import { registerHomeSurfaceHandlers } from './home-surface';
 import { registerFileTreeHandlers } from './file-tree';
 import { registerLedgerHandlers } from './ledger';
 import { registerBotRegistryHandlers } from './bots-registry';
+import { registerSlackInterestTermsHandlers } from './slack-interest-terms';
 import { registerCostHandlers } from './cost';
 import { registerWorkspaceHandlers } from './workspaces';
 import { registerLifecycleJournalHandlers } from './lifecycle-journal';
@@ -142,6 +143,7 @@ import { registerTerminalSettingsHandlers } from './terminal-settings';
 import { registerMemoryDiagnosticsHandlers } from './memory-diagnostics';
 import { registerRecommendedPluginHandlers } from './recommended-plugins';
 import { registerRecommendedConnectorsHandlers } from './recommended-connectors';
+import { registerOrganizationSuggestedBotsHandlers } from './organization-suggested-bots';
 import { registerInvocableInventoryHandlers } from './invocable-inventory';
 import { setDesktopChatWaitPresence } from '../chat-waits/desktop-chat-waits';
 import { getRemoteControlRuntime } from '../remote-control/electron-remote-control';
@@ -366,6 +368,7 @@ export function registerAllIpcHandlers(
   registerCollectionHandlers();
   registerRepoHandlers(canopyRuntime);
   registerCloneJobHandlers();
+  registerSlackInterestTermsHandlers();
   registerWorktreeHandlers(getMainWindow, canopyRuntime);
   registerWorktreeDiscardHandlers(canopyRuntime);
   registerWorktreeDiscoveryHandlers(getMainWindow);
@@ -553,6 +556,7 @@ export function registerAllIpcHandlers(
   const closeAccountOrganizationSettings =
     registerAccountOrganizationSettingsHandlers();
   registerRecommendedConnectorsHandlers(canopyRuntime);
+  registerOrganizationSuggestedBotsHandlers();
   registerSpaceNotificationHandlers();
   registerGlobalFocusShortcutHandlers();
   registerLaunchAtLoginHandlers();

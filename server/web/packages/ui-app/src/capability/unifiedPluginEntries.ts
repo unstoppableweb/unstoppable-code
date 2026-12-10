@@ -35,12 +35,18 @@ import {
   CURATED_PLUGIN_MARKETPLACE_ID,
   type MarketplaceInfo,
   type PluginDetails,
+  type ItemCompanionLinks,
   type PluginInfo,
   type PluginSkillInfo,
   type SharedPluginSummary,
   ITEM_INSTALL_HARNESSES,
   PLUGIN_STAND_IN_NAME_MAX_LENGTH,
   chatGptAppMissingHarnesses,
+  companionKeysLinkedElsewhere,
+  companionLinkKeys,
+  harnessInstallItemKey,
+  readCompanionLinkKeys,
+  WORKS_WITH_SHOWS_LINKED_COMPANIONS,
   itemFailedHarnessInstalls,
   itemInstalledHarnesses,
   officialMarketplaceRelativePackageUrl,
@@ -103,6 +109,11 @@ import {
   ownShareAudienceText,
 } from '@canopy/ui-shared';
 import { markdownDescriptionToPlainText } from '@canopy/ui-shared/lib/markdown-plain-text';
+import {
+  companionCatalogIndex,
+  pluginCompanionPromises,
+  type CompanionCatalogIndex,
+} from '@canopy/ui-shared/lib/plugin-companions';
 import {
   CLAUDE_PLUGIN_MARKETPLACE_ID,
   marketplaceDisplayName,
@@ -221,6 +232,12 @@ export interface UnifiedMarketplacePluginInput extends Pick<
   bundledSkills?: readonly Pick<PluginSkillInfo, 'name' | 'description'>[];
   /** The host's harness rows for this plugin (New Customize). */
   harnessRows?: readonly UnifiedEntryHarnessRow[];
+  /**
+   * The saved companion links as record keys, for hosts whose rows carry no
+   * `harnessInstalls` (the Portal projection, CAN-9832). Read through
+   * `readCompanionLinkKeys`; ignored when `harnessInstalls` is present.
+   */
+  companionKeys?: readonly string[];
 }
 
 /** An MCP server a plugin bundles, without command, args, or env. */
@@ -1938,15 +1955,69 @@ function pluginHarnessInstallsFact(
   };
 }
 
+/**
+ * A plugin's saved companion links as record keys, the one reading both
+ * hosts share (CAN-9832): the desktop's saved record through
+ * `companionLinkKeys`, or the Portal projection's keys through
+ * `readCompanionLinkKeys`, which is the same list `companionLinkKeys` sent.
+ * A row with neither (an older desktop, a list over budget) has no links.
+ */
+function savedCompanionKeys(plugin: UnifiedMarketplacePluginInput): string[] {
+  return plugin.harnessInstalls !== undefined
+    ? companionLinkKeys(plugin.harnessInstalls.companions)
+    : readCompanionLinkKeys(plugin.companionKeys);
+}
+
+/** The copies an installed plugin's one Add linked to it (saved state). */
+function pluginCompanionLinksFact(
+  plugin: UnifiedMarketplacePluginInput | undefined,
+): Pick<UnifiedPluginEntry, 'companionLinks' | 'companionOwnerKey'> {
+  if (plugin === undefined || marketplacePluginState(plugin) !== 'installed')
+    return {};
+  const companionLinks = savedCompanionKeys(plugin);
+  if (companionLinks.length === 0) return {};
+  return { companionLinks, companionOwnerKey: pluginRecordKey(plugin) };
+}
+
+/** The key main saves a plugin's one-Add record under. */
+function pluginRecordKey(plugin: UnifiedMarketplacePluginInput): string {
+  return harnessInstallItemKey({
+    kind: 'plugin',
+    marketplaceId: plugin.marketplaceId,
+    pluginName: plugin.name,
+  });
+}
+
+/**
+ * Every listed plugin's saved companion links, whatever its state: main
+ * keeps a copy any record still links, so the uninstall confirmation and
+ * Works with count them all too.
+ */
+function marketplaceCompanionLinks(
+  marketplaces: readonly UnifiedMarketplaceInput[],
+): ItemCompanionLinks[] {
+  return marketplaces.flatMap((marketplace) =>
+    marketplace.plugins.flatMap((plugin): ItemCompanionLinks[] => {
+      const keys = savedCompanionKeys(plugin);
+      return keys.length > 0 ? [[pluginRecordKey(plugin), keys]] : [];
+    }),
+  );
+}
+
 function installedPluginFacts(
   plugin: UnifiedMarketplacePluginInput | undefined,
 ): Pick<
   UnifiedPluginEntry,
-  'version' | 'installedHarnesses' | 'harnessInstalls'
+  | 'version'
+  | 'installedHarnesses'
+  | 'harnessInstalls'
+  | 'companionLinks'
+  | 'companionOwnerKey'
 > {
   return {
     ...providerInstallFacts(plugin),
     ...pluginHarnessInstallsFact(plugin),
+    ...pluginCompanionLinksFact(plugin),
   };
 }
 
@@ -3751,23 +3822,38 @@ function alternativeLabel(entry: UnifiedPluginEntry): string {
   return entry.sourceLabel ?? entry.name;
 }
 
-/** The copy's name and its publisher, when the publisher adds anything. */
 /**
- * Whether the item's one Add brings this copy along, by the desktop's own
- * rule (`pluginCompanionsFromCatalog`): the copy is a provider's official
- * marketplace listing, its source confirmed (`marketplaceProvider`), or both
- * name the same author.
+ * Whether the item's uninstall takes this copy with it: the item's saved
+ * companion links name it and no other item's links still do
+ * (`linkedElsewhere`, from `companionKeysLinkedElsewhere`, the rule main's
+ * uninstall applies). This is the one place Works with and the uninstall
+ * confirmation learn a copy belongs to the item. Links compare through
+ * `harnessInstallItemKey`, main's own key, so a plugin the catalog renamed
+ * by case only still matches the link saved under its old spelling. One Add
+ * installs no new copies (CAN-9832), so no catalog rule decides it. While
+ * `WORKS_WITH_SHOWS_LINKED_COMPANIONS` is off it reads no saved links and
+ * marks no copy. On, the desktop and the Portal read the same keys
+ * (`savedCompanionKeys`), so both mark the same copies.
  */
 function addedWithItem(
   entry: UnifiedPluginEntry,
   other: UnifiedPluginEntry,
+  linkedElsewhere: ReadonlySet<string> | undefined,
 ): boolean {
-  if (isOfficialListing(other)) return true;
-  const author = entry.authorName?.trim().toLowerCase();
+  const ref = other.ref;
+  if (
+    !WORKS_WITH_SHOWS_LINKED_COMPANIONS ||
+    ref.type !== 'marketplace-plugin' ||
+    linkedElsewhere === undefined
+  )
+    return false;
+  const key = harnessInstallItemKey({
+    kind: 'plugin',
+    marketplaceId: ref.marketplaceId,
+    pluginName: ref.pluginName,
+  });
   return (
-    author !== undefined &&
-    author !== '' &&
-    other.authorName?.trim().toLowerCase() === author
+    !linkedElsewhere.has(key) && (entry.companionLinks ?? []).includes(key)
   );
 }
 
@@ -3823,7 +3909,36 @@ function marketplaceVariant(
  */
 function linkSameAppPlugins(
   entries: readonly UnifiedPluginEntry[],
+  /** Every listed plugin's saved companion links (`marketplaceCompanionLinks`). */
+  companionLinks: readonly ItemCompanionLinks[],
+  /** The catalog the native copies an Add brings are chosen from. */
+  marketplaces: readonly UnifiedMarketplaceInput[],
 ): UnifiedPluginEntry[] {
+  let index: CompanionCatalogIndex | undefined;
+  // The copies the entry's one Add would still install, by copy key and
+  // harness: main's own rule (`pluginCompanionCandidates`), less what it
+  // would keep as it is (`pluginCompanionPromises`). Every item's saved links
+  // tell a copy an Add brought from the user's own, as main's Add reads them.
+  let linkedCopies: ReadonlySet<string> | undefined;
+  const promised = (
+    entry: UnifiedPluginEntry,
+  ): ReadonlyMap<string, readonly HarnessCompatibilityHarness[]> => {
+    if (entry.ref.type !== 'marketplace-plugin') return new Map();
+    index ??= companionCatalogIndex(marketplaces);
+    linkedCopies ??= companionKeysLinkedElsewhere(undefined, companionLinks);
+    return new Map(
+      pluginCompanionPromises(
+        marketplaces,
+        entry.ref,
+        ITEM_INSTALL_HARNESSES,
+        linkedCopies,
+        index,
+      ).map((companion) => [
+        harnessInstallItemKey(companion.item),
+        companion.harnesses,
+      ]),
+    );
+  };
   const linkable = (entry: UnifiedPluginEntry): boolean =>
     entry.kind === 'plugin' &&
     (entry.origin === 'marketplace' || entry.origin === 'curated');
@@ -3843,42 +3958,60 @@ function linkSameAppPlugins(
   }
   return entries.map((entry) => {
     if (!linkable(entry)) return entry;
+    const linkedElsewhere =
+      entry.companionLinks === undefined
+        ? undefined
+        : companionKeysLinkedElsewhere(entry.companionOwnerKey, companionLinks);
     const candidates = new Set([
       ...(byName.get(marketplaceBrowseNameKey(entry.name)) ?? []),
       ...(entry.marketplaceGroup
         ? (byPackage.get(entry.marketplaceGroup) ?? [])
         : []),
     ]);
-    const others = [...candidates]
-      .filter((other) => other.id !== entry.id)
-      .map((other): UnifiedEntryAlternative => {
-        const variant = marketplaceVariant(entry, other);
-        return {
-          entryId: other.id,
-          label: alternativeLabel(other),
-          ref: other.ref,
-          ...(variant ? { marketplaceVariant: variant } : {}),
-          copyName: alternativeCopyName(other),
-          copyBase: alternativeCopyBase(other),
-          ...(other.marketplaceSourceName
-            ? { marketplaceSourceName: other.marketplaceSourceName }
-            : {}),
-          state: other.state,
-          ...(addedWithItem(entry, other) ? { addedWithItem: true } : {}),
-          ...(isOfficialListing(other) ? { official: true } : {}),
-          ...(other.harnessRows ? { harnessRows: other.harnessRows } : {}),
-          ...(other.installedHarnessNames
-            ? { installedHarnessNames: other.installedHarnessNames }
-            : {}),
-          ...(other.installedHarnesses
-            ? { installedHarnesses: other.installedHarnesses }
-            : {}),
-          ...(other.components.mcpServers > 0 ||
-          (other.bundledServers?.length ?? 0) > 0
-            ? { hasMcpServers: true }
-            : {}),
-        };
-      });
+    const copies = [...candidates].filter((other) => other.id !== entry.id);
+    const promise: ReadonlyMap<string, readonly HarnessCompatibilityHarness[]> =
+      copies.length > 0 ? promised(entry) : new Map();
+    const others = copies.map((other): UnifiedEntryAlternative => {
+      const variant = marketplaceVariant(entry, other);
+      const adds =
+        other.ref.type === 'marketplace-plugin'
+          ? promise.get(
+              harnessInstallItemKey({
+                kind: 'plugin',
+                marketplaceId: other.ref.marketplaceId,
+                pluginName: other.ref.pluginName,
+              }),
+            )
+          : undefined;
+      return {
+        entryId: other.id,
+        label: alternativeLabel(other),
+        ref: other.ref,
+        ...(variant ? { marketplaceVariant: variant } : {}),
+        copyName: alternativeCopyName(other),
+        copyBase: alternativeCopyBase(other),
+        ...(other.marketplaceSourceName
+          ? { marketplaceSourceName: other.marketplaceSourceName }
+          : {}),
+        state: other.state,
+        ...(addedWithItem(entry, other, linkedElsewhere)
+          ? { addedWithItem: true }
+          : {}),
+        ...(adds !== undefined ? { addsWithItem: adds } : {}),
+        ...(isOfficialListing(other) ? { official: true } : {}),
+        ...(other.harnessRows ? { harnessRows: other.harnessRows } : {}),
+        ...(other.installedHarnessNames
+          ? { installedHarnessNames: other.installedHarnessNames }
+          : {}),
+        ...(other.installedHarnesses
+          ? { installedHarnesses: other.installedHarnesses }
+          : {}),
+        ...(other.components.mcpServers > 0 ||
+        (other.bundledServers?.length ?? 0) > 0
+          ? { hasMcpServers: true }
+          : {}),
+      };
+    });
     return others.length > 0 ? { ...entry, alsoAvailableFrom: others } : entry;
   });
 }
@@ -4512,6 +4645,8 @@ export function marketplacePluginListingWithCopies(
       marketplacePackageKeys(marketplaces),
       true,
     ),
+    marketplaceCompanionLinks(marketplaces),
+    marketplaces,
   );
   const id = `mkt:${ref.marketplaceId}/${ref.pluginName}`;
   const listing = linked.find((entry) => entry.id === id);
@@ -4718,7 +4853,11 @@ export function buildUnifiedPluginEntries(
   const entries = withBundledSkillNames(
     withIntegrationKeys(
       attachPluginProvenance(
-        linkSameAppPlugins(assembled),
+        linkSameAppPlugins(
+          assembled,
+          marketplaceCompanionLinks(inputs.marketplaces),
+          inputs.marketplaces,
+        ),
         provenanceFacts,
         inputs.customizeAllSearch,
       ),

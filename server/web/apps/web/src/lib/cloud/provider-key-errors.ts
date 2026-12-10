@@ -1,8 +1,8 @@
 import { composerRefusalNotice } from '@canopy/ui-app/composer-recovery';
 
 /**
- * The own-key refusals (CAN-7502) a person fixes in Settings › Model
- * providers. They are never a credits refusal: they keep their own message,
+ * The own-key refusals (CAN-7502) a person fixes in Settings › Cloud chats ›
+ * API keys. They are never a credits refusal: they keep their own message,
  * and the chat's error card offers the settings page instead of a purchase.
  */
 const PROVIDER_KEY_SETTINGS_CODES: ReadonlySet<string> = new Set([
@@ -12,11 +12,14 @@ const PROVIDER_KEY_SETTINGS_CODES: ReadonlySet<string> = new Set([
   'provider_key_model_not_offered',
 ]);
 
-/** Where a person adds, replaces or removes their own keys. */
-export const MODEL_PROVIDERS_SETTINGS_PATH = '/account/model-providers';
+/**
+ * Where a person adds, replaces or removes their own keys: the API keys
+ * section of Cloud chats, which holds what Model providers did.
+ */
+export const MODEL_PROVIDERS_SETTINGS_PATH = '/account/cloud-chats#api-keys';
 
 /** The action that opens it, on a key error's card. */
-export const OPEN_MODEL_PROVIDERS_LABEL = 'Open Model providers';
+export const OPEN_MODEL_PROVIDERS_LABEL = 'Open API key settings';
 
 /**
  * The server's key-refusal sentences are a small fixed set per provider;

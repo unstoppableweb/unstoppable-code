@@ -213,30 +213,168 @@ interface ProviderQuotaState {
 
 const quotaByProvider = new Map<AgentProviderType, ProviderQuotaState>();
 
+// One clock for usage observations (CAN-9814 rule 1). Every input that can
+// set, extend, restore or release a limit is a `QuotaObservation`: when the
+// read, request or event that produced it started. `acceptsObservation`
+// judges it against these alone:
+// - the newest limit ever recorded, kept after its entry expires;
+// - the last verified recovery: a usage read that passed the canonical
+//   recovery check.
+// The durable account record (`nativeProviderAccounts.subscriptionRestoredAt`)
+// seeds the recovery at startup. A routing or account change is not a barrier
+// here: a read that started before one can still reconcile after it
+// (CAN-9837 owns that barrier).
+const lastReachedAtByProvider = new Map<AgentProviderType, number>();
+const recoveredAtByProvider = new Map<AgentProviderType, number>();
+
+/**
+ * One usage observation: when the read, request or event that produced it
+ * started. Take one with {@link startQuotaObservation}.
+ */
+export interface QuotaObservation {
+  readonly startedAt: number;
+}
+
+/**
+ * What accepting an observation would do: `release` clears a limit (a usage
+ * read showing allowance); `set` records, extends or restores one.
+ */
+export type ProviderQuotaObservationEffect = 'release' | 'set';
+
+/**
+ * How the latch changed: a new or newer limit was recorded, an explicit clear
+ * (a native account switch) invalidated it, a usage read that passed the
+ * canonical recovery check reconciled it, or its `resetsAt` passed and a read
+ * evicted it. A clear and a reconcile are emitted even when no entry was left
+ * to delete.
+ */
+export type ProviderQuotaChange =
+  | 'marked'
+  | 'cleared'
+  | 'reconciled'
+  | 'expired';
+type ProviderQuotaListener = (
+  provider: AgentProviderType,
+  change: ProviderQuotaChange,
+) => void;
+const quotaListeners = new Set<ProviderQuotaListener>();
+
+/**
+ * Observe latch changes (CAN-9814). The usage-limit lock schedules its single
+ * check from these; the latch stays the only record of whether a provider is
+ * limited and of the observation barriers. Listeners run synchronously in the
+ * mutating call and must not throw.
+ */
+export function subscribeProviderQuotaChanges(
+  listener: ProviderQuotaListener,
+): () => void {
+  quotaListeners.add(listener);
+  return () => {
+    quotaListeners.delete(listener);
+  };
+}
+
+function notifyQuotaChange(
+  provider: AgentProviderType,
+  change: ProviderQuotaChange,
+): void {
+  for (const listener of [...quotaListeners]) {
+    try {
+      listener(provider, change);
+    } catch {
+      // A listener's failure must not undo or block the latch change.
+    }
+  }
+}
+
+/**
+ * The recorded limit without evicting an expired one, for the lock's schedule
+ * and its saved copy. Routing decisions use {@link isProviderQuotaReached}.
+ */
+export function peekProviderQuotaReached(
+  provider: AgentProviderType,
+): Readonly<ProviderQuotaState> | undefined {
+  const state = quotaByProvider.get(provider);
+  return state ? { ...state } : undefined;
+}
+
+function raiseBarrier(
+  barriers: Map<AgentProviderType, number>,
+  provider: AgentProviderType,
+  at: number,
+): void {
+  if (!Number.isFinite(at) || at <= 0) return;
+  barriers.set(provider, Math.max(at, barriers.get(provider) ?? 0));
+}
+
+/**
+ * An observation that started at `startedAt`: now for a live failure or a
+ * read being sent, or a stored time (a workflow status reason's
+ * `detected_at`) for a replayed one.
+ */
+export function startQuotaObservation(
+  startedAt: number = Date.now(),
+): QuotaObservation {
+  return { startedAt };
+}
+
+/**
+ * Rule 1's one judgement: whether an observation may have `effect` now. To
+ * release it must start after the newest limit (and the current entry's); to
+ * set it must start after the last verified recovery. Equality fails closed
+ * for same-millisecond observations.
+ */
+export function acceptsObservation(
+  provider: AgentProviderType,
+  effect: ProviderQuotaObservationEffect,
+  observation: QuotaObservation,
+): boolean {
+  const { startedAt } = observation;
+  if (!Number.isFinite(startedAt) || startedAt <= 0) return false;
+  if (effect === 'set')
+    return startedAt > (recoveredAtByProvider.get(provider) ?? 0);
+  if (startedAt <= (lastReachedAtByProvider.get(provider) ?? 0)) return false;
+  const state = quotaByProvider.get(provider);
+  return state === undefined || state.reachedAt < startedAt;
+}
+
+/**
+ * Seed the last verified recovery from the durable account record at
+ * startup. Only raises it.
+ */
+export function seedProviderQuotaRecovery(
+  provider: AgentProviderType,
+  durable: { subscriptionRestoredAt?: number },
+): void {
+  if (durable.subscriptionRestoredAt !== undefined)
+    raiseBarrier(
+      recoveredAtByProvider,
+      provider,
+      durable.subscriptionRestoredAt,
+    );
+}
+
 /**
  * Record that a provider has reached its usage/rate limit. `resetsAt` (when
  * known) lets {@link isProviderQuotaReached} auto-expire the state so routing
  * reverts to native auth once the window recharges.
  *
- * `observedAt` is when the limit was observed, for a caller replaying a stored
- * observation (a workflow status reason's `detected_at`). It is clamped to now,
- * because a future `reachedAt` could never be reconciled by a usage read. An
- * older observation never overwrites a newer one, and an identical one is a
- * no-op, so a run rebroadcasting the same reason on every event costs nothing.
- * Live callers omit it and record now.
+ * `observation` is when the limit was observed: now for a live failure, or a
+ * replayed one's stored time (a workflow status reason's `detected_at`). Its
+ * time is clamped to now, because a future `reachedAt` could never be
+ * reconciled by a usage read. It is accepted only after the last verified
+ * recovery (CAN-9814 rule 1, {@link acceptsObservation}). An older
+ * observation never overwrites a newer one, and an identical one is a no-op,
+ * so a run rebroadcasting the same reason on every event costs nothing.
  */
 export function markProviderQuotaReached(
   provider: AgentProviderType,
-  resetsAt?: number,
-  observedAt?: number,
+  resetsAt: number | undefined,
+  observation: QuotaObservation,
 ): void {
   const now = Date.now();
-  const reachedAt =
-    typeof observedAt === 'number' &&
-    Number.isFinite(observedAt) &&
-    observedAt > 0
-      ? Math.min(observedAt, now)
-      : now;
+  if (!acceptsObservation(provider, 'set', observation)) return;
+  const reachedAt = Math.min(observation.startedAt, now);
   const nextResetsAt =
     typeof resetsAt === 'number' && Number.isFinite(resetsAt)
       ? resetsAt
@@ -260,6 +398,8 @@ export function markProviderQuotaReached(
     reachedAt,
     ...(nextResetsAt !== undefined ? { resetsAt: nextResetsAt } : {}),
   });
+  raiseBarrier(lastReachedAtByProvider, provider, reachedAt);
+  notifyQuotaChange(provider, 'marked');
 }
 
 /**
@@ -276,6 +416,7 @@ export function isProviderQuotaReached(provider: AgentProviderType): boolean {
   }
   if (typeof state.resetsAt === 'number' && Date.now() >= state.resetsAt) {
     quotaByProvider.delete(provider);
+    notifyQuotaChange(provider, 'expired');
     return false;
   }
   return true;
@@ -284,34 +425,45 @@ export function isProviderQuotaReached(provider: AgentProviderType): boolean {
 /** Clear a provider's quota-reached state (explicit invalidation). */
 export function clearProviderQuotaReached(provider: AgentProviderType): void {
   quotaByProvider.delete(provider);
+  // Also with no entry left (its reset passed): an explicit invalidation,
+  // such as a native account switch, still releases the usage-limit lock.
+  notifyQuotaChange(provider, 'cleared');
 }
 
 /**
  * A successful usage read only disproves a rejection that predates the read.
  * A provider failure observed while the HTTP request was in flight wins even
- * if the HTTP response is published afterward. Equality fails closed for
- * same-millisecond observations.
+ * if the HTTP response is published afterward, and a read that started
+ * before the newest limit (even an expired one) cannot release it (CAN-9814).
  */
 export function canReconcileProviderQuotaReached(
   provider: AgentProviderType,
-  fetchStartedAt: number,
+  read: QuotaObservation,
 ): boolean {
-  if (!Number.isFinite(fetchStartedAt) || fetchStartedAt <= 0) return false;
-  const state = quotaByProvider.get(provider);
-  return state === undefined || state.reachedAt < fetchStartedAt;
+  return acceptsObservation(provider, 'release', read);
 }
 
-/** Clear only an older automatic quota latch, never a newer live rejection. */
+/**
+ * Clear only an older automatic quota latch, never a newer live rejection. A
+ * reconcile is the verified recovery: observations that started before it
+ * can no longer set a limit.
+ */
 export function reconcileProviderQuotaReached(
   provider: AgentProviderType,
-  fetchStartedAt: number,
+  read: QuotaObservation,
 ): boolean {
-  if (!canReconcileProviderQuotaReached(provider, fetchStartedAt)) return false;
+  if (!canReconcileProviderQuotaReached(provider, read)) return false;
   quotaByProvider.delete(provider);
+  raiseBarrier(recoveredAtByProvider, provider, read.startedAt);
+  // Also with no entry left (its reset passed, or a restored usage-limit lock
+  // never had one): the read still verified recovery.
+  notifyQuotaChange(provider, 'reconciled');
   return true;
 }
 
 /** Reset all quota-reached state (test seam). */
 export function clearAllProviderQuotaReached(): void {
   quotaByProvider.clear();
+  lastReachedAtByProvider.clear();
+  recoveredAtByProvider.clear();
 }

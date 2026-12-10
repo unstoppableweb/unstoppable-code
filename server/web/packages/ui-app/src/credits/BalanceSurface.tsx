@@ -12,13 +12,13 @@ import {
   EmptyState,
   SidebarAiCreditsMenuItem,
   UsageRow,
-  ProgressBar,
 } from '@canopy/ui-shared/components';
-import { formatCredits, formatMonthDay } from '@canopy/ui-shared/lib';
+import { formatCredits } from '@canopy/ui-shared/lib';
 import {
   CreditsUsedThisPeriod,
   creditsUsedThisPeriodLabel,
 } from '../settings/billing/credits-used-this-period';
+import { BalanceSettingsRowLayout } from '../settings/billing/balance-settings-row-layout';
 import { useCreditsPurchase } from './CreditsPurchaseProvider';
 
 /**
@@ -217,59 +217,20 @@ function BalanceSettingsRow({
       </div>
     );
   }
-  const included = summary.allotmentTotalCredits;
-  const used = Math.max(0, summary.usedThisCycleCredits);
-  const usedLabel = creditsUsedThisPeriodLabel(summary);
-  const usedText =
-    included > 0
-      ? `${formatCredits(used)} of ${formatCredits(included)} used this period`
-      : usedLabel;
-  const arrives =
-    summary.nextAllotmentAt === null
-      ? null
-      : `Monthly credits arrive ${formatMonthDay(summary.nextAllotmentAt)}`;
   return (
-    // The bottom padding sets the settings box well clear of the balance.
-    <div className="flex flex-col gap-3 pb-5" data-testid={testId}>
-      <div className="flex items-end justify-between gap-4">
-        <span
-          className="flex items-baseline gap-2"
-          data-testid="billing-ai-credits-balance"
-        >
-          <span className="text-3xl font-medium fg-primary">
-            {formatCredits(summary.balanceCredits)}
-          </span>
-          {/* The gap draws the space; this one is for the text itself, so it
-              reads "100 credits left" to a screen reader and when copied. */}{' '}
-          <span className="text-s fg-secondary">credits left</span>
-        </span>
-        <span className="flex shrink-0 items-center gap-2">
+    <BalanceSettingsRowLayout
+      summary={summary}
+      usedLabel={creditsUsedThisPeriodLabel(summary)}
+      actions={
+        <>
           {history}
           {canBuy ? purchase : null}
-        </span>
-      </div>
-      {/* The bar always draws, empty when the plan includes no credits:
-          a meter with nothing on it shows its real control at zero, not a
-          gap (docs/design/feedback.md#empty-states; Daniil, 2026-11-30). */}
-      <ProgressBar
-        label="Used this period"
-        hideLabel
-        value={included > 0 ? (used / included) * 100 : 0}
-        valueText={
-          included > 0
-            ? `${formatCredits(used)} of ${formatCredits(included)}`
-            : 'No included credits'
-        }
-        dataTestId="billing-ai-credits-usage"
-      />
-      {usedText !== null || arrives !== null ? (
-        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-caption fg-secondary">
-          {usedText !== null ? <span>{usedText}</span> : null}
-          {arrives !== null ? <span>{arrives}</span> : null}
-        </div>
-      ) : null}
+        </>
+      }
+      testId={testId}
+    >
       {children}
-    </div>
+    </BalanceSettingsRowLayout>
   );
 }
 

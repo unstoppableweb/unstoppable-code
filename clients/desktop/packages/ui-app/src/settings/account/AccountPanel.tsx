@@ -7,7 +7,6 @@ import {
   type ChangeEvent,
   type FormEvent,
   type JSX,
-  type CSSProperties,
 } from 'react';
 import {
   Button,
@@ -21,7 +20,6 @@ import {
   SettingsRowsRow,
   SettingsRowsSection,
   SettingsRowsValue,
-  Skeleton,
   TextInput,
 } from '@canopy/ui-shared/components';
 import {
@@ -38,20 +36,12 @@ import type {
   AccountIdentityData,
   AccountPageDataLoad,
 } from './account-page-data';
+import { AccountProfileHeaderLayout } from './account-profile-header';
+import { AccountProfileSkeleton } from './account-page-skeleton';
 import { withPrivacyClass } from './privacy-class';
 import { useFollowingDraft } from './use-following-draft';
 
 const AVATAR_INPUT_ACCEPT = ALLOWED_AVATAR_MIME_TYPES.join(',');
-
-/**
- * Hides a circle of the avatar under the 28px edit button, which sits 8px
- * out from the avatar's top right corner: its center is 6px in from each
- * edge, and the cut is the button's 14px radius plus a 3px gap.
- */
-const AVATAR_CUTOUT_STYLE: CSSProperties = {
-  maskImage:
-    'radial-gradient(circle 17px at calc(100% - 6px) 6px, transparent 16.5px, black 17px)',
-};
 
 /**
  * The photo's one control: a button that opens a menu to upload a new photo
@@ -152,11 +142,6 @@ export interface AccountPanelProps {
   initialImage: string | null;
   /** Signed-in user's sign-in email, shown read-only. */
   email: string;
-  /**
-   * Show the host's device row (Switch account). Off for the loading
-   * skeleton's sample rows, which must not start the device's own reads.
-   */
-  deviceRows?: boolean;
 }
 
 /**
@@ -169,7 +154,6 @@ export function AccountPanel({
   initialName,
   initialImage,
   email,
-  deviceRows = true,
 }: AccountPanelProps): JSX.Element {
   const slots = useAccountDeviceSlots();
   return (
@@ -181,24 +165,15 @@ export function AccountPanel({
         initialName={initialName}
         initialImage={initialImage}
         email={email}
-        after={
-          slots !== null && deviceRows ? <slots.SwitchAccountRow /> : undefined
-        }
+        after={slots !== null ? <slots.SwitchAccountRow /> : undefined}
       />
     </SettingsRowsSection>
   );
 }
 
-const SAMPLE_IDENTITY: AccountIdentityData = {
-  initialName: 'Your name',
-  initialImage: null,
-  role: 'USER',
-  email: 'name@example.com',
-};
-
 /**
  * The Profile section for a route that reads the identity itself (Security):
- * the sample rows under a skeleton while it loads, the load failure with
+ * its skeleton while it loads, the load failure with
  * Try again, then the section.
  */
 export function AccountProfileSection({
@@ -230,14 +205,7 @@ export function AccountProfileSection({
   }
   return (
     <DelayedLoadingPlaceholder>
-      <Skeleton loading label="Loading your profile">
-        <AccountPanel
-          initialName={SAMPLE_IDENTITY.initialName}
-          initialImage={SAMPLE_IDENTITY.initialImage}
-          email={SAMPLE_IDENTITY.email}
-          deviceRows={false}
-        />
-      </Skeleton>
+      <AccountProfileSkeleton />
     </DelayedLoadingPlaceholder>
   );
 }
@@ -357,18 +325,10 @@ export function ProfileSection({
   return (
     <>
       {email !== undefined ? (
-        <div
-          className="flex flex-col items-center gap-2 pb-2 pt-8 text-center"
-          data-testid="account-profile-header"
-        >
-          {/* The padding sets the name 12px under the avatar. */}
-          <div className="relative pb-1">
-            {/* The edit button's shape, plus a 3px gap, is cut out of the
-                avatar, so the button reads as set into its corner. */}
-            <span className="block" style={AVATAR_CUTOUT_STYLE}>
-              <MemberAvatar name={name} image={image} size="2xl" />
-            </span>
-            <span className="absolute -right-2 -top-2">
+        <AccountProfileHeaderLayout
+          avatar={<MemberAvatar name={name} image={image} size="2xl" />}
+          avatarEdit={
+            <>
               <AvatarEditMenu
                 trigger="icon"
                 hasImage={image !== null && image !== ''}
@@ -376,66 +336,49 @@ export function ProfileSection({
                 onUpload={() => inputRef.current?.click()}
                 onRemove={handleRemove}
               />
-            </span>
-            <input
-              ref={inputRef}
-              type="file"
-              accept={AVATAR_INPUT_ACCEPT}
-              className="sr-only"
-              data-testid="profile-avatar-input"
-              onChange={handlePick}
-            />
-          </div>
-          <div className="flex w-full min-w-0 flex-col items-center">
-            <form
-              className={withPrivacyClass('flex max-w-full', blockClassName)}
-              onSubmit={handleNameSubmit}
-            >
-              <TextInput
-                id="profile-name-input"
-                inPlace
-                align="center"
-                required
-                aria-label="Name"
-                maxLength={PROFILE_NAME_MAX_LENGTH}
-                value={draft}
-                disabled={editor.busy}
-                onChange={(event) => setDraft(event.target.value)}
-                onFocus={editor.clearError}
-                onKeyDown={(event) => {
-                  if (event.key !== 'Escape') return;
-                  // Leaving the field saves; Escape leaves without saving.
-                  cancelNameRef.current = true;
-                  event.currentTarget.blur();
-                }}
-                onBlur={() => {
-                  if (cancelNameRef.current) {
-                    cancelNameRef.current = false;
-                    setDraft(name);
-                    return;
-                  }
-                  saveName();
-                }}
-                data-testid="profile-name-input"
+              <input
+                ref={inputRef}
+                type="file"
+                accept={AVATAR_INPUT_ACCEPT}
+                className="sr-only"
+                data-testid="profile-avatar-input"
+                onChange={handlePick}
               />
-            </form>
-            <span
-              // `max-w-full`: a centred line that never wraps is as wide as
-              // its text, so a long address ran out of the page both ways.
-              className={withPrivacyClass(
-                'max-w-full truncate text-s fg-secondary',
-                blockClassName,
-              )}
-              title={email}
-              data-testid="account-email"
-            >
-              {email}
-            </span>
-          </div>
-          <div className="flex w-full flex-col items-center gap-2 pt-3">
-            {after}
-          </div>
-        </div>
+            </>
+          }
+          onNameSubmit={handleNameSubmit}
+          nameInput={
+            <TextInput
+              id="profile-name-input"
+              inPlace
+              align="center"
+              required
+              aria-label="Name"
+              maxLength={PROFILE_NAME_MAX_LENGTH}
+              value={draft}
+              disabled={editor.busy}
+              onChange={(event) => setDraft(event.target.value)}
+              onFocus={editor.clearError}
+              onKeyDown={(event) => {
+                if (event.key !== 'Escape') return;
+                // Leaving the field saves; Escape leaves without saving.
+                cancelNameRef.current = true;
+                event.currentTarget.blur();
+              }}
+              onBlur={() => {
+                if (cancelNameRef.current) {
+                  cancelNameRef.current = false;
+                  setDraft(name);
+                  return;
+                }
+                saveName();
+              }}
+              data-testid="profile-name-input"
+            />
+          }
+          email={email}
+          after={after}
+        />
       ) : null}
       {email !== undefined ? null : (
         <SettingsRowsGroup dataTestId="account-profile-rows">

@@ -2,20 +2,14 @@
 
 import { useRef, useState, type FormEvent, type JSX } from 'react';
 import type { ExplorerRetrievalPreview } from '@canopy/protocol/settings/organization-memory';
-import {
-  Stack,
-  Button,
-  ErrorBanner,
-  Notice,
-  SearchField,
-} from '@canopy/ui-shared/components';
+import { Stack, ErrorBanner, Notice } from '@canopy/ui-shared/components';
 import { useSettingsClient } from '../host';
 import { previewMemorySearch } from './api';
 import { useMemoryErrorCopy } from './memory-error-copy';
 import { gateSummary } from './RetrievalPreview';
 import { FactCard } from './FactCard';
+import { GraphRetrievalCard } from './memory-controls';
 import type { SettingsFailure } from '../errors';
-import { Surface } from '@canopy/ui-shared/components';
 
 interface GraphRetrievalPanelProps {
   orgId: string;
@@ -80,33 +74,12 @@ export function GraphRetrievalPanel({
   };
 
   return (
-    <Surface variant="base" corner="16" padding="default">
-      <form onSubmit={(event) => void submit(event)} className="flex gap-2">
-        <SearchField
-          value={query}
-          onValueChange={onQueryChange}
-          placeholder="Preview retrieval and highlight matched entities"
-          aria-label="Retrieval highlight query"
-          className="min-w-0 flex-1"
-        />
-        <Button
-          type="submit"
-          size="compact"
-          disabled={query.trim().length === 0}
-          loading={loading}
-          loadingLabel="Previewing…"
-          loadingSpinnerOnly
-          className="self-center"
-        >
-          Highlight
-        </Button>
-      </form>
-      <p className="pt-2 text-xs fg-secondary">
-        Runs the exact turn-time retrieval pipeline. Entities of injected facts
-        get a solid ring, near-miss candidates a dashed ring. Each preview
-        counts against the shared search rate limit.
-      </p>
-
+    <GraphRetrievalCard
+      query={query}
+      loading={loading}
+      onQueryChange={onQueryChange}
+      onSubmit={(event) => void submit(event)}
+    >
       <div className="pt-3 empty:hidden">
         <ErrorBanner
           errorSource="graph-retrieval-panel"
@@ -153,6 +126,6 @@ export function GraphRetrievalPanel({
           </Stack>
         </div>
       )}
-    </Surface>
+    </GraphRetrievalCard>
   );
 }

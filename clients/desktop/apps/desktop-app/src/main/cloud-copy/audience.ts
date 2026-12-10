@@ -1,4 +1,5 @@
 import type { CloudCopyAudience } from '@canopy/desktop-shared/types';
+import type { SharedSkillDetail } from '@canopy/protocol/skills';
 import {
   CanopyCloudClientError,
   type CanopyCloudCredentialContext,
@@ -29,17 +30,30 @@ export async function readLinkedCopyAudience(
   skillId: string,
   context: CanopyCloudCredentialContext,
 ): Promise<CloudCopyAudience | null> {
+  const detail = await readLinkedCopy(skillId, context);
+  return detail === null ? null : linkedCopyAudience(detail);
+}
+
+/** A linked skill copy's own record; null when it no longer exists for this account. */
+export async function readLinkedCopy(
+  skillId: string,
+  context: CanopyCloudCredentialContext,
+): Promise<SharedSkillDetail | null> {
   try {
-    const detail = await (
+    return await (
       await import('../skills/canopy-server-client')
     ).getSharedSkill(skillId, context);
-    return cloudCopyAudience({
-      shareScope: detail.shareScope,
-      public: detail.publicShare !== null,
-    });
   } catch (error) {
     if (error instanceof CanopyCloudClientError && error.status === 404)
       return null;
     throw error;
   }
 }
+
+export const linkedCopyAudience = (
+  detail: SharedSkillDetail,
+): CloudCopyAudience =>
+  cloudCopyAudience({
+    shareScope: detail.shareScope,
+    public: detail.publicShare !== null,
+  });

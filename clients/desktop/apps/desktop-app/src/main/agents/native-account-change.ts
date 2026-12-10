@@ -23,6 +23,8 @@ import {
   canReconcileProviderQuotaReached,
   clearProviderQuotaReached,
   reconcileProviderQuotaReached,
+  seedProviderQuotaRecovery,
+  startQuotaObservation,
 } from './ai-credits-quota-state';
 
 type ConfirmedProviderAuthSubscribe = (
@@ -31,6 +33,11 @@ type ConfirmedProviderAuthSubscribe = (
 
 const changedAtByProvider = new Map<NativeAccountProvider, number>();
 const restoredAtByProvider = new Map<NativeAccountProvider, number>();
+/**
+ * The last account seen per provider, in the observation's call path, for
+ * the usage-limit lock's account check (CAN-9814).
+ */
+const seenAccountKeyByProvider = new Map<NativeAccountProvider, string>();
 // One chain serializes the seed and every read-compare-write, so account
 // changes and allowance observations cannot overwrite each other.
 let trackingChain: Promise<void> = Promise.resolve();
@@ -45,6 +52,16 @@ export function getNativeAccountChangedAt(
   return changedAtByProvider.get(provider);
 }
 
+/**
+ * The native account last seen for a provider in this session, else the
+ * recorded one once the startup seed has read it (CAN-9814).
+ */
+export function peekNativeAccountKey(
+  provider: NativeAccountProvider,
+): string | undefined {
+  return seenAccountKeyByProvider.get(provider);
+}
+
 /** Fetch-start watermark of the latest fresh, successful native allowance read. */
 export function getNativeSubscriptionRestoredAt(
   provider: NativeAccountProvider,
@@ -55,6 +72,12 @@ export function getNativeSubscriptionRestoredAt(
 async function seedChangedAt(): Promise<void> {
   const accounts = (await readPreferencesFile()).nativeProviderAccounts;
   for (const provider of ['claude', 'codex'] as const) {
+    const recorded = accounts?.[provider];
+    if (recorded) {
+      if (!seenAccountKeyByProvider.has(provider))
+        seenAccountKeyByProvider.set(provider, recorded.accountKey);
+      seedProviderQuotaRecovery(provider, recorded);
+    }
     const changedAt = accounts?.[provider]?.changedAt;
     if (changedAt !== undefined && !changedAtByProvider.has(provider)) {
       changedAtByProvider.set(provider, changedAt);
@@ -124,13 +147,15 @@ export async function recordNativeSubscriptionRestored(
   ) {
     return false;
   }
+  // One clock (CAN-9814 rule 1): the read's start judges what it may release.
+  const read = startQuotaObservation(fetchStartedAt);
   let recorded = false;
   let priorRestoredAt: number | undefined;
   trackingChain = trackingChain
     .then(async () => {
       if (
         !isCurrentObservation() ||
-        !canReconcileProviderQuotaReached(provider, fetchStartedAt)
+        !canReconcileProviderQuotaReached(provider, read)
       )
         return;
       await updatePreferencesFile((latest) => {
@@ -141,7 +166,7 @@ export async function recordNativeSubscriptionRestored(
           (previous !== undefined && previous.accountKey !== accountKey) ||
           (previous?.subscriptionRestoredAt ?? 0) >= fetchStartedAt ||
           !isCurrentObservation() ||
-          !canReconcileProviderQuotaReached(provider, fetchStartedAt)
+          !canReconcileProviderQuotaReached(provider, read)
         ) {
           return null;
         }
@@ -161,7 +186,7 @@ export async function recordNativeSubscriptionRestored(
       if (!recorded) return;
       if (
         !isCurrentObservation() ||
-        !reconcileProviderQuotaReached(provider, fetchStartedAt)
+        !reconcileProviderQuotaReached(provider, read)
       ) {
         // A newer observation or rejection arrived during the pending write.
         // Undo only our own watermark; never erase another newer read.
@@ -231,6 +256,7 @@ export function startNativeAccountChangeTracking({
     // Stamped now, not when the queued write runs, so routing chosen on the
     // new account in between is not judged older than the switch.
     const observedAt = Date.now();
+    seenAccountKeyByProvider.set(provider, accountKey);
     trackingChain = trackingChain
       .then(() =>
         recordConfirmedAccount(

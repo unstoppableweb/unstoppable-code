@@ -72,16 +72,16 @@ export function usePluginsOverviewState(): RemoteControlSessionShellState | null
 export interface PluginsShellProps {
   readonly children: ReactNode;
   /**
-   * New Customize (CAN-6809): the account's `customize-discovery` Labs
-   * choice, resolved on the server. Its filters live here, so they last
-   * across the section's tab routes.
+   * The visitor is a guest (CAN-2989). A guest has no shares, and the
+   * Shared with me seen marker belongs to the account that later signs in
+   * on this browser, so a guest never writes it (CAN-9812).
    */
-  readonly customizeDiscovery?: boolean;
+  readonly guest?: boolean;
 }
 
 export function PluginsShell({
   children,
-  customizeDiscovery = false,
+  guest = false,
 }: PluginsShellProps): JSX.Element {
   const pathname = usePathname();
   const discover =
@@ -132,7 +132,9 @@ export function PluginsShell({
   return (
     <RemoteControlToastProvider store={toastStore}>
       <PluginsSectionRootContext.Provider value={sectionRoot}>
-        <CustomizeDiscoveryProvider enabled={customizeDiscovery}>
+        {/* Customize's filters live here, so they last across the section's
+            tab routes (CAN-6809). */}
+        <CustomizeDiscoveryProvider storesSharedSeen={!guest}>
           {/* Box-less, so the pages lay out as before; it anchors the scroll
               reset to the frame's content scroller around them. */}
           <div key={rootRequest} ref={sectionRef} className="contents">

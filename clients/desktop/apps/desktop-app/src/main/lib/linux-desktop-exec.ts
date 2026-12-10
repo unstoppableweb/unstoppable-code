@@ -124,6 +124,10 @@ interface DesktopExec {
 export function parseDesktopExec(
   raw: string,
   context: DesktopExecContext,
+  options: {
+    readonly requireStandaloneTarget?: boolean;
+    readonly urlTargetOnly?: boolean;
+  } = {},
 ): DesktopExec | undefined {
   const tokens = tokenize(raw);
   const first = tokens?.shift();
@@ -156,6 +160,8 @@ export function parseDesktopExec(
         targets += 1;
         if (
           targets > 1 ||
+          (options.requireStandaloneTarget && token.value !== `%${code}`) ||
+          (options.urlTargetOnly && !['u', 'U'].includes(code)) ||
           (['F', 'U'].includes(code) && token.value !== `%${code}`)
         )
           return undefined;
@@ -168,6 +174,7 @@ export function parseDesktopExec(
     }
     if (!omit) args.push(expanded);
   }
+  if (options.requireStandaloneTarget && targets !== 1) return undefined;
   if (args.some(hasUnsafeDesktopArgument)) return undefined;
   return { command, args, hasTarget: targets > 0 };
 }

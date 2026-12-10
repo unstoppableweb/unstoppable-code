@@ -17,6 +17,7 @@ import {
   VoiceModeButton,
   VoiceModeComposerRow,
   useOverlayEscape,
+  type ComposerSendButtonTapTarget,
 } from '@canopy/ui-shared/components';
 import { useOptionalCanopyClient } from '@canopy/app-state/CanopyClientProvider';
 
@@ -140,9 +141,14 @@ export function useComposerVoiceMode(
 export function ComposerVoiceModeButton({
   voiceMode,
   disabled = false,
+  primary = false,
+  tapTarget,
 }: {
   readonly voiceMode: ComposerVoiceMode;
   readonly disabled?: boolean;
+  /** Takes Send's place and look while the draft is empty. */
+  readonly primary?: boolean;
+  readonly tapTarget?: ComposerSendButtonTapTarget;
 }): JSX.Element {
   const { client, composer, active, failure } = voiceMode;
   return (
@@ -150,6 +156,8 @@ export function ComposerVoiceModeButton({
       active={active}
       failure={failure}
       disabled={disabled}
+      primary={primary}
+      {...(tapTarget ? { tapTarget } : {})}
       onToggle={() => {
         if (active) client.stop();
         else client.start(composer);
@@ -172,7 +180,6 @@ export function ComposerVoiceModeRow({
       percent={snapshot.percent}
       liveText={snapshot.liveText}
       readLevel={readLevel}
-      onInterrupt={() => client.interrupt()}
       onMutedChange={(muted) => client.setMuted(muted)}
       onStop={() => client.stop()}
     />

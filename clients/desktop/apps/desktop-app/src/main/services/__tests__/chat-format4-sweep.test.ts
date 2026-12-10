@@ -19,12 +19,23 @@ import {
   CODE_REVIEW_CHAT_PROJECT_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
 } from '@canopy/desktop-shared/types';
+import { DESKTOP_OPERATIONS } from '@canopy/desktop-instrumentation/operations';
 import { resetResolvedCanopyDataDirForTests } from '@canopy/desktop-shared/canopy-paths';
 import { ChatStorageV2 } from '../../lib/chat-storage-v2';
+import { ChatDeltaJournalIntegrityError } from '../../lib/chat-delta-journal/format';
 import { promoteToFormat4Journal } from '../../lib/chat-delta-journal/writer';
 import { ChatStateV2Backend } from '../chat-state-v2-backend';
 import type { ChatScopeKey } from '../chat-state-contracts';
-import type { ChatFormat4Outcome } from '../chat-format4-telemetry';
+import {
+  CHAT_FORMAT4_DURATION_BUCKETS,
+  CHAT_FORMAT4_EVENTS,
+  CHAT_FORMAT4_PAUSE_REASONS,
+  CHAT_FORMAT4_REASONS,
+  CHAT_FORMAT4_REMAINING_BUCKETS,
+  CHAT_FORMAT4_TRIGGERS,
+  chatFormat4Labels,
+  type ChatFormat4Outcome,
+} from '../chat-format4-telemetry';
 import {
   CHAT_FORMAT4_SWEEP_FIRST_RETRY_MS,
   CHAT_FORMAT4_SWEEP_HELD_RETRY_MS,
@@ -52,6 +63,13 @@ import {
   message,
   scopeSource,
 } from '../../__tests__/helpers/chat-delta-journal-harness';
+import type * as CanopyPaths from '@canopy/desktop-shared/canopy-paths';
+import type * as Storage from '../../lib/chat-storage-v2';
+import type * as Backend from '../chat-state-v2-backend';
+import type * as Repository from '../chat-state-v2-repository';
+import type * as Telemetry from '../chat-format4-telemetry';
+import type * as Sweep from '../chat-format4-sweep';
+import type * as RepositoryScope from '../../__tests__/helpers/chat-delta-journal-scope';
 
 jest.setTimeout(60_000);
 
@@ -1299,5 +1317,512 @@ describe('a legacy scope left with only its quarantined files (CAN-7851)', () =>
         (item) => `${item.scope.worktreeId}:${item.format}`,
       ),
     ).toEqual(['old:v1']);
+  });
+});
+
+// CAN-9488: restored from ba690578057^1 (apps/desktop-app/src/main/services/__tests__/chat-format4-telemetry.test.ts).
+describe('format 4 promotion telemetry (CAN-6217)', () => {
+  const startDesktopOperation = jest.fn();
+  const succeedDesktopOperation = jest.fn();
+  let recordChatFormat4Outcome: typeof Telemetry.recordChatFormat4Outcome;
+  let ChatFormat4Sweep: typeof Sweep.ChatFormat4Sweep;
+  let repositoryChatFormat4SweepTarget: typeof Sweep.repositoryChatFormat4SweepTarget;
+  let ChatStateV2Repository: typeof Repository.ChatStateV2Repository;
+  let ChatStateV2Backend: typeof Backend.ChatStateV2Backend;
+  let ChatStorageV2: typeof Storage.ChatStorageV2;
+  let resetResolvedCanopyDataDirForTests: typeof CanopyPaths.resetResolvedCanopyDataDirForTests;
+  let drainAfterTest: typeof RepositoryScope.drainAfterTest;
+  let drainOpenRepositories: typeof RepositoryScope.drainOpenRepositories;
+
+  // Only these rows see the recorded start and succeed calls: they load the
+  // telemetry and the real sweep path in an isolated module registry.
+  beforeAll(async () => {
+    try {
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock('@canopy/desktop-instrumentation/electron/main', () => ({
+          ...jest.requireActual<object>(
+            '@canopy/desktop-instrumentation/electron/main',
+          ),
+          startDesktopOperation: (...args: unknown[]): unknown =>
+            startDesktopOperation(...args),
+          succeedDesktopOperation: (...args: unknown[]): unknown =>
+            succeedDesktopOperation(...args),
+        }));
+        ({ recordChatFormat4Outcome } =
+          await import('../chat-format4-telemetry'));
+        ({ ChatFormat4Sweep, repositoryChatFormat4SweepTarget } =
+          await import('../chat-format4-sweep'));
+        ({ ChatStateV2Repository } =
+          await import('../chat-state-v2-repository'));
+        ({ ChatStateV2Backend } = await import('../chat-state-v2-backend'));
+        ({ ChatStorageV2 } = await import('../../lib/chat-storage-v2'));
+        ({ resetResolvedCanopyDataDirForTests } =
+          await import('@canopy/desktop-shared/canopy-paths'));
+        ({ drainAfterTest, drainOpenRepositories } =
+          await import('../../__tests__/helpers/chat-delta-journal-scope'));
+      });
+    } finally {
+      // The isolated registry is dropped on return; only the mock flag outlives it.
+      jest.dontMock('@canopy/desktop-instrumentation/electron/main');
+    }
+  });
+
+  /**
+   * Spies a test installed, restored after every test. A test that times out
+   * never reaches its own `finally`, and the next test would bind to its spy.
+   */
+  const installedSpies: Array<{ mockRestore: () => void }> = [];
+
+  function restoreInstalledSpies(): void {
+    for (const spy of installedSpies.splice(0)) spy.mockRestore();
+  }
+
+  const FIELDS = [
+    'format4_event',
+    'format4_reason',
+    'format4_attempt',
+    'format4_duration_bucket',
+    'format4_remaining_bucket',
+    'format4_pause_reason',
+    'format4_lost_records_bucket',
+    'format4_trigger',
+  ];
+
+  const settle = (): Promise<void> =>
+    new Promise((resolve) => setImmediate(resolve));
+
+  function sentContexts(): unknown[] {
+    return succeedDesktopOperation.mock.calls.map(
+      ([, options]: [unknown, { context: unknown }]) => options.context,
+    );
+  }
+
+  /** Every value is a declared code or a bounded number, and no other key exists. */
+  function expectOnlyDeclaredFields(context: unknown): void {
+    if (typeof context !== 'object' || context === null)
+      throw new Error('Expected a context object');
+    expect(Object.keys(context).sort()).toEqual([...FIELDS].sort());
+    const event: unknown = Reflect.get(context, 'format4_event');
+    const reason: unknown = Reflect.get(context, 'format4_reason');
+    const attempt: unknown = Reflect.get(context, 'format4_attempt');
+    const bucket: unknown = Reflect.get(context, 'format4_duration_bucket');
+    expect(CHAT_FORMAT4_EVENTS).toContain(event);
+    expect(CHAT_FORMAT4_REASONS).toContain(reason);
+    expect(CHAT_FORMAT4_DURATION_BUCKETS).toContain(bucket);
+    expect(CHAT_FORMAT4_REMAINING_BUCKETS).toContain(
+      Reflect.get(context, 'format4_remaining_bucket'),
+    );
+    expect(CHAT_FORMAT4_PAUSE_REASONS).toContain(
+      Reflect.get(context, 'format4_pause_reason'),
+    );
+    expect(CHAT_FORMAT4_REMAINING_BUCKETS).toContain(
+      Reflect.get(context, 'format4_lost_records_bucket'),
+    );
+    expect(CHAT_FORMAT4_TRIGGERS).toContain(
+      Reflect.get(context, 'format4_trigger'),
+    );
+    expect(Number.isInteger(attempt)).toBe(true);
+    expect(attempt).toBeGreaterThanOrEqual(0);
+    expect(attempt).toBeLessThanOrEqual(6);
+  }
+
+  beforeEach(() => {
+    startDesktopOperation.mockClear();
+    succeedDesktopOperation.mockClear();
+  });
+
+  describe('format 4 telemetry payloads', () => {
+    it('declares exactly the eight content-free keys', () => {
+      expect(DESKTOP_OPERATIONS['canopy.chat_storage_format4']).toEqual({
+        kind: 'product',
+        posthogEvent: 'chat:storage_format4_update',
+        contextKeys: FIELDS,
+      });
+    });
+
+    it('sends only the declared fields for every event, after the current task', async () => {
+      const pathError = Object.assign(
+        new Error(
+          "ENOSPC: no space left on device, open '/Users/someone/.canopy/chat-storage-v2/project-scope/delta-journal-v2.log'",
+        ),
+        { code: 'ENOSPC' },
+      );
+      const outcomes: ChatFormat4Outcome[] = [
+        { event: 'promoted', attempt: 1 },
+        { event: 'promotion_failed', attempt: 2, error: pathError },
+        { event: 'retries_exhausted', attempt: 6 },
+        { event: 'newer_format_refused' },
+        { event: 'slow_checkpoint', durationMs: 7_500 },
+        { event: 'sweep_pass_completed', remaining: 12 },
+        { event: 'sweep_paused', reason: 'battery' },
+        { event: 'sweep_scope_backed_off', reason: 'integrity' },
+        { event: 'prehandoff_completed', durationMs: 2_500, remaining: 0 },
+        {
+          event: 'prehandoff_bound_exceeded',
+          durationMs: 21_000,
+          remaining: 40,
+        },
+        // An abandoned scan's count is unknown.
+        {
+          event: 'prehandoff_bound_exceeded',
+          durationMs: 22_000,
+          remaining: undefined,
+        },
+      ];
+      for (const outcome of outcomes) recordChatFormat4Outcome(outcome);
+      expect(succeedDesktopOperation).not.toHaveBeenCalled();
+      await settle();
+      expect(sentContexts()).toEqual([
+        {
+          format4_event: 'promoted',
+          format4_reason: 'none',
+          format4_attempt: 1,
+          format4_duration_bucket: 'none',
+          format4_remaining_bucket: 'none',
+          format4_pause_reason: 'none',
+          format4_lost_records_bucket: 'none',
+          format4_trigger: 'load',
+        },
+        {
+          format4_event: 'promotion_failed',
+          format4_reason: 'disk_full',
+          format4_attempt: 2,
+          format4_duration_bucket: 'none',
+          format4_remaining_bucket: 'none',
+          format4_pause_reason: 'none',
+          format4_lost_records_bucket: 'none',
+          format4_trigger: 'load',
+        },
+        {
+          format4_event: 'retries_exhausted',
+          format4_reason: 'none',
+          format4_attempt: 6,
+          format4_duration_bucket: 'none',
+          format4_remaining_bucket: 'none',
+          format4_pause_reason: 'none',
+          format4_lost_records_bucket: 'none',
+          format4_trigger: 'load',
+        },
+        {
+          format4_event: 'newer_format_refused',
+          format4_reason: 'none',
+          format4_attempt: 0,
+          format4_duration_bucket: 'none',
+          format4_remaining_bucket: 'none',
+          format4_pause_reason: 'none',
+          format4_lost_records_bucket: 'none',
+          format4_trigger: 'load',
+        },
+        {
+          format4_event: 'slow_checkpoint',
+          format4_reason: 'none',
+          format4_attempt: 0,
+          format4_duration_bucket: '5s_30s',
+          format4_remaining_bucket: 'none',
+          format4_pause_reason: 'none',
+          format4_lost_records_bucket: 'none',
+          format4_trigger: 'load',
+        },
+        {
+          format4_event: 'sweep_pass_completed',
+          format4_reason: 'none',
+          format4_attempt: 0,
+          format4_duration_bucket: 'none',
+          format4_remaining_bucket: '6_20',
+          format4_pause_reason: 'none',
+          format4_lost_records_bucket: 'none',
+          format4_trigger: 'sweep',
+        },
+        {
+          format4_event: 'sweep_paused',
+          format4_reason: 'none',
+          format4_attempt: 0,
+          format4_duration_bucket: 'none',
+          format4_remaining_bucket: 'none',
+          format4_pause_reason: 'battery',
+          format4_lost_records_bucket: 'none',
+          format4_trigger: 'sweep',
+        },
+        {
+          format4_event: 'sweep_scope_backed_off',
+          format4_reason: 'integrity',
+          format4_attempt: 0,
+          format4_duration_bucket: 'none',
+          format4_remaining_bucket: 'none',
+          format4_pause_reason: 'none',
+          format4_lost_records_bucket: 'none',
+          format4_trigger: 'sweep',
+        },
+        {
+          format4_event: 'prehandoff_completed',
+          format4_reason: 'none',
+          format4_attempt: 0,
+          format4_duration_bucket: '1s_5s',
+          format4_remaining_bucket: '0',
+          format4_pause_reason: 'none',
+          format4_lost_records_bucket: 'none',
+          format4_trigger: 'pre-handoff',
+        },
+        {
+          format4_event: 'prehandoff_bound_exceeded',
+          format4_reason: 'none',
+          format4_attempt: 0,
+          format4_duration_bucket: '5s_30s',
+          format4_remaining_bucket: '21_100',
+          format4_pause_reason: 'none',
+          format4_lost_records_bucket: 'none',
+          format4_trigger: 'pre-handoff',
+        },
+        {
+          format4_event: 'prehandoff_bound_exceeded',
+          format4_reason: 'none',
+          format4_attempt: 0,
+          format4_duration_bucket: '5s_30s',
+          format4_remaining_bucket: 'none',
+          format4_pause_reason: 'none',
+          format4_lost_records_bucket: 'none',
+          format4_trigger: 'pre-handoff',
+        },
+      ]);
+      for (const context of sentContexts()) expectOnlyDeclaredFields(context);
+      // Neither the path nor the message reaches any call.
+      const sent = JSON.stringify([
+        startDesktopOperation.mock.calls,
+        succeedDesktopOperation.mock.calls,
+      ]);
+      expect(sent).not.toContain('someone');
+      expect(sent).not.toContain('chat-storage-v2');
+      expect(sent).not.toContain('no space left');
+      for (const [name] of succeedDesktopOperation.mock.calls)
+        expect(name).toBe('canopy.chat_storage_format4');
+    });
+
+    it('labels what started the work with exactly three fixed values, never anything a caller passes (CAN-7178 PR 1b)', () => {
+      expect(CHAT_FORMAT4_TRIGGERS).toEqual(['sweep', 'load', 'pre-handoff']);
+      const forged: ChatFormat4Outcome = { event: 'promoted', attempt: 1 };
+      Reflect.set(forged, 'trigger', '/Users/someone');
+      expect(chatFormat4Labels(forged).format4_trigger).toBe('load');
+      expect(
+        chatFormat4Labels({ event: 'promoted', attempt: 1, trigger: 'sweep' })
+          .format4_trigger,
+      ).toBe('sweep');
+      expect(
+        chatFormat4Labels({
+          event: 'promoted',
+          attempt: 1,
+          trigger: 'pre-handoff',
+        }).format4_trigger,
+      ).toBe('pre-handoff');
+      expect(
+        chatFormat4Labels({ event: 'sweep_paused', reason: 'disk' })
+          .format4_trigger,
+      ).toBe('sweep');
+    });
+
+    it('classifies a failure by its type and code alone', () => {
+      const reason = (error: unknown): unknown =>
+        chatFormat4Labels({ event: 'promotion_failed', attempt: 1, error })
+          .format4_reason;
+      const coded = (code: string): Error =>
+        Object.assign(new Error(`${code} at /private/path`), { code });
+      expect(reason(coded('ENOSPC'))).toBe('disk_full');
+      expect(reason(coded('EDQUOT'))).toBe('disk_full');
+      expect(reason(coded('EACCES'))).toBe('permission');
+      expect(reason(coded('EPERM'))).toBe('permission');
+      expect(reason(coded('EROFS'))).toBe('permission');
+      expect(reason(coded('EIO'))).toBe('io');
+      expect(reason(new ChatDeltaJournalIntegrityError('torn segment'))).toBe(
+        'integrity',
+      );
+      expect(reason(new Error('/workspaces/project/worktree failed'))).toBe(
+        'other',
+      );
+      expect(
+        reason(Object.assign(new Error('x'), { code: 'not/a/code' })),
+      ).toBe('other');
+      expect(reason('a string')).toBe('other');
+    });
+  });
+
+  describe('format 4 sweep telemetry from a real failing load (SWAN, 17 Nov)', () => {
+    const scope = { projectId: 'project-x', worktreeId: 'secret-scope-7' };
+    let root: string;
+    const previousDataDir = process.env.CANOPY_DATA_DIR;
+
+    const pathsFor = (): {
+      tabs: string;
+      archives: string;
+      journal: string;
+    } => {
+      const workspace = join(root, 'workspaces', scope.projectId);
+      return {
+        tabs: join(workspace, 'chats', `${scope.worktreeId}.json`),
+        archives: join(workspace, 'chat-archives', `${scope.worktreeId}.json`),
+        journal: join(workspace, 'chat-journals', `${scope.worktreeId}.jsonl`),
+      };
+    };
+
+    beforeEach(async () => {
+      root = await mkdtemp(join(tmpdir(), 'format4-sweep-telemetry-'));
+      process.env.CANOPY_DATA_DIR = root;
+      resetResolvedCanopyDataDirForTests();
+      const store = ChatStorageV2.fromLegacyPaths(pathsFor());
+      await store.migrate(
+        scopeSource([
+          { id: 'chat', messages: [message('initial', 'Initial', 'user')] },
+        ]),
+      );
+      const backend = new ChatStateV2Backend(store, {
+        enableFormat4: true,
+        deltaJournal: {},
+      });
+      await backend.promoteToDeltaJournal();
+      backend.releaseJournal();
+    });
+
+    afterEach(async () => {
+      restoreInstalledSpies();
+      await drainOpenRepositories();
+      if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+      else process.env.CANOPY_DATA_DIR = previousDataDir;
+      resetResolvedCanopyDataDirForTests();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    it('sends a fixed reason code only: no message, errno text, path or scope id', async () => {
+      const leaked = join(root, 'chat-storage-v2', scope.worktreeId, 'journal');
+      const promote = jest
+        .spyOn(ChatStateV2Backend.prototype, 'promoteToFormat4')
+        .mockRejectedValue(
+          Object.assign(
+            new Error(
+              `ENOSPC: no space left on device, open '${leaked}' for ${scope.worktreeId}`,
+            ),
+            { code: 'ENOSPC', path: leaked, syscall: 'open' },
+          ),
+        );
+      installedSpies.push(promote);
+      const target = drainAfterTest(
+        new ChatStateV2Repository({
+          resolvePaths: pathsFor,
+          enableFormat4: true,
+          deltaJournalIdleCheckpointMs: 60_000,
+          idleScopeUnloadMs: 0,
+        }),
+      );
+      let now = 0;
+      const sweep = new ChatFormat4Sweep({
+        dataDir: root,
+        target: {
+          ...repositoryChatFormat4SweepTarget(target, () => true),
+          sweepAllowed: (): boolean => true,
+        },
+        resolveStore: (): ChatStorageV2 =>
+          ChatStorageV2.fromLegacyPaths(pathsFor()),
+        report: recordChatFormat4Outcome,
+        conditions: {
+          turnInFlight: (): boolean => false,
+          idleMs: (): number => Number.MAX_SAFE_INTEGER,
+          onBattery: (): boolean => false,
+          freeBytes: (): Promise<number | undefined> =>
+            Promise.resolve(1024 ** 4),
+        },
+        clock: {
+          now: (): number => now,
+          sleep: (): Promise<void> => Promise.resolve(),
+        },
+      });
+      try {
+        await sweep.beginLaunch();
+        for (let pass = 0; pass < 8; pass += 1) {
+          now += 3_600_000;
+          await sweep.runPass();
+        }
+      } finally {
+        promote.mockRestore();
+      }
+      await settle();
+      const contexts = sentContexts();
+      expect(contexts).toContainEqual(
+        expect.objectContaining({
+          format4_event: 'sweep_scope_backed_off',
+          format4_reason: 'disk_full',
+        }),
+      );
+      for (const context of contexts) expectOnlyDeclaredFields(context);
+      const sent = JSON.stringify(contexts);
+      for (const secret of [
+        root,
+        leaked,
+        scope.worktreeId,
+        scope.projectId,
+        'ENOSPC',
+        'no space left',
+        'open',
+      ])
+        expect(sent).not.toContain(secret);
+    });
+  });
+
+  describe('the quarantine of a legacy file no reader can recover (CAN-7851)', () => {
+    it('is reported with fixed codes only: its own event, and the unrecoverable reason', () => {
+      expect(CHAT_FORMAT4_EVENTS).toContain('sweep_scope_quarantined');
+      expect(CHAT_FORMAT4_REASONS).toContain('unrecoverable');
+      expect(
+        chatFormat4Labels({
+          event: 'sweep_scope_quarantined',
+        } as unknown as ChatFormat4Outcome),
+      ).toMatchObject({
+        format4_event: 'sweep_scope_quarantined',
+        format4_reason: 'unrecoverable',
+        format4_attempt: 0,
+        format4_duration_bucket: 'none',
+        format4_remaining_bucket: 'none',
+        format4_pause_reason: 'none',
+        format4_lost_records_bucket: 'none',
+      });
+      expect(
+        chatFormat4Labels({
+          event: 'sweep_scope_backed_off',
+          reason: 'unrecoverable',
+        } as unknown as ChatFormat4Outcome).format4_reason,
+      ).toBe('unrecoverable');
+    });
+
+    it('reports a scope whose journal still needs that file with its own reason (review of #10972)', () => {
+      expect(CHAT_FORMAT4_REASONS).toContain('unrecoverable_journal');
+      expect(
+        chatFormat4Labels({
+          event: 'sweep_scope_backed_off',
+          reason: 'unrecoverable_journal',
+        } as unknown as ChatFormat4Outcome).format4_reason,
+      ).toBe('unrecoverable_journal');
+    });
+    it('reports the journal records a quarantine skipped in its own bucket, with the unrecoverable_journal reason when there were any (CAN-8009)', () => {
+      const labels = (lostRecords: unknown): Record<string, unknown> =>
+        chatFormat4Labels({
+          event: 'sweep_scope_quarantined',
+          lostRecords,
+        } as unknown as ChatFormat4Outcome);
+      expect(labels(0)).toMatchObject({
+        format4_reason: 'unrecoverable',
+        format4_lost_records_bucket: '0',
+        format4_remaining_bucket: 'none',
+      });
+      expect(labels(3)).toMatchObject({
+        format4_reason: 'unrecoverable_journal',
+        format4_lost_records_bucket: '1_5',
+        format4_remaining_bucket: 'none',
+      });
+      expect(labels(250)).toMatchObject({
+        format4_reason: 'unrecoverable_journal',
+        format4_lost_records_bucket: 'gt_100',
+      });
+      for (const odd of [undefined, 2.5, '7', Number.NaN])
+        expect(labels(odd)).toMatchObject({
+          format4_reason: 'unrecoverable',
+          format4_lost_records_bucket: 'none',
+        });
+    });
   });
 });

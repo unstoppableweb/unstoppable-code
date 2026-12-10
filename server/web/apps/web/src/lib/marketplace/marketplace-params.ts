@@ -111,20 +111,67 @@ export function parseCustomizeAlsoShow(
 }
 
 /**
- * Where a list route New Customize removed lands while it is on: Collections
- * opens All with Only collections on; Project templates opens All (where
- * they are listed). Agents now has its own tab; the host handles availability.
- * Other tabs stay where they are (`null`).
+ * The params a list path is built from (`q`, `page`, the legacy Pipelines
+ * `view`) or a legacy landing consumes (`show`). Every other param a link
+ * carries (`installed`, `section`, `ownership` and any added later) is the
+ * list's own state.
  */
-export function customizeDiscoveryLegacyRedirect(
+const REBUILT_LIST_PARAMS: ReadonlySet<string> = new Set([
+  'q',
+  'page',
+  PIPELINES_VIEW_PARAM,
+  CUSTOMIZE_ALSO_SHOW_PARAM,
+]);
+
+/**
+ * `path` with every param of `from` that `path` doesn't rebuild. A param
+ * `path` already sets keeps the path's value.
+ */
+function withForwardedListParams(
+  path: string,
+  from: MarketplaceSearchParams | URLSearchParams,
+): string {
+  const hashAt = path.indexOf('#');
+  const head = hashAt < 0 ? path : path.slice(0, hashAt);
+  const hash = hashAt < 0 ? '' : path.slice(hashAt);
+  const queryAt = head.indexOf('?');
+  const pathname = queryAt < 0 ? head : head.slice(0, queryAt);
+  const params = new URLSearchParams(queryAt < 0 ? '' : head.slice(queryAt));
+  const own = new Set(params.keys());
+  const entries: [string, string][] =
+    from instanceof URLSearchParams
+      ? [...from.entries()]
+      : Object.entries(from).flatMap(([key, value]): [string, string][] =>
+          value === undefined
+            ? []
+            : (Array.isArray(value) ? value : [value]).map((item) => [
+                key,
+                item,
+              ]),
+        );
+  for (const [key, value] of entries)
+    if (!REBUILT_LIST_PARAMS.has(key) && !own.has(key))
+      params.append(key, value);
+  return `${pathname}${params.size > 0 ? `?${params}` : ''}${hash}`;
+}
+
+/**
+ * A pager link (Previous and Next): the list path for `page`, keeping the
+ * current link's own state (`installed`, `section`, …) through
+ * {@link withForwardedListParams}, so a legacy kind route such as Collections
+ * or Project templates keeps it from page to page (CAN-9812).
+ */
+export function marketplacePagerPath(
   tab: MarketplaceTab,
   query: string,
-): string | null {
-  if (tab !== 'collections' && tab !== 'project-templates') return null;
-  const path = marketplaceListPath('marketplace', query);
-  if (tab === 'project-templates') return path;
-  const separator = path.includes('?') ? '&' : '?';
-  return `${path}${separator}${new URLSearchParams({ [CUSTOMIZE_ALSO_SHOW_PARAM]: tab })}`;
+  page: number,
+  options: MarketplaceListPathOptions,
+  current: MarketplaceSearchParams | URLSearchParams,
+): string {
+  return withForwardedListParams(
+    marketplaceListPath(tab, query, page, options),
+    current,
+  );
 }
 
 /** Where Settings hands off to Customize; see `useMarketplaceUiState`. */

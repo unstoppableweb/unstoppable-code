@@ -86,6 +86,7 @@ export * from './client/leases';
 export * from './client/capabilities';
 export * from './client/tools';
 export * from './client/window';
+export * from './client/requests';
 export * from './events/events';
 
 export * from './vaultMigration/registry';
@@ -133,6 +134,7 @@ export * from './workspaceRecovery/registry';
 
 export * from './worktree/residue';
 export * from './memory/cloud-consent';
+export * from './slack/interest-profile';
 export * from './organizationTranscripts/operations';
 export * from './sharing/operations';
 export * from './sharedArtifact/operations';

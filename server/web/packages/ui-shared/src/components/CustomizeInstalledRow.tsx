@@ -23,6 +23,7 @@ import {
   customizeIntegrationInstalledLabel,
   customizeWorksWithHarnesses,
   CUSTOMIZE_DISCOVERY_HARNESS_OPTIONS,
+  type CustomizeHarnessInstallWarning,
   type CustomizeSkillMatch,
 } from '../lib/customize-discovery';
 import { MCP_BRAND_LOGOS } from '../lib/mcp-brand-logos';
@@ -481,7 +482,7 @@ function CompactMetadata({
   /** New Customize (CAN-6813): harness chips replace the installed marks. */
   worksWith?: boolean;
   /** New Customize (CAN-6815): harnesses one Add could not install for. */
-  harnessWarning?: { readonly label: string; readonly instruction: string };
+  harnessWarning?: CustomizeHarnessInstallWarning;
   /** A Disabled item; New Customize then shows no health. */
   dimmed?: boolean;
   /** New Customize: a pending sign-in, said as "⚠ Sign in". */
@@ -643,6 +644,7 @@ function CompactMetadata({
           name={entry.name}
           label={harnessWarning.label}
           instruction={harnessWarning.instruction}
+          blockedDetail={harnessWarning.blockedDetail}
           action={null}
           showLabel={worksWith}
           testId={`customize-row-harness-install-failed-${entry.id}`}

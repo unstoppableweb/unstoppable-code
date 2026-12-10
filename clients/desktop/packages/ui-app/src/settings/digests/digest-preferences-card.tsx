@@ -2,22 +2,23 @@
 
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import type { ReactNode } from 'react';
-import { ErrorBanner, SettingsSelect } from '@canopy/ui-shared/components';
 import {
-  DIGEST_WEEKDAY_LABELS,
-  digestOrdinalDay,
-  parseDigestPreferences,
-} from '@canopy/protocol/digests';
-import {
-  SETTINGS_CARD_ROW_CLASS,
-  SettingsCard,
-  SettingsCardSwitch,
-} from '@canopy/ui-shared/components/settings/SettingsCard';
+  DelayedLoadingPlaceholder,
+  ErrorBanner,
+} from '@canopy/ui-shared/components';
+import { parseDigestPreferences } from '@canopy/protocol/digests';
+import { SettingsCard } from '@canopy/ui-shared/components/settings/SettingsCard';
 import {
   DEFAULT_DIGEST_PREFERENCES,
-  DIGEST_CADENCES,
   type DigestPreferencesValue,
 } from './digest-format';
+import {
+  DigestCadenceList,
+  DigestPreferencesCardSkeleton,
+  DigestPreferencesFooter,
+  type DigestAnchorField,
+  type DigestCadenceField,
+} from './digest-preferences-skeleton';
 import { SettingsOperationError } from '@canopy/protocol/settings';
 import {
   SETTINGS_LOAD_ERROR_COPY,
@@ -31,7 +32,6 @@ import {
   updateDigestPreferences,
   type DigestOwner,
 } from './digest-api';
-import { Divider } from '@canopy/ui-shared/components';
 
 const SAVE_ACTION = 'save digest settings';
 const SAVE_ERROR_COPY = `Couldn't ${SAVE_ACTION}. Try again.`;
@@ -40,12 +40,6 @@ const SAVE_ERROR_COPY = `Couldn't ${SAVE_ACTION}. Try again.`;
 export interface DigestPreferencesError extends SettingsFailure {
   readonly retryLoad: boolean;
 }
-
-const WEEKLY_ANCHOR_OPTIONS: readonly number[] = [1, 2, 3, 4, 5, 6, 7];
-const MONTHLY_ANCHOR_OPTIONS: readonly number[] = Array.from(
-  { length: 31 },
-  (_, index) => index + 1,
-);
 
 export interface DigestPreferencesCardProps {
   /**
@@ -61,6 +55,11 @@ export interface DigestPreferencesCardProps {
   testIdPrefix: string;
   /** Optional trailing content, e.g. a link to the digest archive. */
   footer?: ReactNode;
+  /**
+   * The surface is known to exist (the settings bootstrap says digests are
+   * on), so the card draws its skeleton while it loads instead of nothing.
+   */
+  knownAvailable?: boolean;
 }
 
 /**
@@ -270,9 +269,9 @@ export function useDigestPreferences(
 
 /**
  * The three digest cadence toggles for one subject (a user or an organization),
- * each with its anchor day where it has one. Renders nothing while the
- * preferences load and when the surface does not exist for this viewer (see
- * {@link useDigestPreferences}).
+ * each with its anchor day where it has one. Renders nothing when the
+ * surface does not exist for this viewer (see {@link useDigestPreferences}),
+ * and while the preferences load unless `knownAvailable` says it exists.
  */
 export function DigestPreferencesCard({
   owner,
@@ -280,6 +279,7 @@ export function DigestPreferencesCard({
   description,
   testIdPrefix,
   footer,
+  knownAvailable = false,
 }: DigestPreferencesCardProps): JSX.Element | null {
   const {
     available,
@@ -293,14 +293,14 @@ export function DigestPreferencesCard({
   } = useDigestPreferences(owner);
 
   const handleToggle = useCallback(
-    (field: 'daily' | 'weekly' | 'monthly'): void => {
+    (field: DigestCadenceField): void => {
       void save({ ...preferences, [field]: !preferences[field] }, field);
     },
     [preferences, save],
   );
 
   const handleAnchorChange = useCallback(
-    (field: 'weeklyAnchorDay' | 'monthlyAnchorDay', rawValue: string): void => {
+    (field: DigestAnchorField, rawValue: string): void => {
       const parsedValue = Number.parseInt(rawValue, 10);
       if (!Number.isInteger(parsedValue)) return;
       void save({ ...preferences, [field]: parsedValue }, field);
@@ -309,11 +309,22 @@ export function DigestPreferencesCard({
   );
 
   if (!available) return null;
-  // Render nothing until the first GET resolves. With the flag off the route
-  // answers 404 and this card disappears, but only after the round trip — so
-  // rendering eagerly would flash an unreleased feature's title, copy, and a
-  // "View past digests" link pointing at a page that calls `notFound()`.
-  if (loading) return null;
+  if (loading) {
+    // Only where the surface is known to exist: with the flag off the route
+    // answers 404 and this card disappears, so drawing it eagerly would flash
+    // an unreleased feature's title, copy and a link to a page that calls
+    // `notFound()`. Elsewhere it renders nothing until the first GET resolves.
+    return knownAvailable ? (
+      <DelayedLoadingPlaceholder>
+        <DigestPreferencesCardSkeleton
+          title={title}
+          description={description}
+          testIdPrefix={testIdPrefix}
+          footer={footer}
+        />
+      </DelayedLoadingPlaceholder>
+    ) : null;
+  }
 
   return (
     <SettingsCard
@@ -328,83 +339,17 @@ export function DigestPreferencesCard({
         onRetry={error?.retryLoad === true ? retryLoad : undefined}
       />
 
-      <ul className="flex flex-col">
-        {DIGEST_CADENCES.map((cadence) => {
-          const checked = preferences[cadence.field];
-          const anchorField =
-            cadence.field === 'weekly'
-              ? 'weeklyAnchorDay'
-              : cadence.field === 'monthly'
-                ? 'monthlyAnchorDay'
-                : null;
-          return (
-            <li key={cadence.key} className={SETTINGS_CARD_ROW_CLASS}>
-              <div className="min-w-0 flex flex-col gap-2">
-                <div>
-                  <p className="text-s font-medium fg-primary">
-                    {cadence.label}
-                  </p>
-
-                  <p className="text-xs fg-secondary">
-                    {cadence.describe(preferences)}
-                  </p>
-                </div>
-
-                {anchorField && (
-                  <div className="flex items-center gap-2 text-xs fg-secondary">
-                    {/* The dropdown carries its own name; this is its visible
-                        lead-in. */}
-                    <span aria-hidden="true">
-                      {anchorField === 'weeklyAnchorDay'
-                        ? 'Send on'
-                        : 'Send on day'}
-                    </span>
-                    <SettingsSelect
-                      value={String(preferences[anchorField])}
-                      // Unresolved state carries placeholder anchors, so writing
-                      // from it would persist a value the user never chose —
-                      // the same hazard the toggles guard against.
-                      disabled={savingField !== null || !resolved}
-                      aria-label={`${cadence.label} digest anchor`}
-                      data-testid={`${testIdPrefix}-digest-anchor-${cadence.field}`}
-                      onValueChange={(value) =>
-                        handleAnchorChange(anchorField, value)
-                      }
-                      options={
-                        anchorField === 'weeklyAnchorDay'
-                          ? WEEKLY_ANCHOR_OPTIONS.map((day) => ({
-                              value: String(day),
-                              label: DIGEST_WEEKDAY_LABELS[day - 1],
-                            }))
-                          : MONTHLY_ANCHOR_OPTIONS.map((day) => ({
-                              value: String(day),
-                              label: digestOrdinalDay(day),
-                            }))
-                      }
-                    />
-                  </div>
-                )}
-              </div>
-              <SettingsCardSwitch
-                // Only a server-read value paints as on, so the announced and
-                // painted state cannot claim a preference not read yet.
-                checked={checked && resolved}
-                busy={!resolved}
-                label={`${cadence.label} digest`}
-                disabled={savingField !== null || !resolved}
-                dataTestId={`${testIdPrefix}-digest-toggle-${cadence.field}`}
-                onChange={() => handleToggle(cadence.field)}
-              />
-            </li>
-          );
-        })}
-      </ul>
+      <DigestCadenceList
+        preferences={preferences}
+        resolved={resolved}
+        saving={savingField !== null}
+        testIdPrefix={testIdPrefix}
+        onToggle={handleToggle}
+        onAnchorChange={handleAnchorChange}
+      />
 
       {footer ? (
-        <div>
-          <Divider />
-          <div className="py-3">{footer}</div>
-        </div>
+        <DigestPreferencesFooter>{footer}</DigestPreferencesFooter>
       ) : null}
     </SettingsCard>
   );

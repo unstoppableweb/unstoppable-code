@@ -1,18 +1,18 @@
-import { useEffect, useRef, type JSX } from 'react';
+import { useLayoutEffect, useRef, useState, type JSX } from 'react';
 import { AudioWaveform } from '../AudioWaveform';
-import { Button } from '../../primitives/Button';
+import { Button, ControlButton } from '../../primitives/Button';
 import { LoadingSpinner } from '../../primitives/LoadingSpinner';
 import { Tooltip } from '../../primitives/Tooltip';
 import {
   CheckIcon,
   CloseLargeIcon,
   MicIcon,
-  StopFilledIcon,
+  MicOffIcon,
   VoiceModeIcon,
 } from '../../icons/AppIcons';
-import { useReducedMotion } from '../../lib/reduced-motion';
 import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
 import { ComposerIconButton } from './ComposerIconButton';
+import type { ComposerSendButtonTapTarget } from '../../primitives/control-button-shared';
 
 /**
  * Where voice mode stands in its composer (CAN-8468), as the row shows it.
@@ -33,6 +33,15 @@ export interface VoiceModeButtonProps {
   /** Why voice mode last ended early here; shown as the button's tip. */
   readonly failure?: string | null;
   readonly disabled?: boolean;
+  /**
+   * The composer's primary action while the draft is empty: it takes Send's
+   * place and Send's solid look, so the last slot never moves or changes
+   * weight as the person types. A failure keeps its own tone so it still
+   * reads.
+   */
+  readonly primary?: boolean;
+  /** Send's tap target, for the primary look. */
+  readonly tapTarget?: ComposerSendButtonTapTarget;
   readonly onToggle: () => void;
 }
 
@@ -44,9 +53,31 @@ export function VoiceModeButton({
   active,
   failure = null,
   disabled = false,
+  primary = false,
+  tapTarget = 'compact',
   onToggle,
 }: VoiceModeButtonProps): JSX.Element {
   const action = active ? 'End voice mode' : 'Voice mode';
+  if (primary && !active && !failure) {
+    return (
+      <Tooltip label={action}>
+        <ControlButton
+          type="button"
+          presentation="composer-send"
+          appearance={{ tapTarget }}
+          data-testid="voice-mode-button"
+          data-state="off"
+          data-emphasis="primary"
+          aria-label={action}
+          aria-pressed={false}
+          disabled={disabled}
+          onClick={onToggle}
+        >
+          <VoiceModeIcon size="sm" />
+        </ControlButton>
+      </Tooltip>
+    );
+  }
   return (
     <Tooltip label={failure ?? action}>
       <ComposerIconButton
@@ -56,6 +87,7 @@ export function VoiceModeButton({
         data-testid="voice-mode-button"
         data-state={active ? 'on' : 'off'}
         aria-label={action}
+        {...(failure ? { 'aria-description': failure } : {})}
         aria-pressed={active}
         disabled={disabled}
         onClick={onToggle}
@@ -66,6 +98,37 @@ export function VoiceModeButton({
   );
 }
 
+/** Whether the element's text sits on one line, rechecked as it resizes. */
+function useFitsOneLine(): {
+  readonly ref: (node: HTMLParagraphElement | null) => void;
+  readonly fits: boolean;
+} {
+  const [node, setNode] = useState<HTMLParagraphElement | null>(null);
+  const [fits, setFits] = useState(true);
+  const lastFits = useRef(true);
+  useLayoutEffect(() => {
+    if (!node || typeof ResizeObserver === 'undefined') return undefined;
+    const check = (): void => {
+      const style = getComputedStyle(node);
+      const lineHeight = Number.parseFloat(style.lineHeight);
+      const padding =
+        (Number.parseFloat(style.paddingTop) || 0) +
+        (Number.parseFloat(style.paddingBottom) || 0);
+      const next =
+        !Number.isFinite(lineHeight) ||
+        node.clientHeight - padding <= lineHeight * 1.5;
+      if (next === lastFits.current) return;
+      lastFits.current = next;
+      setFits(next);
+    };
+    check();
+    const observer = new ResizeObserver(check);
+    observer.observe(node);
+    return (): void => observer.disconnect();
+  }, [node]);
+  return { ref: setNode, fits };
+}
+
 export interface VoiceModeComposerRowProps {
   readonly phase: VoiceModeRowPhase;
   /** Download progress while `preparing`; null before the first. */
@@ -74,7 +137,6 @@ export interface VoiceModeComposerRowProps {
   readonly liveText: string;
   /** The microphone's level now, from 0 to 1; the meter polls it. */
   readonly readLevel: () => number;
-  readonly onInterrupt: () => void;
   readonly onMutedChange: (muted: boolean) => void;
   readonly onStop: () => void;
 }
@@ -99,106 +161,21 @@ function statusLine(phase: VoiceModeRowPhase, percent: number | null): string {
   }
 }
 
-/** The glow's soft shapes: where each sits, its width, and how it drifts. */
-const GLOW_BLOBS = [
-  { left: '8%', width: '46%', drift: 36, period: 7_000, phase: 0 },
-  { left: '32%', width: '40%', drift: 48, period: 9_000, phase: 2.1 },
-  { left: '54%', width: '38%', drift: 32, period: 8_000, phase: 4.2 },
-] as const;
-/** Opacity at rest and at full voice. */
-const GLOW_REST = 0.12;
-const GLOW_PEAK = 0.5;
-
-/**
- * A soft accent glow rising from behind the composer's top edge while voice
- * mode runs (CAN-8468): its shapes drift slowly and swell with the
- * microphone's level, so the person sees they're heard. Only `transform`
- * and `opacity` change, written straight to the shapes each frame, so it
- * never re-renders or re-lays out the row. While muted, or under reduced
- * motion, it rests, still and faint, and no frame loop runs.
- */
-function VoiceModeGlow({
-  readLevel,
-  paused,
-}: {
-  readonly readLevel: () => number;
-  readonly paused: boolean;
-}): JSX.Element {
-  const blobs = useRef<(HTMLSpanElement | null)[]>([]);
-  const reducedMotion = useReducedMotion();
-  useEffect(() => {
-    if (paused || reducedMotion) {
-      for (const node of blobs.current) {
-        if (!node) continue;
-        node.style.opacity = String(GLOW_REST);
-        node.style.transform = '';
-      }
-      return undefined;
-    }
-    let level = 0;
-    let frame = 0;
-    const draw = (now: number): void => {
-      const heard = Math.min(1, Math.max(0, readLevel()));
-      // Rise quickly with the voice and settle slowly, as a meter does.
-      level += (heard - level) * (heard > level ? 0.3 : 0.05);
-      GLOW_BLOBS.forEach((blob, index) => {
-        const node = blobs.current[index];
-        if (!node) return;
-        const angle = (now / blob.period) * Math.PI * 2 + blob.phase;
-        // Each shape answers the voice a little differently, so the glow
-        // shifts in intensity across its width instead of pulsing as one.
-        const share = level * (0.7 + 0.3 * Math.sin(angle * 1.7));
-        node.style.opacity = String(
-          GLOW_REST + (GLOW_PEAK - GLOW_REST) * share,
-        );
-        node.style.transform = `translate3d(${Math.sin(angle) * blob.drift}px, ${(1 - share) * 12}px, 0) scale(${0.9 + share * 0.35})`;
-      });
-      frame = window.requestAnimationFrame(draw);
-    };
-    frame = window.requestAnimationFrame(draw);
-    return (): void => window.cancelAnimationFrame(frame);
-  }, [readLevel, paused, reducedMotion]);
-  return (
-    <div
-      aria-hidden
-      data-testid="voice-mode-glow"
-      // Clipped at the composer's top edge, so it reads as light from
-      // behind the box and never washes over the row's own controls.
-      className="pointer-events-none absolute inset-x-6 bottom-full h-28 overflow-hidden"
-    >
-      {GLOW_BLOBS.map((blob, index) => (
-        <span
-          key={blob.left}
-          ref={(node): void => {
-            blobs.current[index] = node;
-          }}
-          className="absolute top-1/3 h-full rounded-full bg-accent will-change-[transform,opacity]"
-          style={{
-            left: blob.left,
-            width: blob.width,
-            opacity: GLOW_REST,
-            maskImage: 'radial-gradient(closest-side, black, transparent)',
-          }}
-        />
-      ))}
-    </div>
-  );
-}
-
 /**
  * The composer's row while voice mode runs in it (CAN-8468), pure display:
- * what the person is saying, live, in light italics (or where voice mode
- * stands), the microphone's level, mute, interrupt, and Stop in place of
- * Send. The words wrap as they grow, keeping the newest in view, and the
- * controls stay on the bottom line at the row's end. A soft accent glow
- * above the box follows the person's voice.
+ * what the person is saying, live, in light italics as dictation shows
+ * words not yet kept (or where voice mode stands, in plain quiet text), the
+ * microphone's level, mute, and End in place of Send. There is no button
+ * to stop a reply: talking over the agent stops it. The words
+ * wrap as they grow, keeping the newest in view, and the controls stay on
+ * the bottom line at the row's end. The level meter alone shows that the
+ * person is heard.
  */
 export function VoiceModeComposerRow({
   phase,
   percent,
   liveText,
   readLevel,
-  onInterrupt,
   onMutedChange,
   onStop,
 }: VoiceModeComposerRowProps): JSX.Element {
@@ -206,13 +183,16 @@ export function VoiceModeComposerRow({
   // A muted microphone hears nothing, so no earlier words linger.
   const live = muted ? '' : liveText.trim();
   const ready = phase !== 'preparing' && phase !== 'starting';
+  const oneLine = useFitsOneLine();
   return (
     <div
       className="relative flex w-full min-w-0 items-end gap-2 p-2"
       data-testid="voice-mode-row"
       data-phase={phase}
+      // The composer box stays a pill while this is set (see
+      // CHAT_COMPOSER_SHELL_CLASS) and opens up once the words wrap.
+      data-voice-one-line={oneLine.fits ? '' : undefined}
     >
-      {ready ? <VoiceModeGlow readLevel={readLevel} paused={muted} /> : null}
       {/* Only a download takes long enough to need a spinner; connecting
           is a moment, and its words say enough. */}
       {phase === 'preparing' ? (
@@ -224,10 +204,11 @@ export function VoiceModeComposerRow({
           scroll off the top so the newest stay in view. */}
       <div className="flex max-h-32 min-w-0 flex-1 flex-col justify-end overflow-hidden">
         <p
+          ref={oneLine.ref}
           aria-live="polite"
           data-testid="voice-mode-live-text"
-          className={`whitespace-pre-wrap break-words px-1 py-1.5 text-s italic text-pretty fg-tertiary${
-            live ? ` ${REPLAY_BLOCK_CLASS}` : ''
+          className={`whitespace-pre-wrap break-words px-1 py-1.5 text-s text-pretty ${
+            live ? `italic fg-secondary ${REPLAY_BLOCK_CLASS}` : 'fg-tertiary'
           }`}
         >
           {live || statusLine(phase, percent)}
@@ -242,16 +223,6 @@ export function VoiceModeComposerRow({
           />
         </div>
       ) : null}
-      {phase === 'speaking' ? (
-        <Button
-          size="compact"
-          variant="ghost"
-          onClick={onInterrupt}
-          data-testid="voice-mode-interrupt"
-        >
-          Stop talking
-        </Button>
-      ) : null}
       <Tooltip label={muted ? 'Unmute' : 'Mute'}>
         <ComposerIconButton
           tone={muted ? 'destructive' : 'default'}
@@ -263,20 +234,23 @@ export function VoiceModeComposerRow({
           data-testid="voice-mode-mute"
           onClick={() => onMutedChange(!muted)}
         >
-          <MicIcon size="sm" />
+          {muted ? <MicOffIcon size="sm" /> : <MicIcon size="sm" />}
         </ComposerIconButton>
       </Tooltip>
-      <Tooltip label="End voice mode" shortcut="Esc">
-        <Button
-          size="compact"
-          variant="secondary"
-          onClick={onStop}
-          data-testid="voice-mode-stop"
-        >
-          <StopFilledIcon size="sm" aria-hidden />
-          Stop
-        </Button>
-      </Tooltip>
+      {/* "End", not "Stop": it ends voice mode. The label is visible, so
+          the key rides in the button instead of a tooltip. It takes the
+          composer's 32px control height, so every control on the row
+          shares one center line. */}
+      <Button
+        size="md"
+        variant="secondary"
+        shortcut="Esc"
+        aria-label="End voice mode"
+        onClick={onStop}
+        data-testid="voice-mode-stop"
+      >
+        End
+      </Button>
     </div>
   );
 }
@@ -314,9 +288,8 @@ export interface DictationComposerRowProps {
  * The composer's controls while dictating, pure display. The take's words
  * show in the text itself, at the caret (see the editor's pending text), so
  * the box keeps its size: these controls take the place of the toolbar, or
- * of the trailing controls on the one-line composer. While listening, voice
- * mode's glow and the microphone's level show; before that, where the take
- * stands. Discard throws the words away and the check keeps them.
+ * of the trailing controls on the one-line composer. While listening, the
+ * microphone's level shows; before that, where the take stands. Discard throws the words away and the check keeps them.
  */
 export function DictationComposerRow({
   phase,
@@ -328,9 +301,6 @@ export function DictationComposerRow({
 }: DictationComposerRowProps): JSX.Element {
   const listening = phase === 'listening';
   return (
-    // Not positioned itself: the glow anchors to the composer box around it,
-    // so it rises from the box's top edge as in voice mode instead of
-    // washing over the draft.
     <div
       className={
         inline
@@ -341,14 +311,14 @@ export function DictationComposerRow({
       data-phase={phase}
     >
       {/* One live region through every phase, so a screen reader hears
-          each change; while listening, the glow and meter say it on screen. */}
+          each change; while listening, the meter says it on screen. */}
       <span
         aria-live="polite"
         data-testid="voice-recording-status"
         className={
           listening
             ? 'sr-only'
-            : 'flex h-8 min-w-0 items-center gap-2 truncate text-s italic fg-tertiary'
+            : 'flex h-8 min-w-0 items-center gap-2 truncate text-s fg-tertiary'
         }
       >
         {phase === 'preparing' || phase === 'finishing' ? (
@@ -367,15 +337,12 @@ export function DictationComposerRow({
         )}
       </span>
       {listening ? (
-        <>
-          <VoiceModeGlow readLevel={readLevel} paused={false} />
-          <div className="w-16 shrink-0">
-            <AudioWaveform
-              readLevel={readLevel}
-              dataTestId="voice-recording-waveform"
-            />
-          </div>
-        </>
+        <div className="w-16 shrink-0">
+          <AudioWaveform
+            readLevel={readLevel}
+            dataTestId="voice-recording-waveform"
+          />
+        </div>
       ) : null}
       <Tooltip label="Discard" shortcut="Esc" delay="long">
         <ComposerIconButton

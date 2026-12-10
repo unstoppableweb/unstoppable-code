@@ -1,5 +1,6 @@
 import {
   Bot,
+  Cloud,
   CreditCard,
   ExperimentIcon,
   Eye,
@@ -37,6 +38,7 @@ export type AccountNavKey =
   | 'mcp'
   | 'delegation'
   | 'model-providers'
+  | 'cloud-chats'
   | 'ai-gateway'
   | 'billing'
   | 'labs'
@@ -62,9 +64,10 @@ export interface AccountNavItem {
  * what Canopy sends outward on the user's behalf, so it follows identity and
  * publication and precedes the protective and commercial controls.
  *
- * Digests sits between publication and Notifications because a digest archive
- * is durable work content, not delivery configuration. Notifications keeps the
- * cadence/opt-in settings; Digests is where the reports themselves live.
+ * Digests is not listed: a digest archive is work to read, not a setting, so
+ * the app's scope switcher opens it in the main window with Personal's other
+ * pages (`isReadingSettingsRoute`). Notifications keeps the cadence and
+ * opt-in settings. The item stays to name the page's header.
  *
  * Integrations (GitHub for cloud work) follows Notifications: it is a
  * connection to a third party that works on the user's behalf, which reads as
@@ -76,8 +79,11 @@ export interface AccountNavItem {
  * AI gateway sits directly above Billing: it is the other source of the
  * models agents run on, beside the AI credits Billing sells.
  * Plugins and MCP servers are not listed: Customize manages them, and their
- * routes open it (CAN-8438). Delegation follows External agents: it says how
- * far agents in cloud chats may hand work on.
+ * routes open it (CAN-8438). Cloud chats follows External agents: it holds
+ * what applies only to cloud chats, your own API keys (formerly Model
+ * providers) and how far their agents may hand work on (formerly
+ * Delegation). Those two items stay only to name their old routes, which
+ * open Cloud chats at their section.
  *
  * Labs comes last: it holds features still being tried, not settings of
  * the account itself.
@@ -148,11 +154,19 @@ export const ACCOUNT_NAV_ITEMS: readonly AccountNavItem[] = [
   },
   {
     key: 'delegation',
-    label: 'Delegation',
+    label: 'Helper agents',
     description:
-      'How many delegates agents in your cloud chats can run at once, and how many levels deep.',
+      'How many helper agents your cloud chats can use at once, and how many layers deep.',
     href: '/account/delegation',
     icon: ForkSplitIcon,
+  },
+  {
+    key: 'cloud-chats',
+    label: 'Cloud chats',
+    description:
+      'Your own API keys and helper agent limits for chats that run in the cloud.',
+    href: '/account/cloud-chats',
+    icon: Cloud,
   },
   {
     key: 'model-providers',
@@ -211,16 +225,21 @@ export function visibleAccountNavItems(
   return ACCOUNT_NAV_ITEMS.filter((item) => {
     if (item.key === 'billing') return flags.billingEnabled;
     if (item.key === 'ai-gateway') return flags.aiGatewayEnabled === true;
-    // Gated by the `providerApiKeys` capability, as the page's route is.
-    if (item.key === 'model-providers') return flags.providerApiKeys === true;
-    if (item.key === 'digests') return flags.digestsEnabled;
+    // Shown while either of its sections is: the `providerApiKeys`
+    // capability (API keys) or cloud managed delegation, as the page is.
+    if (item.key === 'cloud-chats')
+      return flags.providerApiKeys === true || flags.delegationEnabled === true;
+    // Sections of Cloud chats now; the items only name their old routes.
+    if (item.key === 'model-providers' || item.key === 'delegation')
+      return false;
+    // Read in the main window, not in Settings (`isReadingSettingsRoute`).
+    if (item.key === 'digests') return false;
     if (item.key === 'integrations') return flags.integrationsEnabled;
     if (item.key === 'externalAgents')
       return flags.externalAgentsEnabled === true;
     // Managed in Customize (CAN-8438): their routes open it, and the items
     // stay only to name an old route's header.
     if (item.key === 'plugins' || item.key === 'mcp') return false;
-    if (item.key === 'delegation') return flags.delegationEnabled === true;
     if (item.key === 'labs') return flags.labsEnabled === true;
     if (item.key === 'appearance') return flags.appearanceEnabled === true;
     return true;
@@ -239,6 +258,9 @@ export function matchAccountNavKey(
   if (/^\/account\/external-agents(?:[/?#]|$)/.test(pathname ?? ''))
     return 'externalAgents';
   const page = accountSettingsNavKeyForRoute(parseSettingsPathname(pathname));
-  // Security is the Account page opened at its Sign-in section.
-  return page === 'security' ? 'account' : page;
+  // Security is the Account page opened at its Sign-in section, and Model
+  // providers and Delegation are sections of Cloud chats.
+  if (page === 'security') return 'account';
+  if (page === 'model-providers' || page === 'delegation') return 'cloud-chats';
+  return page;
 }

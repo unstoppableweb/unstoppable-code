@@ -336,9 +336,10 @@ export function costRowClasses(
 }
 
 export function nestedIconButtonRadiusClassName(size: ButtonSize): string {
-  return size === 'md' || size === 'lg'
-    ? 'rounded-row'
-    : 'rounded-[max(0px,calc(var(--radius-row)-2px))]';
+  if (size === 'md' || size === 'lg') return 'rounded-row';
+  // 24px in a 32px row: 4px in from the row's edge.
+  if (size === 'xs') return 'rounded-[max(0px,calc(var(--radius-row)-4px))]';
+  return 'rounded-[max(0px,calc(var(--radius-row)-2px))]';
 }
 
 const NATIVE_SIZE_CLASS_NAMES: Record<RailIconButtonSize, string> = {
@@ -489,8 +490,6 @@ export const SHARED_CONTROL_RECIPES = {
     "focus-ring relative inline-flex shrink-0 cursor-pointer items-center justify-center rounded-full *:transition-transform hover:*:scale-125 before:absolute before:-inset-x-0.75 before:-inset-y-1.5 before:content-['']",
   'floating-chat-menu':
     'focus-ring -ml-1.5 flex h-7 min-w-0 items-center gap-1 rounded-md pl-2 pr-1.5 fg-tertiary transition-colors hover:bg-subtle hover:fg-primary aria-expanded:bg-subtle aria-expanded:fg-primary',
-  'markdown-copy':
-    'markdown-code-copy-button focus-ring rounded-md bg-popover/80 p-1.5 fg-secondary transition-colors hover:bg-popover hover:fg-primary',
   'model-picker-experimental':
     'flex h-5 w-5 items-center justify-center rounded fg-secondary hover:fg-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1',
   'panel-keyboard-drag':
@@ -501,8 +500,10 @@ export const SHARED_CONTROL_RECIPES = {
     "focus-ring relative rounded p-0.5 fg-secondary opacity-60 transition-opacity hover:fg-primary hover:bg-base group-hover:opacity-100 pointer-coarse:opacity-100 pointer-coarse:before:absolute pointer-coarse:before:-inset-x-1 pointer-coarse:before:-inset-y-3.5 pointer-coarse:before:content-['']",
   'toast-keyboard-open': 'sr-only pointer-events-none',
   'workspace-layout-option': 'option text-xs',
+  // An opened agent's Show result / Show prompt: quiet meta words that
+  // brighten on hover, like a row's chevron.
   'agent-block-output':
-    'focus-ring focus-ring-inset w-full border-t px-2.5 py-1 text-left text-3xs font-medium fg-secondary hover:fg-secondary pointer-coarse:min-h-11',
+    'focus-ring rounded-sm text-left text-xs fg-tertiary transition-colors hover:fg-primary pointer-coarse:min-h-11',
   'collapsed-turn-disclosure':
     "focus-ring focus-ring-stretched flex flex-shrink-0 items-center gap-3 text-left before:absolute before:inset-0 before:content-['']",
   // The press of an activatable project catalog row: its `::before` covers
@@ -881,7 +882,7 @@ export const SHARED_CONTROL_RECIPES = {
     surface: TitlebarIconButtonSurface;
     holdHoverWhenExpanded: boolean;
   }) =>
-    `electron-no-drag focus-ring inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors enabled:hover:bg-subtle disabled:opacity-35 ${coarsePointerTarget ? 'pointer-coarse:min-h-11 pointer-coarse:min-w-11' : ''} ${FOREGROUND_CLASS_NAMES[foreground]}${surface === 'titlebar' ? '' : ` ${SURFACE_CLASS_NAMES[surface]}`}${holdHoverWhenExpanded ? ' aria-expanded:bg-subtle aria-expanded:fg-primary' : ''}`,
+    `electron-no-drag focus-ring inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors enabled:hover:bg-muted disabled:opacity-35 ${coarsePointerTarget ? 'pointer-coarse:min-h-11 pointer-coarse:min-w-11' : ''} ${FOREGROUND_CLASS_NAMES[foreground]}${surface === 'titlebar' ? '' : ` ${SURFACE_CLASS_NAMES[surface]}`}${holdHoverWhenExpanded ? ' aria-expanded:bg-muted aria-expanded:fg-primary' : ''}`,
   'usage-indicator-trigger': ({
     weeklyRing,
     capsule,

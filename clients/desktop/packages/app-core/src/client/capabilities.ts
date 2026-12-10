@@ -909,6 +909,16 @@ export interface CanopyCapabilities {
    */
   readonly chatWorkflowRuns?: boolean;
   /**
+   * Host lists an agent's Slack interest terms and removes one through
+   * `CanopyClient.slackInterestTerms` (CAN-9847). Optional and default-deny:
+   * unset is the confirmed default for unconfigured and
+   * configured-but-unavailable hosts, and the Orchestrator's and Bots'
+   * settings then show no Slack tab. Desktop serves it; web Remote Control
+   * reports it for a computer that announces `features.slackInterestTerms`;
+   * cloud chats leave it unset.
+   */
+  readonly slackInterestTerms?: boolean;
+  /**
    * Host reads a workflow agent's transcript by the chat's ids through
    * `CanopyClient.workflowRuns.agentTranscripts` (CAN-9286). Optional and
    * default-deny: unset keeps an agent's result preview.

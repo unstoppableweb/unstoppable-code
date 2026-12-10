@@ -76,6 +76,13 @@ import {
   type AccountDelegationSettings,
 } from './account-delegation';
 import {
+  ACCOUNT_SEND_WHILE_RUNNING_PATH,
+  accountSendWhileRunningSchema,
+  accountSendWhileRunningUpdateSchema,
+  type AccountSendWhileRunning,
+  type AccountSendWhileRunningUpdate,
+} from './account-send-while-running';
+import {
   ACCOUNT_SLACK_LINK_INTENTS_PATH,
   ACCOUNT_SLACK_LINKS_PATH,
   accountSlackLinkInputSchema,
@@ -862,6 +869,28 @@ export const ACCOUNT_SETTINGS_OPERATIONS = {
     request: (input) => ({
       method: 'PUT',
       path: `${API}/account/appearance`,
+      body: input,
+    }),
+  }),
+  // "When a turn is running" (CAN-7352), on its own route so chat detail's
+  // strict contract stays as it is.
+  'account.appearance.sendWhileRunning.read': defineSettingsRead({
+    transport: 'backend',
+    input: settingsEmptyInputSchema,
+    result: settingsDtoSchema<AccountSendWhileRunning>(
+      accountSendWhileRunningSchema,
+    ),
+    request: () => ({ method: 'GET', path: ACCOUNT_SEND_WHILE_RUNNING_PATH }),
+  }),
+  'account.appearance.sendWhileRunning.update': defineSettingsWrite({
+    transport: 'backend',
+    input: accountSendWhileRunningUpdateSchema,
+    result: settingsDtoSchema<AccountSendWhileRunningUpdate>(
+      accountSendWhileRunningUpdateSchema,
+    ),
+    request: (input) => ({
+      method: 'PUT',
+      path: ACCOUNT_SEND_WHILE_RUNNING_PATH,
       body: input,
     }),
   }),

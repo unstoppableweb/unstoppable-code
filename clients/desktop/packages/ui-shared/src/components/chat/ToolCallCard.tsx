@@ -1,4 +1,3 @@
-import { CodeBlock } from '../../primitives/CodeBlock';
 import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
 import { Stack } from '../../primitives/Stack';
 import { TURN_OUTCOME_UNKNOWN_IMPACT } from './turn-outcome-label';
@@ -9,19 +8,24 @@ import {
   readToolInterruption,
   type ToolInterruption,
 } from '@canopy/protocol/remote-control/shell';
-import { StopIcon } from '../../icons';
-import { ShieldIcon } from '../../icons/AppIcons';
+// The catalog glyph, not the 14px wrapper: the step row draws it at 16px.
+import { ShieldIcon, StopIcon } from '../../icons/AppIcons';
 import {
   StepTenseProvider,
   useChatAppName,
   type StepTense,
 } from '../chat-look';
-import { isAskUserQuestionToolName, readableToolInput } from './tool-display';
+import {
+  isAskUserQuestionToolName,
+  readableToolInput,
+  toolRowShowsWholeInput,
+} from './tool-display';
 import {
   TOOL_APPROVAL_WAITING_LABEL,
   useToolApprovalWait,
 } from './tool-approval-wait';
 import { STEP_ROW_BODY_CLASS, StepRow } from './StepRow';
+import { ToolCallBox, ToolCallBoxLabelContext } from './ToolCallBox';
 import {
   classifyToolDenial,
   stripHookErrorPrefix,
@@ -33,11 +37,6 @@ import {
   getToolFamilyIcon,
   type RemoteControlChatToolFamily,
 } from './tool-display-info';
-
-/**
- * Command and output under an opened step: the well, in the reply's code
- * block fill and 12px corner, with no border or heading.
- */
 
 /**
  * Result shape carried by a tool call. Mirrors the desktop `ToolResult` shape
@@ -139,53 +138,111 @@ export function toolCallResultFrom({
   return { kind: 'error', content: stripHookErrorPrefix(output) };
 }
 
-/** The heading over a result's text: "Result", "Error", "Interrupted", or who blocked it. */
+/** The label over a result's box: "Output", "Error", "Interrupted", or who blocked it. */
 export function toolCallResultHeading(result: ToolCallResult): string {
   if (result.kind === 'blocked') return toolDenialHeading(result.denial);
   if (result.kind === 'interrupted') return 'Interrupted';
-  return result.kind === 'error' ? 'Error' : 'Result';
+  return result.kind === 'error' ? 'Error' : 'Output';
+}
+
+/** Blocked and interrupted results explain themselves in prose, not a box. */
+function isProseResult(result: ToolCallResult): boolean {
+  return result.kind === 'blocked' || result.kind === 'interrupted';
 }
 
 /**
- * An expanded panel's result section. Exported so host slots that
- * replace the panel (WebFetch, SendMessage) show the same heading and text.
+ * An opened step's result: its box (or a host's full-output viewer in its
+ * place), the prose of a blocked or interrupted call, and for an error the
+ * line saying its effect is unknown, a tight gap apart. Exported so a host
+ * slot that shows other input first keeps the same output.
  */
 export function ToolCallResultSection({
   result,
   children,
+  labelled = true,
 }: {
   result: ToolCallResult;
+  /** Replaces the result's box, such as a full-output viewer. */
   children?: ReactNode;
+  /** Name the result inside its box, for a body that shows input too. */
+  labelled?: boolean;
 }): JSX.Element {
-  // Clean rows stay colorless, including a host slot opened under one.
-
+  const prose = isProseResult(result);
+  const label = labelled ? toolCallResultHeading(result) : undefined;
   return (
-    <>
-      <div
-        className="border-t px-2.5 py-1 text-3xs font-medium fg-secondary"
-        data-testid="tool-call-result-heading"
-      >
-        {toolCallResultHeading(result)}
-      </div>
-      {children ?? (
-        <CodeBlock
-          variant="row"
-          wrap="all"
-          tone={result.kind === 'error' ? 'destructive' : 'secondary'}
-          className="max-h-75"
-        >
+    <Stack gap="tight">
+      {children != null ? (
+        // A host viewer draws the box, so it draws the name inside it too.
+        <ToolCallBoxLabelContext.Provider value={label}>
+          {children}
+        </ToolCallBoxLabelContext.Provider>
+      ) : prose ? (
+        <p className="text-s fg-secondary">{result.content}</p>
+      ) : result.content.length > 0 ? (
+        <ToolCallBox label={label} dataTestId="tool-call-result-box">
           {result.content}
-        </CodeBlock>
-      )}
+        </ToolCallBox>
+      ) : null}
       {result.kind === 'error' && (
         <p
-          className="px-2.5 py-1 text-xs fg-secondary"
+          className="text-xs fg-secondary"
           data-testid="tool-call-error-impact"
         >
           {TURN_OUTCOME_UNKNOWN_IMPACT}
         </p>
       )}
-    </>
+    </Stack>
+  );
+}
+
+export interface ToolCallBodyProps {
+  toolName: string;
+  /** The call's input; shown as people read it, never as raw JSON. */
+  input?: string;
+  result?: ToolCallResult | null;
+  /** Replaces the result's box, such as a host's full-output viewer. */
+  output?: ReactNode;
+}
+
+/**
+ * An opened step's body: the input and the output, each in a box. With both,
+ * each box names itself inside; a shell command the row already shows whole
+ * is not repeated over its result. Blocked and interrupted calls explain
+ * themselves in prose. Empty input draws nothing.
+ */
+export function ToolCallBody({
+  toolName,
+  input,
+  result,
+  output,
+}: ToolCallBodyProps): JSX.Element | null {
+  const shownInput =
+    input != null && input.length > 0 ? readableToolInput(toolName, input) : '';
+  const hasOutputBox =
+    result != null &&
+    (output != null || (!isProseResult(result) && result.content.length > 0));
+  const showResult =
+    result != null &&
+    (output != null || result.content.length > 0 || result.kind === 'error');
+  // A command the row already shows whole isn't repeated over its result.
+  const showInput =
+    shownInput.trim().length > 0 &&
+    !(showResult && toolRowShowsWholeInput(toolName, input ?? ''));
+  const labelled = showInput && hasOutputBox;
+  if (!showInput && !showResult) return null;
+  return (
+    <Stack gap="inline">
+      {showInput && (
+        <ToolCallBox label={labelled ? 'Input' : undefined}>
+          {shownInput}
+        </ToolCallBox>
+      )}
+      {showResult && (
+        <ToolCallResultSection result={result} labelled={labelled}>
+          {output}
+        </ToolCallResultSection>
+      )}
+    </Stack>
   );
 }
 
@@ -380,12 +437,6 @@ export function ToolCallCard({
       ? result.interruption
       : { reason: 'unknown', at: 0 }
     : null;
-  const interruptionDetail =
-    interruption != null ? (
-      <span data-testid="tool-call-interrupted">
-        {toolInterruptionDetail(interruption, brandAppName ?? contextAppName)}
-      </span>
-    ) : null;
   const statusIcon =
     denial != null ? (
       <ShieldIcon />
@@ -394,10 +445,18 @@ export function ToolCallCard({
     ) : (
       renderedIcon
     );
-  // Clean chat look: the shared step row, with readable details when opened.
-
-  const shownInput =
-    input != null ? readableToolInput(toolName, input) : undefined;
+  // The step's state in words, in the slot after its words.
+  const statusWords = isWaiting ? (
+    // A label without a verb ("Fetch", an app tool) still says why it is
+    // not running.
+    <span data-testid="tool-call-waiting">{TOOL_APPROVAL_WAITING_LABEL}</span>
+  ) : denial != null ? (
+    <span data-testid="tool-call-blocked">{toolDenialDetail(denial)}</span>
+  ) : interruption != null ? (
+    <span data-testid="tool-call-interrupted">
+      {toolInterruptionDetail(interruption, brandAppName ?? contextAppName)}
+    </span>
+  ) : undefined;
   return (
     <div
       data-testid={dataTestId}
@@ -418,34 +477,9 @@ export function ToolCallCard({
           label={
             <span className={REPLAY_BLOCK_CLASS}>{label ?? toolName}</span>
           }
-          detail={
-            isWaiting ? (
-              // A label without a verb ("Fetch", an app tool) still says
-              // why it is not running.
-              <span data-testid="tool-call-waiting">
-                {TOOL_APPROVAL_WAITING_LABEL}
-              </span>
-            ) : denial == null && interruption == null ? (
-              gatewayDetail
-            ) : undefined
-          }
-          // Blocked and interrupted say so at the row's end, in the
-          // detail's grey; Failed stays after the words.
+          detail={statusWords == null ? gatewayDetail : undefined}
           extent="fill"
-          trailing={
-            denial != null ? (
-              <span
-                className="ml-auto shrink-0 pl-2 fg-tertiary"
-                data-testid="tool-call-blocked"
-              >
-                {toolDenialDetail(denial)}
-              </span>
-            ) : interruptionDetail != null ? (
-              <span className="ml-auto shrink-0 pl-2 fg-tertiary">
-                {interruptionDetail}
-              </span>
-            ) : undefined
-          }
+          status={statusWords}
           running={isPending}
           failed={isError}
           expandable
@@ -460,26 +494,7 @@ export function ToolCallCard({
           ) : (
             expandedSlot
           )) ?? (
-            <Stack gap="tight">
-              {shownInput != null && shownInput.length > 0 && (
-                <CodeBlock variant="output-preview" className="max-h-75">
-                  {shownInput}
-                </CodeBlock>
-              )}
-              {result && result.content.length > 0 && (
-                <CodeBlock variant="output-preview" className="max-h-75">
-                  {result.content}
-                </CodeBlock>
-              )}
-            </Stack>
-          )}
-          {isError && expandedAction == null && expandedSlot == null && (
-            <p
-              className="text-xs fg-secondary"
-              data-testid="tool-call-error-impact"
-            >
-              {TURN_OUTCOME_UNKNOWN_IMPACT}
-            </p>
+            <ToolCallBody toolName={toolName} input={input} result={result} />
           )}
         </div>
       )}

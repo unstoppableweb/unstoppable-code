@@ -201,6 +201,8 @@ export interface UnifiedEntryHarnessRow {
     /** Unknown, while a light preview of the plugin's files is read. */
     | 'Checking…';
   readonly note?: string;
+  /** A failed install's raw diagnostic (`PluginHarnessRow.failureDetail`). */
+  readonly failureDetail?: string;
 }
 
 export interface UnifiedEntryAlternative {
@@ -236,11 +238,19 @@ export interface UnifiedEntryAlternative {
   /** Names of the harnesses this copy is installed for; see the entry's field. */
   readonly installedHarnessNames?: readonly string[];
   /**
-   * Whether the item's one Add brings this copy along (New Customize): the
-   * copy is a provider's official listing, or both name the same author.
-   * The desktop installs only such copies, so only they are offered.
+   * Whether the item's uninstall takes this copy with it: the item's saved
+   * companion links name it (`companionLinks`) and no other item's links
+   * still do, the rule main's uninstall applies. Read from saved state only,
+   * never from the listing.
    */
   readonly addedWithItem?: boolean;
+  /**
+   * The harnesses this copy would serve if the item were added now: the
+   * native copies the item's one Add brings along (`pluginCompanionPromises`:
+   * the rule main's Add installs by, CAN-9832, less a harness the copy is
+   * already installed for). A promise, not saved state.
+   */
+  readonly addsWithItem?: readonly HarnessCompatibilityHarness[];
   /**
    * Whether the copy is a provider's official listing, its catalog's source
    * confirmed (`verifiedOfficialMarketplaceProvider`).
@@ -593,6 +603,17 @@ export interface UnifiedPluginEntry {
    * that refused it with why, in the Works with filter's order.
    */
   harnessInstalls?: UnifiedEntryHarnessInstalls;
+  /**
+   * The record keys (`harnessInstallItemKey`) of the copies an installed
+   * plugin's one Add installed and linked to it (its saved `companions`,
+   * CAN-6816; the Portal's projected keys, CAN-9832). Works with shows, and
+   * its uninstall removes, those no other item still links
+   * (`companionKeysLinkedElsewhere`, the rule main's uninstall applies),
+   * whatever their source.
+   */
+  companionLinks?: readonly string[];
+  /** The record key main saves `companionLinks` under, set with them. */
+  companionOwnerKey?: string;
   /**
    * New Customize: a catalog plugin's rows per offered harness, computed by
    * the host from the plugin's facets the way its page's Works with table

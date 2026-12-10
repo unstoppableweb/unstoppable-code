@@ -62,13 +62,22 @@ function effectiveAllowlist(
     .meta({ uniqueItems: true });
 }
 
+/** The most protocol versions a client hello may offer (CAN-9223). */
+export const CORE_RUNTIME_INITIALIZE_MAX_PROTOCOL_VERSIONS = 32;
+/** The most capabilities a client hello may name (CAN-9223). */
+export const CORE_RUNTIME_INITIALIZE_MAX_CAPABILITIES = 256;
+
 export const CoreRuntimeInitializeParamsSchema = z.strictObject({
   client: z
     .object({
       name: z.string(),
       version: z.string(),
-      protocolVersions,
-      capabilities: z.array(z.string()),
+      protocolVersions: protocolVersions.max(
+        CORE_RUNTIME_INITIALIZE_MAX_PROTOCOL_VERSIONS,
+      ),
+      capabilities: z
+        .array(z.string())
+        .max(CORE_RUNTIME_INITIALIZE_MAX_CAPABILITIES),
     })
     .catchall(json),
 });

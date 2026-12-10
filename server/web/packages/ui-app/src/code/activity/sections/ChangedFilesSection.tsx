@@ -1,6 +1,18 @@
 'use client';
 
-import { ChangedFileRowSurface, Tooltip } from '@canopy/ui-shared/components';
+import {
+  ActivityCardGroup,
+  ActivityCardItem,
+  ActivityCardNote,
+  ActivityCardShowMore,
+  ActivityCardState,
+  ChangedFileRowSurface,
+  GroupedDiffStats,
+  Tooltip,
+  useInActivityCard,
+} from '@canopy/ui-shared/components';
+import { FileIcon } from '@canopy/ui-shared/icons/AppIcons';
+import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import {
   useCallback,
   useEffect,
@@ -1332,6 +1344,210 @@ function ChangedFilesLargeBody(props: ChangedFilesListProps): JSX.Element {
   );
 }
 
+/** Opens a row's diff the way the side panel's row does, when it can. */
+function changedFileSelectHandler(
+  file: ChangedFileRow,
+  {
+    onSelectFile,
+    onFileClick,
+    workspaceLocalId,
+    worktreeLocalId,
+  }: Pick<
+    ChangedFilesSectionProps,
+    'onSelectFile' | 'onFileClick' | 'workspaceLocalId' | 'worktreeLocalId'
+  >,
+): (() => void) | undefined {
+  if (onFileClick) return (): void => onFileClick(file);
+  if (!onSelectFile || !workspaceLocalId || !worktreeLocalId) return undefined;
+  return (): void =>
+    onSelectFile({
+      kind: 'diff',
+      title: file.filePath,
+      request: {
+        workspaceId: workspaceLocalId,
+        worktreeId: worktreeLocalId,
+        path: file.filePath,
+        source: file.source,
+        ...(file.repoId ? { repoId: file.repoId } : {}),
+      },
+    });
+}
+
+/** The card row's label: the file name, or `old → new` for a rename. */
+function changedFileCardLabel(file: ChangedFileRow): string {
+  const { name } = splitPath(file.filePath);
+  const previousPath = file.renamedFrom ?? file.previousPath;
+  if (toDiffFileStatus(file.status) === 'renamed' && previousPath) {
+    return `${splitPath(previousPath).name} → ${name}`;
+  }
+  return name;
+}
+
+/** The card row's right end: a state word where line counts say little. */
+function changedFileCardState(file: ChangedFileRow): ReactNode {
+  if (file.binary === true)
+    return <ActivityCardState>Binary</ActivityCardState>;
+  switch (toDiffFileStatus(file.status)) {
+    case 'added':
+    case 'untracked':
+      return <ActivityCardState>Added</ActivityCardState>;
+    case 'deleted':
+      return <ActivityCardState>Deleted</ActivityCardState>;
+    case 'renamed':
+      return <ActivityCardState>Renamed</ActivityCardState>;
+    default:
+      break;
+  }
+  const insertions = file.insertions ?? 0;
+  const deletions = file.deletions ?? 0;
+  if (insertions === 0 && deletions === 0) return null;
+  return <GroupedDiffStats insertions={insertions} deletions={deletions} />;
+}
+
+interface ChangedFilesCardBodyProps extends Pick<
+  ChangedFilesSectionProps,
+  | 'onSelectFile'
+  | 'onFileClick'
+  | 'onFileContextMenu'
+  | 'workspaceLocalId'
+  | 'worktreeLocalId'
+  | 'onLoadMore'
+  | 'hasMore'
+  | 'loadingMore'
+  | 'openDataTestId'
+> {
+  readonly uncommitted: readonly ChangedFileRow[];
+  readonly committed: readonly ChangedFileRow[];
+  readonly notices: readonly RemoteControlChangedFilesNotice[];
+  readonly showRepoName: boolean;
+  readonly showEmptyState: boolean;
+}
+
+/**
+ * The Activity card's form of Changes: `Uncommitted` and `Committed` groups
+ * of one-line file rows, every loaded file listed, then `Show more`, which
+ * loads the next page; the side panel's paging carries over.
+ * The notices (`Not every changed file is listed.`) close the section.
+ */
+function ChangedFilesCardBody({
+  uncommitted,
+  committed,
+  notices,
+  showRepoName,
+  showEmptyState,
+  hasMore,
+  loadingMore,
+  onLoadMore,
+  onFileContextMenu,
+  openDataTestId,
+  ...selection
+}: ChangedFilesCardBodyProps): JSX.Element | null {
+  const loaded = uncommitted.length + committed.length;
+  const noticeLines = notices.map((notice, index) => (
+    <ActivityCardNote
+      key={`${notice.kind}:${notice.repoId ?? ''}:${String(index)}`}
+      tone={notice.kind === 'unavailable' ? 'warning' : 'quiet'}
+      testId="activity-changed-files-notice"
+    >
+      {showRepoName && notice.repoName
+        ? `${notice.repoName}: ${NOTICE_COPY[notice.kind]}`
+        : NOTICE_COPY[notice.kind]}
+    </ActivityCardNote>
+  ));
+  if (
+    loaded === 0 &&
+    hasMore?.uncommitted !== true &&
+    hasMore?.committed !== true
+  ) {
+    if (notices.length > 0) {
+      return <div data-testid="activity-changed-files">{noticeLines}</div>;
+    }
+    return showEmptyState ? (
+      <ActivityCardNote testId="activity-changed-files-empty">
+        No changed files.
+      </ActivityCardNote>
+    ) : null;
+  }
+  const shownUncommitted = uncommitted;
+  const shownCommitted = committed;
+  const loadGroup: ChangedFilesGroup | undefined =
+    onLoadMore === undefined
+      ? undefined
+      : hasMore?.uncommitted === true
+        ? 'uncommitted'
+        : hasMore?.committed === true
+          ? 'committed'
+          : undefined;
+  // Every loaded file is listed and the section scrolls; past the last
+  // loaded page, `Show more` fetches the next one.
+  const showMore =
+    loadGroup !== undefined ? (
+      loadingMore?.[loadGroup] === true ? (
+        <ActivityCardShowMore testId="activity-changed-files-show-more">
+          Loading more files…
+        </ActivityCardShowMore>
+      ) : (
+        <ActivityCardShowMore
+          onClick={(): void => onLoadMore?.(loadGroup)}
+          testId="activity-changed-files-show-more"
+        >
+          Show more
+        </ActivityCardShowMore>
+      )
+    ) : null;
+  const bothGroups = uncommitted.length > 0 && committed.length > 0;
+  const renderRow = (file: ChangedFileRow): JSX.Element => {
+    const select = changedFileSelectHandler(file, selection);
+    const label = changedFileCardLabel(file);
+    return (
+      <div
+        key={changedFileRowKey(file)}
+        className="flex flex-col"
+        onContextMenu={
+          onFileContextMenu
+            ? (event: MouseEvent<HTMLDivElement>): void => {
+                event.preventDefault();
+                event.stopPropagation();
+                onFileContextMenu(file, {
+                  clientX: event.clientX,
+                  clientY: event.clientY,
+                });
+              }
+            : undefined
+        }
+      >
+        <ActivityCardItem
+          icon={<FileIcon />}
+          label={
+            <span className={REPLAY_BLOCK_CLASS} data-testid={openDataTestId}>
+              {label}
+            </span>
+          }
+          title={displayPath(file, showRepoName)}
+          onClick={select}
+          testId="activity-changed-file"
+        >
+          {changedFileCardState(file)}
+        </ActivityCardItem>
+      </div>
+    );
+  };
+  return (
+    <div className="flex flex-col" data-testid="activity-changed-files">
+      {shownUncommitted.length > 0 && bothGroups ? (
+        <ActivityCardGroup>Uncommitted</ActivityCardGroup>
+      ) : null}
+      {shownUncommitted.map(renderRow)}
+      {shownCommitted.length > 0 ? (
+        <ActivityCardGroup>Committed</ActivityCardGroup>
+      ) : null}
+      {shownCommitted.map(renderRow)}
+      {showMore}
+      {noticeLines}
+    </div>
+  );
+}
+
 export function ChangedFilesSection({
   changedFiles,
   canRevert = false,
@@ -1435,6 +1651,7 @@ export function ChangedFilesSection({
     [scopeKey, storedBudgets],
   );
   const [focusedRow, setFocusedRow] = useState<FocusedRowIdentity | null>(null);
+  const inCard = useInActivityCard();
 
   useEffect((): void => {
     setStoredBudgets((previous) =>
@@ -1521,6 +1738,28 @@ export function ChangedFilesSection({
     onLoadMore,
     openDataTestId,
   };
+
+  if (inCard) {
+    return (
+      <ChangedFilesCardBody
+        key={scopeKey}
+        uncommitted={uncommitted}
+        committed={committed}
+        notices={notices}
+        showRepoName={showRepoName}
+        showEmptyState={emptyState !== null}
+        hasMore={hasMore}
+        loadingMore={loadingMore}
+        onLoadMore={onLoadMore}
+        onSelectFile={onSelectFile}
+        onFileClick={onFileClick}
+        onFileContextMenu={onFileContextMenu}
+        workspaceLocalId={workspaceLocalId}
+        worktreeLocalId={worktreeLocalId}
+        openDataTestId={openDataTestId}
+      />
+    );
+  }
 
   const noticeList = (
     <ChangedFilesNotices notices={notices} showRepoName={showRepoName} />

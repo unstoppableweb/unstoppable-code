@@ -1,4 +1,4 @@
-import { lstat, mkdir, realpath, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, realpath, writeFile } from 'node:fs/promises';
 import {
   basename,
   dirname,
@@ -8,6 +8,7 @@ import {
   resolve,
   sep,
 } from 'node:path';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { createSerialQueue } from '@canopy/core-runtime/node/w5/file-store';
 import {
   assertMemoryPathContained,
@@ -43,6 +44,7 @@ import {
   getCustomBotHomeDir,
   getCustomBotInstructionSaveFilePath,
 } from '../lib/paths';
+import { syncDirectory } from '../lib/atomic-file';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { isErrnoException } from '../lib/type-guards';
 import { renderBotDefaultInstructions } from './default-instructions';
@@ -357,6 +359,40 @@ export async function saveBotInstructions(
         );
   await reloadBotSessions(botId);
   return revision;
+}
+
+/**
+ * Flushes a custom Bot's saved instructions so they survive power loss
+ * (CAN-9527 Rule P): each instruction file that is a real file, then the
+ * home that holds them and the Bot folder that holds the home. Rejects on
+ * any failure, so a caller keeps its record of the unfinished save.
+ */
+export async function flushBotInstructionsDurably(botId: BotId): Promise<void> {
+  await customHomeQueue(botId)(async () => {
+    await assertCustomBotHomeAvailable(botId);
+    const home = getCustomBotHomeDir(botId);
+    for (const name of ['AGENTS.md', 'CLAUDE.md']) {
+      const path = join(home, name);
+      const info = await lstat(path).catch((error: unknown) => {
+        if (isErrnoException(error) && error.code === 'ENOENT') return null;
+        throw error;
+      });
+      // A link has no bytes of its own; its target is the other file.
+      if (info?.isFile() !== true) continue;
+      // Windows flushes only through a handle opened for writing.
+      const file = await open(
+        path,
+        hostOperatingSystem() === 'win32' ? 'r+' : 'r',
+      );
+      try {
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+    }
+    await syncDirectory(home);
+    await syncDirectory(customBotFolder(botId));
+  });
 }
 
 /** Deferred: the session manager loads the provider runtimes. */

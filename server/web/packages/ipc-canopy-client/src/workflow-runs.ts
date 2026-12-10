@@ -5,13 +5,18 @@
  * run in that chat's own launch receipt. The reply is validated against the
  * same schema a paired desktop uses. Reads resolve and never reject.
  */
-import type {
-  ChatWorkflowAgentTranscriptRead,
-  ChatWorkflowRunClient,
-  ChatWorkflowRunRead,
+import {
+  createKeyedReads,
+  type ChatWorkflowAgentTranscriptRead,
+  type ChatWorkflowRunClient,
+  type ChatWorkflowRunRead,
+  type KeyedReads,
 } from '@canopy/app-core';
 import { CHANNEL_UNAVAILABLE_CODE } from '@canopy/protocol/remote-control';
-import { REMOTE_IPC_CHANNELS } from '@canopy/protocol/remote-control/channels';
+import {
+  REMOTE_IPC_CHANNELS,
+  type RemoteIpcChannel,
+} from '@canopy/protocol/remote-control/channels';
 import { parseWorkflowRunReply } from '@canopy/protocol/remote-control/workflow-run-reply';
 import {
   REMOTE_IPC_UNAUTHORIZED_CODE,
@@ -20,6 +25,44 @@ import {
 import { anyReply } from './decoders';
 
 const UNSUPPORTED: ChatWorkflowRunRead = { kind: 'unsupported' };
+
+/**
+ * A run or agent transcript read the computer hasn't answered by then fails,
+ * and its request leaves the transport's queue (CAN-9494).
+ */
+export const WORKFLOW_RUN_READ_TIMEOUT_MS = 20_000;
+
+const BUSY = Symbol('busy');
+
+/**
+ * One call per identical request until that call has ended: a read made
+ * while an earlier one is still out on the computer, after timing out here,
+ * fails unsent rather than queueing behind it. A transport without
+ * deadlines keeps no key and invokes as before (CAN-9494 K15).
+ */
+async function timedInvoke(
+  channels: ChannelClient,
+  reads: KeyedReads<unknown>,
+  channel: RemoteIpcChannel,
+  request: unknown,
+): Promise<unknown> {
+  const withDeadline = channels.invokeWithDeadline?.bind(channels);
+  if (withDeadline === undefined)
+    return channels.invoke(channel, anyReply<unknown>(), request);
+  const reply = await reads.read(
+    `${channel}\u0000${JSON.stringify(request)}`,
+    (onSettled) =>
+      withDeadline(
+        channel,
+        anyReply<unknown>(),
+        { expiresAt: Date.now() + WORKFLOW_RUN_READ_TIMEOUT_MS, onSettled },
+        request,
+      ),
+    BUSY,
+  );
+  if (reply === BUSY) throw new Error(`"${channel}" is still out.`);
+  return reply;
+}
 
 /** The channel was refused: by this controller's list or by the host. */
 function isRefused(error: unknown): boolean {
@@ -53,6 +96,7 @@ export function createChannelWorkflowRunClient(
   /** Whether it also announced the agent transcript read, at call time. */
   agentsSupported?: () => boolean,
 ): ChatWorkflowRunClient {
+  const reads = createKeyedReads<unknown>();
   return {
     ...(agentsSupported === undefined
       ? {}
@@ -67,9 +111,10 @@ export function createChannelWorkflowRunClient(
               if (!agentsSupported()) return { kind: 'unsupported' };
               let reply: unknown;
               try {
-                reply = await channels.invoke(
+                reply = await timedInvoke(
+                  channels,
+                  reads,
                   REMOTE_IPC_CHANNELS.activityReadChatWorkflowAgentTranscript,
-                  anyReply<unknown>(),
                   {
                     projectId: scope.workspaceId,
                     worktreeId: scope.worktreeId,
@@ -95,9 +140,10 @@ export function createChannelWorkflowRunClient(
       if (!supported()) return UNSUPPORTED;
       let reply: unknown;
       try {
-        reply = await channels.invoke(
+        reply = await timedInvoke(
+          channels,
+          reads,
           REMOTE_IPC_CHANNELS.activityReadChatWorkflowRun,
-          anyReply<unknown>(),
           {
             projectId: scope.workspaceId,
             worktreeId: scope.worktreeId,

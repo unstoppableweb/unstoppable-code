@@ -13,7 +13,6 @@ import {
   Heading,
   SettingsRowsGroup,
   SettingsRowsRow,
-  Skeleton,
   ToggleSwitch,
 } from '@canopy/ui-shared/components';
 import type {
@@ -28,53 +27,15 @@ import {
   updateMemberUsageDataPolicy,
   type MemberUsageDataPolicyField,
 } from './team-api';
+import {
+  MEMBER_USAGE_DATA_ROWS,
+  MEMBER_USAGE_DATA_TITLE,
+  MemberUsageDataSkeleton,
+  memberUsageDataSubtitle,
+  type MemberUsageDataRow,
+} from './member-usage-data-skeleton';
 
 const MEMBER_USAGE_DATA_ERROR_SCOPE = 'settings.organization.member-usage-data';
-
-interface MemberUsageDataRow {
-  readonly field: MemberUsageDataPolicyField;
-  /** Row label, naming the flow the switch keeps on. */
-  readonly label: string;
-  readonly description: string;
-  /** What members stop sending, for the confirm dialog ("… will stop sending …"). */
-  readonly stops: string;
-}
-
-// Each switch reads ON while members may send the flow, matching the member's
-// own Usage data switches; turning one off prohibits it.
-const MEMBER_USAGE_DATA_ROWS: readonly MemberUsageDataRow[] = [
-  {
-    field: 'prohibitMemberProductAnalytics',
-    label: 'Usage analytics',
-    description: 'Which features members use and how the app performs.',
-    stops: 'usage analytics',
-  },
-  {
-    field: 'prohibitMemberSessionReplay',
-    label: 'Session recordings',
-    description: 'Replays of how members move through the app.',
-    stops: 'session recordings',
-  },
-  {
-    field: 'prohibitMemberErrorReports',
-    label: 'Error reports',
-    description: 'Details of crashes and errors so they can be fixed.',
-    stops: 'error reports',
-  },
-  {
-    field: 'prohibitMemberActiveUseSignal',
-    label: 'Active use count',
-    description: 'A count of the messages members send, never their content.',
-    stops: 'their active use count',
-  },
-  {
-    field: 'prohibitMemberFeatureFlagIdentity',
-    label: 'Personalized feature rollouts',
-    description:
-      'Member account details used to decide which new features they get. When off, only the app version and organization are used.',
-    stops: 'account details for feature rollouts',
-  },
-];
 
 type MemberUsageDataPolicy = Record<MemberUsageDataPolicyField, boolean>;
 
@@ -200,10 +161,10 @@ function MemberUsageDataCardBody({
     >
       <div className="flex min-w-0 flex-col gap-1">
         <Heading level={2} variant="section">
-          Member usage data
+          {MEMBER_USAGE_DATA_TITLE}
         </Heading>
         <p className={SETTINGS_CARD_SUBTITLE_CLASS}>
-          {`Turn off what members' ${brand.displayName} desktop app sends while they work in this organization. Anything left on follows each member's own choice. The mobile app is not affected, and desktop versions released before this setting ignore it until members update.`}
+          {memberUsageDataSubtitle(brand.displayName)}
         </p>
       </div>
       <div className={SETTINGS_CARD_GROUP_CLASS}>
@@ -248,22 +209,7 @@ function MemberUsageDataCardBody({
               </SettingsRowsGroup>
             ) : loadError ? null : (
               <DelayedLoadingPlaceholder>
-                <Skeleton
-                  loading
-                  label="Loading member usage data"
-                  testId="settings-skeleton-form"
-                  className="w-full"
-                >
-                  <SettingsRowsGroup surface="plain">
-                    {MEMBER_USAGE_DATA_ROWS.slice(0, 2).map((row) => (
-                      <SettingsRowsRow
-                        key={row.field}
-                        label={row.label}
-                        description={row.description}
-                      />
-                    ))}
-                  </SettingsRowsGroup>
-                </Skeleton>
+                <MemberUsageDataSkeleton />
               </DelayedLoadingPlaceholder>
             )}
           </div>

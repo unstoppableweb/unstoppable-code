@@ -1,6 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import {
+  ActivityCardItem,
+  ActivityCardState,
+  StatusGlyph,
+  useInActivityCard,
   Stack,
   Button,
   EmptyStateText,
@@ -9,6 +13,7 @@ import {
   Surface,
 } from '@canopy/ui-shared/components';
 import {
+  BranchIcon,
   GitPullRequestIcon,
   SplitPrIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
@@ -506,6 +511,7 @@ export function PullRequestSection({
 }: PullRequestSectionProps): JSX.Element {
   const headerChrome = usePullRequestHeaderChrome({ projectId, worktreeId });
   const chrome = useActivitySectionChrome();
+  const inCard = useInActivityCard();
   const key = worktreeKey(projectId, worktreeId);
   const prStatus = useGitHubStore((state) => state.prStatuses[key]);
   // A task on another computer shows its pull request read only; its split
@@ -979,7 +985,14 @@ export function PullRequestSection({
               onDismiss={() => clearSplitExecuteFailure(projectId, worktreeId)}
             />
           )}
-          {isPlanningSplit && (
+          {isPlanningSplit && inCard ? (
+            <ActivityCardItem
+              icon={<StatusGlyph state="running" />}
+              label="Analyzing PR diff…"
+              testId="split-pr-planning"
+            />
+          ) : null}
+          {isPlanningSplit && !inCard && (
             <div
               data-testid="split-pr-planning"
               className="flex items-center gap-2 text-xs fg-secondary"
@@ -1016,7 +1029,29 @@ export function PullRequestSection({
           {discardedArtifacts !== null && (
             <SplitDiscardArtifacts artifacts={discardedArtifacts} />
           )}
-          {showSplitButton && (
+          {showSplitButton && inCard ? (
+            <ActivityCardItem
+              icon={<BranchIcon />}
+              label="Split PR"
+              title={
+                splitBlocked
+                  ? splitReadiness.blockers
+                      .map((blocker) => SPLIT_PR_BLOCKER_COPY[blocker])
+                      .join('\n')
+                  : undefined
+              }
+              onClick={() => openSplitPreflight(projectId, worktreeId)}
+              disabled={splitBlocked}
+              testId="split-pr-button"
+            >
+              {splitLineCount !== undefined ? (
+                <ActivityCardState>
+                  {`${splitLineCount.toLocaleString()} lines`}
+                </ActivityCardState>
+              ) : null}
+            </ActivityCardItem>
+          ) : null}
+          {showSplitButton && !inCard && (
             <div>
               {splitBlocked ? (
                 <Tooltip

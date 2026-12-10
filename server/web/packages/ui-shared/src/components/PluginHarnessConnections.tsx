@@ -78,6 +78,12 @@ export interface PluginHarnessConnectionRow {
     | 'Unknown until added'
     /** That unknown, while a light preview of the plugin's files is read. */
     | 'Checking…';
+  /**
+   * A failed install's raw diagnostic. The row shows it only as
+   * `DetailFactError`'s replay-blocked detail, after fixed copy; raw text
+   * never goes in `note`.
+   */
+  failureDetail?: string;
 }
 
 /**
@@ -142,7 +148,7 @@ interface PluginHarnessConnectionsProps {
       /** A rare action: Reinstall with an icon, its full label as the tooltip. */
       iconOnly?: boolean;
     };
-    /** Plain guidance when this harness has no install of its own. */
+    /** Fixed guidance when this harness has no install of its own. */
     readonly note?: string;
     /** Another copy that serves this harness, named on the row. */
     readonly via?: PluginHarnessViaCopy;
@@ -227,6 +233,13 @@ export function PluginHarnessConnections({
                 />
               )}
               {row.note && <span className="fg-tertiary">{row.note}</span>}
+              {row.failureDetail !== undefined && (
+                <DetailFactError
+                  error="Couldn’t install"
+                  detail={row.failureDetail}
+                  testId={`plugin-harness-${row.id}-failure`}
+                />
+              )}
               {row.error && (
                 <DetailFactError
                   error={row.error}

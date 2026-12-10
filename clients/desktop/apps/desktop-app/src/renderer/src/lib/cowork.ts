@@ -2,6 +2,7 @@ import {
   STANDALONE_CHAT_PROJECT_ID,
   type SidebarItem,
 } from '@canopy/desktop-shared/types';
+import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { isOrgDefaultCoworkWorkspaceId } from '@canopy/protocol/ui-labels';
 import { isWebCoreScope } from './chat-authority';
@@ -49,5 +50,26 @@ export function isCoworkWorkspaceId(
 ): boolean {
   return projects.some(
     (project) => project.id === projectId && project.type === 'cowork',
+  );
+}
+
+/**
+ * Whether this computer's host steers a person's typed send in `projectId`'s
+ * chats: the same rule as main's `isCoworkWorkspace` (the standalone-chat
+ * sentinel or a workspace registered as Cowork). Narrower than
+ * {@link isCoworkChatTarget}: Bot, App Advisor, cloud and paired-computer
+ * chats are not steered this way.
+ */
+export function isTypedSteerChatTarget(projectId: string): boolean {
+  if (
+    isBotProjectId(projectId) ||
+    isWebCoreScope(projectId) ||
+    isPairedComputerId(projectId)
+  ) {
+    return false;
+  }
+  return (
+    projectId === STANDALONE_CHAT_PROJECT_ID ||
+    isRegisteredCoworkWorkspaceId(projectId)
   );
 }

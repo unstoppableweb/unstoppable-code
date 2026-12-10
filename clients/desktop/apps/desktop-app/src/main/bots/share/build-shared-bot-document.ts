@@ -6,7 +6,9 @@
  * project pins, sidebar placement and retention never do; the document type
  * has no field for them. Plugins that exist only on this computer (custom
  * skills, collections, MCP servers) are listed as excluded instead of sent.
- * Routines arrive in a later slice (CAN-9528), so they are always `[]` here.
+ * Chat routines travel too (CAN-9528); `bot-routines-share.ts` says which
+ * stay behind, and a routine the install gate would refuse stays behind
+ * with the gate's reason rather than failing the whole share.
  *
  * Rule M: building the shared copy, for the preview and for Share, never
  * loads the plugin catalog (loading it can write global plugin preferences).
@@ -18,8 +20,11 @@
  */
 import {
   SHARED_BOT_DOCUMENT_VERSION,
+  SHARED_BOT_MAX_ROUTINES,
   validateSharedBotDocument,
   type SharedBotDocument,
+  type SharedBotRoutine,
+  type SharedBotValidationResult,
 } from '@canopy/protocol/bots';
 import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
 import type { BotRecord } from '@canopy/protocol/canopy-core';
@@ -34,6 +39,11 @@ import type {
 } from '@canopy/protocol/plugins/selections';
 import { isErrnoException } from '../../lib/type-guards';
 import { isBuiltinSourceId } from '../../skills/paths';
+import {
+  collectShareableBotRoutines,
+  type SharedBotRoutineExclusionReason,
+  type ShareListedActivity,
+} from './bot-routines-share';
 
 export interface SharedBotInclude {
   readonly plugins: boolean;
@@ -47,14 +57,20 @@ export interface SharedBotInclude {
  */
 export type SharedBotExclusionReason =
   | 'local-only'
-  | 'project-target'
-  | 'if-command'
-  | 'one-time';
+  | SharedBotRoutineExclusionReason
+  | 'not-installable';
 
 export interface SharedBotExclusion {
   readonly kind: 'plugin' | 'routine';
+  /**
+   * For a routine: its schedule's id. Two routines may share a name and
+   * reason, so routine rows are told apart by it.
+   */
+  readonly id?: string;
   readonly label: string;
   readonly reason: SharedBotExclusionReason;
+  /** For `not-installable`: the install gate's reason. */
+  readonly detail?: string;
 }
 
 export interface BuiltSharedBotDocument {
@@ -85,6 +101,14 @@ export interface BuildSharedBotDocumentDependencies {
   readBot: (botId: BotId) => Promise<BotRecord>;
   readInstructions: (botId: BotId) => Promise<string>;
   readPluginSelections: (botId: BotId) => Promise<ChatTabPluginSelections>;
+  /**
+   * Every schedule the person may see, read only (no install receipts), as
+   * stored (a pipeline is never shown as a chat action), each workflow with
+   * its authorized target.
+   */
+  listActivities: () => Promise<readonly ShareListedActivity[]>;
+  /** The one install gate (CAN-9523), asked per routine. */
+  checkInstallable: (raw: unknown) => Promise<SharedBotValidationResult>;
 }
 
 /** A GitHub skill's source id: `github:<owner>:<repo>` (`deriveSourceId`). */
@@ -163,6 +187,83 @@ function sharedPlugins(selections: ChatTabPluginSelections): {
 }
 
 /**
+ * The routines Share sends, each one the install gate accepts beside this
+ * Bot's own parts; the rest are listed with their reason.
+ */
+async function sharedRoutines(
+  botId: BotId,
+  base: SharedBotDocument,
+  includePlugins: boolean,
+  dependencies: BuildSharedBotDocumentDependencies,
+): Promise<{ routines: SharedBotRoutine[]; excluded: SharedBotExclusion[] }> {
+  const collected = await collectShareableBotRoutines(botId, {
+    listActivities: dependencies.listActivities,
+    includePlugins,
+    // Rule M: a routine's plugins are named from its selections alone.
+    sharedPlugins: (selections) => {
+      const shared = sharedPlugins(selections);
+      return Promise.resolve({
+        plugins: shared.plugins,
+        localOnly: shared.excluded.map((row) => row.label),
+      });
+    },
+  });
+  const routines: SharedBotRoutine[] = [];
+  const excluded: SharedBotExclusion[] = collected.excluded.map((row) => ({
+    kind: 'routine',
+    ...row,
+  }));
+  // Rule G: the gate decides first; the limit counts only what it accepts.
+  for (const { routine, localOnlyPlugins } of collected.routines) {
+    const checked = await dependencies.checkInstallable({
+      ...base,
+      routines: [routine],
+    });
+    if (!checked.ok) {
+      excluded.push({
+        kind: 'routine',
+        id: routine.id,
+        label: routine.name,
+        reason: 'not-installable',
+        detail: checked.error,
+      });
+      continue;
+    }
+    if (routines.length >= SHARED_BOT_MAX_ROUTINES) {
+      excluded.push({
+        kind: 'routine',
+        id: routine.id,
+        label: routine.name,
+        reason: 'too-many',
+      });
+      continue;
+    }
+    routines.push(routine);
+    for (const label of localOnlyPlugins)
+      excluded.push({ kind: 'plugin', label, reason: 'local-only' });
+  }
+  return { routines, excluded };
+}
+
+/**
+ * One row per routine (by its schedule's id) and one per plugin notice (by
+ * name, reason and detail): same-name routines are each listed.
+ */
+function uniqueExclusions(rows: SharedBotExclusion[]): SharedBotExclusion[] {
+  const seen = new Set<string>();
+  return rows.filter((row) => {
+    const key = JSON.stringify(
+      row.kind === 'routine'
+        ? [row.kind, row.id, row.reason]
+        : [row.kind, row.label, row.reason, row.detail],
+    );
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/**
  * Build the document Share sends for `botId`. Throws
  * {@link BotShareNotAllowedError} for the default Bot,
  * {@link BotShareSettingsUnreadableError} when its settings file can't be
@@ -197,9 +298,23 @@ export async function buildSharedBotDocument(
     glyph: bot.glyph,
     instructions,
     plugins,
-    // CAN-9528 collects routines; until then a share carries none.
     routines: [],
   });
   if (!validated.ok) throw new Error(validated.error);
-  return { document: validated.document, excluded };
+  if (!include.routines) return { document: validated.document, excluded };
+  const routines = await sharedRoutines(
+    botId,
+    validated.document,
+    include.plugins,
+    dependencies,
+  );
+  const withRoutines = validateSharedBotDocument({
+    ...validated.document,
+    routines: routines.routines,
+  });
+  if (!withRoutines.ok) throw new Error(withRoutines.error);
+  return {
+    document: withRoutines.document,
+    excluded: uniqueExclusions([...excluded, ...routines.excluded]),
+  };
 }

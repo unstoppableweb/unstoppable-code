@@ -4,10 +4,10 @@ import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import { Trash2 } from '@canopy/ui-shared/icons/AppIcons';
 import {
   Button,
+  DelayedLoadingPlaceholder,
   ErrorBanner,
   Stack,
   Badge,
-  Heading,
   Tooltip,
 } from '@canopy/ui-shared/components';
 import { SETTINGS_GROUP_CLASS } from '@canopy/ui-shared/components/settings/SettingsCard';
@@ -21,6 +21,11 @@ import {
 } from '../host';
 import { useSettingsErrorCopy, type SettingsFailure } from '../errors';
 import { joinClassNames } from './join-class-names';
+import {
+  EXTERNAL_SHARES_EMPTY_COPY,
+  ExternalSharesHeader,
+  ExternalSharesSkeleton,
+} from './team-usage-settings-skeleton';
 import {
   listOrganizationExternalShares,
   removeOrganizationExternalShare,
@@ -138,28 +143,24 @@ export function TeamExternalSharesList({
 
   return (
     <Stack gap="item" data-testid="team-external-shares">
-      <Stack gap="tight">
-        <Heading level={3} variant="title">
-          Shared outside the organization
-        </Heading>
-        <p className="text-xs fg-secondary">
-          Worktrees and Work Entries members have shared with people outside
-          this organization. Removing a share takes effect right away.
-        </p>
-      </Stack>
+      <ExternalSharesHeader />
       <ErrorBanner
         errorSource="team-external-shares"
         className=""
         error={error?.copy}
         details={error?.details}
       />
-      {shares === null ? null : shares.length === 0 ? (
+      {shares === null ? (
+        <DelayedLoadingPlaceholder>
+          <ExternalSharesSkeleton />
+        </DelayedLoadingPlaceholder>
+      ) : shares.length === 0 ? (
         error ? null : (
           <p
             className="text-xs fg-secondary"
             data-testid="team-external-shares-empty"
           >
-            Nothing is shared outside the organization.
+            {EXTERNAL_SHARES_EMPTY_COPY}
           </p>
         )
       ) : (

@@ -21,15 +21,18 @@ import {
   type SlackInterestTerm,
   type SlackInterestTermKind,
 } from '@canopy/protocol/canopy-core';
+import type { SlackInterestTermOrigin } from '@canopy/protocol/remote-control/slack-interest-terms';
 
 /** Which agent a term belongs to: the Orchestrator or one custom Bot. */
 export type SlackInterestSource =
   | { readonly kind: 'orchestrator' }
   | { readonly kind: 'bot'; readonly botId: string };
 
-/** One term as this computer keeps it: shared without its source. */
+/** One term as this computer keeps it: shared without its source or origin. */
 export interface LocalSlackInterestTerm extends SlackInterestTerm {
   readonly source: SlackInterestSource;
+  /** What it came from, shown in the agent's Slack tab (CAN-9847). */
+  readonly origin: SlackInterestTermOrigin;
 }
 
 /**
@@ -62,17 +65,26 @@ export const ORCHESTRATOR_SOURCE: SlackInterestSource = {
   kind: 'orchestrator',
 };
 
+/** How the block list names an agent: `orchestrator` or `bot:<botId>`. */
+export function slackInterestAgentLabel(source: SlackInterestSource): string {
+  return source.kind === 'bot' ? `bot:${source.botId}` : 'orchestrator';
+}
+
+/** The block list's key for an agent's label and a text, normalized now. */
+export function slackInterestLabelKey(label: string, text: string): string {
+  return `${label}\u0000${normalizeSlackInterestText(text)}`;
+}
+
 /** The block list's key for a term: its agent and its normalized text. */
 export function slackInterestTermKey(
   source: SlackInterestSource,
   text: string,
 ): string {
-  const agent = source.kind === 'bot' ? `bot:${source.botId}` : 'orchestrator';
-  return `${agent}\u0000${normalizeSlackInterestText(text)}`;
+  return slackInterestLabelKey(slackInterestAgentLabel(source), text);
 }
 
 /** A block-list key's normalized text, without its agent. */
-function blockedText(key: string): string {
+export function slackInterestBlockedText(key: string): string {
   return key.slice(key.indexOf('\u0000') + 1);
 }
 
@@ -83,10 +95,17 @@ export interface SlackInterestTermsBuild {
   readonly failedSources: readonly string[];
 }
 
+/**
+ * At most `SLACK_INTEREST_TERM_MAX_LENGTH` UTF-16 code units, as the
+ * protocol's schemas count, never splitting a character (CAN-9847).
+ */
 function cut(text: string): string {
-  return Array.from(text.trim().replace(/\s+/g, ' '))
-    .slice(0, SLACK_INTEREST_TERM_MAX_LENGTH)
-    .join('');
+  let kept = '';
+  for (const character of text.trim().replace(/\s+/g, ' ')) {
+    if (kept.length + character.length > SLACK_INTEREST_TERM_MAX_LENGTH) break;
+    kept += character;
+  }
+  return kept;
 }
 
 /** The order kinds fill the cap in: identifiers first. */
@@ -120,33 +139,35 @@ export async function buildSlackInterestTerms(
     read(() => sources.assignedIssues(), 'issues'),
     read(() => sources.bots(), 'bots'),
   ]);
-  const blockedTexts = new Set(Array.from(blocked, blockedText));
+  const blockedTexts = new Set(Array.from(blocked, slackInterestBlockedText));
   const candidates: LocalSlackInterestTerm[] = [];
   const add = (
     text: string,
     kind: SlackInterestTermKind,
-    source: SlackInterestSource,
+    origin: SlackInterestTermOrigin,
+    source: SlackInterestSource = ORCHESTRATOR_SOURCE,
   ): void => {
     const term = cut(text);
     if (normalizeSlackInterestText(term) === '') return;
-    candidates.push({ text: term, kind, source });
+    candidates.push({ text: term, kind, source, origin });
   };
   for (const pullRequest of pullRequests) {
     if (Number.isSafeInteger(pullRequest.number) && pullRequest.number > 0)
-      add(`#${pullRequest.number}`, 'id', ORCHESTRATOR_SOURCE);
+      add(`#${pullRequest.number}`, 'id', 'pullRequest');
   }
-  for (const issue of issues) add(issue.identifier, 'id', ORCHESTRATOR_SOURCE);
+  for (const issue of issues) add(issue.identifier, 'id', 'issue');
   for (const project of projects) {
-    add(project.name, 'name', ORCHESTRATOR_SOURCE);
-    for (const repo of project.repos) add(repo, 'name', ORCHESTRATOR_SOURCE);
+    add(project.name, 'name', 'project');
+    for (const repo of project.repos) add(repo, 'name', 'repo');
   }
   for (const pullRequest of pullRequests)
-    add(pullRequest.title, 'phrase', ORCHESTRATOR_SOURCE);
-  for (const issue of issues) add(issue.title, 'phrase', ORCHESTRATOR_SOURCE);
+    add(pullRequest.title, 'phrase', 'pullRequest');
+  for (const issue of issues) add(issue.title, 'phrase', 'issue');
   for (const bot of bots) {
     const source: SlackInterestSource = { kind: 'bot', botId: bot.botId };
-    add(bot.name, 'phrase', source);
-    if (bot.description !== null) add(bot.description, 'phrase', source);
+    add(bot.name, 'phrase', 'botName', source);
+    if (bot.description !== null)
+      add(bot.description, 'phrase', 'botDescription', source);
   }
 
   const seen = new Set<string>();
@@ -155,7 +176,10 @@ export async function buildSlackInterestTerms(
     for (const term of candidates) {
       if (term.kind !== kind) continue;
       const key = slackInterestTermKey(term.source, term.text);
-      if (blockedTexts.has(blockedText(key)) || seen.has(`${kind}\u0000${key}`))
+      if (
+        blockedTexts.has(slackInterestBlockedText(key)) ||
+        seen.has(`${kind}\u0000${key}`)
+      )
         continue;
       seen.add(`${kind}\u0000${key}`);
       kept.push(term);

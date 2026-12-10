@@ -75,6 +75,13 @@ export interface SlackInterestSync {
    * started, so a caller never waits on its sources.
    */
   currentTerms(): readonly LocalSlackInterestTerm[] | null;
+  /**
+   * The latest profile built, for an agent's Slack tab (CAN-9847): when
+   * there is none yet, a sync runs and this answers once it has built one,
+   * without waiting for its push. Null when that sync built none either
+   * (signed out, Slack listening off, an unreadable block list).
+   */
+  builtTerms(): Promise<readonly LocalSlackInterestTerm[] | null>;
   dispose(): void;
 }
 
@@ -99,6 +106,13 @@ export function createSlackInterestSync(
     readonly handle: { cancel(): void };
   } | null = null;
   let running: Promise<void> | null = null;
+  /** Callers waiting for a build (or for the sync to end without one). */
+  let buildWaiters: (() => void)[] = [];
+  const settleBuildWaiters = (): void => {
+    const waiting = buildWaiters;
+    buildWaiters = [];
+    for (const resolve of waiting) resolve();
+  };
   let again = false;
   let disposed = false;
 
@@ -156,6 +170,8 @@ export function createSlackInterestSync(
       return;
     }
     latest = built.terms;
+    // A Slack tab waiting on the first build needn't wait for the push.
+    settleBuildWaiters();
     // A source that failed comes back soon, not at the daily refresh.
     if (built.failedSources.length > 0) runIn(SLACK_INTEREST_SYNC_RETRY_MS);
     const terms = sharedSlackInterestTerms(built.terms);
@@ -185,6 +201,7 @@ export function createSlackInterestSync(
         runIn(SLACK_INTEREST_SYNC_RETRY_MS);
       } finally {
         running = null;
+        settleBuildWaiters();
         // The daily refresh, unless something sooner is due.
         runIn(SLACK_INTEREST_SYNC_REFRESH_MS);
       }
@@ -208,6 +225,13 @@ export function createSlackInterestSync(
         lastScoringSync = deps.now();
         void syncNow();
       }
+      return latest;
+    },
+    builtTerms: async () => {
+      if (latest !== null || disposed) return latest;
+      const built = new Promise<void>((resolve) => buildWaiters.push(resolve));
+      void syncNow();
+      await built;
       return latest;
     },
     dispose: () => {

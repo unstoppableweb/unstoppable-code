@@ -132,20 +132,54 @@ export type SettingsRailModel =
       readonly loading: boolean;
       /** The organization's rows could not be read; a stand-in names it. */
       readonly failed: boolean;
+      /** Why they could not be read; `null` unless `failed`. */
+      readonly failure: SettingsRailFailure | null;
       /** See {@link SettingsRailTarget}: Personal's rows have a place. */
       readonly hasPersonal: boolean;
     };
 
 /**
+ * Why the rail could not read its organization. The rail answers each with
+ * its own line and way out: reconnect and retry, sign in, or retry.
+ */
+export type SettingsRailFailure = 'offline' | 'signed-out' | 'other';
+
+/** Settings client codes that mean there is no session to read with. */
+const SIGNED_OUT_CODES: ReadonlySet<string> = new Set([
+  'unauthenticated',
+  'expired',
+]);
+
+/**
+ * The cause of a failed organization read, from a settings error payload or
+ * `settingsErrorFacts`. Lost access (403) is `other`: signing in again does
+ * not bring it back.
+ */
+export function settingsRailFailure(facts: {
+  readonly code?: string;
+  readonly status?: number;
+  readonly offline?: boolean;
+}): SettingsRailFailure {
+  if (facts.offline === true || facts.code === 'offline') return 'offline';
+  if (
+    facts.status === 401 ||
+    (facts.code !== undefined && SIGNED_OUT_CODES.has(facts.code))
+  )
+    return 'signed-out';
+  return 'other';
+}
+
+/**
  * The rail model for a host's account model and the organization it read
  * for the target: `undefined` while that read is under way, `null` when it
- * failed or the viewer is not a member. The route's own organization, when
- * the model has it, needs no read.
+ * failed or the viewer is not a member, with `failure` saying why. The
+ * route's own organization, when the model has it, needs no read.
  */
 export function settingsRailModel(
   model: SettingsNavModel,
   target: SettingsRailTarget,
   read: OrganizationSettingsNavModel | null | undefined,
+  failure: SettingsRailFailure = 'other',
 ): SettingsRailModel {
   if (target.kind === 'single-scope')
     return { kind: 'single-scope', nav: model };
@@ -164,6 +198,7 @@ export function settingsRailModel(
       nav: { ...model, organization: known },
       loading: false,
       failed: false,
+      failure: null,
       hasPersonal: target.hasPersonal,
     };
   const failed = known === null;
@@ -176,28 +211,62 @@ export function settingsRailModel(
     nav: {
       ...model,
       // Names the section while its rows load, or after they failed to, so
-      // the picker never falls back to your own name. A no-break space holds
-      // the title's line until the name is known.
+      // the picker never falls back to your own name. Personal always goes
+      // by "Personal", so its logo has an initial; otherwise a no-break
+      // space holds the title's line until the name is known.
       organization: {
         id: id ?? '',
-        name: membership?.name ?? ' ',
+        name: membership?.name ?? (target.personal ? 'Personal' : '\u00a0'),
         visibleTabs: [],
         disabledTabs: [],
         billingNeedsAttention: false,
-        viewerRole: membership?.role,
+        // Only its owner ever has a Personal organization (see
+        // `personalOrganizationScope`), so its role line shows from the start.
+        viewerRole: membership?.role ?? (target.personal ? 'OWNER' : undefined),
         logoUrl: membership?.logoUrl ?? null,
         isPersonal: target.personal,
       },
     },
     loading: !failed,
     failed,
+    failure: failed ? failure : null,
     hasPersonal: target.hasPersonal,
   };
 }
 
-/** Shown under the picker when the organization's rows could not be read. */
-export const SETTINGS_RAIL_ORGANIZATION_FAILED_NOTE =
-  "Couldn't load this organization's settings.";
+/**
+ * Shown under the picker when the organization's rows could not be read: the
+ * cause and the one way out. The rail is narrow, so each is a short sentence
+ * with its action beside it, where a page's banner has room for more.
+ */
+function failedNote(
+  failure: SettingsRailFailure,
+  personal: boolean,
+): Pick<SettingsNavGroup, 'note' | 'noteAction'> {
+  if (failure === 'offline')
+    return { note: "You're offline.", noteAction: 'retry' };
+  if (failure === 'signed-out')
+    return { note: "You're signed out.", noteAction: 'signIn' };
+  return {
+    note: personal
+      ? "Couldn't load Personal's settings."
+      : "Couldn't load this organization's settings.",
+    noteAction: 'retry',
+  };
+}
+
+/**
+ * The cause of a failed read as the picker's second line, where the role
+ * would be, or `undefined` when the read did not fail.
+ */
+export function settingsRailFailureLabel(
+  rail: SettingsRailModel,
+): string | undefined {
+  if (rail.kind !== 'combined' || rail.failure === null) return undefined;
+  if (rail.failure === 'offline') return 'Offline';
+  if (rail.failure === 'signed-out') return 'Signed out';
+  return 'Unavailable';
+}
 
 /** Shown under Personal's picker when it has no settings pages. */
 export const SETTINGS_RAIL_PERSONAL_EMPTY_NOTE =
@@ -312,7 +381,10 @@ function drawnSettingsRailGroups(
           label: null,
           ariaLabel,
           rows: credits === null ? [] : [credits],
-          note: SETTINGS_RAIL_ORGANIZATION_FAILED_NOTE,
+          ...failedNote(
+            rail.failure ?? 'other',
+            organization.isPersonal === true,
+          ),
         },
       ],
     };

@@ -254,6 +254,10 @@ function createNormalDesktopCapabilities(
     scriptActions: true,
     // Tip dismissals live in the desktop preferences (CAN-4904).
     onboardingTips: true,
+    // An agent's Slack tab (CAN-9847): main answers `off` while Slack isn't
+    // enabled, and a window controlling an older computer reads the refused
+    // channel as unsupported.
+    slackInterestTerms: true,
     claudeModAdmission: true,
     claudeModSurface: true,
     // Device-to-device windows have no suggestions capability negotiation.
@@ -895,6 +899,7 @@ export function createDesktopCanopyClient(
       recordTerminalOutputApplied(event.terminalId, event.seq, startedAt);
     },
     transcripts: ipcTranscriptReadClient,
+    slackInterestTermsSupported: () => true,
     plans: {
       get: getTrackedPlan,
       update: updateTrackedPlan,

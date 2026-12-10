@@ -2,16 +2,23 @@ import { useCallback } from 'react';
 import { toAppError } from '@canopy/protocol/app-errors';
 import type {
   HarnessInstallItemRef,
+  ItemHarnessCompanionOutcome,
   ItemHarnessInstalls,
   PluginStandInCandidate,
 } from '@canopy/protocol/plugins';
+import { pluginHarnessLabel } from '@canopy/plugin-interop/harness-support';
 import { useCustomizeDiscoveryEnabled } from '@canopy/ui-app/customize-discovery';
 import { useSettledSetUpHarnesses } from './useSetUpHarnesses';
 
 /** What one Add for every harness did, for the caller to show. */
 export type ItemHarnessInstallOutcome =
   | { readonly kind: 'skipped' }
-  | { readonly kind: 'recorded'; readonly record: ItemHarnessInstalls | null }
+  | {
+      readonly kind: 'recorded';
+      readonly record: ItemHarnessInstalls | null;
+      /** What became of each native copy the Add selected (CAN-9832). */
+      readonly companionOutcomes: readonly ItemHarnessCompanionOutcome[];
+    }
   | { readonly kind: 'failed'; readonly message: string };
 
 /**
@@ -41,13 +48,18 @@ export function useItemHarnessInstall(): (
       try {
         const { harnesses, pendingHarnesses } = await settledHarnesses();
         // An empty list still asks: main adds the harnesses it can confirm.
-        const record = await window.plugins.installForHarnesses({
+        const reply = await window.plugins.installForHarnesses({
           item,
           harnesses,
           ...(pendingHarnesses.length > 0 ? { pendingHarnesses } : {}),
           ...(standIn !== undefined ? { standIn } : {}),
         });
-        return { kind: 'recorded', record };
+        if (reply === null)
+          return { kind: 'recorded', record: null, companionOutcomes: [] };
+        // The outcomes belong to this Add's reply only: the record that
+        // joins the caches never carries them.
+        const { companionOutcomes = [], ...record } = reply;
+        return { kind: 'recorded', record, companionOutcomes };
       } catch (cause) {
         // The item is installed and every harness that loads it still can;
         // only the per-harness record is missing, so Add carries on.
@@ -60,4 +72,50 @@ export function useItemHarnessInstall(): (
     },
     [discoveryEnabled, settledHarnesses],
   );
+}
+
+function harnessList(outcomes: readonly ItemHarnessCompanionOutcome[]): string {
+  const names = [
+    ...new Set(
+      outcomes.flatMap(({ companion }) =>
+        companion.harnesses.map(pluginHarnessLabel),
+      ),
+    ),
+  ];
+  return names.length <= 1
+    ? (names[0] ?? 'another harness')
+    : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+}
+
+/**
+ * What an Add tells the person about the native copies it selected
+ * (CAN-9832): fixed copy from each outcome's code and harness names only,
+ * never a raw error. `failed` asks for attention.
+ */
+export function companionOutcomeNotice(
+  outcomes: readonly ItemHarnessCompanionOutcome[],
+): { readonly text: string; readonly failed: boolean } | undefined {
+  const of = (
+    code: ItemHarnessCompanionOutcome['outcome'],
+  ): ItemHarnessCompanionOutcome[] =>
+    outcomes.filter((entry) => entry.outcome === code);
+  const added = of('added');
+  const kept = of('kept');
+  const failed = of('failed');
+  const sentences = [
+    ...(added.length > 0
+      ? [`Also added the version for ${harnessList(added)}.`]
+      : []),
+    ...(kept.length > 0
+      ? [`The version for ${harnessList(kept)} was already installed.`]
+      : []),
+    ...(failed.length > 0
+      ? [
+          `Couldn't add the version for ${harnessList(failed)}. Use Add on its Works with row to try again.`,
+        ]
+      : []),
+  ];
+  return sentences.length === 0
+    ? undefined
+    : { text: sentences.join(' '), failed: failed.length > 0 };
 }

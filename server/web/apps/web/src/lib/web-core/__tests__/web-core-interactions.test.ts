@@ -449,3 +449,40 @@ describe('a cloud approval names the account it acts as (CAN-6228)', () => {
     expect(mockStatuses).not.toHaveBeenCalled();
   });
 });
+
+describe('the web core grants no offered rule, so an answer naming one is refused (CAN-9137)', () => {
+  const decide =
+    WEB_CORE_INTERACTION_OPERATIONS['core.approval.request.respond'];
+  const answer = (grantId: string | null, idempotencyKey: string) => {
+    if (!decide) throw new Error('core.approval.request.respond is not served');
+    return outcome(
+      decide.handle({
+        session,
+        params: {
+          requestId: `${MOCK_CHAT}/approval-1`,
+          policyRevision: 0,
+          decision: 'allow',
+          stopTurn: false,
+          message: null,
+          revision: 2,
+          createRule: null,
+          grantId,
+          _meta: { idempotencyKey },
+        },
+      }),
+    );
+  };
+
+  it('refuses a revision 2 answer that names a grant and leaves the approval pending', async () => {
+    await expect(answer('grant-1', 'grant-1')).resolves.toMatchObject({
+      ok: false,
+      error: { kind: 'failed_precondition' },
+    });
+    expect(mockRespond).not.toHaveBeenCalled();
+  });
+
+  it('settles a revision 2 answer for this call only, as before', async () => {
+    await expect(answer(null, 'once-1')).resolves.toMatchObject({ ok: true });
+    expect(mockRespond).toHaveBeenCalledTimes(1);
+  });
+});

@@ -2,6 +2,8 @@
 
 import { useState, type JSX, type ReactNode } from 'react';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
+import type { SlackInterestAgent } from '@canopy/protocol/remote-control/slack-interest-terms';
+import { useSlackInterestTerms } from '@canopy/app-state';
 import {
   DialogModal,
   OrchestratorInstructionsPanel,
@@ -11,8 +13,16 @@ import {
   TabBar,
 } from '@canopy/ui-shared/components';
 import { BOTS_COPY } from '../bots/bots-copy';
+import {
+  SLACK_INTEREST_COPY,
+  SlackInterestTermsPanel,
+} from './SlackInterestTermsPanel';
 
-export type OrchestratorSettingsTab = 'defaults' | 'instructions' | 'advanced';
+export type OrchestratorSettingsTab =
+  | 'defaults'
+  | 'instructions'
+  | 'slack'
+  | 'advanced';
 type SettingsTab = OrchestratorSettingsTab;
 
 /**
@@ -24,7 +34,10 @@ export interface OrchestratorSettingsModalProps {
   readonly onClose: () => void;
   /** The dialog title; the default Bot's fixed name when absent. */
   readonly title?: string;
-  /** The tabs shown, in order; all three when absent. */
+  /**
+   * The tabs shown, in order; all when absent. Slack shows only while the
+   * host serves the agent's terms and Slack is enabled there.
+   */
   readonly sections?: readonly SettingsTab[];
   /** The first tab's label; "Defaults" when absent. */
   readonly defaultsLabel?: string;
@@ -32,6 +45,11 @@ export interface OrchestratorSettingsModalProps {
   readonly instructionsAction?: ReactNode;
   /** More under Advanced, after retention (a custom Bot's Delete). */
   readonly advancedExtra?: ReactNode;
+  /**
+   * The agent whose Slack interest terms the Slack tab lists (CAN-9847).
+   * Absent, no Slack tab.
+   */
+  readonly slackAgent?: SlackInterestAgent;
   readonly testIdPrefix: string;
   /** Host catalogs and preference controls, without any dialog chrome. */
   readonly defaults: ReactNode;
@@ -66,6 +84,7 @@ export interface OrchestratorSettingsModalProps {
 const TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
   { id: 'defaults', label: 'Defaults' },
   { id: 'instructions', label: 'Instructions' },
+  { id: 'slack', label: SLACK_INTEREST_COPY.tab },
   { id: 'advanced', label: 'Advanced' },
 ];
 const DEFAULT_DAYS = 7;
@@ -79,6 +98,7 @@ export function OrchestratorSettingsModal({
   defaultsLabel,
   instructionsAction,
   advancedExtra,
+  slackAgent,
   testIdPrefix: prefix,
   defaults,
   loading,
@@ -103,8 +123,16 @@ export function OrchestratorSettingsModal({
   footerError,
   workflowCount = 0,
 }: OrchestratorSettingsModalProps): JSX.Element {
+  // No read when this dialog can't show the Slack tab.
+  const slack = useSlackInterestTerms(
+    sections === undefined || sections.includes('slack')
+      ? slackAgent
+      : undefined,
+  );
   const tabs = TABS.filter(
-    (tab) => sections === undefined || sections.includes(tab.id),
+    (tab) =>
+      (sections === undefined || sections.includes(tab.id)) &&
+      (tab.id !== 'slack' || slack.view.status !== 'hidden'),
   ).map((tab) =>
     tab.id === 'defaults' && defaultsLabel !== undefined
       ? { ...tab, label: defaultsLabel }
@@ -181,6 +209,13 @@ export function OrchestratorSettingsModal({
               />
             ))
           : null}
+        {contentReady && activeTab === 'slack' && slackAgent !== undefined ? (
+          <SlackInterestTermsPanel
+            agent={slackAgent}
+            controls={slack}
+            testIdPrefix={prefix}
+          />
+        ) : null}
         {contentReady && activeTab === 'advanced' ? (
           <Stack gap="group">
             <OrchestratorRetentionCard

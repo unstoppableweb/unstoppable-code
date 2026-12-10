@@ -1,9 +1,9 @@
-import { CodeBlock } from '../../primitives/CodeBlock';
+import { ToolCallBox, useToolCallBoxLabel } from './ToolCallBox';
 import { memo, useEffect, useRef, type JSX } from 'react';
 import { Button } from '../../primitives/Button';
-import { LoadingSpinner } from '../../primitives/LoadingSpinner';
 import { Notice, NoticeButton } from '../../primitives/Notice';
 import { CopyDetailsButton } from '../../primitives/CopyDetailsButton';
+import { Stack } from '../../primitives/Stack';
 import { TRY_AGAIN_LABEL } from '../../primitives/useRetry';
 
 interface DeferredTextOutputProps {
@@ -26,7 +26,11 @@ interface DeferredTextOutputProps {
   loadingLabel?: string;
 }
 
-/** Host-owned reads keep this shared viewer independent of disk/network APIs. */
+/**
+ * A long output's box with its paging buttons under it. Host-owned reads keep
+ * this shared viewer independent of disk/network APIs. It draws the step's
+ * output box, so it sits in an opened step's body like any other output.
+ */
 export const DeferredTextOutput = memo(function DeferredTextOutput({
   preview,
   text,
@@ -58,26 +62,23 @@ export const DeferredTextOutput = memo(function DeferredTextOutput({
       ?.querySelector<HTMLButtonElement>('button:not(:disabled)')
       ?.focus({ preventScroll: true });
   }, [opened, loading, hasPrevious, hasNext]);
+  // An opened step that shows its input too names this box "Output".
+  const label = useToolCallBoxLabel();
+  const showBox = opened || preview.length > 0;
   return (
-    <div className="text-xs fg-secondary" data-testid="chat-deferred-output">
+    <Stack gap="tight" data-testid="chat-deferred-output">
       {/* A host that already shows the bounded output passes an empty
           preview; only the controls render until the full output opens. */}
-      {(opened || preview) && (
-        <CodeBlock
-          variant="row"
-          size="inherit"
-          wrap="all"
-          tone="inherit"
-          replay="block"
-          className="max-h-75"
-          data-testid="chat-tool-output-text"
-        >
+      {showBox ? (
+        <ToolCallBox label={label} dataTestId="chat-tool-output-text">
           {opened ? text : preview}
-        </CodeBlock>
+        </ToolCallBox>
+      ) : label === undefined ? null : (
+        <p className="text-xs fg-tertiary">{label}</p>
       )}
       <div
         ref={controlsRef}
-        className="flex items-center gap-2 border-t px-2.5 py-1.5"
+        className="flex items-center gap-1"
         data-testid="chat-deferred-output-controls"
         onClickCapture={(): void => {
           restoreFocus.current = true;
@@ -127,40 +128,38 @@ export const DeferredTextOutput = memo(function DeferredTextOutput({
           </>
         )}
         {loading && (
-          <span className="inline-flex items-center gap-2" role="status">
-            <LoadingSpinner
-              decorative
-              dataTestId="chat-output-loading-spinner"
-            />
+          // Said in words, as a running step is, with no spinner.
+          <span
+            className="px-3 text-xs fg-tertiary"
+            role="status"
+            data-testid="chat-output-loading"
+          >
             {loadingLabel}
           </span>
         )}
       </div>
       {error && (
-        // The output's 10px side inset, as the text and controls use.
-        <div className="px-2.5 py-2">
-          <Notice
-            errorSource="deferred-text-output"
-            intent="destructive"
-            liveRegionScope="content"
-            actions={
-              <>
-                {details === undefined ? null : (
-                  <CopyDetailsButton details={details} />
-                )}
-                <NoticeButton
-                  data-testid="chat-tool-output-retry"
-                  onClick={onRetry}
-                >
-                  {TRY_AGAIN_LABEL}
-                </NoticeButton>
-              </>
-            }
-          >
-            {error}
-          </Notice>
-        </div>
+        <Notice
+          errorSource="deferred-text-output"
+          intent="destructive"
+          liveRegionScope="content"
+          actions={
+            <>
+              {details === undefined ? null : (
+                <CopyDetailsButton details={details} />
+              )}
+              <NoticeButton
+                data-testid="chat-tool-output-retry"
+                onClick={onRetry}
+              >
+                {TRY_AGAIN_LABEL}
+              </NoticeButton>
+            </>
+          }
+        >
+          {error}
+        </Notice>
       )}
-    </div>
+    </Stack>
   );
 });

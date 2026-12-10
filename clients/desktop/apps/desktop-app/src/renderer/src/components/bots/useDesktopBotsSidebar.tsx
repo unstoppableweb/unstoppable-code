@@ -35,19 +35,26 @@ import {
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import {
   BotsSidebarSection,
+  MigrateToBotDialog,
   NewBotDialog,
   type BotOpenOrigin,
   type BotRowStatus,
   type BotsMenuProject,
 } from '@canopy/ui-app/bots';
 import type { CoworkWorkEntryMeta } from '@canopy/desktop-shared/types';
-import { AppAdvisorSidebarEntries } from '@/components/app-advisor/AppAdvisorSidebarEntries';
+import {
+  AppAdvisorSidebarEntries,
+  refreshAppAdvisorSidebarEntries,
+  useAppAdvisorEntryListRevision,
+} from '@/components/app-advisor/AppAdvisorSidebarEntries';
 import { CHATS_SECTION_VISIBLE_ENTRIES } from '@canopy/ui-app';
 import { useAutomationScope } from '@/hooks/useAutomationScope';
 import { useBotsListFocusStore } from '@/stores/botsListFocusStore';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import { useSidebarStore } from '@/stores/sidebarStore';
 import { openBotFromSidebar } from './openBot';
+import { LegacyTaskMigrationPendingEntries } from './LegacyTaskMigrationPendingEntries';
+import { useLegacyTaskMigration } from './useLegacyTaskMigration';
 import { useShownCustomBot } from './useBotWorkspace';
 import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import { useBotOpeningStore } from '@/stores/botOpeningStore';
@@ -307,6 +314,13 @@ export function useDesktopBotsSidebar(
     snapshot,
     { onCreated: (bot) => onOpenBot(bot.botId) },
   );
+  const migration = useLegacyTaskMigration(newBot.available, snapshot, {
+    onMigrated: (botId) => onOpenBot(botId),
+    onSettled: refreshAppAdvisorSidebarEntries,
+    listRevision: useAppAdvisorEntryListRevision(),
+  });
+  const onMigrate = migration.available ? migration.open : undefined;
+  const { pending: pendingMigrations, open: resumeMigration } = migration;
   const { open: openNewBot } = newBot;
   const onNewBot = useCallback((): void => openNewBot(), [openNewBot]);
   const onCollapsedChange = useCallback((next: boolean): void => {
@@ -314,18 +328,36 @@ export function useDesktopBotsSidebar(
   }, []);
   // The Orchestrator's existing chats list under its row, as they do under
   // the nav row while Bots is off: the newest five, the rest behind More,
-  // like the Chats section (CAN-9031).
+  // like the Chats section (CAN-9031). A migration main still holds is
+  // listed above them, even once its task's row is gone (CAN-9556 Rule P).
   const renderBotChildren = useCallback(
     (botId: string): ReactNode =>
-      botId === APP_ADVISOR_BOT_ID && showChats ? (
-        <AppAdvisorSidebarEntries
-          entries={appAdvisorEntries}
-          docked={appAdvisorDocked}
-          maxEntries={CHATS_SECTION_VISIBLE_ENTRIES}
-          archiveOnHover
-        />
+      botId === APP_ADVISOR_BOT_ID &&
+      (showChats || pendingMigrations.length > 0) ? (
+        <>
+          <LegacyTaskMigrationPendingEntries
+            pending={pendingMigrations}
+            onResume={resumeMigration}
+          />
+          {showChats ? (
+            <AppAdvisorSidebarEntries
+              entries={appAdvisorEntries}
+              docked={appAdvisorDocked}
+              maxEntries={CHATS_SECTION_VISIBLE_ENTRIES}
+              archiveOnHover
+              {...(onMigrate === undefined ? {} : { onMigrate })}
+            />
+          ) : null}
+        </>
       ) : null,
-    [appAdvisorDocked, appAdvisorEntries, showChats],
+    [
+      appAdvisorDocked,
+      appAdvisorEntries,
+      onMigrate,
+      pendingMigrations,
+      resumeMigration,
+      showChats,
+    ],
   );
   const section = visible ? (
     <>
@@ -348,6 +380,7 @@ export function useDesktopBotsSidebar(
       />
       <NewBotDialog dialog={newBot} projects={projects} />
       <BotShareDialogHost />
+      <MigrateToBotDialog dialog={migration} projects={projects} />
     </>
   ) : null;
   return {

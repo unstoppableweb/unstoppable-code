@@ -25,11 +25,13 @@ import {
   McpSignInPendingActions,
   McpSignInPendingStatus,
   useActivityItemDensity,
+  useInActivityCard,
   Skeleton,
   StatusLabel,
   ErrorBanner,
 } from '@canopy/ui-shared/components';
 import { Surface } from '@canopy/ui-shared/components';
+import { McpServersCardBody, mcpWarningsNote } from './McpServersCardBody';
 
 export interface McpServersSectionItem extends McpCardDisplayServer {
   readonly key: string;
@@ -101,6 +103,11 @@ export interface McpServersSectionBodyProps {
     server: McpServersSectionItem,
   ) => McpRowDestination | undefined;
   readonly emptyLabel?: string;
+  /**
+   * Opens what a load warning names (`unslop`), so the Activity card's
+   * failed rows lead somewhere to fix them. Absent, those rows are text.
+   */
+  readonly onOpenLoadFailure?: (name: string) => void;
 }
 
 /** Plain servers the loading skeleton measures. */
@@ -148,8 +155,31 @@ export function McpServersSectionBody({
   emptyLabel,
   getRowNavigation,
   getRowSettings,
+  onOpenLoadFailure,
 }: McpServersSectionBodyProps): JSX.Element | null {
   const compact = useActivityItemDensity() === 'compact';
+  const inCard = useInActivityCard();
+  if (inCard) {
+    return (
+      <McpServersCardBody
+        servers={servers}
+        warnings={warnings}
+        loading={loading}
+        error={error}
+        connectingKey={connectingKey}
+        disconnectingKey={disconnectingKey}
+        onConnect={onConnect}
+        onDisconnect={onDisconnect}
+        onCancelSignIn={onCancelSignIn}
+        renderRowExtra={renderRowExtra}
+        onOpenDetails={onOpenDetails}
+        getRowNavigation={getRowNavigation}
+        getRowSettings={getRowSettings}
+        onOpenLoadFailure={onOpenLoadFailure}
+        emptyLabel={emptyLabel}
+      />
+    );
+  }
   const body =
     loading && servers.length === 0 ? (
       <DelayedLoadingPlaceholder slowNote="Still checking MCP servers…">
@@ -426,7 +456,7 @@ export function McpServersSectionBody({
           className={`text-2xs fg-warning${body === null ? '' : ' pt-2'}`}
           data-testid="mcp-servers-card-warnings"
         >
-          Some MCP servers could not be loaded.
+          {mcpWarningsNote(warnings)}
         </p>
       )}
     </>

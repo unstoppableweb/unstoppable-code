@@ -28,7 +28,7 @@ Select **New task** at the top of the sidebar and describe the work. While that 
 
 In a Code project, turn on **Plan mode** from the composer's **+** menu. The agent drafts a plan and waits for your review before it changes any code.
 
-Open the plan and comment on any passage. A button such as **Submit 3 comments** sends your comments to the agent. When you are ready, the app asks **Implement this plan?** Choose **Yes, implement this plan**, or **Run it as a workflow**.
+Open the plan and comment on any passage. A button such as **Submit 3 comments** sends your comments to the agent. The composer names the revision, for example **Implement Revision 1?**, or asks **Implement this plan?** if the number isn't known. Choose **Yes, implement this plan**, or **Run it as a workflow**. To start from the desktop plan panel instead, select **Latest**. Neither action starts from a numbered selection, even if the number matches the latest revision. You can still use **Open** to return to an existing chat or run when available.
 
 ## Review the changes
 

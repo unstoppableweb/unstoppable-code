@@ -6,6 +6,11 @@ import { canEditOrg } from '@canopy/protocol/settings/organization-permissions';
 import { SettingsLink } from '../host';
 import { DigestPreferencesCard } from '../digests/digest-preferences-card';
 import { digestPreferencesDescription } from '../digests/digest-format';
+import {
+  ORGANIZATION_DIGESTS_LINK_LABEL,
+  ORGANIZATION_DIGESTS_TITLE,
+} from './team-digest-copy';
+import { useBootstrapOrganization } from './settings/organization-settings-viewer';
 
 interface TeamDigestSettingsSectionProps {
   orgId: string;
@@ -24,6 +29,9 @@ export function TeamDigestSettingsSection({
   orgId,
   viewerRole,
 }: TeamDigestSettingsSectionProps): JSX.Element | null {
+  // The bootstrap's flag lets the card hold its place while it loads. Hosts
+  // without the settings store (web) don't know it, so the card waits.
+  const digestsEnabled = useBootstrapOrganization(orgId)?.digestsEnabled;
   if (!canEditOrg(viewerRole)) {
     return null;
   }
@@ -31,18 +39,19 @@ export function TeamDigestSettingsSection({
   return (
     <DigestPreferencesCard
       owner={{ kind: 'organization', organizationId: orgId }}
-      title="Work digests"
+      title={ORGANIZATION_DIGESTS_TITLE}
       // Role-neutral wording, matching the personal card. An organization
       // digest covers whoever is working in it, not just its engineers.
       description={digestPreferencesDescription({ kind: 'organization' })}
       testIdPrefix="team"
+      knownAvailable={digestsEnabled === true}
       footer={
         <SettingsLink
           href={`/organization/${orgId}/digests`}
           data-testid="team-view-digests-link"
           className="text-s font-medium fg-accent hover:underline"
         >
-          View past digests
+          {ORGANIZATION_DIGESTS_LINK_LABEL}
         </SettingsLink>
       }
     />

@@ -67,6 +67,9 @@ export function remoteControlPluginInput(
 ): UnifiedMarketplacePluginInput {
   return {
     ...row,
+    // Saved companion links come only as the projection's keys
+    // (`companionKeys`, CAN-9832): a synced row never supplies a record.
+    harnessInstalls: undefined,
     ...(row.harnessRows === undefined
       ? { compactInstallHint: row.installed }
       : {}),

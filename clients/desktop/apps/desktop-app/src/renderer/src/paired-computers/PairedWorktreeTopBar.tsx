@@ -9,6 +9,7 @@ import {
 } from '@canopy/ui-shared/lib/replay-privacy';
 import { pairedComputerAddress } from '@/stores/remoteControlStore';
 import { CollapsedTitlebarToggle } from '@/components/sidebar/CollapsedTitlebarToggle';
+import { ActivityCardToggle } from '@/components/activity/ActivityCardControl';
 import {
   pairedComputerUnavailableReason,
   pairedSidebarStore,
@@ -25,7 +26,8 @@ export interface PairedWorktreeTopBarProps {
  * the task's branch and the computer it runs on (its icon and name, CAN-8207),
  * read from the sidebar's
  * last snapshot of it. None of the local bar's git, PR, launch or layout
- * controls: each reads this computer's checkout.
+ * controls: each reads this computer's checkout. The Activity button stays,
+ * since the task's chats show the Activity card (CAN-7777).
  */
 export const PairedWorktreeTopBar = memo(function PairedWorktreeTopBar({
   projectId,
@@ -44,6 +46,9 @@ export const PairedWorktreeTopBar = memo(function PairedWorktreeTopBar({
   return (
     <SharedWorktreeTopBar
       leadingAccessory={<CollapsedTitlebarToggle />}
+      trailingAccessory={
+        <ActivityCardToggle projectId={projectId} worktreeId={worktreeId} />
+      }
       statusContent={
         // A branch name can name a customer: it takes the mask. A computer
         // name often holds its owner's name, so it is blocked in session

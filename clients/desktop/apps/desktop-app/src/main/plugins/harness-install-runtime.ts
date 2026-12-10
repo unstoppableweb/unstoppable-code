@@ -1,13 +1,15 @@
 import {
+  companionKeysLinkedElsewhere,
   harnessInstallItemKey,
   type HarnessInstallItemRef,
+  type ItemCompanionLinks,
   type ItemHarnessCompanion,
   type ItemHarnessInstalls,
   type MarketplaceInfo,
   type PluginInfo,
+  UNINSTALL_REMOVES_COMPANIONS,
 } from '@canopy/protocol/plugins';
 import { confirmSetUpHarnesses } from '../lib/confirm-set-up-harnesses';
-import { isCustomizeDiscoveryEnabledInMain } from '../lib/customize-discovery-enabled';
 import {
   forgetHarnessCopyFingerprints,
   harnessCopyFingerprint,
@@ -29,7 +31,14 @@ import {
   type PluginMemberCounter,
   type StagedItem,
   type StagedPlugin,
+  withPluginHarnessInstalls,
 } from './harness-installs';
+import {
+  AUTOMATIC_COMPANION_INSTALLS,
+  companionDecisionFromCatalog,
+  companionRelatedKeys,
+  type CompanionDecision,
+} from './plugin-companions';
 import {
   cursorSkillSourceDir,
   discoverCursorPluginMembers,
@@ -224,6 +233,47 @@ async function restoreItem(item: HarnessInstallItemRef): Promise<void> {
   }
 }
 
+/**
+ * Main's companion decision for one plugin (CAN-9832), from the served
+ * snapshot the renderer's load channels return (records included), so its
+ * rows are the ones the Works with promise read. Undefined with the flag
+ * off, for a skill, or when the catalog or records can't be read: then the
+ * item is staged for every harness and no copy is chosen.
+ */
+export async function companionDecision(
+  item: HarnessInstallItemRef,
+): Promise<CompanionDecision | undefined> {
+  if (!AUTOMATIC_COMPANION_INSTALLS || item.kind !== 'plugin') return undefined;
+  try {
+    const cache = await loadMarketplacesCacheOnly();
+    if (!cache.success || cache.data === undefined) return undefined;
+    const { marketplaces } = cache.data;
+    const records = await itemHarnessInstallStore.read();
+    // Served the way the load channels serve them, for the listings the rule
+    // reads (the item and its same-name copies); the rest go as saved.
+    const related = companionRelatedKeys(marketplaces, item);
+    const served = await servedPluginHarnessInstalls(
+      Object.fromEntries(
+        Object.entries(records).filter(([key]) => related.has(key)),
+      ),
+      marketplaces,
+    );
+    return companionDecisionFromCatalog(
+      withPluginHarnessInstalls(cache.data, { ...records, ...served })
+        .marketplaces,
+      item,
+      records,
+    );
+  } catch (error) {
+    // Fails open to staging every harness, as before CAN-9832.
+    logMainProcessWarn(
+      '[harness-installs]',
+      `Could not read the native copies for an Add: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return undefined;
+  }
+}
+
 export const itemHarnessInstallDeps: ItemHarnessInstallDeps = {
   store: itemHarnessInstallStore,
   loadItem: loadStagedItem,
@@ -233,16 +283,18 @@ export const itemHarnessInstallDeps: ItemHarnessInstallDeps = {
   describeCopy,
   restoreItem,
   standIns: pluginStandInHooks,
+  companionServed: async (item) =>
+    (await companionDecision(item))?.served ?? new Set(),
 };
 
 // ---------------------------------------------------------------------------
-// Keeping records in sync (CAN-6817), New Customize only.
+// Keeping records in sync (CAN-6817).
 // ---------------------------------------------------------------------------
 
 /**
  * The records to serve with plugin rows: each one with copies changed or
- * removed outside the app flagged (see `servedItemHarnessInstalls`). With
- * New Customize off, or a row that cannot be read, records go as saved.
+ * removed outside the app flagged (see `servedItemHarnessInstalls`). For a
+ * row that cannot be read, records go as saved.
  */
 export async function servedPluginHarnessInstalls(
   records: Readonly<Record<string, ItemHarnessInstalls>>,
@@ -250,11 +302,7 @@ export async function servedPluginHarnessInstalls(
 ): Promise<Record<string, ItemHarnessInstalls>> {
   const served: Record<string, ItemHarnessInstalls> = { ...records };
   const staged = new Map<string, StagedPlugin>();
-  if (
-    Object.keys(records).length === 0 ||
-    !(await isCustomizeDiscoveryEnabledInMain())
-  )
-    return served;
+  if (Object.keys(records).length === 0) return served;
   for (const marketplace of marketplaces)
     for (const plugin of marketplace.plugins) {
       const key = harnessInstallItemKey({
@@ -307,7 +355,6 @@ export async function resyncHarnessInstallsAfterUpdate(target: {
   readonly skills?: readonly { sourceId: string; skillName: string }[];
 }): Promise<void> {
   try {
-    if (!(await isCustomizeDiscoveryEnabledInMain())) return;
     // Rows served next read the updated copies, not a digest from before.
     forgetHarnessCopyFingerprints();
     const items: HarnessInstallItemRef[] = (target.skills ?? []).map(
@@ -370,9 +417,10 @@ export async function forgetItemHarnessInstalls(
   // Add claims again, after this point keeps its install when the copies
   // are removed.
   const ownership = snapshotCompanionOwnership();
-  // Companion copies one Add installed with this plugin go with it.
+  // Companion copies one Add installed with this plugin go with it, only
+  // while `UNINSTALL_REMOVES_COMPANIONS` is on (off until CAN-9832).
   const companions =
-    item.kind === 'plugin'
+    UNINSTALL_REMOVES_COMPANIONS && item.kind === 'plugin'
       ? ((
           await itemHarnessInstallStore
             .read()
@@ -496,19 +544,22 @@ export function uninstallItemCompanions(
     try {
       const { installedItemService } =
         await import('../installed-items/installed-item-service');
-      // A copy another item still links stays: two Adds can bring the same
-      // copy along. Unreadable records keep every copy.
+      // A copy another item still links stays (`companionKeysLinkedElsewhere`,
+      // the rule the uninstall confirmation and Works with apply too).
+      // Unreadable records keep every copy.
       const records = await itemHarnessInstallStore
         .read()
         .catch((): undefined => undefined);
       if (records === undefined) return;
-      const stillLinked = new Set(
-        Object.entries(records).flatMap(([recordKey, record]) =>
-          recordKey === ownerKey
-            ? []
-            : (record.companions ?? []).map((entry) =>
-                harnessInstallItemKey(entry.item),
-              ),
+      const stillLinked = companionKeysLinkedElsewhere(
+        ownerKey,
+        Object.entries(records).map(
+          ([recordKey, record]): ItemCompanionLinks => [
+            recordKey,
+            (record.companions ?? []).map((entry) =>
+              harnessInstallItemKey(entry.item),
+            ),
+          ],
         ),
       );
       for (const companion of companions) {

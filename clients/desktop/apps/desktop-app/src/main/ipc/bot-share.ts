@@ -96,6 +96,9 @@
  *   failed) or only a create that didn't finish, it is `changed_elsewhere`
  *   before any network call, with no fence, create or link. Only Share,
  *   after the dialog's Anyone with the link confirmation (rule L), creates.
+ * - CAN-9527: the person's Add of a shared Bot, from the same windows only
+ *   (`bots/share/import-shared-bot.ts`). With Bots off, the share is still
+ *   read for the install modal, but nothing on this computer is.
  */
 import { createHash, randomUUID } from 'node:crypto';
 import type { IpcMainInvokeEvent } from 'electron';
@@ -116,7 +119,9 @@ import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
 import { BotIdSchema } from '@canopy/protocol/canopy-core';
 import type {
   BotShareFailureReason,
+  BotShareImportResponse,
   BotShareInclude,
+  BotShareInspectImportResponse,
   BotSharePublishResponse,
   BotShareRecordState,
   BotShareState,
@@ -140,6 +145,7 @@ import {
   type BuiltSharedBotDocument,
 } from '../bots/share/build-shared-bot-document';
 import type { BotShareClient } from '../bots/share/bot-share-client';
+import type { SharedBotImporter } from '../bots/share/import-shared-bot';
 import {
   CanopyCloudClientError,
   type CanopyCloudCredentialContext,
@@ -150,8 +156,7 @@ import { registerIpcHandler } from './register';
 const customBotId = BotIdSchema.refine((id) => id !== APP_ADVISOR_BOT_ID);
 const includeSchema = z.strictObject({
   plugins: z.boolean(),
-  // CAN-9528 shares routines; until then they are never included.
-  routines: z.literal(false),
+  routines: z.boolean(),
 });
 const targetId = z.string().min(1).max(256);
 // Rule V: the reviewed public link, or null when the review saw none.
@@ -912,6 +917,7 @@ export function createBotShareHandlers(
     audience: record.audience,
     publishedAt: record.publishedAt,
     includePlugins: record.includePlugins,
+    includeRoutines: record.includeRoutines,
     link:
       record.audience === 'public'
         ? publicSharePath === null
@@ -947,10 +953,18 @@ export function createBotShareHandlers(
       };
     const { summary } = remote;
     const audience = audienceOf(summary);
+    // CAN-9528: an update whose reply was lost published its pending
+    // include choice exactly when the cloud copy has its content hash.
+    const pending = record.pendingInclude;
+    const published =
+      pending !== null && pending.contentHash === summary.contentHash
+        ? { includePlugins: pending.plugins, includeRoutines: pending.routines }
+        : {};
     return {
       view: viewOf(
         {
           ...record,
+          ...published,
           sharedBotId: summary.id,
           audience,
           publishedAt: summary.updatedAt,
@@ -1012,12 +1026,14 @@ export function createBotShareHandlers(
       share = await storedShare(botId);
       if (share === undefined) throw new Error(SHARE_RECORD_UNREADABLE_MESSAGE);
     }
-    const include: BotShareInclude = parsed.data.include ?? {
+    // Built before the cloud is asked: a Bot that can't be shared as it is
+    // now fails here, with no cloud read.
+    const requested = parsed.data.include;
+    let include: BotShareInclude = requested ?? {
       plugins: share?.includePlugins ?? true,
-      routines: false,
+      routines: share?.includeRoutines ?? true,
     };
-    const built = await dependencies.build(botId, include);
-    const hash = contentHash(built);
+    let built = await dependencies.build(botId, include);
     let remote: BotShareState['remote'] = { status: 'none' };
     const otherAccount =
       share === null || account === null
@@ -1054,14 +1070,29 @@ export function createBotShareHandlers(
       }
     }
     const shown = share === null ? null : shareView(share, remote);
+    // CAN-9528, rule R3: unless the dialog chose, the preview carries what
+    // the cloud's copy was published with. After an update whose reply was
+    // lost, that is its pending choice, not the record's older one.
+    if (
+      requested === undefined &&
+      shown !== null &&
+      (shown.view.includePlugins !== include.plugins ||
+        shown.view.includeRoutines !== include.routines)
+    ) {
+      include = {
+        plugins: shown.view.includePlugins,
+        routines: shown.view.includeRoutines,
+      };
+      built = await dependencies.build(botId, include);
+    }
+    const hash = contentHash(built);
     return {
       share: shown?.view ?? null,
       remote,
       include,
       currentContentHash: hash,
       changedSinceShared: shown !== null && shown.contentHash !== hash,
-      instructions: built.document.instructions,
-      pluginCount: built.document.plugins.length,
+      document: built.document,
       excluded: built.excluded,
       screening: screenSharedBotContent(built.document),
       ...(notice === undefined ? {} : { notice }),
@@ -1229,8 +1260,10 @@ export function createBotShareHandlers(
           externalId: null,
           publishedAt: new Date().toISOString(),
           includePlugins: request.include.plugins,
+          includeRoutines: request.include.routines,
           accountId,
           pendingAudience: request.audience,
+          pendingInclude: null,
           pendingCreate: { key: createKey, body },
         };
         // A guard refusal here wrote nothing (the handler types it).
@@ -1297,12 +1330,21 @@ export function createBotShareHandlers(
         }
         if (current === null || reviewed === null)
           return failure('changed_elsewhere', CHANGED_ELSEWHERE_MESSAGE);
-        // Rule U: an update that may move the audience is marked pending
-        // first, so a lost reply can't leave a stale audience behind. The
-        // saved record below clears it; a definite refusal puts the record
-        // back as it was.
-        const marksPending =
+        // Rule U: an update is marked pending first, so a lost reply can't
+        // leave a stale audience (when it may move) or include choice
+        // (CAN-9528) behind. The saved record below clears the mark; a
+        // definite refusal puts the record back as it was.
+        const movesAudience =
           stored.audience !== 'public' || request.audience !== 'public';
+        const pendingMark: BotShareRecord = {
+          ...stored,
+          ...(movesAudience ? { pendingAudience: request.audience } : {}),
+          pendingInclude: {
+            plugins: request.include.plugins,
+            routines: request.include.routines,
+            contentHash: contentHash(built),
+          },
+        };
         // Rule N, immediately before the first write (after the reread).
         const blocked = await beforeWrite(
           botId,
@@ -1311,36 +1353,32 @@ export function createBotShareHandlers(
           request.expectedAccountId,
         );
         if (blocked !== null) return blocked;
-        if (marksPending) {
-          // A guard refusal here wrote nothing (the handler types it).
-          await dependencies.updateSettings(botId, {
-            share: { ...stored, pendingAudience: request.audience },
-          });
-          // Rule N again, immediately before the update is sent. This queue
-          // wrote the record, so unless it now reads as another share or
-          // can't be read, the pending mark goes back on any refusal (Labs
-          // off, the Bot archived, rule N (c): another signed-in account,
-          // which is `changed_elsewhere` while the record is still this
-          // share), as for a definite refusal.
-          const late = await beforeWrite(
-            botId,
-            stored.sharedBotId,
-            'active',
-            request.expectedAccountId,
-          );
-          if (late !== null) {
-            if (
-              late.reason !== 'share_state_unreadable' &&
-              (late.reason !== 'changed_elsewhere' ||
-                (await storedShare(botId).catch(() => undefined))
-                  ?.sharedBotId === stored.sharedBotId)
-            )
-              await dependencies
-                .recordShare(botId, stored, { allowArchived: true })
-                // Left pending, the record still counts as a live share.
-                .catch(() => undefined);
-            return late;
-          }
+        // A guard refusal here wrote nothing (the handler types it).
+        await dependencies.updateSettings(botId, { share: pendingMark });
+        // Rule N again, immediately before the update is sent. This queue
+        // wrote the record, so unless it now reads as another share or
+        // can't be read, the pending mark goes back on any refusal (Labs
+        // off, the Bot archived, rule N (c): another signed-in account,
+        // which is `changed_elsewhere` while the record is still this
+        // share), as for a definite refusal.
+        const late = await beforeWrite(
+          botId,
+          stored.sharedBotId,
+          'active',
+          request.expectedAccountId,
+        );
+        if (late !== null) {
+          if (
+            late.reason !== 'share_state_unreadable' &&
+            (late.reason !== 'changed_elsewhere' ||
+              (await storedShare(botId).catch(() => undefined))?.sharedBotId ===
+                stored.sharedBotId)
+          )
+            await dependencies
+              .recordShare(botId, stored, { allowArchived: true })
+              // Left pending, the record still counts as a live share.
+              .catch(() => undefined);
+          return late;
         }
         const revoke =
           request.audience !== 'public' && current.publicShare !== null
@@ -1367,7 +1405,7 @@ export function createBotShareHandlers(
             credential,
           );
         } catch (error) {
-          if (marksPending && definitelyRefused(error))
+          if (definitelyRefused(error))
             await dependencies
               .recordShare(botId, stored, { allowArchived: true })
               // Left pending, the record still counts as a live share.
@@ -1412,8 +1450,10 @@ export function createBotShareHandlers(
       externalId,
       publishedAt: revision,
       includePlugins: request.include.plugins,
+      includeRoutines: request.include.routines,
       accountId,
       pendingAudience,
+      pendingInclude: null,
       pendingCreate: null,
     });
     const undoUnrecorded = async (): Promise<BotSharePublishResponse> => {
@@ -1815,5 +1855,85 @@ export function registerBotShareHandlers(
   registerIpcHandler<[unknown], BotShareStopResponse>(
     IPC_CHANNELS.botsShareStop,
     (event, request) => handlers.stop(event, request),
+  );
+}
+
+const shareSourceId = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z0-9_-]+$/);
+const importSourceSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('public'), externalId: shareSourceId }),
+  z.strictObject({ kind: z.literal('shared'), sharedBotId: shareSourceId }),
+]);
+const inspectImportRequestSchema = z.strictObject({
+  source: importSourceSchema,
+});
+const importRequestSchema = z.strictObject({
+  source: importSourceSchema,
+  expectedContentHash: z.string().regex(/^[0-9a-f]{64}$/),
+  addAnotherCopy: z.boolean(),
+  idempotencyKey: z
+    .string()
+    .min(8)
+    .max(100)
+    .regex(/^[A-Za-z0-9_-]+$/),
+  linkAudience: z.enum(['PUBLIC', 'TEAM', 'ORGANIZATION']).optional(),
+});
+
+export interface BotShareImportHandlerDependencies {
+  /** True only for the live main frame of this computer's own app window. */
+  isTrustedSender: (event: IpcMainInvokeEvent) => boolean;
+  importer: () => Promise<SharedBotImporter>;
+}
+
+export interface BotShareImportHandlers {
+  inspect: (
+    event: IpcMainInvokeEvent,
+    request: unknown,
+  ) => Promise<BotShareInspectImportResponse>;
+  importBot: (
+    event: IpcMainInvokeEvent,
+    request: unknown,
+  ) => Promise<BotShareImportResponse>;
+}
+
+export function createBotShareImportHandlers(
+  dependencies: BotShareImportHandlerDependencies,
+): BotShareImportHandlers {
+  const admit = (event: IpcMainInvokeEvent): void => {
+    if (!dependencies.isTrustedSender(event))
+      throw new Error(
+        'Shared Bots are added only in this computer’s app window.',
+      );
+  };
+  return {
+    inspect: async (event, request) => {
+      admit(event);
+      const parsed = inspectImportRequestSchema.safeParse(request);
+      if (!parsed.success) throw new Error('Invalid shared Bot request.');
+      return (await dependencies.importer()).inspect(parsed.data.source);
+    },
+    importBot: async (event, request) => {
+      admit(event);
+      const parsed = importRequestSchema.safeParse(request);
+      if (!parsed.success) throw new Error('Invalid shared Bot request.');
+      return (await dependencies.importer()).importBot(parsed.data);
+    },
+  };
+}
+
+export function registerBotShareImportHandlers(
+  dependencies: BotShareImportHandlerDependencies,
+): void {
+  const handlers = createBotShareImportHandlers(dependencies);
+  registerIpcHandler<[unknown], BotShareInspectImportResponse>(
+    IPC_CHANNELS.botsShareInspectImport,
+    (event, request) => handlers.inspect(event, request),
+  );
+  registerIpcHandler<[unknown], BotShareImportResponse>(
+    IPC_CHANNELS.botsShareImport,
+    (event, request) => handlers.importBot(event, request),
   );
 }

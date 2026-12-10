@@ -264,8 +264,10 @@ export const USAGE_LIMIT_RESUME_COPY = {
   busy: 'This chat is busy. Resume again when it finishes.',
   /**
    * An Orchestrator or Bot chat's Resume before a known reset that is still
-   * ahead (CAN-8413): these chats have no usage resume yet, so Resume sent
-   * nothing and the person sends a message after the reset.
+   * ahead, when it can't wait for the reset itself (CAN-8413): its usage
+   * can't be checked, or it takes its prompt in the terminal. Resume sent
+   * nothing, and the person sends a message after the reset. Otherwise
+   * Resume creates a usage check (CAN-8505).
    */
   sendAfterReset: (timeLabel: string): string =>
     `Your limit resets at ${timeLabel}. Send a message after that to continue.`,

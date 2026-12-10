@@ -13,7 +13,12 @@ import {
 } from '@canopy/ui-shared/components';
 import { formatRelativeTime } from '@canopy/ui-shared/lib';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
-import { Surface } from '@canopy/ui-shared/components';
+import {
+  ActivityCardShowMore,
+  ActivityCardText,
+  Surface,
+  useInActivityCard,
+} from '@canopy/ui-shared/components';
 
 export interface SummarySectionBodyRepo {
   readonly name: string;
@@ -43,6 +48,7 @@ export function SummarySectionBody({
   onRefresh,
 }: SummarySectionBodyProps): JSX.Element {
   const [detailOpen, setDetailOpen] = useState(false);
+  const inCard = useInActivityCard();
 
   if (!summary) {
     return <></>;
@@ -50,25 +56,43 @@ export function SummarySectionBody({
 
   return (
     <>
-      <ControlButton
-        onClick={(): void => setDetailOpen(true)}
-        presentation="summary-preview-open"
-      >
-        <div className="flex min-w-0 flex-col gap-1 wrap-anywhere">
-          <div className="text-s font-semibold fg-primary">{summary.title}</div>
-          <p
-            className={`${REPLAY_BLOCK_CLASS} line-clamp-6 text-xs leading-5 fg-primary/70`}
+      {inCard ? (
+        <>
+          <ActivityCardText title={summary.title}>
+            <p className={`${REPLAY_BLOCK_CLASS} line-clamp-3 wrap-anywhere`}>
+              {summary.description}
+            </p>
+          </ActivityCardText>
+          <ActivityCardShowMore
+            onClick={(): void => setDetailOpen(true)}
+            testId="summary-details-link"
           >
-            {summary.description}
-          </p>
-        </div>
-        <span
-          className="self-start text-xs fg-accent transition-colors hover:fg-accent/80"
-          data-testid="summary-details-link"
+            Show more
+          </ActivityCardShowMore>
+        </>
+      ) : (
+        <ControlButton
+          onClick={(): void => setDetailOpen(true)}
+          presentation="summary-preview-open"
         >
-          View more details
-        </span>
-      </ControlButton>
+          <div className="flex min-w-0 flex-col gap-1 wrap-anywhere">
+            <div className="text-s font-semibold fg-primary">
+              {summary.title}
+            </div>
+            <p
+              className={`${REPLAY_BLOCK_CLASS} line-clamp-6 text-xs leading-5 fg-primary/70`}
+            >
+              {summary.description}
+            </p>
+          </div>
+          <span
+            className="self-start text-xs fg-accent transition-colors hover:fg-accent/80"
+            data-testid="summary-details-link"
+          >
+            View more details
+          </span>
+        </ControlButton>
+      )}
 
       {detailOpen ? (
         <DialogModal

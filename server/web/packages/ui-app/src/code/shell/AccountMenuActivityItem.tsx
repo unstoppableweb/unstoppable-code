@@ -33,7 +33,7 @@ export function organizationCreatePath(): string {
 /**
  * The selected organization when the viewer may invite people into it (its
  * owners and admins), otherwise `null`. Both hosts' context switchers use
- * this so the Invite people row means the same thing everywhere.
+ * this so the Invite teammates row means the same thing everywhere.
  */
 export function invitableOrganization(
   context: WorkspaceContext,
@@ -55,13 +55,18 @@ export function invitableOrganization(
 export function SidebarFeedMenuItem({
   path,
   onOpenPath,
+  current = false,
 }: {
   readonly path: string;
   readonly onOpenPath: (path: string) => void;
+  /** The page is on screen now. */
+  readonly current?: boolean;
 }): JSX.Element {
   return (
     <MenuItem
       onClick={(): void => onOpenPath(path)}
+      selected={current}
+      aria-current={current ? 'page' : undefined}
       // Historical name: it also marks the organization destination, and is
       // kept so existing flow and capture specs keep their selector.
       data-testid="account-personal-activity-row"
@@ -81,13 +86,18 @@ export function SidebarFeedMenuItem({
 export function SidebarStatisticsMenuItem({
   path,
   onOpenPath,
+  current = false,
 }: {
   readonly path: string;
   readonly onOpenPath: (path: string) => void;
+  /** The page is on screen now. */
+  readonly current?: boolean;
 }): JSX.Element {
   return (
     <MenuItem
       onClick={(): void => onOpenPath(path)}
+      selected={current}
+      aria-current={current ? 'page' : undefined}
       data-testid="account-context-statistics-row"
     >
       <MenuItemIcon>
@@ -99,19 +109,24 @@ export function SidebarStatisticsMenuItem({
 }
 
 /**
- * The Digests row of the context switcher's organization actions: opens the
- * selected organization's digests at `path`.
+ * The Digests row of the context switcher's actions: opens the selected
+ * context's digests at `path` (in Personal, your own).
  */
 export function SidebarDigestsMenuItem({
   path,
   onOpenPath,
+  current = false,
 }: {
   readonly path: string;
   readonly onOpenPath: (path: string) => void;
+  /** The page is on screen now. */
+  readonly current?: boolean;
 }): JSX.Element {
   return (
     <MenuItem
       onClick={(): void => onOpenPath(path)}
+      selected={current}
+      aria-current={current ? 'page' : undefined}
       data-testid="account-context-digests-row"
     >
       <MenuItemIcon>
@@ -123,8 +138,9 @@ export function SidebarDigestsMenuItem({
 }
 
 /**
- * The Invite people row. One label in both scopes: Personal becomes an
- * organization first (`create-team`), an organization only takes invitations (`invite`).
+ * The Invite teammates row, first among the actions. One label in both
+ * scopes: Personal becomes an organization first (`create-team`), an
+ * organization only takes invitations (`invite`).
  */
 export function SidebarInviteTeamMenuItem({
   kind,
@@ -145,7 +161,7 @@ export function SidebarInviteTeamMenuItem({
       <MenuItemIcon>
         <UserPlus size="xl" />
       </MenuItemIcon>
-      Invite people
+      Invite teammates
     </MenuItem>
   );
 }
@@ -157,30 +173,18 @@ export function SidebarInviteTeamMenuItem({
  */
 export function SidebarCreateOrganizationMenuItem({
   onClick,
-  hint,
 }: {
   readonly onClick: () => void;
-  /** What has to happen first, under the label (signed out: sign in). */
-  readonly hint?: string;
 }): JSX.Element {
   return (
     <MenuItem
       onClick={onClick}
-      // With a hint the row takes the menu's two-line geometry.
-      multiline={hint !== undefined}
       data-testid="sidebar-context-create-organization"
     >
       <MenuItemIcon>
         <Plus size="xl" />
       </MenuItemIcon>
-      {hint === undefined ? (
-        'Create an organization'
-      ) : (
-        <span className="min-w-0 flex-1">
-          <span className="block">Create an organization</span>
-          <span className="block text-xs text-pretty fg-tertiary">{hint}</span>
-        </span>
-      )}
+      Create an organization
     </MenuItem>
   );
 }

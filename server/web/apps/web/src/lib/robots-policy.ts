@@ -106,6 +106,9 @@ export const NOINDEX_PATH_PREFIXES: readonly string[] = [
   // cannot import workspace packages); the AI crawler `/share/` disallow
   // already covers it.
   '/share/artifacts',
+  // Shared Bot pages (CAN-9526). An "Anyone with the link" Bot is handed
+  // out, not published, and team or organization Bots are private.
+  '/portal/plugins/bots',
   // JSON APIs are never a search result. Cheap belt-and-braces.
   '/api',
 ];

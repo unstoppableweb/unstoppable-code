@@ -527,13 +527,22 @@ export function DetailVersionUpdateFact({
   );
 }
 
-/** A fact row's failure: "⚠ reason", plain text with a colored icon. */
+/**
+ * A fact row's failure: "⚠ reason", plain text with a colored icon.
+ *
+ * The one place a Customize failure meets session replay. Without `detail`,
+ * `error` may be a caught message that quotes paths or command output, so
+ * replay blocks it, tooltip included, as `ErrorBanner` does by default. With
+ * `detail`, `error` is fixed copy and only `detail` is blocked. Pass raw text
+ * nowhere else on the row.
+ */
 export function DetailFactError({
   error,
   detail,
   testId,
   tone = 'failed',
 }: {
+  /** Fixed copy when `detail` is set; otherwise blocked from replay. */
   readonly error: string;
   /** After the reason, under replay's block; never in the tooltip. */
   readonly detail?: string;
@@ -551,7 +560,9 @@ export function DetailFactError({
       {/* A diagnostic wraps so a long path stays readable: it can't go in a
           tooltip, which replay could record. */}
       <span
-        className={detail ? 'min-w-0 break-words' : 'truncate'}
+        className={
+          detail ? 'min-w-0 break-words' : `truncate ${REPLAY_BLOCK_CLASS}`
+        }
         title={error}
       >
         {error}

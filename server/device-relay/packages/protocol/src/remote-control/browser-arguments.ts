@@ -4,6 +4,10 @@ import { ListInstalledItemStatusArgsSchema } from '../installed-items';
 import { ORG_REPOSITORY_OWNER_URL_MAX_LENGTH } from '../org-projects';
 import { REMOTE_PLUGIN_INSTALL_PROVIDERS } from '../plugins/remote-install';
 import {
+  SlackInterestTermRemoveRequestSchema,
+  SlackInterestTermsListRequestSchema,
+} from './slack-interest-terms';
+import {
   BROWSER_SIGN_IN_MAX_COLUMNS,
   BROWSER_SIGN_IN_MAX_ROWS,
   BROWSER_SIGN_IN_PROVIDERS,
@@ -496,6 +500,18 @@ export function browserInvocationAllowed(
             target.chatIds.every(isArchiveScheduleScopeId)))
       );
     }
+    case REMOTE_IPC_CHANNELS.slackInterestListTerms:
+      // An agent's Slack interest terms (CAN-9847): the agent only.
+      return (
+        args.length === 1 &&
+        SlackInterestTermsListRequestSchema.safeParse(args[0]).success
+      );
+    case REMOTE_IPC_CHANNELS.slackInterestRemoveTerm:
+      // The removal of one listed term: the agent and the term's text.
+      return (
+        args.length === 1 &&
+        SlackInterestTermRemoveRequestSchema.safeParse(args[0]).success
+      );
     case REMOTE_IPC_CHANNELS.activityReadChatWorkflowRun: {
       // A chat's workflow run (CAN-9286): the chat's ids and a `wf_` run id,
       // which the host looks up in that chat's own launch receipt.

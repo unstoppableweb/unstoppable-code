@@ -2585,6 +2585,36 @@ async function ensureExistingBranchIsUsable(
   }
 }
 
+/**
+ * Refuses a suggested branch another checkout of any target repository holds
+ * before the reservation. Found only in (deferred) setup, the failure leaves a
+ * recovery-required row that keeps the branch name, so every later create
+ * with it is refused as "already in use". Local and read-only; setup still
+ * checks again.
+ */
+async function ensureSuggestedBranchIsNotCheckedOut(
+  repoPaths: readonly string[],
+  branchName: string,
+  attempt?: W5KeyedAttempt,
+): Promise<void> {
+  const lists = await settleEach(
+    repoPaths.map((repoPath) => listCheckedOutBranches(repoPath)),
+  );
+  // An unreadable list refuses nothing here; setup's own check decides.
+  const usedAt = lists
+    .map((list) =>
+      list.status === 'fulfilled' ? list.value.get(branchName) : undefined,
+    )
+    .find((checkoutPath) => checkoutPath !== undefined);
+  if (!usedAt) return;
+  const error = new WorktreeCreationRefusedError(
+    'branch-checked-out',
+    `Branch "${branchName}" is already checked out at ${usedAt}`,
+    { checkoutPath: usedAt },
+  );
+  throw attempt?.validationError(error) ?? error;
+}
+
 async function resolveSuggestedBranchExists(
   repoPath: string,
   branchName: string,
@@ -3313,6 +3343,13 @@ async function createAdmittedSingleRepoWorktree(
       options.existingBranchNamespace,
     );
   }
+  if (suggestedBranch) {
+    await ensureSuggestedBranchIsNotCheckedOut(
+      [referenceRepoPath],
+      suggestedBranch,
+      attempt,
+    );
+  }
   if (options.baseBranch) {
     const resolveBranch = usesExactBaseBranch(options)
       ? resolveExactBaseBranch
@@ -3949,6 +3986,13 @@ async function createAdmittedMultiRepoWorktree(
       referenceRepoPath,
       existingBranch,
       preparationAttempt,
+    );
+  }
+  if (suggestedBranch) {
+    await ensureSuggestedBranchIsNotCheckedOut(
+      repoPaths.map((entry) => entry.repoPath),
+      suggestedBranch,
+      attempt,
     );
   }
   if (options.baseBranch) {

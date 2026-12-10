@@ -1,6 +1,5 @@
 'use client';
 
-import { ControlButton } from '@canopy/ui-shared/components';
 import { StatusIllustration } from '@canopy/ui-shared/components';
 import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import { Check, Mail, Plus, Users, X } from '@canopy/ui-shared/icons/AppIcons';
@@ -11,7 +10,6 @@ import {
   EmptyState,
   ErrorBanner,
   OrgEnforcedConsentList,
-  Skeleton,
   Heading,
 } from '@canopy/ui-shared/components';
 import type {
@@ -32,7 +30,8 @@ import {
   respondToInvitation,
 } from './team-api';
 import { ROLE_LABEL } from './team-role-label';
-import { OrganizationLogo } from './OrganizationLogo';
+import { OrganizationListSkeleton } from './organization-list-skeleton';
+import { OrganizationRow } from './organization-row';
 import { useMembershipChangeFollowUp } from './membership-change';
 import { resolveJoinedOrganization } from './resolve-joined-organization';
 import type { SettingsFailure } from '../errors';
@@ -403,83 +402,5 @@ export function TeamPanel({
         />
       )}
     </section>
-  );
-}
-
-/** One organization the viewer belongs to, opening its settings. */
-function OrganizationRow({
-  org,
-  onOpen,
-}: {
-  org: OrganizationSummary;
-  onOpen: () => void;
-}): JSX.Element {
-  return (
-    <ControlButton
-      data-settings-control="row"
-      onClick={onOpen}
-      data-testid="team-panel-org"
-      presentation="team-open"
-    >
-      <div className="flex min-w-0 items-center gap-3">
-        <OrganizationLogo name={org.name} logoUrl={org.logoUrl} size="xl" />
-        <Stack gap="tight" className="min-w-0">
-          <span className="truncate text-s font-medium fg-primary">
-            {org.name}
-          </span>
-          <p className="text-xs fg-secondary">
-            {ROLE_LABEL[org.role]} · {org.memberCount}{' '}
-            {org.memberCount === 1 ? 'member' : 'members'} · {org.subTeamCount}{' '}
-            {org.subTeamCount === 1 ? 'team' : 'teams'}
-          </p>
-        </Stack>
-      </div>
-      <span className="text-s font-medium fg-accent">Open</span>
-    </ControlButton>
-  );
-}
-
-const noop = (): void => undefined;
-
-/** Sample organizations for the loading state: plain, of the loaded shape. */
-const SAMPLE_ORGANIZATIONS: readonly OrganizationSummary[] = [
-  {
-    id: 'sample-org-1',
-    name: 'Sample organization',
-    role: 'OWNER',
-    memberCount: 4,
-    subTeamCount: 2,
-    logoUrl: null,
-  },
-  {
-    id: 'sample-org-2',
-    name: 'Another organization',
-    role: 'MEMBER',
-    memberCount: 3,
-    subTeamCount: 1,
-    logoUrl: null,
-  },
-];
-
-/**
- * The organization list while it loads: the real rows with sample
- * organizations inside `Skeleton`, so skullet measures them into bars in place.
- */
-function OrganizationListSkeleton(): JSX.Element {
-  return (
-    <Skeleton
-      loading
-      label="Loading organizations"
-      testId="settings-skeleton-list"
-      className="w-full"
-    >
-      <ul className="flex flex-col gap-3">
-        {SAMPLE_ORGANIZATIONS.map((org) => (
-          <li key={org.id}>
-            <OrganizationRow org={org} onOpen={noop} />
-          </li>
-        ))}
-      </ul>
-    </Skeleton>
   );
 }

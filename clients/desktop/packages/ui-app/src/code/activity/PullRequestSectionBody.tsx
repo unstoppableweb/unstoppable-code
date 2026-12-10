@@ -17,6 +17,7 @@ import {
   type ProgressChecklistStep,
   type ReviewStatusBadgeStatus,
   StatusLabel,
+  useInActivityCard,
 } from '@canopy/ui-shared/components';
 import {
   PR_ORDERED_PHASES,
@@ -28,6 +29,7 @@ import {
   PullRequestCheckStatusMarker,
   type PullRequestSectionCheckStatus,
 } from '../pull-requests/PullRequestCheckStatusMarker';
+import { PullRequestCardBody } from './PullRequestCardBody';
 import {
   CheckIcon,
   ChevronRightMediumIcon as AppCatalogChevronRightMediumIcon,
@@ -549,6 +551,20 @@ export function PullRequestSectionBody({
     if (!creationProgress) return { repos: [], skipped: [] };
     return groupStepsByRepo(creationProgress.steps);
   }, [creationProgress]);
+  const inCard = useInActivityCard();
+
+  if (inCard) {
+    return (
+      <PullRequestCardBody
+        repos={repos}
+        isCreating={isCreating}
+        creationProgress={creationProgress}
+        renderReviewNotice={renderReviewNotice}
+      >
+        {children}
+      </PullRequestCardBody>
+    );
+  }
 
   function toggleRepo(repoId: string): void {
     setExpandedRepos((prev) => {

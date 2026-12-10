@@ -10,11 +10,13 @@
  * listeners share it.
  */
 import {
+  CoreCallResultSchema,
   REMOTE_METHODS,
   REMOTE_TRANSPORT_DISCONNECTED_CODE,
   RemoteTransportDisconnectedError,
   SecretRequestSettleResultSchema,
   type BrowserRemoteIpcTransport,
+  type CoreCallResult,
   type RemoteOperationFailure,
   type RemoteSurface,
   type SecretRequestSettleParams,
@@ -85,6 +87,19 @@ export interface DirectControlClient {
     deviceId: string,
     surface?: RemoteSurface,
   ): BrowserRemoteIpcTransport;
+  /**
+   * Core calls on a computer's session (CAN-8398 4b-1): whether its hello
+   * listed an operation, and `core.call` for one it did.
+   */
+  core(deviceId: string): {
+    lists(operation: string, version: number): Promise<boolean>;
+    call(
+      operation: string,
+      version: number,
+      params: unknown,
+      options: { deadlineMs: number },
+    ): Promise<CoreCallResult>;
+  };
   /** Stores a file on the computer (`upload.put`); resolves its path there. */
   upload(
     deviceId: string,
@@ -146,6 +161,16 @@ export function createDirectControlClient(
   let detached = false;
   /** The visibility this tab last reported; an owner learns it anew on attach. */
   let visible: boolean | null = null;
+  /**
+   * Whether the current owner's `attached` advertised core calls; null until
+   * it answers. Every owner answers attach, so a wait on it ends (4b-1).
+   */
+  let ownerCoreCalls: boolean | null = null;
+  const attachWaiters = new Set<() => void>();
+  function settleAttachWaiters(): void {
+    for (const resolve of attachWaiters) resolve();
+    attachWaiters.clear();
+  }
 
   function post(message: TabMessage): void {
     if (!detached) port.postMessage(message);
@@ -185,6 +210,8 @@ export function createDirectControlClient(
       case 'attached':
         // A new owner knows nothing of calls the last one held.
         if (message.accountKey !== options.accountKey) return;
+        ownerCoreCalls = message.coreCalls === true;
+        settleAttachWaiters();
         rejectAll();
         resubscribe();
         if (visible !== null)
@@ -340,6 +367,37 @@ export function createDirectControlClient(
       transports.set(key, transport);
       return transport;
     },
+    core: (deviceId) => ({
+      lists: async (operation, version) => {
+        if (ownerCoreCalls === null && !detached)
+          await new Promise<void>((resolve) => attachWaiters.add(resolve));
+        // An owner that didn't advertise core calls keeps the channel.
+        if (ownerCoreCalls !== true) return false;
+        return (
+          (await request(REMOTE_METHODS.coreCall, (id) => ({
+            v: DIRECT_PROTOCOL_VERSION,
+            type: 'core-lists',
+            id,
+            deviceId,
+            operation,
+            version,
+          }))) === true
+        );
+      },
+      call: async (operation, version, params, { deadlineMs }) =>
+        CoreCallResultSchema.parse(
+          await request(REMOTE_METHODS.coreCall, (id) => ({
+            v: DIRECT_PROTOCOL_VERSION,
+            type: 'core-call',
+            id,
+            deviceId,
+            operation,
+            version,
+            params,
+            deadlineMs,
+          })),
+        ),
+    }),
     upload: async (deviceId, fileName, bytes) => {
       // The message carries an ArrayBuffer-backed view: reuse the buffer
       // when it is one, copy a shared one.
@@ -433,6 +491,7 @@ export function createDirectControlClient(
       clearInterval(heartbeat);
       stopListening();
       rejectAll();
+      settleAttachWaiters();
       subscriptions.clear();
       stateListeners.clear();
       transports.clear();

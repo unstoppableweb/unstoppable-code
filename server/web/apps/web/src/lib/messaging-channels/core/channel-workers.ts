@@ -134,7 +134,11 @@ export interface ChannelWorkers {
   ): Promise<'ack' | 'nack'>;
 }
 
-/** The kind a stored `event_type` dispatches as; the tables store kinds. */
+/**
+ * The kind a stored `event_type` dispatches as; the tables store kinds. An
+ * ambient message (CAN-9801) is unsupported here: these stores can't hold
+ * one to its claim, stop and limits, so it is acked unsent.
+ */
 function storedKindOf(eventType: string): ChannelMessageKind | null {
   switch (eventType) {
     case 'mention':

@@ -1,32 +1,23 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import type {
-  TelemetryTimeGranularity,
-  TeamUsageResponse,
-} from '@canopy/protocol/telemetry';
+import type { TeamUsageResponse } from '@canopy/protocol/telemetry';
 import { useSettingsClient } from '../../host';
 import { fetchTeamUsage } from '../team-api';
 import { USAGE_KNOWN_LOAD_ERRORS } from '../statistics/usage-error-copy';
 import { useSettingsLoadFailure } from '../../errors';
 import { MEMBER_PROFILE_ERROR_SCOPE } from './use-member-paged-resource';
 import type { SettingsFailure } from '../../errors';
+import {
+  DEFAULT_USAGE_RANGE_MS,
+  USAGE_RANGE_OPTIONS,
+} from './UsageRangeSelect';
 
-const MS_PER_DAY = 24 * 60 * 60 * 1000;
-
-export interface UsageRangeOption {
-  ms: number;
-  label: string;
-  granularity: TelemetryTimeGranularity;
-}
-
-export const USAGE_RANGE_OPTIONS: ReadonlyArray<UsageRangeOption> = [
-  { ms: 7 * MS_PER_DAY, label: 'Last 7 days', granularity: 'day' },
-  { ms: 30 * MS_PER_DAY, label: 'Last 30 days', granularity: 'day' },
-  { ms: 90 * MS_PER_DAY, label: 'Last 90 days', granularity: 'week' },
-];
-
-export const DEFAULT_USAGE_RANGE_MS = 30 * MS_PER_DAY;
+export {
+  DEFAULT_USAGE_RANGE_MS,
+  USAGE_RANGE_OPTIONS,
+  type UsageRangeOption,
+} from './UsageRangeSelect';
 
 export interface MemberUsageState {
   usage: TeamUsageResponse | null;

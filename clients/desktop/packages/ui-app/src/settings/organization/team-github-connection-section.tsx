@@ -3,12 +3,9 @@
 import {
   SETTINGS_CARD_CLASS,
   SETTINGS_CARD_GROUP_CLASS,
-  SETTINGS_CARD_ROW_CLASS,
-  SETTINGS_CARD_SUBTITLE_CLASS,
 } from '@canopy/ui-shared/components/settings/SettingsCard';
 import { useState, type JSX } from 'react';
-import { Github } from '@canopy/ui-shared/icons/AppIcons';
-import { Button, ErrorBanner, Heading } from '@canopy/ui-shared/components';
+import { Button, ErrorBanner } from '@canopy/ui-shared/components';
 import type { OrganizationDetail } from '@canopy/protocol/settings/organization';
 import { canEditOrg } from '@canopy/protocol/settings/organization-permissions';
 import {
@@ -26,6 +23,7 @@ import {
   getOrganizationDetail,
   startGitHubConnect,
 } from './team-api';
+import { GitHubAppRow, GitHubCardHeader } from './team-github-connection-row';
 import type { SettingsFailure } from '../errors';
 
 interface TeamGitHubConnectionSectionProps {
@@ -130,81 +128,64 @@ export function TeamGitHubConnectionSection({
       className={SETTINGS_CARD_CLASS}
       data-testid="team-github-connection-section"
     >
-      <div className="flex min-w-0 flex-col gap-1">
-        <Heading level={2} variant="section">
-          GitHub
-        </Heading>
-        <p className={SETTINGS_CARD_SUBTITLE_CLASS}>
-          Pulls merge state and diff stats for the timeline straight from
-          GitHub.
-        </p>
-      </div>
+      <GitHubCardHeader />
       <div className={SETTINGS_CARD_GROUP_CLASS}>
-        <div className={SETTINGS_CARD_ROW_CLASS}>
-          <div className="flex min-w-0 items-center gap-3">
-            <Github size={16} className="shrink-0 fg-secondary" />
-            <div className="min-w-0">
-              {/* Names what is connected; the heading above names GitHub. */}
-              <div className="text-s font-medium fg-primary">
-                {brand.displayName} GitHub App
-              </div>
-              {connected ? (
-                <p
-                  className="text-xs text-pretty fg-secondary"
-                  data-testid="team-github-connected"
-                >
-                  {accountLogin ? `Connected to ${accountLogin}` : 'Connected'}
-                </p>
-              ) : continuingInBrowser ? (
-                <p
-                  className="text-xs text-pretty fg-secondary"
-                  data-testid="team-github-continue-in-browser"
-                >
-                  Continue in your browser.
-                </p>
-              ) : (
-                <p className="text-xs text-pretty fg-secondary">
-                  Not connected
-                </p>
-              )}
-            </div>
-          </div>
-          {connected ? (
-            <Button
-              size="compact"
-              variant="secondary"
-              onClick={() => setConfirmingDisconnect(true)}
-              disabled={busy}
-              data-testid="team-github-disconnect"
-            >
-              Disconnect
-            </Button>
-          ) : continuingInBrowser ? (
-            <Button
-              size="compact"
-              variant="secondary"
-              onClick={() => void handleCheckAgain()}
-              loading={checking}
-              loadingLabel="Checking…"
-              loadingSpinnerOnly
-              data-testid="team-github-check-again"
-            >
-              Check again
-            </Button>
-          ) : (
-            <Button
-              size="compact"
-              variant="secondary"
-              onClick={() => void handleConnect()}
-              loading={busy}
-              loadingLabel="Connecting…"
-              loadingSpinnerOnly
-              data-testid="team-github-connect"
-            >
-              Connect GitHub
-            </Button>
-          )}
-        </div>
+        <GitHubAppRow
+          brandName={brand.displayName}
+          status={
+            connected
+              ? accountLogin
+                ? `Connected to ${accountLogin}`
+                : 'Connected'
+              : continuingInBrowser
+                ? 'Continue in your browser.'
+                : 'Not connected'
+          }
+          statusTestId={
+            connected
+              ? 'team-github-connected'
+              : continuingInBrowser
+                ? 'team-github-continue-in-browser'
+                : undefined
+          }
+          action={
+            connected ? (
+              <Button
+                size="compact"
+                variant="secondary"
+                onClick={() => setConfirmingDisconnect(true)}
+                disabled={busy}
+                data-testid="team-github-disconnect"
+              >
+                Disconnect
+              </Button>
+            ) : continuingInBrowser ? (
+              <Button
+                size="compact"
+                variant="secondary"
+                onClick={() => void handleCheckAgain()}
+                loading={checking}
+                loadingLabel="Checking…"
+                loadingSpinnerOnly
+                data-testid="team-github-check-again"
+              >
+                Check again
+              </Button>
+            ) : (
+              <Button
+                size="compact"
+                variant="secondary"
+                onClick={() => void handleConnect()}
+                loading={busy}
+                loadingLabel="Connecting…"
+                loadingSpinnerOnly
+                data-testid="team-github-connect"
+              >
+                Connect GitHub
+              </Button>
+            )
+          }
+        />
         {error ? (
           <div className="pb-3">
             <ErrorBanner

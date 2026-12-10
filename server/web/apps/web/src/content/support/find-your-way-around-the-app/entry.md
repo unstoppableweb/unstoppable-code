@@ -25,9 +25,9 @@ When you're signed in, the top row shows the context you're working in: **Person
 
 Below a divider, the switcher lists actions for the selected context:
 
+- **Invite teammates** creates a team from **Personal**, or invites people to an organization where you're an owner or admin. See [Invite your team](/support/accounts-and-billing/invite-your-team).
 - **Timeline** shows recent activity in that context.
 - **Statistics** shows usage statistics. In an organization, only owners and admins see it.
-- **Invite your team** creates a team from **Personal**, or invites people to an organization where you're an owner or admin. See [Invite your team](/support/accounts-and-billing/invite-your-team).
 - **AI Credits** opens the organization's AI credits, with its balance beside the label. Only organization owners and admins see it.
 - **Organization settings** opens the settings of the selected organization.
 
@@ -62,7 +62,7 @@ Select your name to open the account menu. Your email address is at the top, the
 
 ## Settings
 
-Open **Settings** with the gear beside your name, or press ⌘, (Ctrl+, on Windows). Its pages are grouped under **Personal**, **Agents**, **Integrations**, **Workflow**, and **Advanced**. For the settings worth a look on day one, see [Settings worth reviewing once](/support/getting-started/settings-worth-reviewing).
+Open **Settings** with the gear beside your name, or press ⌘, (Ctrl+, on Windows). Its pages start with your organization's, then come **You**, **Agents**, **Tools**, **App**, and **System**. For the settings worth a look on day one, see [Settings worth reviewing once](/support/getting-started/settings-worth-reviewing).
 
 ## Shortcuts worth learning
 

@@ -263,13 +263,18 @@ export const WorkerTerminalSchema = z
 
 export type WorkerTerminal = z.output<typeof WorkerTerminalSchema>;
 
+/** The most arguments one terminal launch may pass (CAN-9223). */
+export const WORKER_TERMINAL_MAX_ARGS = 4096;
+/** The most terminals or worktrees one terminal record request may name (CAN-9223). */
+export const WORKER_TERMINAL_RECORD_MAX_TERMINALS = 4096;
+
 export const WorkerTerminalCreateParamsSchema = z.strictObject({
   scope: CanopyWorkspaceScopeSchema,
   /** Optional only when `wake` is true: see {@link namesRootUnlessWaking}. */
   cwdRootId: ID.optional(),
   cwdRelativePath: z.string(),
   shell: z.string().nullable().optional(),
-  args: z.array(z.string()).optional(),
+  args: z.array(z.string()).max(WORKER_TERMINAL_MAX_ARGS).optional(),
   env: z.object({}).catchall(CanopyJsonValueSchema).optional(),
   cols: z.number().int().min(1).max(1000),
   rows: z.number().int().min(1).max(1000),
@@ -824,8 +829,23 @@ export const WORKER_TERMINAL_RECORD_WATERMARK_KEY_MAX_LENGTH = 1024;
 const SCROLLBACK_MAX_LINES = 5000;
 const CUSTOM_NAME_MAX_LENGTH = 64;
 /** Zod's record parser omits __proto__; terminal IDs are opaque dictionary keys. */
+function hasMoreKeysThan(value: object, limit: number): boolean {
+  let keys = 0;
+  for (const key in value) {
+    if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+    keys += 1;
+    if (keys > limit) return true;
+  }
+  return false;
+}
+
+/**
+ * Terminal names by stored id. With `maxEntries`, a dictionary past it is
+ * refused before any entry is read (CAN-9223).
+ */
 function terminalNames(
   valueSchema: z.ZodString,
+  maxEntries?: number,
 ): z.ZodType<Record<string, string>> {
   const shape = z.toJSONSchema(z.record(STORED_TERMINAL_ID, valueSchema));
   return z
@@ -835,6 +855,13 @@ function terminalNames(
         ctx.addIssue({
           code: 'custom',
           message: 'Expected terminal names dictionary',
+        });
+        return z.NEVER;
+      }
+      if (maxEntries !== undefined && hasMoreKeysThan(value, maxEntries)) {
+        ctx.addIssue({
+          code: 'custom',
+          message: `At most ${String(maxEntries)} terminal names`,
         });
         return z.NEVER;
       }
@@ -857,9 +884,13 @@ function terminalNames(
       type: shape.type,
       propertyNames: shape.propertyNames,
       additionalProperties: shape.additionalProperties,
+      ...(maxEntries === undefined ? {} : { maxProperties: maxEntries }),
     });
 }
-const NAMES = terminalNames(z.string().max(CUSTOM_NAME_MAX_LENGTH));
+const NAMES = terminalNames(
+  z.string().max(CUSTOM_NAME_MAX_LENGTH),
+  WORKER_TERMINAL_RECORD_MAX_TERMINALS,
+);
 
 export const WorkerTerminalRecordBindingSchema = z.strictObject({
   key: ID,
@@ -908,9 +939,15 @@ const EXISTING_TERMINAL_OPS = [
    */
   z.strictObject({
     op: z.literal('layout.save'),
-    servedIds: z.array(STORED_TERMINAL_ID).max(4096),
-    referencedIds: z.array(STORED_TERMINAL_ID).max(4096),
-    bindings: z.array(WorkerTerminalRecordBindingSchema).max(4096),
+    servedIds: z
+      .array(STORED_TERMINAL_ID)
+      .max(WORKER_TERMINAL_RECORD_MAX_TERMINALS),
+    referencedIds: z
+      .array(STORED_TERMINAL_ID)
+      .max(WORKER_TERMINAL_RECORD_MAX_TERMINALS),
+    bindings: z
+      .array(WorkerTerminalRecordBindingSchema)
+      .max(WORKER_TERMINAL_RECORD_MAX_TERMINALS),
     terminalCustomNames: NAMES,
   }),
 ] as const;
@@ -1150,9 +1187,15 @@ export const WorkerTerminalRecordRetireParamsSchema = z
   .strictObject({
     projectId: ID,
     /** Producer lifetimes being retired, including requests not yet admitted. */
-    lifetimeIds: z.array(z.string().min(1).max(512)).optional(),
+    lifetimeIds: z
+      .array(z.string().min(1).max(512))
+      .max(WORKER_TERMINAL_RECORD_MAX_TERMINALS)
+      .optional(),
     /** Worktrees to retire, including those whose first write is still pending. */
-    worktreeIds: z.array(ID).optional(),
+    worktreeIds: z
+      .array(ID)
+      .max(WORKER_TERMINAL_RECORD_MAX_TERMINALS)
+      .optional(),
     /**
      * A worktree to retire, alongside any `worktreeIds`. A cutoff request
      * naming no worktree retires the project's worktree records on disk that

@@ -16,6 +16,7 @@ import {
   type PublicPluginShareSnapshot,
   type PublicSkillShareSnapshot,
   type PublicAgentShareSnapshot,
+  type PublicBotShareSnapshot,
   type PublicAutomationShareSnapshot,
   type PublicWorkspaceTemplateShareSnapshot,
   type PublicCollectionShareSnapshot,
@@ -255,6 +256,15 @@ export async function getPublicAgentShareSnapshot(
     if (!agentResourceContextEnabled() || !isNotFound(error)) throw error;
     return getScopedAgentShareSnapshot(externalId);
   }
+}
+
+/** An Anyone-with-the-link Bot share (CAN-9527); 404 once it is stopped. */
+export function getPublicBotShareSnapshot(
+  externalId: string,
+): Promise<PublicBotShareSnapshot> {
+  return requestCanopyCloudPublicJson<PublicBotShareSnapshot>(
+    publicShareSnapshotApiPath(BRAND.web.apiNamespace, 'bot', externalId),
+  );
 }
 
 /** Scoped handoffs never depend on or fall back to a public publication. */

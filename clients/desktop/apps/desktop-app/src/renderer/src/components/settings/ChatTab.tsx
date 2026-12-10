@@ -44,7 +44,10 @@ import {
   resolveClientAppError,
 } from '@canopy/desktop-instrumentation/client';
 import { toAppError } from '@canopy/protocol/app-errors';
-import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
+import {
+  BOTS_EXPERIMENT_ID,
+  STEER_BY_DEFAULT_EXPERIMENT,
+} from '@canopy/protocol/experiments';
 import {
   ThinkingLevelControl,
   ThinkingLevelProviderHint,
@@ -113,6 +116,7 @@ import {
   SettingsRow,
   SettingsSection,
 } from './SettingsLayout';
+import { SendWhileRunningSettingsRow } from './SendWhileRunningSettingsRow';
 import { holdsStoredPreferences } from './stored-preference-reads';
 import {
   defaultBotModelPatch,
@@ -596,6 +600,10 @@ export function ChatTab(): JSX.Element {
   // (BOTS-26, decision N1): every Bot chat, the Orchestrator's included,
   // starts on it. Off, the page is as before.
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
+  // "When a turn is running" belongs to Labs › Steer by default (CAN-7351).
+  const steerByDefaultEnabled = useLabsExperimentEnabled(
+    STEER_BY_DEFAULT_EXPERIMENT.id,
+  );
   // A stand-in new Bot chats start on is shown in place of the saved model.
   const defaultBotRow = useDefaultBotModelRow(
     prefs && botsEnabled ? readDefaultBotModel(prefs) : undefined,
@@ -1012,6 +1020,14 @@ export function ChatTab(): JSX.Element {
           />
         </SettingsGroup>
       </SettingsSection>
+
+      {steerByDefaultEnabled ? (
+        <SettingsSection title="Composer">
+          <SettingsGroup>
+            <SendWhileRunningSettingsRow />
+          </SettingsGroup>
+        </SettingsSection>
+      ) : null}
 
       {botsEnabled ? (
         <SettingsSection title="Bots">

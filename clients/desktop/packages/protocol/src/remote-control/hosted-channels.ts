@@ -1040,6 +1040,14 @@ export interface HostedSlackTurnStatus {
    * and from a desktop that predates Bot routing.
    */
   readonly agent?: HostedSlackTurnAgent;
+  /**
+   * A follow-up's running turn has decided to reply (CAN-9846): it can no
+   * longer end with only {@link SLACK_NO_REPLY_MARKER}, because it called a
+   * tool or wrote other text. Only a running follow-up turn, or one waiting
+   * on its owner, carries it. The web adds its pending mark on it, so a
+   * desktop that predates it shows no mark on follow-ups.
+   */
+  readonly replying?: true;
 }
 
 /** The named Bot a Slack turn ran in (CAN-9804). */
@@ -1119,6 +1127,8 @@ export function parseHostedSlackTurnStatus(
     ...(value.closed === true ? { closed: true } : {}),
     ...withWatchers(value.watchers),
     ...withAgent(value.agent),
+    // Anything but `true` drops only this field: no pending mark.
+    ...(value.replying === true ? { replying: true } : {}),
   };
 }
 

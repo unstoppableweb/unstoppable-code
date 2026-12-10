@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import { CanopyRequestMetadataSchema } from '../../common';
+import { boundedRecord } from '../../bounded-record';
 import {
   defineCanopyInstruction,
   defineCanopyInstructionRegistry,
@@ -66,6 +67,9 @@ export const McpAccountFromDeviceServerSchema = z.strictObject({
  * PR 4a). Exactly one of `serverKey` (curated, D17) or `customUrl`. Secret
  * inputs are write-only: no result, event, error or log carries them.
  */
+/** The most custom headers one MCP account connection may set (CAN-9223). */
+export const MCP_ACCOUNT_HEADERS_MAX_ENTRIES = 64;
+
 export const McpAccountConnectParamsSchema = z
   .strictObject({
     serverKey: z.string().min(1).max(256).optional(),
@@ -73,7 +77,10 @@ export const McpAccountConnectParamsSchema = z
     endpointUrl: HttpsUrlSchema.optional(),
     displayName: z.string().trim().min(1).max(120).optional(),
     configId: ConfigIdSchema,
-    headers: z.record(HeaderNameSchema, HeaderValueSchema).optional(),
+    headers: boundedRecord(
+      z.record(HeaderNameSchema, HeaderValueSchema),
+      MCP_ACCOUNT_HEADERS_MAX_ENTRIES,
+    ).optional(),
     bearerToken: SecretSchema.optional(),
     oauthClient: z
       .strictObject({

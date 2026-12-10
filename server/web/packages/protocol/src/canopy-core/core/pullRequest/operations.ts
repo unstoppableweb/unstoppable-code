@@ -101,7 +101,9 @@ export type CorePullRequestGetParams = z.output<
 export const CorePullRequestListParamsSchema = z.strictObject({
   integrationId: OpaqueIdSchema.nullable(),
   repositoryId: OpaqueIdSchema.nullable(),
-  states: z.array(z.enum(CORE_PULL_REQUEST_STATES)),
+  states: z
+    .array(z.enum(CORE_PULL_REQUEST_STATES))
+    .max(CORE_PULL_REQUEST_STATES.length),
   cursor: OpaqueIdSchema.nullable(),
   query: z.string().min(1).max(100).optional(),
   limit: z.number().int().min(1).max(200),

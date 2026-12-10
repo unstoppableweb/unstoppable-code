@@ -4,7 +4,6 @@ import { useEffect, useState, type JSX } from 'react';
 import {
   DelayedLoadingPlaceholder,
   ErrorBanner,
-  Skeleton,
 } from '@canopy/ui-shared/components';
 import type { OrganizationDetail } from '@canopy/protocol/settings/organization';
 import { useSettingsClient } from '../host';
@@ -19,6 +18,7 @@ import {
   type AiGatewayEditorConfig,
 } from './ai-gateway-adapter';
 import { AI_GATEWAY_ERROR_SCOPE } from './ai-gateway-copy';
+import { OrganizationAiGatewayLoading } from './ai-gateway-skeleton';
 
 /**
  * Settings → AI gateway for an organization's owners and admins: the gateway
@@ -93,14 +93,7 @@ export function OrganizationAiGatewaySection({
   if (config === undefined)
     return (
       <DelayedLoadingPlaceholder>
-        <Skeleton
-          loading
-          label="Loading AI gateway"
-          testId="settings-skeleton-form"
-          className="w-full"
-        >
-          <div className="h-40" />
-        </Skeleton>
+        <OrganizationAiGatewayLoading />
       </DelayedLoadingPlaceholder>
     );
   return (

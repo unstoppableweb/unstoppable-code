@@ -75,6 +75,7 @@ import {
   getSessionGlobalPluginDefaultsRevision,
   getSessionTurnSettings,
   getSessionDeferredToolsAllowed,
+  getSession,
   chatHasNativeBackgroundWork,
   subscribeChatSessionActivity,
   subscribeGlobalPluginDefaultsRevision,
@@ -207,7 +208,21 @@ export type ChatQueueDispatchOptions = Pick<
  */
 export type ChatQueueSubmitOptions = ChatQueueDispatchOptions & {
   canCommit?: ChatPairingCheck;
+  /**
+   * Host-only (CAN-8505): the send starts now or not at all. Until its
+   * admission is final, every place that would leave it in the queue instead
+   * refuses it with {@link ChatTurnBusyError} and keeps no row.
+   */
+  startNowOnly?: true;
 };
+
+/** A start-now-only send found the chat busy; nothing was queued (CAN-8505). */
+export class ChatTurnBusyError extends Error {
+  constructor() {
+    super('This chat is busy with another turn.');
+    this.name = 'ChatTurnBusyError';
+  }
+}
 
 function withoutPairingCheck(
   options: ChatQueueSubmitOptions,
@@ -675,6 +690,15 @@ interface ChatQueueEntry {
   activePluginSelections?: ChatTabPluginSelections;
   /** Whether that turn allows deferred tools; unknown counts as allowed (CAN-8830). */
   activeDeferredToolsAllowed?: boolean;
+  /** The live session's last reported steer block reason (CAN-7356). */
+  sessionSteerBlockedReason?: ChatSteerBlockedReason;
+  /**
+   * The reason the runtime acknowledged writing; unset until a write
+   * succeeds, so a failed one is written again (CAN-7356).
+   */
+  shownSteerBlockedReason?: { readonly reason?: ChatSteerBlockedReason };
+  /** Pending re-read of `sessionSteerBlockedReason` (CAN-7356). */
+  steerBlockedReasonTimer?: ReturnType<typeof setTimeout>;
   activeGlobalPluginDefaultsRevision?: number;
   currentGlobalPluginDefaultsRevision?: number;
   drainTimer?: ReturnType<typeof setTimeout>;
@@ -731,6 +755,12 @@ export interface ChatQueueServiceDependencies {
   ): Promise<GeneratedSteeringResult>;
   /** The steer-by-default Labs flag; unavailable reads as off (CAN-8967). */
   typedSteeringEnabled?(): boolean;
+  /** Why the chat's live session can't steer now, when it can say (CAN-7356). */
+  readSteerBlockedReason?(
+    target: ChatQueueTarget,
+  ): ChatSteerBlockedReason | undefined;
+  /** Shows the session's current steer block reason in the composer (CAN-7356). */
+  publishSteerBlockedReason?(target: ChatQueueTarget): Promise<void> | void;
   steerQueuedGenerated?(
     request: ChatSendMessageRequest,
     origin: ChatQueueOrigin,
@@ -1394,17 +1424,50 @@ function steerBlockedByCapabilityChange(
   return (
     turnPhase === 'foreground' &&
     (entry.activePluginSelections === undefined ||
-      (entry.activeGlobalPluginDefaultsRevision !== undefined &&
-        entry.currentGlobalPluginDefaultsRevision !==
-          entry.activeGlobalPluginDefaultsRevision) ||
+      knownSettingsMismatch(entry, message))
+  );
+}
+
+/**
+ * The row's settings differ from the running turn's known plugin snapshot.
+ * An unknown snapshot proves nothing, so it is not a settings change
+ * (CAN-7356).
+ */
+function knownSettingsMismatch(
+  entry: ChatQueueEntry,
+  message: HostQueuedMessage,
+): boolean {
+  return (
+    entry.activePluginSelections !== undefined &&
+    ((entry.activeGlobalPluginDefaultsRevision !== undefined &&
+      entry.currentGlobalPluginDefaultsRevision !==
+        entry.activeGlobalPluginDefaultsRevision) ||
       !pluginSelectionsEqual(
         entry.activePluginSelections,
         normalizePluginSelections(message.request.pluginSelections),
       ) ||
-      // A row with deferred tools off never joins a turn that allows them
-      // (CAN-8830).
+      // A row with deferred tools off never joins a turn that allows them;
+      // unknown counts as allowed (CAN-8830).
       (message.request.deferredToolsAllowed === false &&
         entry.activeDeferredToolsAllowed !== false))
+  );
+}
+
+/**
+ * A typed send that can't steer because settings changed: its own (plugins,
+ * tools) or the live session's (model, sign-in, routing). It waits for the
+ * next turn, where the new settings apply (CAN-7356). Only the live
+ * session's reason or a known mismatch says so; an unknown snapshot stays
+ * `steer_unavailable`.
+ */
+function typedSteerSettingsChange(
+  entry: ChatQueueEntry,
+  message: HostQueuedMessage,
+  turnPhase: ChatTurnPhase,
+): boolean {
+  return (
+    entry.sessionSteerBlockedReason === 'settings_change' ||
+    (turnPhase === 'foreground' && knownSettingsMismatch(entry, message))
   );
 }
 
@@ -1485,7 +1548,11 @@ function queuedMessageView(
       ? { waitingReason: 'steer_unavailable' }
       : {}),
     ...(turnPhase === 'foreground' && message.typedSteerBlockedReason
-      ? { waitingReason: message.typedSteerBlockedReason }
+      ? {
+          waitingReason: typedSteerSettingsChange(entry, message, turnPhase)
+            ? 'settings_change'
+            : message.typedSteerBlockedReason,
+        }
       : {}),
     ...(canSteerQueuedMessage(entry, message, turnPhase)
       ? { canSteer: true }
@@ -1765,6 +1832,17 @@ const DEFAULT_DEPENDENCIES: ChatQueueServiceDependencies = {
     await getChatStateService().inputDelivery.retryHeldSteerRestores(target);
   },
   typedSteeringEnabled: () => readSteerByDefaultEnabledInMain() === true,
+  readSteerBlockedReason: (target) =>
+    getSession(
+      target.projectId,
+      target.worktreeId,
+      target.chatId,
+    )?.getSteeringCapabilities?.().steerBlockedReason,
+  publishSteerBlockedReason: async (target) => {
+    // Keep the reverse dependency lazy, like persistence reconciliation.
+    const { getChatStateService } = await import('./chat-state-service');
+    await getChatStateService().refreshSteerBlockedReason(target);
+  },
   steerQueuedGenerated: async (
     request,
     origin,
@@ -1903,6 +1981,9 @@ export class ChatQueueService {
   >();
   private readonly activeInputHydrations = new Map<string, number>();
   private readonly generatedSubmissions = new Map<string, Promise<void>>();
+  /** Sends that start now or are refused, until admission is final (CAN-8505). */
+  private readonly startNowOnlySubmissions =
+    new WeakSet<ChatSendMessageRequest>();
   private readonly inputRestorations = new Map<string, Promise<void>>();
   private readonly restartHoldRefreshes = new Map<
     string,
@@ -1924,6 +2005,77 @@ export class ChatQueueService {
     const entry = this.entries.get(sessionKey);
     if (!entry) return;
     this.markSteeringEligibility(entry);
+    this.scheduleSteerBlockedReasonRefresh(entry);
+  }
+
+  /**
+   * Re-reads the session's steer block reason after the notifying change
+   * settles, and shows a new one on waiting rows and in the composer
+   * (CAN-7356). One read per burst of notifications.
+   */
+  private scheduleSteerBlockedReasonRefresh(entry: ChatQueueEntry): void {
+    if (entry.steerBlockedReasonTimer) return;
+    entry.steerBlockedReasonTimer = this.dependencies.schedule(() => {
+      delete entry.steerBlockedReasonTimer;
+      if (this.entries.get(chatQueueKey(entry.target)) !== entry) return;
+      if (
+        this.refreshSessionSteerBlockedReason(entry) &&
+        entry.queue.some((message) => message.typedSteerBlockedReason)
+      )
+        this.broadcastBestEffort(entry.target, entry, false);
+      this.publishSessionSteerBlockedReason(entry);
+    }, 0);
+  }
+
+  /**
+   * Writes the session's reason to the runtime unless the runtime already
+   * acknowledged it. Labs "Steer by default" off writes nothing new and
+   * forgets the acknowledgement, because turn boundaries keep replacing the
+   * runtime's capabilities meanwhile.
+   */
+  private publishSessionSteerBlockedReason(entry: ChatQueueEntry): void {
+    if (this.dependencies.typedSteeringEnabled?.() !== true) {
+      delete entry.shownSteerBlockedReason;
+      return;
+    }
+    const reason = entry.sessionSteerBlockedReason;
+    if (
+      entry.shownSteerBlockedReason &&
+      entry.shownSteerBlockedReason.reason === reason
+    )
+      return;
+    delete entry.shownSteerBlockedReason;
+    void Promise.resolve()
+      .then(() => this.dependencies.publishSteerBlockedReason?.(entry.target))
+      .then(() => {
+        // A newer reason is written by the notification that brought it,
+        // and Labs switched off meanwhile leaves nothing acknowledged.
+        if (
+          entry.sessionSteerBlockedReason === reason &&
+          this.dependencies.typedSteeringEnabled?.() === true
+        )
+          entry.shownSteerBlockedReason = { reason };
+      })
+      .catch((error: unknown) => {
+        logMainProcessWarn(
+          '[chat-queue] Could not show a chat session steer block reason:',
+          error,
+        );
+      });
+  }
+
+  /** Re-reads the session's steer block reason; true when it changed. */
+  private refreshSessionSteerBlockedReason(entry: ChatQueueEntry): boolean {
+    let reason: ChatSteerBlockedReason | undefined;
+    try {
+      reason = this.dependencies.readSteerBlockedReason?.(entry.target);
+    } catch {
+      reason = undefined;
+    }
+    if (entry.sessionSteerBlockedReason === reason) return false;
+    if (reason === undefined) delete entry.sessionSteerBlockedReason;
+    else entry.sessionSteerBlockedReason = reason;
+    return true;
   }
 
   private hasNativeBackgroundWork(target: ChatQueueTarget): boolean {
@@ -3849,6 +4001,54 @@ export class ChatQueueService {
     }) => Promise<void>,
     options: ChatQueueSubmitOptions = {},
   ): Promise<void> {
+    if (!options.startNowOnly)
+      return this.submitAdmitted(
+        request,
+        origin,
+        beforeImmediateDispatch,
+        options,
+      );
+    // insertQueuedMessage, the only row writer, refuses this request until
+    // dispatch's admission is final, so it is never left waiting in the queue.
+    const { startNowOnly: _startNowOnly, ...submitOptions } = options;
+    void _startNowOnly;
+    this.startNowOnlySubmissions.add(request);
+    try {
+      return await this.submitAdmitted(
+        request,
+        origin,
+        beforeImmediateDispatch,
+        submitOptions,
+      );
+    } catch (error) {
+      // Refused behind rows whose gates are all idle: restart their drain,
+      // as a person's send would, so the chat isn't left busy.
+      const entry = this.entries.get(chatQueueKey(request));
+      if (
+        error instanceof ChatTurnBusyError &&
+        entry &&
+        entry.queue.length > 0 &&
+        this.getTurnPhase(request, entry) !== 'foreground' &&
+        !entry.dispatchInFlight &&
+        !entry.recoveryInFlight &&
+        !entry.drainTimer
+      )
+        this.scheduleDrain(request, entry, 0);
+      throw error;
+    } finally {
+      this.startNowOnlySubmissions.delete(request);
+    }
+  }
+
+  private async submitAdmitted(
+    request: ChatSendMessageRequest,
+    origin: ChatQueueOrigin,
+    beforeImmediateDispatch?: (options: {
+      cancelledBeforeDispatch: boolean;
+      startsTurn: boolean;
+    }) => Promise<void>,
+    options: ChatQueueSubmitOptions = {},
+  ): Promise<void> {
     validateDelegationDelivery(request, origin);
     assertValidQueueDispatchOptions(options);
     if (request.watcherFired && request.watcherDeliveryId) {
@@ -4304,6 +4504,7 @@ export class ChatQueueService {
       const typed =
         isTypedSteerRequest(request) &&
         this.dependencies.typedSteeringEnabled?.() === true;
+      if (typed) this.refreshSessionSteerBlockedReason(entry);
       const message: HostQueuedMessage = {
         id: this.dependencies.createId(),
         request,
@@ -5986,11 +6187,14 @@ export class ChatQueueService {
       this.entries.get(chatQueueKey(target)) === entry &&
       this.dependencies.typedSteeringEnabled?.() === true &&
       entry.activeTurnUserMessageId === steerTurnId;
+    const turnPhase = this.getTurnPhase(target, entry);
     if (
       !stillAdmitted() ||
       entry.queue.length !== 1 ||
       entry.queue[0] !== message ||
-      !canSteerQueuedMessage(entry, message, this.getTurnPhase(target, entry))
+      !canSteerQueuedMessage(entry, message, turnPhase) ||
+      // Changed settings apply on the next turn; never steer the old one.
+      typedSteerSettingsChange(entry, message, turnPhase)
     )
       return;
     this.steer(
@@ -6165,6 +6369,7 @@ export class ChatQueueService {
     const typedRestore =
       options?.intent !== undefined &&
       isTypedSteerRestoreIntent(options.intent);
+    if (typedRestore) this.refreshSessionSteerBlockedReason(entry);
     const message: HostQueuedMessage = {
       id: queueId,
       request,
@@ -8624,6 +8829,9 @@ export class ChatQueueService {
       // Admission is now final: live events, auth and deletion gates have
       // settled, and this dispatch owns the gate. Queued requests never run
       // this callback; their prompt event is their first transcript write.
+      // A start-now-only send may write its prompt from here on, so a later
+      // hand-back queues it as any send (CAN-8505).
+      this.startNowOnlySubmissions.delete(request);
       if (beforeImmediateDispatch)
         await beforeImmediateDispatch({
           cancelledBeforeDispatch: false,
@@ -8712,6 +8920,15 @@ export class ChatQueueService {
         this.removeDispatchOwners(request, entry, { token: dispatchOwner });
       }
     } catch (error) {
+      // A start-now-only send that would have waited (CAN-8505). It left no
+      // row, and a claimed gate was already released where it was refused.
+      if (error instanceof ChatTurnBusyError) {
+        if (entry.discardedForDeletion !== true) {
+          this.broadcastBestEffort(request, entry);
+          this.scheduleDrain(request, entry, 500);
+        }
+        throw error;
+      }
       if (
         error instanceof WatcherDeliveryHeldError &&
         entry.discardedForDeletion !== true
@@ -9515,6 +9732,9 @@ export class ChatQueueService {
     index?: number,
     prepend = false,
   ): void {
+    // A start-now-only send never waits in the queue (CAN-8505).
+    if (this.startNowOnlySubmissions.has(message.request))
+      throw new ChatTurnBusyError();
     entry.claimedQueueRowIds?.delete(message.id);
     if (index !== undefined) {
       entry.queue.splice(Math.min(index, entry.queue.length), 0, message);

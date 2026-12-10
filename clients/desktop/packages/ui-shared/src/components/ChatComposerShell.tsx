@@ -15,9 +15,13 @@ import {
  *
  * A surface that already sits on tertiary (the floating App Advisor window)
  * raises it further through `--bg-composer`.
+ *
+ * A box that holds only voice mode's row (`voiceOnly`) stays a pill, as the
+ * one-line composer is, while the row's words fit one line
+ * (`data-voice-one-line`); it opens up once they wrap.
  */
 export const CHAT_COMPOSER_SHELL_CLASS =
-  'relative rounded-2xl bg-[var(--bg-composer,var(--bg-tertiary))] shadow-lg transition-colors';
+  'relative rounded-2xl bg-[var(--bg-composer,var(--bg-tertiary))] shadow-lg transition-colors data-[voice-only]:has-[[data-voice-one-line]]:rounded-full';
 
 /**
  * The same box while a file drag hovers it: an accent wash plus a ring, on
@@ -34,12 +38,19 @@ export interface ChatComposerShellProps extends HTMLAttributes<HTMLDivElement> {
   readonly dragActive?: boolean;
   /** Test hook for the outer box (the one element that spans the composer). */
   readonly dataTestId?: string;
+  /**
+   * Voice mode's row is the box's only content (no editor, card, chips or
+   * attachments beside it), so the box may stay a pill while the row's words
+   * fit one line.
+   */
+  readonly voiceOnly?: boolean;
 }
 
 export function ChatComposerShell({
   dragActive = false,
   dataTestId,
   layout,
+  voiceOnly = false,
   shellRef,
   tapTarget = 'compact',
   className,
@@ -69,6 +80,7 @@ export function ChatComposerShell({
         ref={shellRef}
         data-testid={dataTestId}
         data-composer-layout={layout}
+        data-voice-only={voiceOnly ? '' : undefined}
         className={`${className ? `${shell} ${className}` : shell}${layoutClass ? ` ${layoutClass}` : ''}${touchClass}`}
         style={
           layout === 'one-line'

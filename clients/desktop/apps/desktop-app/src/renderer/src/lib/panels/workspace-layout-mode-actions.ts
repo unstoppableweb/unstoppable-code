@@ -12,7 +12,10 @@ import {
   hideOptionalMinimalRegions,
   planMinimalLayout,
 } from './minimal-layout';
-import { usesSimplifiedMinimalDefaults } from './minimal-layout-defaults';
+import {
+  minimalSidePanelOptions,
+  usesSimplifiedMinimalDefaults,
+} from './minimal-layout-defaults';
 import { DEFAULT_TERMINAL_GROUP_ID } from './panel-group-ids';
 
 /** Worktrees with a mode transition in flight. */
@@ -90,7 +93,7 @@ async function runTransition(
         record.sourceGroupId === DEFAULT_TERMINAL_GROUP_ID ||
         record.returnTarget?.direction === 'down',
     })),
-    { seedSidePanels: !usesSimplifiedMinimalDefaults(worktreeKey) },
+    minimalSidePanelOptions(worktreeKey),
   );
 
   setPanelLayoutFixedTopology(worktreeKey, true);

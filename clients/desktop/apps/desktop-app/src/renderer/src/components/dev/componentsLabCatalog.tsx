@@ -38,6 +38,7 @@ import { DisclosuresSpecimen } from './componentsLabDisclosures';
 import { HeadingsSpecimen } from './componentsLabHeadings';
 import { LoadingSpecimen } from './componentsLabLoading';
 import { KeyCapsSpecimen } from './componentsLabKeyCaps';
+import { ActivityCardSpecimen } from './componentsLabActivityCard';
 import { FOUNDATION_LAB_ENTRIES } from './componentsLabFoundations';
 import { FORMS_LAB_ENTRIES } from './componentsLabForms';
 import { REGROUPED_LAB_ENTRIES } from './componentsLabRegrouped';
@@ -65,6 +66,7 @@ import { SyncedInventoryPausedSpecimen } from './componentsLabSyncedInventory';
 import { ProviderRowsSpecimen } from './componentsLabProviderRows';
 import { ProviderKeyRowSpecimen } from './componentsLabProviderKeyRow';
 import { TurnNoticesSpecimen } from './componentsLabTurnNotices';
+import { SettingsNextTurnSpecimen } from './componentsLabSettingsNextTurn';
 import { CopyMcpServerSpecimen } from './componentsLabCopyMcpServer';
 import { McpRemovalSpecimen } from './componentsLabMcpRemoval';
 import {
@@ -171,6 +173,16 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     View: ListRowSpecimen,
   },
   {
+    id: 'activity-card-items',
+    name: 'Activity card items',
+    group: 'Unified',
+    note: 'The rows inside an Activity card section: status on the left, quiet facts at the right end, actions apart from them, with group labels, notes and a quiet Show more row. A row with a click gets the hover; one without stays plain text.',
+    source: 'packages/ui-shared/src/components/ActivityCardItems.tsx',
+    components: ['ActivityCardItem', 'ActivityCardGroup', 'ActivityCardNote'],
+    prs: [12581],
+    View: ActivityCardSpecimen,
+  },
+  {
     id: 'markers',
     name: 'Badge, count, dot and status glyph',
     group: 'Unified',
@@ -265,6 +277,15 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     source: 'packages/ui-shared/src/components/ModelReplacedNotice.tsx',
     prs: [11229],
     View: ModelReplacedSpecimen,
+  },
+  {
+    id: 'settings-next-turn-notice',
+    name: 'Settings next turn notice',
+    group: 'Unified',
+    note: "Above the composer while a reply runs after the chat's settings changed: a new message waits in the queue, and its Interrupt button sends it right away.",
+    source: 'packages/ui-shared/src/components/SettingsNextTurnNotice.tsx',
+    prs: [12502],
+    View: SettingsNextTurnSpecimen,
   },
   {
     id: 'icon-scale',

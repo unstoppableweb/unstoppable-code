@@ -1455,6 +1455,8 @@ describe('controller profiles', () => {
       pairRevoke: true,
       bots: true,
       botsArchive: true,
+      // An agent's Slack interest terms, for its Slack tab (CAN-9847).
+      slackInterestTerms: true,
       mcpSignIn: true,
       // An import's origin chat and already-tracked mode (CAN-9225).
       planImportInstruction: true,
@@ -1618,7 +1620,7 @@ describe('controller profiles', () => {
   );
 
   it.each(['desktop', 'mobile', 'browser'] as const)(
-    "keeps Bot settings' edit, delete, settings and share routes from a %s controller (CAN-7405, CAN-9525)",
+    "keeps Bot settings' edit, delete, settings, share and add routes from a %s controller (CAN-7405, CAN-9525, CAN-9527)",
     async (kind) => {
       // Bot settings edit and delete as this computer's person, so they
       // stay with this computer's own app window, as New Bot does.
@@ -1666,6 +1668,22 @@ describe('controller profiles', () => {
           ],
         ],
         [IPC_CHANNELS.botsShareStop, [{ botId }]],
+        // CAN-9527: adding a shared Bot creates a Bot on this computer.
+        [
+          IPC_CHANNELS.botsShareInspectImport,
+          [{ source: { kind: 'public', externalId: 'share-1' } }],
+        ],
+        [
+          IPC_CHANNELS.botsShareImport,
+          [
+            {
+              source: { kind: 'public', externalId: 'share-1' },
+              expectedContentHash: 'a'.repeat(64),
+              addAnotherCopy: false,
+              idempotencyKey: 'remote-import-key',
+            },
+          ],
+        ],
       ] satisfies [string, unknown[]][]) {
         expect(await invokeCodeWith(rpc, channel, args)).toBe(
           'remote_channel_unavailable',
@@ -5764,6 +5782,79 @@ describe('browser controller channels', () => {
     expect(await invokeCodeWith(rpc, channel, [chat])).toBe('ok');
     expect(await invokeCodeWith(rpc, channel, [task])).toBe('ok');
     expect(host.bridge.invokeArgs).toEqual([[chat], [task]]);
+  });
+
+  it("advertises an agent's Slack interest terms to a paired browser, by the agent and a term's text only, never to a phone (CAN-9847)", async () => {
+    const hub = new Hub();
+    const browser = addController(hub, 'browser');
+    const phone = addController(hub, 'mobile');
+    const host = await createHost(hub, {
+      settings: {
+        pairedControllers: [
+          pinned(browser, 'browser'),
+          pinned(phone, 'mobile'),
+        ],
+      },
+    });
+    const { rpc } = await control(host, browser);
+    const answer = await hello(rpc, {
+      version: VERSION,
+      controller: { kind: 'browser', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    expect(answer.features).toMatchObject({ slackInterestTerms: true });
+    const list = IPC_CHANNELS.slackInterestListTerms;
+    const remove = IPC_CHANNELS.slackInterestRemoveTerm;
+    for (const channel of [list, remove]) {
+      expect(BROWSER_CONTROLLER_CHANNELS).toContain(channel);
+      expect(MOBILE_CONTROLLER_CHANNELS).not.toContain(channel);
+      expect(HOSTED_CONTROLLER_CHANNELS).not.toContain(channel);
+    }
+
+    const orchestrator = { agent: { kind: 'orchestrator' } };
+    const bot = {
+      agent: { kind: 'bot', botId: 'bot_01jabcdefghjkmnpqrstvwxyz0' },
+    };
+    const removal = { ...orchestrator, text: '#12544' };
+    // The agent only, and a term's text only: no path, no source, nothing
+    // that could add a term or reach another computer's list.
+    for (const refused of [
+      [{ agent: { kind: 'bot', botId: '../bots.json' } }],
+      [{ agent: { kind: 'someone-else' } }],
+      [{ ...orchestrator, path: '/Users/me/slack-interest-block-list.json' }],
+      [orchestrator, orchestrator],
+      [],
+    ])
+      expect(await invokeCodeWith(rpc, list, refused)).toBe(
+        ARGUMENTS_REFUSED_CODE,
+      );
+    for (const refused of [
+      [{ ...removal, kind: 'id' }],
+      [{ ...removal, text: '' }],
+      [{ ...removal, text: 'x'.repeat(201) }],
+      [orchestrator],
+      [{ text: '#12544' }],
+    ])
+      expect(await invokeCodeWith(rpc, remove, refused)).toBe(
+        ARGUMENTS_REFUSED_CODE,
+      );
+    expect(await invokeCodeWith(rpc, list, [orchestrator])).toBe('ok');
+    expect(await invokeCodeWith(rpc, list, [bot])).toBe('ok');
+    expect(await invokeCodeWith(rpc, remove, [removal])).toBe('ok');
+    expect(host.bridge.invokeArgs).toEqual([[orchestrator], [bot], [removal]]);
+
+    // A phone never reaches either.
+    const fromPhone = await control(host, phone);
+    const phoneAnswer = await hello(fromPhone.rpc, {
+      version: VERSION,
+      controller: { kind: 'mobile', minVersion: REMOTE_PROTOCOL_VERSION },
+    });
+    expect(phoneAnswer.features).not.toHaveProperty('slackInterestTerms');
+    expect(await invokeCodeWith(fromPhone.rpc, list, [orchestrator])).toBe(
+      'remote_channel_unavailable',
+    );
+    expect(await invokeCodeWith(fromPhone.rpc, remove, [removal])).toBe(
+      'remote_channel_unavailable',
+    );
   });
 
   it("advertises a chat's workflow run read to a paired browser, by the chat's ids and a run id only (CAN-9286)", async () => {

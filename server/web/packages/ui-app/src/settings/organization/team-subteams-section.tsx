@@ -25,6 +25,7 @@ import {
 } from '../host';
 import { useSettingsErrorCopy, type KnownSettingsError } from '../errors';
 import { joinClassNames } from './join-class-names';
+import { TeamSubTeamRow } from './team-subteam-row';
 import {
   createSubTeam,
   deleteSubTeam,
@@ -191,66 +192,57 @@ export function TeamSubTeamsSection({
         ) : (
           <ul className={SETTINGS_GROUP_CLASS}>
             {detail.subTeams.map((team) => (
-              <li
+              <TeamSubTeamRow
                 key={team.id}
-                data-testid="team-subteam-row"
-                className="flex flex-wrap items-center justify-between gap-3"
-              >
-                <div className="flex min-w-0 flex-col gap-0.5">
-                  <p className="truncate text-s font-medium fg-primary">
-                    {team.name}
-                  </p>
-                  <p className="text-xs fg-secondary">
-                    {team.memberCount}{' '}
-                    {team.memberCount === 1 ? 'member' : 'members'}
-                  </p>
-                </div>
-                {manage && (
-                  <div className="flex items-center gap-2">
-                    {/* Editing who is in the team is the row's main action,
-                        so it stays on the row; the rarer Rename and Delete
-                        sit behind ⋯. */}
-                    <Button
-                      variant="ghost"
-                      size="compact"
-                      onClick={() => setEditingMembership(team)}
-                      data-testid="team-subteam-members"
-                    >
-                      Edit members
-                    </Button>
-                    {/* Rename and delete are gated server-side; membership
-                        editing above is not, because removal is a deliberate
-                        wind-down exemption. */}
-                    {manageStructure && (
-                      <DetailMoreMenu
-                        name={team.name}
+                team={team}
+                actions={
+                  manage ? (
+                    <div className="flex items-center gap-2">
+                      {/* Editing who is in the team is the row's main action,
+                            so it stays on the row; the rarer Rename and Delete
+                            sit behind ⋯. */}
+                      <Button
                         variant="ghost"
-                        placement="bottom-right"
-                        triggerTestId="team-subteam-more"
-                        menuTestId="team-subteam-more-menu"
-                        items={[
-                          {
-                            id: 'rename',
-                            label: 'Rename',
-                            icon: <Pencil size="sm" aria-hidden />,
-                            testId: 'team-subteam-rename',
-                            onSelect: () => setRenaming(team),
-                          },
-                          {
-                            id: 'delete',
-                            label: 'Delete',
-                            icon: <Trash2 size="sm" aria-hidden />,
-                            testId: 'team-subteam-delete',
-                            disabled: busyTeamId === team.id,
-                            destructive: true,
-                            onSelect: () => setConfirmingDelete(team),
-                          },
-                        ]}
-                      />
-                    )}
-                  </div>
-                )}
-              </li>
+                        size="compact"
+                        onClick={() => setEditingMembership(team)}
+                        data-testid="team-subteam-members"
+                      >
+                        Edit members
+                      </Button>
+                      {/* Rename and delete are gated server-side; membership
+                            editing above is not, because removal is a deliberate
+                            wind-down exemption. */}
+                      {manageStructure && (
+                        <DetailMoreMenu
+                          name={team.name}
+                          variant="ghost"
+                          placement="bottom-right"
+                          triggerTestId="team-subteam-more"
+                          menuTestId="team-subteam-more-menu"
+                          items={[
+                            {
+                              id: 'rename',
+                              label: 'Rename',
+                              icon: <Pencil size="sm" aria-hidden />,
+                              testId: 'team-subteam-rename',
+                              onSelect: () => setRenaming(team),
+                            },
+                            {
+                              id: 'delete',
+                              label: 'Delete',
+                              icon: <Trash2 size="sm" aria-hidden />,
+                              testId: 'team-subteam-delete',
+                              disabled: busyTeamId === team.id,
+                              destructive: true,
+                              onSelect: () => setConfirmingDelete(team),
+                            },
+                          ]}
+                        />
+                      )}
+                    </div>
+                  ) : undefined
+                }
+              />
             ))}
           </ul>
         )}

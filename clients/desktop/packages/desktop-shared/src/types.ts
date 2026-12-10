@@ -34,7 +34,10 @@ import {
 } from '@canopy/protocol/chat-targets';
 import type { ProjectDeletionPendingRecovery } from '@canopy/protocol/remote-control/shell/project-deletion-discard';
 import type { AntigravityModelEntry } from '@canopy/execution-engine/lib/antigravity-models';
-import type { OrganizationLayerView } from './lib/organization-capabilities';
+import type {
+  OrganizationLayerView,
+  OrganizationSuggestedBotsView,
+} from './lib/organization-capabilities';
 import type { CustomSkillActionFile } from './lib/custom-skill-action-files';
 import type { ProjectsLoadResult } from './workspace-read-revisions';
 import type { AssistantMode } from '@canopy/execution-engine/types/assistant-mode';
@@ -14933,6 +14936,17 @@ export interface ScheduledActivity {
     result?: AutomationRunResult;
   };
   /**
+   * CAN-9815: this Bot or Orchestrator routine is due at `scheduledFor` but
+   * waits for `provider`'s usage limit to clear. It counts only while the
+   * routine is enabled and `scheduledFor` is still its `nextRunAt`; the
+   * scheduler drops it when that occurrence runs.
+   */
+  usageLimitWait?: {
+    provider: 'claude' | 'codex';
+    scheduledFor: string;
+    since: string;
+  };
+  /**
    * Set when a pinned shared pipeline changed remotely. The scheduler keeps
    * the activity enabled but blocks dispatch until the user reviews and
    * approves the current install pin.
@@ -16175,6 +16189,7 @@ export interface DeepLinkReportHandoffEventRequest {
     | 'pipeline'
     | 'plugin'
     | 'agent'
+    | 'bot'
     | 'workspace'
     | 'collection'
     | 'automation';
@@ -16585,6 +16600,18 @@ export type RecommendedConnectorsUseHereIpcResult =
         | 'unresolved';
     }
   | RecommendedConnectorsIpcFailure;
+
+/**
+ * The Bots the selected organization suggests (CAN-9817). Read only: a
+ * suggestion installs nothing until the member adds the Bot.
+ */
+export interface OrganizationSuggestedBotsApi {
+  list(): Promise<OrganizationSuggestedBotsView>;
+  /** Called with the list whenever it changes; returns an unsubscribe. */
+  onChanged(
+    callback: (view: OrganizationSuggestedBotsView) => void,
+  ): () => void;
+}
 
 export interface RecommendedConnectorsApi {
   list(
@@ -18034,6 +18061,7 @@ export interface CanopyApi {
   /** Hosted account and organization settings through the main bridge. */
   accountOrganizationSettings: AccountOrganizationSettingsApi;
   recommendedConnectors?: RecommendedConnectorsApi;
+  organizationSuggestedBots?: OrganizationSuggestedBotsApi;
   /** The Agent Ledger of a work scope, read for the Ledger panel. */
   ledger: LedgerApi;
   /** The observed cost of a work scope, read for the cost views. */
@@ -24054,6 +24082,8 @@ export const IPC_CHANNELS = {
   organizationCapabilitiesGetLayer: 'organization-capabilities:get-layer',
   organizationCapabilitiesLayerChanged:
     'organization-capabilities:layer-changed',
+  organizationSuggestedBotsList: 'organization-suggested-bots:list',
+  organizationSuggestedBotsChanged: 'organization-suggested-bots:changed',
   recommendedConnectorsList: 'recommended-connectors:list',
   recommendedConnectorsDismiss: 'recommended-connectors:dismiss',
   recommendedConnectorsUseHere: 'recommended-connectors:use-here',
@@ -24066,6 +24096,10 @@ export const IPC_CHANNELS = {
   botsArchive: REMOTE_IPC_CHANNELS.botsArchive,
   botsArchiveProgress: REMOTE_IPC_CHANNELS.botsArchiveProgress,
   botsUnarchive: REMOTE_IPC_CHANNELS.botsUnarchive,
+  // CAN-9847: an agent's Slack interest terms, and the removal of one, for
+  // its Slack tab; Remote Control browsers use them too.
+  slackInterestListTerms: REMOTE_IPC_CHANNELS.slackInterestListTerms,
+  slackInterestRemoveTerm: REMOTE_IPC_CHANNELS.slackInterestRemoveTerm,
   // CAN-8304: main -> renderer, the Bot registry committed a change.
   botsChanged: 'bots:changed',
   // CAN-7405: the person's New Bot dialog. This computer's own app windows only.
@@ -24074,6 +24108,7 @@ export const IPC_CHANNELS = {
   // computer's own app windows only.
   botsMigrateLegacyTask: 'bots:migrate-legacy-task',
   botsLegacyTaskMigrationState: 'bots:legacy-task-migration-state',
+  botsLegacyTaskMigrations: 'bots:legacy-task-migrations',
   // CAN-7405: Bot settings for a custom Bot. This computer's own app windows only.
   botsEdit: 'bots:edit',
   botsDelete: 'bots:delete',
@@ -24083,6 +24118,9 @@ export const IPC_CHANNELS = {
   botsShareGetState: 'bots:share:get-state',
   botsSharePublish: 'bots:share:publish',
   botsShareStop: 'bots:share:stop',
+  // CAN-9527: Add a shared Bot. This computer's own app windows only.
+  botsShareInspectImport: 'bots:share:inspect-import',
+  botsShareImport: 'bots:share:import',
   experimentsGetSnapshot: 'experiments:get-snapshot',
   experimentsSetChoice: 'experiments:set-choice',
   experimentsSnapshotChanged: 'experiments:snapshot-changed',

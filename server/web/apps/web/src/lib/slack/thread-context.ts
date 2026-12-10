@@ -74,6 +74,8 @@ import {
 import { loggerFor } from '@/lib/logger';
 import { getSlackBotToken, type SlackBotToken } from './bot-token';
 import { slackEventKeyOf } from './channel-tables/keys';
+import { compareSlackTs } from './slack-ts';
+import { SLACK_USERS_READ_SCOPE } from './scopes';
 import { loadChannelSlackLinkById } from './channel-tables/links';
 import { readSlackLinkConfig } from './config';
 import {
@@ -128,7 +130,7 @@ const MESSAGE_TS_PATTERN = /^\d{1,16}\.\d{1,9}$/;
 const USER_ID_PATTERN = /^[UW][A-Z0-9]{1,31}$/;
 
 /** Slack scopes this reads with, as the install stored them. */
-export const SLACK_USERS_READ_SCOPE = 'users:read';
+export { SLACK_USERS_READ_SCOPE };
 export const SLACK_FILES_READ_SCOPE = 'files:read';
 
 /** Message subtypes that carry a person's or app's words; others drop. */
@@ -477,22 +479,6 @@ function refuse<T>(
   return retryAfterSeconds === undefined
     ? { ok: false, refusal }
     : { ok: false, refusal, retryAfterSeconds };
-}
-
-/** Compares two Slack `ts` values numerically. */
-const ZERO = BigInt(0);
-
-export function compareSlackTs(a: string, b: string): number {
-  const [aSec = '0', aFrac = ''] = a.split('.');
-  const [bSec = '0', bFrac = ''] = b.split('.');
-  const secDiff = BigInt(aSec) - BigInt(bSec);
-  if (secDiff !== ZERO) return secDiff < ZERO ? -1 : 1;
-  const width = Math.max(aFrac.length, bFrac.length);
-  const fracDiff =
-    BigInt(aFrac.padEnd(width, '0') || '0') -
-    BigInt(bFrac.padEnd(width, '0') || '0');
-  if (fracDiff === ZERO) return 0;
-  return fracDiff < ZERO ? -1 : 1;
 }
 
 /**

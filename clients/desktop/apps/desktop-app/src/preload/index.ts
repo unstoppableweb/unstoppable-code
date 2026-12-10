@@ -6250,6 +6250,22 @@ const canopyApi: CanopyApi = {
   },
   accountOrganizationSettings:
     createAccountOrganizationSettingsApi(ipcRenderer),
+  organizationSuggestedBots: {
+    list: () => ipcRenderer.invoke(IPC_CHANNELS.organizationSuggestedBotsList),
+    onChanged: (callback) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        view: Parameters<typeof callback>[0],
+      ): void => callback(view);
+      ipcRenderer.on(IPC_CHANNELS.organizationSuggestedBotsChanged, handler);
+      return () => {
+        ipcRenderer.removeListener(
+          IPC_CHANNELS.organizationSuggestedBotsChanged,
+          handler,
+        );
+      };
+    },
+  },
   recommendedConnectors: {
     list: (
       request: RecommendedConnectorsListRequest,
@@ -6570,6 +6586,8 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.botsMigrateLegacyTask, request),
     migrationState: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsLegacyTaskMigrationState, request),
+    pendingMigrations: () =>
+      ipcRenderer.invoke(IPC_CHANNELS.botsLegacyTaskMigrations),
     edit: (request) => ipcRenderer.invoke(IPC_CHANNELS.botsEdit, request),
     delete: (request) => ipcRenderer.invoke(IPC_CHANNELS.botsDelete, request),
     loadSettings: (request) =>
@@ -6585,6 +6603,11 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.botsSharePublish, request),
     shareStop: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsShareStop, request),
+    // CAN-9527: Add a shared Bot; main admits only this computer's own windows.
+    shareInspectImport: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botsShareInspectImport, request),
+    shareImport: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botsShareImport, request),
   },
   // CAN-8133: main admits only this computer's own app windows.
   botProposals: {

@@ -39,6 +39,7 @@ export {
   type MigrateToBotDialogControls,
   type MigrateToBotDialogProps,
   type MigrateToBotDialogView,
+  type MigrateToBotFailureReason,
   type MigrateToBotStatus,
   type MigrateToBotStep,
 } from './MigrateToBotDialog';
@@ -60,9 +61,12 @@ export {
   type BotProposalAutoApplySettingProps,
 } from './BotProposalAutoApplySetting';
 export {
+  BotPluginsSaveFailure,
   BotSettingsDialog,
   ReadOnlyBotSettingsDialog,
+  botPluginsFailureCopy,
   botSettingsFailureCopy,
+  type BotDeleteStopSharing,
   type BotSettingsDialogProps,
   type ReadOnlyBotSettingsDialogProps,
 } from './BotSettingsDialog';
@@ -74,3 +78,17 @@ export {
   BotsProjectUnpinMenuItems,
   type BotsProjectUnpinMenuItemsProps,
 } from './BotsProjectMenuItems';
+export {
+  BotShareIncludedList,
+  type BotShareExclusionRow,
+  type BotShareIncludedListProps,
+} from './share/BotShareIncludedList';
+export { BOT_SHARE_COPY } from './bots-copy';
+export type { BotArchiveStopSharing } from './BotArchiveDialog';
+export {
+  SharedBotPreview,
+  sharedBotNeededPlugins,
+  type SharedBotPreviewProps,
+  type SharedBotPreviewVariant,
+} from './share/SharedBotPreview';
+export { SHARED_BOT_PREVIEW_COPY } from './bots-copy';

@@ -15,6 +15,7 @@ import type {
 } from '@canopy/protocol/remote-control';
 import type { BotsClient } from './bots-client';
 import type { ChatWorkflowRunClient } from './workflow-runs-client';
+import type { SlackInterestTermsClient } from './slack-interest-terms-client';
 import type { RecommendedConnectorsClient } from './recommended-connectors-client';
 import type { WorkflowsPanelClient } from './workflows-panel-client';
 import type { OrchestratorSettingsDraftClient } from './orchestrator-settings';
@@ -1351,6 +1352,12 @@ export interface CanopyClient {
    * capability.
    */
   readonly workflowRuns?: ChatWorkflowRunClient;
+  /**
+   * An agent's Slack interest terms on the computer it runs on, for its Slack
+   * tab (CAN-9847). Present only where the host serves them, together with
+   * the `slackInterestTerms` capability.
+   */
+  readonly slackInterestTerms?: SlackInterestTermsClient;
   /**
    * The External agents pages' operations. Absent on hosts that do not
    * offer those pages; shared UI renders nothing for them when absent.

@@ -5,6 +5,7 @@ import {
   CanopyRequestMetadataSchema,
 } from '../../common';
 import { canopyJsonValueSchemaWithin } from '../../errors';
+import { boundedRecord } from '../../bounded-record';
 import {
   defineCanopyInstruction,
   defineCanopyInstructionRegistry,
@@ -30,6 +31,10 @@ const ID = z.string().min(1).max(512);
 export const DEFERRED_TOOLS_REQUEST_JSON_MAX_BYTES = 65_536;
 /** A chat's plugin selections: refs, collections and MCP auth preferences. */
 export const DEFERRED_TOOLS_SELECTIONS_JSON_MAX_BYTES = 1_048_576;
+/** The most top-level keys a request's tool input may hold (CAN-9223). */
+export const DEFERRED_TOOLS_REQUEST_MAX_ENTRIES = 1_000;
+/** The most top-level keys a request's plugin selections may hold (CAN-9223). */
+export const DEFERRED_TOOLS_SELECTIONS_MAX_ENTRIES = 1_000;
 
 /** A deferred tool input as a JSON object. */
 export const DeferredToolsJsonObjectSchema = z
@@ -90,15 +95,23 @@ export const DeferredToolsSessionSchema = z.strictObject({
   assistantMode: z
     .enum(['default', 'app-advisor', 'pipeline-editor'])
     .optional(),
-  pluginSelections: DeferredToolsSelectionsJsonSchema.optional(),
+  pluginSelections: boundedRecord(
+    DeferredToolsSelectionsJsonSchema,
+    DEFERRED_TOOLS_SELECTIONS_MAX_ENTRIES,
+  ).optional(),
 });
 export type DeferredToolsSession = z.output<typeof DeferredToolsSessionSchema>;
+
+const requestInput = boundedRecord(
+  DeferredToolsJsonObjectSchema,
+  DEFERRED_TOOLS_REQUEST_MAX_ENTRIES,
+);
 
 export const DeferredToolsSearchParamsSchema = z.strictObject({
   recipient: DeferredToolsRecipientSchema,
   session: DeferredToolsSessionSchema,
   /** SearchDeferredTools input, re-validated with the tool's schema. */
-  input: DeferredToolsJsonObjectSchema,
+  input: requestInput,
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 
@@ -106,7 +119,7 @@ export const DeferredToolsLoadParamsSchema = z.strictObject({
   recipient: DeferredToolsRecipientSchema,
   session: DeferredToolsSessionSchema,
   /** LoadDeferredTools input, re-validated with the tool's schema. */
-  input: DeferredToolsJsonObjectSchema,
+  input: requestInput,
   /** The provider's id for this tool call; the reload waits for its result. */
   toolCallId: ID.optional(),
   _meta: CanopyRequestMetadataSchema.extend({ idempotencyKey: ID }),

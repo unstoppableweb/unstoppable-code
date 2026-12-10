@@ -409,6 +409,12 @@ export async function updateSharedSkill(
         ...(request.expectedAudience
           ? { expectedAudience: request.expectedAudience }
           : {}),
+        ...(request.expectedCurrentPackageDigest === undefined
+          ? {}
+          : {
+              expectedCurrentPackageDigest:
+                request.expectedCurrentPackageDigest,
+            }),
       }),
       headers: PACKAGE_HEADERS,
     },

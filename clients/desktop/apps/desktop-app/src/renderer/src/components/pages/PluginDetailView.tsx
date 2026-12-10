@@ -49,7 +49,10 @@ import {
 } from '@/hooks/useMarketplaceList';
 import { useShareAccess } from '@/hooks/useShareAccess';
 import { usePluginMcpServerHealth } from '@/hooks/usePluginMcpServerHealth';
-import { useItemHarnessInstall } from '@/hooks/useItemHarnessInstall';
+import {
+  companionOutcomeNotice,
+  useItemHarnessInstall,
+} from '@/hooks/useItemHarnessInstall';
 import { useOfferedPluginHarnesses } from '@/hooks/useOfferedPluginHarnesses';
 import { useCustomizeDiscoveryEnabled } from '@canopy/ui-app/customize-discovery';
 import { computePluginShareableRef } from '@/hooks/useUnifiedTableData';
@@ -60,7 +63,6 @@ import {
 } from '../../lib/pluginInstallStatus';
 import type { MarketplaceShareAction } from '@canopy/ui-shared/lib';
 import { officialMarketplaceProvider } from '@canopy/ui-shared/lib/unified-plugin-entry';
-import { formatDate } from '../../lib/format';
 import { installDesktopCustomizeTelemetry } from '../../lib/customizeTelemetry';
 
 // Customize analytics (CAN-6806); no visible effect.
@@ -179,6 +181,9 @@ export function PluginDetailView({
   // One Add for every harness (CAN-6816): New Customize only.
   const installForHarnesses = useItemHarnessInstall();
   const [harnessInstallNotice, setHarnessInstallNotice] = useState('');
+  // What the last Add did with each native copy it selected (CAN-9832).
+  const [companionNotice, setCompanionNotice] =
+    useState<ReturnType<typeof companionOutcomeNotice>>(undefined);
   // The plugin as this page last rendered it: a change made while harness
   // discovery runs (Codex compatibility turned off, say) must survive the
   // record landing.
@@ -192,8 +197,10 @@ export function PluginDetailView({
     };
   }, []);
   const runHarnessInstalls = useCallback(
-    (installed: PluginInfo): Promise<void> =>
-      installForHarnesses(
+    (installed: PluginInfo): Promise<void> => {
+      // Each Add reports its own copies; an earlier Add's notice goes.
+      setCompanionNotice(undefined);
+      return installForHarnesses(
         {
           kind: 'plugin',
           marketplaceId: installed.marketplaceId,
@@ -205,6 +212,8 @@ export function PluginDetailView({
         // plugin's current row, so a record landing after this page closed
         // never replaces a newer row. While this page still shows the plugin,
         // its own copy gets the record too.
+        if (outcome.kind === 'recorded' && mountedRef.current)
+          setCompanionNotice(companionOutcomeNotice(outcome.companionOutcomes));
         if (outcome.kind === 'recorded' && outcome.record !== null) {
           applyHarnessInstallsToMarketplaceCaches(
             installed.marketplaceId,
@@ -223,7 +232,8 @@ export function PluginDetailView({
             });
         } else if (outcome.kind === 'failed')
           setHarnessInstallNotice(outcome.message);
-      }),
+      });
+    },
     [installForHarnesses, standIn],
   );
   const recordHarnessInstalls = useCallback(
@@ -520,7 +530,8 @@ export function PluginDetailView({
         // New Customize: Add's failures sit under Works with, not below
         // the page.
         worksWithNotice={
-          discoveryEnabled && (autoInstallError || harnessInstallNotice) ? (
+          discoveryEnabled &&
+          (autoInstallError || harnessInstallNotice || companionNotice) ? (
             <div className="flex flex-col gap-1 text-s">
               {autoInstallError && (
                 <DetailFactError
@@ -534,6 +545,21 @@ export function PluginDetailView({
                   tone="attention"
                   testId="plugin-detail-harness-install-error"
                 />
+              )}
+              {companionNotice?.failed === true && (
+                <DetailFactError
+                  error={companionNotice.text}
+                  tone="attention"
+                  testId="plugin-detail-companion-install-notice"
+                />
+              )}
+              {companionNotice?.failed === false && (
+                <p
+                  className="text-fg-secondary"
+                  data-testid="plugin-detail-companion-install-notice"
+                >
+                  {companionNotice.text}
+                </p>
               )}
             </div>
           ) : undefined
@@ -550,7 +576,6 @@ export function PluginDetailView({
         loading={autoInstalling}
         brandName={brandText.appName}
         compatibilityError={compatibilityError}
-        formatDate={formatDate}
       />
       {autoInstallError && !discoveryEnabled && (
         <Notice

@@ -30,6 +30,8 @@ export type {
 export * from './workflows-panel-client';
 export * from './bots-client';
 export * from './workflow-runs-client';
+export * from './slack-interest-terms-client';
+export * from './keyed-reads';
 export * from './recommended-connectors-client';
 export * from './orchestrator-settings';
 export * from './unsupported-operation';

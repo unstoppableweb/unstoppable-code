@@ -583,6 +583,11 @@ export async function dispatchLocalWorktreeChatMessage(
   canCommit?: ChatPairingCheck,
   /** Another device's send its decision passed (CAN-8210). */
   remoteSend = false,
+  /**
+   * Host-only (CAN-8505): start the turn now or refuse with
+   * `ChatTurnBusyError`; never wait in the chat's queue or a setup hold.
+   */
+  startNowOnly?: true,
 ): Promise<void> {
   assertChatPairingAuthorized(canCommit);
   if (
@@ -624,6 +629,11 @@ export async function dispatchLocalWorktreeChatMessage(
     // pending this judges every send to the worktree now, including one that
     // queues behind the held turn; dispatch checks again.
     if (waitForWorktreeGitSetup(prepared.projectId, prepared.worktreeId)) {
+      // A held send commits its prompt before it can start.
+      if (startNowOnly) {
+        const { ChatTurnBusyError } = await import('./chat-queue-service');
+        throw new ChatTurnBusyError();
+      }
       await assertTurnAuthDependencies({
         target: {
           projectId: prepared.projectId,
@@ -652,9 +662,10 @@ export async function dispatchLocalWorktreeChatMessage(
         if (canCommit) immediateSendPairingGuards.set(prepared, canCommit);
         try {
           // A queued row keeps the sender's pairing check (CAN-7877).
-          await (canCommit
+          await (canCommit || startNowOnly
             ? getChatQueueService().submit(prepared, 'desktop', undefined, {
-                canCommit,
+                ...(canCommit ? { canCommit } : {}),
+                ...(startNowOnly ? { startNowOnly } : {}),
               })
             : getChatQueueService().submit(prepared, 'desktop'));
         } finally {

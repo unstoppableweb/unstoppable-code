@@ -65,15 +65,23 @@ import {
   registerBotProposalHandlers,
 } from './ipc/bot-proposals';
 import { isBotsExperimentEnabled } from './bots/gate';
-import { registerBotCreateHandler } from './ipc/bot-create';
+import {
+  createBotAsPerson,
+  registerBotCreateHandler,
+  type BotCreateDependencies,
+} from './ipc/bot-create';
 import { registerLegacyTaskMigrationHandler } from './ipc/bot-legacy-task-migration';
 import { registerBotSettingsHandlers } from './ipc/bot-settings';
-import { registerBotShareHandlers } from './ipc/bot-share';
+import {
+  registerBotShareHandlers,
+  registerBotShareImportHandlers,
+} from './ipc/bot-share';
 import {
   botShareClient,
   botShareWebUrl,
   resolveBotShareCredential,
 } from './bots/share/bot-share-client';
+import type { SharedBotImporter } from './bots/share/import-shared-bot';
 import {
   getBotProposalNoticeDelivery,
   getBotProposalService,
@@ -334,6 +342,8 @@ import {
 } from './agents/codex-gateway-proxy-service';
 import { shutdownDelegationLifecycle } from './agents/delegation/lifecycle';
 import { startNativeAccountChangeTracking } from './agents/native-account-change';
+import { startProviderUsageLock } from './agents/provider-usage-lock';
+import { startAppBotRunUsageResume } from './pipelines/bot-run-usage-resume';
 import { getRoutedSessionPressureSnapshot } from './agents/session-event-router';
 import {
   applyE2eIngestedLiveBackgroundTaskEvent,
@@ -1079,6 +1089,8 @@ let childToolsSettlement: ReturnType<typeof startChildToolsSettlement> | null =
 let disposeProviderPluginBackfill: (() => void) | null = null;
 let disposeCloudReachBack: (() => void) | null = null;
 let disposeNativeAccountChangeTracking: (() => void) | null = null;
+let disposeProviderUsageLock: (() => void) | null = null;
+let disposeBotRunUsageResume: (() => void) | null = null;
 let disposeProviderAccountConnectTelemetry: (() => void) | null = null;
 let aiGatewayModelCatalogService: AiGatewayModelCatalogService | null = null;
 let startupUnlocked = false;
@@ -2306,6 +2318,13 @@ function unlockStartupWork(): void {
       clearAiCreditsRoutingModeCache();
     },
   });
+  // One app-wide usage-limit lock per provider with one check every five
+  // minutes while a limit is on (CAN-9814). It resumes a saved schedule.
+  disposeProviderUsageLock ??= startProviderUsageLock();
+  // A Bot workflow run paused on a usage limit resumes once its provider
+  // clears (CAN-9815). Attached right after the lock starts, before any
+  // release can happen.
+  disposeBotRunUsageResume ??= startAppBotRunUsageResume(getMainWindow);
 }
 
 function getAppAdvisorWindow(): BrowserWindow | null {
@@ -2501,6 +2520,10 @@ async function cleanupRuntimeResources(
     disposeCloudReachBack = null;
     disposeNativeAccountChangeTracking?.();
     disposeNativeAccountChangeTracking = null;
+    disposeBotRunUsageResume?.();
+    disposeBotRunUsageResume = null;
+    disposeProviderUsageLock?.();
+    disposeProviderUsageLock = null;
     disposeProviderAccountConnectTelemetry?.();
     disposeProviderAccountConnectTelemetry = null;
     setAiGatewayCatalogRetryHandler(undefined);
@@ -7389,6 +7412,45 @@ void app.whenReady().then(async (): Promise<void> => {
     client: botShareClient,
     webUrl: botShareWebUrl,
   });
+  let sharedBotImporter: Promise<SharedBotImporter> | null = null;
+  registerBotShareImportHandlers({
+    isTrustedSender: (event) =>
+      isLocalAppWindowSender(event, {
+        getAppWindows: () => [getMainWindow(), getAppAdvisorRendererSurface()],
+        resolveRemoteBridgeSender,
+        packagedRendererUrls: rendererOrigin.trustedRendererPageUrls(),
+        devServerUrl: is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined,
+      }),
+    // Loaded on first use, and kept: it serializes imports per share.
+    importer: () =>
+      (sharedBotImporter ??= import('./bots/share/main-bot-share-import').then(
+        ({ createMainSharedBotImporter }) => {
+          const person: BotCreateDependencies = {
+            runtime: getDesktopCanopyRuntime,
+            readInstructions: async (botId) =>
+              (await import('./bots/bot-home')).readBotInstructions(botId),
+            saveInstructions: async (botId, request) =>
+              (await import('./bots/bot-home')).saveBotInstructions(
+                botId,
+                request,
+              ),
+          };
+          // The importer saves the instructions itself, after its account
+          // check (Rule I), so its create carries none.
+          return createMainSharedBotImporter({
+            createBot: (request) =>
+              createBotAsPerson(person, request, 'bots.import'),
+            readInstructions: person.readInstructions,
+            saveInstructions: person.saveInstructions,
+            // Rule P: the pending import goes only once these are on disk.
+            flushInstructions: async (botId) =>
+              (await import('./bots/bot-home')).flushBotInstructionsDurably(
+                botId,
+              ),
+          });
+        },
+      )),
+  });
   registerLegacyTaskMigrationHandler({
     isTrustedSender: (event) =>
       isLocalAppWindowSender(event, {
@@ -7405,6 +7467,10 @@ void app.whenReady().then(async (): Promise<void> => {
       (
         await import('./bots/legacy-task-migration')
       ).readLegacyTaskMigrationJournal(taskId),
+    listJournals: async () =>
+      (
+        await import('./bots/legacy-task-migration')
+      ).listLegacyTaskMigrationJournals(),
   });
   registerBotSettingsHandlers({
     isTrustedSender: (event) =>

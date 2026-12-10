@@ -59,7 +59,7 @@ export type ButtonVariant =
  */
 export type ButtonLinkVariant = 'link';
 
-export type ButtonSize = 'sm' | 'md' | 'lg' | 'compact' | 'field';
+export type ButtonSize = 'xs' | 'sm' | 'md' | 'lg' | 'compact' | 'field';
 
 interface BusyButtonAppearanceProps {
   /**
@@ -254,12 +254,6 @@ interface LinkButtonProps
   railPlacement?: undefined;
 }
 
-type CostRowButtonVariant = 'cost-row-stack' | 'cost-row-inline';
-
-type CostRowButtonProps = Omit<LinkButtonProps, 'variant'> & {
-  variant: CostRowButtonVariant;
-};
-
 /**
  * `Button` with an `href`: navigation that looks like a button. It renders an
  * `<a>`, so middle-click, open in new tab and copy link keep working, and an
@@ -270,10 +264,7 @@ export type ButtonHrefProps = ButtonLinkProps & {
   ref?: Ref<HTMLAnchorElement>;
 };
 
-export type ButtonProps =
-  | CapsuleButtonProps
-  | LinkButtonProps
-  | CostRowButtonProps;
+export type ButtonProps = CapsuleButtonProps | LinkButtonProps;
 
 /** `Button` without an `href`: an action. */
 export type ButtonActionProps = ButtonProps & {
@@ -382,6 +373,7 @@ const LINK_CLASS_NAME =
 // Shape and label size belong to the size, so the pill and the field
 // rectangle never carry each other's radius or type.
 const SIZE_CLASS_NAMES: Record<ButtonSize, string> = {
+  xs: 'h-6 text-xs',
   sm: 'h-7 text-s',
   md: 'h-8 text-s',
   lg: 'h-9 text-s',
@@ -395,6 +387,7 @@ const SIZE_CLASS_NAMES: Record<ButtonSize, string> = {
  * a `TextInput` of the same height beside it (Daniil, 2026-11-26).
  */
 const SIZE_WEIGHT_CLASS_NAMES: Record<ButtonSize, string> = {
+  xs: 'font-medium',
   sm: 'font-medium',
   md: 'font-medium',
   lg: 'font-medium',
@@ -403,6 +396,7 @@ const SIZE_WEIGHT_CLASS_NAMES: Record<ButtonSize, string> = {
 };
 
 const SIZE_RADIUS_CLASS_NAMES: Record<ButtonSize, string> = {
+  xs: 'rounded-full',
   sm: 'rounded-full',
   md: 'rounded-full',
   lg: 'rounded-full',
@@ -420,6 +414,7 @@ const SIZE_RADIUS_CLASS_NAMES: Record<ButtonSize, string> = {
 // every button, and sideways too for an icon-only one. `touchArea="contained"`
 // leaves both out.
 const COARSE_HIT_Y_CLASS_NAMES: Record<ButtonSize, string> = {
+  xs: 'pointer-coarse:before:-inset-y-2.5',
   sm: 'pointer-coarse:before:-inset-y-2',
   md: 'pointer-coarse:before:-inset-y-1.5',
   lg: 'pointer-coarse:before:-inset-y-1',
@@ -428,6 +423,7 @@ const COARSE_HIT_Y_CLASS_NAMES: Record<ButtonSize, string> = {
 };
 
 const COARSE_HIT_X_CLASS_NAMES: Record<ButtonSize, string> = {
+  xs: 'pointer-coarse:before:-inset-x-2.5',
   sm: 'pointer-coarse:before:-inset-x-2',
   md: 'pointer-coarse:before:-inset-x-1.5',
   lg: 'pointer-coarse:before:-inset-x-1',
@@ -441,6 +437,7 @@ const COARSE_LINK_HIT_CLASS_NAME =
 // A pill's round ends eat into its side padding, so the small pill gets the
 // same 12px as `md` (Daniil, 2026-12-01: 10px read as about 6).
 const LABEL_SIZE_CLASS_NAMES: Record<ButtonSize, string> = {
+  xs: 'px-2',
   sm: 'px-3',
   md: 'px-3',
   lg: 'px-4',
@@ -459,6 +456,7 @@ const LEADING_ICON_SIZE_CLASS_NAMES: Record<ButtonSize, string> = {
 // from the top and bottom ((height - 18px chip) / 2), so the chip's capsule
 // stays concentric with the button's end cap.
 const SHORTCUT_END_PADDING_CLASS_NAMES: Record<ButtonSize, string> = {
+  xs: 'pr-0.75',
   sm: 'pr-1.25',
   md: 'pr-1.75',
   lg: 'pr-2.25',
@@ -467,6 +465,8 @@ const SHORTCUT_END_PADDING_CLASS_NAMES: Record<ButtonSize, string> = {
 };
 
 const ICON_ONLY_SIZE_CLASS_NAMES: Record<ButtonSize, string> = {
+  // The 24px button holds a 14px glyph, whatever size its caller drew.
+  xs: 'w-6 px-0 [&_svg]:size-3.5',
   sm: 'w-7 px-0',
   md: 'w-8 px-0',
   lg: 'w-9 px-0',
@@ -578,7 +578,7 @@ export function buttonClassName({
   stateFill = true,
   className = '',
 }: {
-  variant?: ButtonVariant | ButtonLinkVariant | CostRowButtonVariant;
+  variant?: ButtonVariant | ButtonLinkVariant;
   size?: ButtonSize;
   multiline?: boolean;
   iconOnly?: boolean;
@@ -593,11 +593,6 @@ export function buttonClassName({
   stateFill?: boolean;
   className?: string;
 } = {}): string {
-  if (variant === 'cost-row-stack' || variant === 'cost-row-inline') {
-    const layout =
-      variant === 'cost-row-stack' ? 'flex-col gap-1.5' : 'items-center gap-3';
-    return `flex w-full rounded-md px-2 py-2 text-left text-xs pointer-coarse:min-h-11 ${layout} focus-ring transition-colors hover:bg-subtle ${className}`;
-  }
   if (variant === 'link') {
     const touch =
       touchArea === 'expanded'
@@ -872,7 +867,7 @@ export function renderActionButton(
         touchArea,
         ...(stateFill === undefined ? {} : { stateFill }),
         className: fillRow
-          ? `${FILL_ROW_CLASS_NAME} ${shownVariant === 'link' || shownVariant === 'cost-row-stack' || shownVariant === 'cost-row-inline' ? '' : FILL_ROW_HOVER_CLASS_NAMES[shownVariant]} ${placementClassName}`
+          ? `${FILL_ROW_CLASS_NAME} ${shownVariant === 'link' ? '' : FILL_ROW_HOVER_CLASS_NAMES[shownVariant]} ${placementClassName}`
           : placementClassName,
       })}
       style={fillRow ? { ...FILL_ROW_STYLE, ...style } : style}

@@ -2711,6 +2711,10 @@ once
 Version: 1.4.0
 License: ISC
 
+openpgp
+Version: 6.3.2
+License: LGPL-3.0+
+
 option
 Version: 0.2.4
 License: BSD-2-Clause

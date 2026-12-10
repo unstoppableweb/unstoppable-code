@@ -47,6 +47,10 @@ export const REMOTE_IPC_CHANNELS = {
   botsArchive: 'bots:archive',
   botsArchiveProgress: 'bots:archive-progress',
   botsUnarchive: 'bots:unarchive',
+  // CAN-9847: an agent's Slack interest terms and the removal of one, for a
+  // host that announces `slackInterestTerms`.
+  slackInterestListTerms: 'slack-interest:list-terms',
+  slackInterestRemoveTerm: 'slack-interest:remove-term',
   // The fixed sign-in commands' text stream (no resize: see the browser
   // sign-in policy in `./browser-arguments`).
   authTerminalExit: 'auth-terminal:exit',

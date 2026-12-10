@@ -4,22 +4,17 @@ import {
   CheckStatusBadge,
   ReviewStatusBadge,
   TextLink,
-  OrganizationFeedActivityMark,
-  OrganizationFeedCard,
   Surface,
 } from '@canopy/ui-shared/components';
 import { Badge } from '@canopy/ui-shared/primitives/Badge';
 import {
-  createContext,
   memo,
   useCallback,
-  useContext,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type JSX,
-  type ReactNode,
 } from 'react';
 import {
   Stack,
@@ -30,19 +25,14 @@ import {
   Markdown,
   DocumentProse,
   Skeleton,
-  Tooltip,
-  useCopyToClipboard,
 } from '@canopy/ui-shared/components';
 import {
   AlertTriangle,
   Bot,
-  Check,
-  ClipboardCheck,
   ExternalLink,
   GitMerge,
   GitPullRequest,
   History,
-  Link2,
   ListChecks,
   MessageSquare,
   ShareIcon,
@@ -53,33 +43,33 @@ import type {
   FeedItem,
   PipelineRunFeedItem,
   PlanApprovedFeedItem,
-  PlanSharedFeedItem,
   PlanUpdatedFeedItem,
   PrMergedFeedItem,
   PrOpenedFeedItem,
   RunFailedFeedItem,
   RunSharedFeedItem,
-  WorktreeStartedFeedItem,
   WorktreeSummaryHistoryEntry,
   WorktreeUpdatedFeedItem,
 } from '@canopy/protocol';
 import type { OrganizationMember } from '@canopy/protocol/settings/organization';
-import {
-  SettingsLink,
-  useSettingsClient,
-  useSettingsHost,
-  useSettingsPrivacy,
-} from '../host';
+import { SettingsLink, useSettingsClient } from '../host';
 import { getWorktreeSummaryHistory } from './team-api';
 import {
-  formatActor,
   formatCostUsd,
   formatDurationMs,
   formatRelativeTime,
   formatTokens,
 } from './feed-format';
-import { MemberAvatar } from './MemberAvatar';
-import { memberProfileHref } from './profile-links';
+import {
+  FeedCardShell,
+  MetaRow,
+  PlanSharedCard,
+  WorktreeStartedCard,
+  type TypedCardProps,
+} from './team-feed-card-shell';
+
+// Web's `components/team/team-feed-cards` re-exports the provider from here.
+export { FeedActorProfileLinksProvider } from './team-feed-card-shell';
 
 /**
  * A pull request's check and review states as the shared badges, the ones
@@ -115,14 +105,6 @@ function feedReviewStatus(
 ): 'approved' | 'changes-requested' | 'pending' | undefined {
   return status === null ? undefined : FEED_REVIEW_STATUS[status];
 }
-
-/**
- * Whether feed actors link to their organization member profile. A personal
- * organization has no member profiles, so its feed renders actors as text.
- */
-const FeedActorProfileLinksContext = createContext(true);
-export const FeedActorProfileLinksProvider =
-  FeedActorProfileLinksContext.Provider;
 
 interface FeedItemCardProps {
   item: FeedItem;
@@ -260,213 +242,6 @@ function FeedItemCardImpl({
 export const FeedItemCard = memo(FeedItemCardImpl);
 FeedItemCard.displayName = 'FeedItemCard';
 
-// ---------------------------------------------------------------------------
-// Shared chrome.
-// ---------------------------------------------------------------------------
-
-/** Joins class names, dropping empty ones so no stray whitespace appears. */
-function joinClassNames(...classNames: readonly string[]): string {
-  return classNames.filter((className) => className !== '').join(' ');
-}
-
-interface FeedCardShellProps {
-  item: FeedItem;
-  orgId: string;
-  highlighted: boolean;
-  icon: JSX.Element;
-  /** Resolved org member for the actor, when available (drives the avatar). */
-  member?: OrganizationMember | null;
-  /** The bold lead line, e.g. "merged PR #42". */
-  title: ReactNode;
-  /** Optional internal route rendered next to the title. */
-  internalLink?: { href: string; label: string };
-  /** Optional external link rendered next to the title. */
-  externalLink?: { href: string; label: string };
-  /** Emphasized treatment for notification-worthy items (run failures). */
-  tone?: 'default' | 'danger';
-  children?: ReactNode;
-}
-
-function FeedCardShell({
-  item,
-  orgId,
-  highlighted,
-  icon,
-  member = null,
-  title,
-  internalLink,
-  externalLink,
-  tone = 'default',
-  children,
-}: FeedCardShellProps): JSX.Element {
-  const actorLinked =
-    useContext(FeedActorProfileLinksContext) && item.actor.displayName !== null;
-  const { blockClassName } = useSettingsPrivacy();
-  return (
-    <OrganizationFeedCard
-      tone={tone}
-      highlighted={highlighted}
-      id={`feed-item-${item.id}`}
-      data-testid="feed-item"
-      data-feed-item-id={item.id}
-      data-feed-item-type={item.type}
-    >
-      <div className="flex items-start gap-3">
-        <span
-          className={joinClassNames('relative mt-0.5 shrink-0', blockClassName)}
-          data-testid="feed-item-avatar"
-        >
-          {actorLinked ? (
-            <SettingsLink
-              href={memberProfileHref(orgId, item.actor.userId)}
-              data-testid="feed-actor-avatar-link"
-              aria-label={`View ${formatActor(item.actor)}'s profile`}
-              className="block rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-line-focus"
-            >
-              <MemberAvatar
-                name={member?.name ?? item.actor.displayName ?? ''}
-                image={member?.image ?? null}
-                size="lg"
-              />
-            </SettingsLink>
-          ) : (
-            <MemberAvatar
-              name={member?.name ?? item.actor.displayName ?? ''}
-              image={member?.image ?? null}
-              size="lg"
-            />
-          )}
-          <OrganizationFeedActivityMark tone={tone}>
-            {icon}
-          </OrganizationFeedActivityMark>
-        </span>
-        <div className="flex min-w-0 flex-1 flex-col gap-2">
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-s">
-            {actorLinked ? (
-              <SettingsLink
-                href={memberProfileHref(orgId, item.actor.userId)}
-                data-testid="feed-actor-link"
-                className={joinClassNames(
-                  'font-medium fg-primary hover:underline',
-                  blockClassName,
-                )}
-              >
-                {formatActor(item.actor)}
-              </SettingsLink>
-            ) : (
-              <span
-                className={joinClassNames(
-                  'font-medium fg-primary',
-                  blockClassName,
-                )}
-              >
-                {formatActor(item.actor)}
-              </span>
-            )}
-            <span className={joinClassNames('fg-primary', blockClassName)}>
-              {title}
-            </span>
-            {internalLink && (
-              <SettingsLink
-                href={internalLink.href}
-                className="inline-flex items-center gap-1 fg-accent hover:underline"
-              >
-                {internalLink.label}
-              </SettingsLink>
-            )}
-            {externalLink && (
-              <TextLink
-                href={externalLink.href}
-                target="_blank"
-                rel="noreferrer"
-                withIcon
-              >
-                {externalLink.label}
-                <ExternalLink size={12} />
-              </TextLink>
-            )}
-          </div>
-          {children && (
-            <div
-              className={joinClassNames('text-s fg-secondary', blockClassName)}
-            >
-              {children}
-            </div>
-          )}
-        </div>
-        <div className="flex shrink-0 flex-col items-end gap-1">
-          <time className="text-xs fg-secondary" dateTime={item.occurredAt}>
-            {formatRelativeTime(item.occurredAt)}
-          </time>
-          <CopyPermalinkButton orgId={orgId} itemId={item.id} />
-        </div>
-      </div>
-    </OrganizationFeedCard>
-  );
-}
-
-interface CopyPermalinkButtonProps {
-  orgId: string;
-  itemId: string;
-}
-
-function CopyPermalinkButton({
-  orgId,
-  itemId,
-}: CopyPermalinkButtonProps): JSX.Element {
-  const { copied, copy: copyText } = useCopyToClipboard();
-  const host = useSettingsHost();
-
-  const copy = async (): Promise<void> => {
-    // Permalinks always name the web feed, even when copied from desktop.
-    const origin = host.webOrigin();
-    // A rejected write (permissions / insecure context) stays quiet.
-    await copyText(
-      `${origin}/organization/${orgId}/feed/${encodeURIComponent(itemId)}`,
-    );
-  };
-
-  // The same capsule in both states, so focus stays on it: the circle with
-  // the link glyph, then the labelled "Copied" confirmation. One tooltip
-  // wraps both, so swapping them keeps the wrapper and focus; it stays quiet
-  // while "Copied" shows.
-  return (
-    <Tooltip label="Copy link to this activity" suppressed={copied}>
-      {copied ? (
-        <Button
-          variant="secondary"
-          size="compact"
-          onClick={() => void copy()}
-          data-testid="feed-item-copy-link"
-          aria-label="Copy link to this activity"
-        >
-          <ClipboardCheck size={13} />
-          Copied
-        </Button>
-      ) : (
-        <Button
-          variant="ghost"
-          size="compact"
-          iconOnly
-          onClick={() => void copy()}
-          data-testid="feed-item-copy-link"
-          aria-label="Copy link to this activity"
-        >
-          <Link2 size={13} />
-        </Button>
-      )}
-    </Tooltip>
-  );
-}
-
-function MetaRow({ children }: { children: ReactNode }): JSX.Element {
-  return (
-    <div className="flex flex-wrap items-center gap-1.5 text-xs fg-secondary">
-      {children}
-    </div>
-  );
-}
-
 // Resolve the destination for a merged-PR plan chip. A shared plan takes
 // precedence over an implemented plan; a plan with neither id renders as a
 // plain, non-linked chip.
@@ -481,15 +256,9 @@ function planChipHref(item: PrMergedFeedItem): string | null {
 }
 
 // ---------------------------------------------------------------------------
-// Per-type cards.
+// Per-type cards. The chrome and the plain cards live in
+// `team-feed-card-shell`.
 // ---------------------------------------------------------------------------
-
-interface TypedCardProps<T extends FeedItem> {
-  item: T;
-  orgId: string;
-  highlighted: boolean;
-  member?: OrganizationMember | null;
-}
 
 function PrOpenedCard({
   item,
@@ -660,30 +429,6 @@ function PlanApprovedCard({
   );
 }
 
-function PlanSharedCard({
-  item,
-  orgId,
-  highlighted,
-  member,
-}: TypedCardProps<PlanSharedFeedItem>): JSX.Element {
-  return (
-    <FeedCardShell
-      item={item}
-      orgId={orgId}
-      highlighted={highlighted}
-      member={member}
-      icon={<ShareIcon size={16} />}
-      title="shared a plan"
-      internalLink={{
-        href: `/plans/${encodeURIComponent(item.sharedPlanId)}`,
-        label: 'View plan',
-      }}
-    >
-      <p className="font-medium fg-primary">{item.title}</p>
-    </FeedCardShell>
-  );
-}
-
 function PlanUpdatedCard({
   item,
   orgId,
@@ -751,35 +496,6 @@ function RunSharedCard({
           {cost && <span>{cost}</span>}
         </MetaRow>
       </Stack>
-    </FeedCardShell>
-  );
-}
-
-function WorktreeStartedCard({
-  item,
-  orgId,
-  highlighted,
-  member,
-}: TypedCardProps<WorktreeStartedFeedItem>): JSX.Element {
-  return (
-    <FeedCardShell
-      item={item}
-      orgId={orgId}
-      highlighted={highlighted}
-      member={member}
-      icon={<Check size={16} />}
-      title={
-        item.workspaceName ? (
-          <>
-            started work in{' '}
-            <span className="font-medium fg-primary">{item.workspaceName}</span>
-          </>
-        ) : (
-          'started a new worktree'
-        )
-      }
-    >
-      <p className="truncate font-mono text-xs">{item.branchName}</p>
     </FeedCardShell>
   );
 }

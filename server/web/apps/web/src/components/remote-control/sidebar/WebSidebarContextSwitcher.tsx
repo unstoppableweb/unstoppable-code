@@ -1,7 +1,7 @@
 'use client';
 
 import { type JSX } from 'react';
-import { useRouter } from 'next/navigation';
+import { usePathname, useRouter } from 'next/navigation';
 import type {
   WorkspaceContext,
   WorkspaceContextOrganization,
@@ -63,12 +63,14 @@ export function WebSidebarContextSwitcher({
   onSignIn,
 }: WebSidebarContextSwitcherProps): JSX.Element {
   const router = useRouter();
+  const pathname = usePathname();
   const {
     accountId,
     workspaceContext,
     setWorkspaceContext,
     personalOrganizationId,
     organizationDigestsEnabled = false,
+    personalDigestsEnabled = false,
   } = useWorkspaceContextOrganizations();
   const teamDialogs = useWebTeamDialogs({
     accountKey: accountId === null ? null : String(accountId),
@@ -113,6 +115,8 @@ export function WebSidebarContextSwitcher({
           personalOrganizationId,
           creditsVisible,
           digestsVisible: organizationDigestsEnabled,
+          personalDigestsVisible: personalDigestsEnabled,
+          currentPath: pathname,
           onOpenPath: (path): void => router.push(path),
           onCreateTeam: teamDialogs.openCreateTeam,
           onInviteToTeam: teamDialogs.openInvite,

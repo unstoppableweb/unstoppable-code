@@ -54,6 +54,7 @@ import {
   SHARED_WITH_ME_TASK_REVISION,
   SHARING_READ_GRANT,
   VOICE_TURN_GRANT,
+  SLACK_INTEREST_PROFILE_GRANT,
   WORKER_GIT_COMMIT_SCHEMA_REVISION,
   WORKER_GIT_DIFF_SCHEMA_REVISION,
 } from '@canopy/protocol/canopy-core';
@@ -98,6 +99,7 @@ import { WEB_CORE_ORGANIZATION_TRANSCRIPT_OPERATIONS } from '@/lib/web-core/orga
 import { WEB_CORE_SHARING_OPERATIONS } from '@/lib/web-core/sharing';
 import { WEB_CORE_SHARED_ARTIFACT_OPERATIONS } from '@/lib/web-core/shared-artifacts';
 import { WEB_CORE_VOICE_TURN_OPERATIONS } from '@/lib/web-core/voice-turn-credentials';
+import { WEB_CORE_SLACK_INTEREST_PROFILE_OPERATIONS } from '@/lib/web-core/slack-interest-profile';
 import { WEB_CORE_OPERATION_OPERATIONS } from '@/lib/web-core/operation-get';
 import { WEB_CORE_PULL_REQUEST_OPERATIONS } from '@/lib/web-core/pull-requests';
 import type { WebCoreDomainOperation } from '@/lib/web-core/operations';
@@ -237,6 +239,9 @@ export const WEB_CORE_HANDLERS: Readonly<
   // Desktop keys only, behind `canopy-shared-phone-voice-calls` and the TURN
   // host and secret through `available` (voice-turn-credentials.ts).
   ...WEB_CORE_VOICE_TURN_OPERATIONS,
+  // Desktop keys only, while Slack is configured, through `available`
+  // (slack-interest-profile.ts, CAN-9803).
+  ...WEB_CORE_SLACK_INTEREST_PROFILE_OPERATIONS,
 };
 
 // Read per call, so a test can register fixture operations.
@@ -312,6 +317,12 @@ export function webCoreGrants(
           // (desktop main), never a browser or agent session
           // (voice-turn-credentials.ts).
           ...(auth?.kind === 'desktop-key' ? [VOICE_TURN_GRANT] : []),
+          // A person's Slack interest profile: a desktop key only, the one
+          // caller (desktop main), never a browser or agent session
+          // (slack-interest-profile.ts, CAN-9803).
+          ...(auth?.kind === 'desktop-key'
+            ? [SLACK_INTEREST_PROFILE_GRANT]
+            : []),
           ...(auth?.kind === 'agent-chat'
             ? ['core.memory.read', 'core.memory.write']
             : []),

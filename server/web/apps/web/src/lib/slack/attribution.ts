@@ -180,13 +180,13 @@ function slackImageUrl(image: string | null): string | null {
 /**
  * The agent's label: "agent" for the Orchestrator (and a Bot with no name);
  * a named Bot's name with "bot" after it, unless the name already ends in
- * the word "bot".
+ * the word "bot" or "bots" ("Design bots" stays as written, CAN-9804).
  */
 function agentLabel(agent: ChannelPostAgent): string {
   if (agent.kind === 'orchestrator') return 'agent';
   const name = oneLine(agent.name);
   if (name === '') return 'agent';
-  return /\bbot$/i.test(name) ? name : `${name} bot`;
+  return /\bbots?$/i.test(name) ? name : `${name} bot`;
 }
 
 /**

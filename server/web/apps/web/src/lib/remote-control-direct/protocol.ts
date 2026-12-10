@@ -90,6 +90,8 @@ export const DirectComputerSchema = z.object({
   chatWorkflowRuns: z.boolean().optional(),
   /** It also serves a run agent's transcript by those ids (CAN-9286). */
   chatWorkflowAgentTranscripts: z.boolean().optional(),
+  /** It lists an agent's Slack interest terms and removes one (CAN-9847). */
+  slackInterestTerms: z.boolean().optional(),
   /** The computer takes a plan approval's revision guard (CAN-9483). */
   planApprovalRevision: z.boolean().optional(),
   /** The computer serves voice calls to this browser (CAN-8620). */
@@ -200,6 +202,29 @@ export const TabMessageSchema = z.discriminatedUnion('type', [
     deviceId: DeviceId,
     params: SecretRequestSettleParamsSchema,
   }),
+  /**
+   * Whether the computer's open session listed a core operation at a
+   * version, waiting for a session being opened (CAN-8398 4b-1).
+   */
+  z.object({
+    v,
+    type: z.literal('core-lists'),
+    id: Id,
+    deviceId: DeviceId,
+    operation: Channel,
+    version: z.number().int().positive(),
+  }),
+  /** A `core.call` on the computer's session, within `deadlineMs` (4b-1). */
+  z.object({
+    v,
+    type: z.literal('core-call'),
+    id: Id,
+    deviceId: DeviceId,
+    operation: Channel,
+    version: z.number().int().positive(),
+    params: z.unknown(),
+    deadlineMs: z.number().int().positive().max(120_000),
+  }),
   z.object({ v, type: z.literal('unsubscribe'), id: Id }),
   /** Stop waiting; the host-side effect, if any, is not undone. */
   z.object({ v, type: z.literal('cancel'), id: Id }),
@@ -215,7 +240,16 @@ export const TabMessageSchema = z.discriminatedUnion('type', [
 export type TabMessage = z.infer<typeof TabMessageSchema>;
 
 export const OwnerMessageSchema = z.discriminatedUnion('type', [
-  z.object({ v, type: z.literal('attached'), accountKey: z.string() }),
+  z.object({
+    v,
+    type: z.literal('attached'),
+    accountKey: z.string(),
+    /**
+     * This owner understands `core-lists` and `core-call` (CAN-8398 4b-1).
+     * An owner from an older build omits it and drops those messages.
+     */
+    coreCalls: z.literal(true).optional(),
+  }),
   z.object({ v, type: z.literal('state'), state: DirectStateSchema }),
   z.object({ v, type: z.literal('result'), id: Id, value: z.unknown() }),
   z.object({ v, type: z.literal('error'), id: Id, error: DirectErrorSchema }),

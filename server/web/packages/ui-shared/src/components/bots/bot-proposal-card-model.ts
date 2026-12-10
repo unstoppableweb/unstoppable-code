@@ -18,7 +18,14 @@ export type BotProposalCardRefusal =
   | 'invalid_input'
   | 'chat_archived'
   | 'instructions_changed'
-  | 'instructions_too_long';
+  | 'instructions_too_long'
+  | 'unknown_routine'
+  | 'not_own_routine'
+  | 'routine_changed'
+  | 'wake_check_secret'
+  | 'wake_check_invisible'
+  | 'wake_check_blank'
+  | 'wake_check_too_long';
 
 /** An instructions change: what it adds, replaces or removes (CAN-8696). */
 export type BotProposalCardInstructionsEdit =
@@ -31,7 +38,7 @@ export type BotProposalCardInstructionsEdit =
   | { readonly op: 'remove'; readonly find: string };
 
 export interface BotProposalCardSource {
-  readonly kind: 'create' | 'update' | 'instructions';
+  readonly kind: 'create' | 'update' | 'instructions' | 'wake_check';
   readonly state: 'open' | 'accepted' | 'declined' | 'expired';
   readonly botName: string | null;
   readonly name?: string;
@@ -239,6 +246,21 @@ const REFUSAL_MESSAGES: Record<BotProposalCardRefusal, string> = {
     "The Bot's instructions changed after the proposal was made, so it can't be applied as written. Ask for a new proposal.",
   instructions_too_long:
     'This change would make the instructions longer than 200,000 characters. Ask for a shorter change.',
+  // CAN-9816: a wake check's routine, and rule R: the screen at Apply.
+  unknown_routine:
+    'This routine was deleted or no longer runs on this computer, so there is nothing to change.',
+  not_own_routine:
+    'This routine no longer belongs to this Bot, so the Bot can no longer change its wake check.',
+  routine_changed:
+    'This routine or its wake check changed after the proposal was made. Ask for a new proposal.',
+  wake_check_secret:
+    "This wake check can't be applied because it may hold a secret. Ask for a new proposal.",
+  wake_check_invisible:
+    "This wake check can't be applied because it holds hidden characters. Ask for a new proposal.",
+  wake_check_blank:
+    "This wake check can't be applied because it is empty. To remove a wake check, ask for a proposal that removes it.",
+  wake_check_too_long:
+    "This wake check can't be applied because it is longer than 20,000 characters. Ask for a shorter one.",
 };
 
 /**

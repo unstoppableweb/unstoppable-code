@@ -1,4 +1,5 @@
 import {
+  CLOCK_BASE_DRIFT_MS,
   CoreCallResultSchema,
   HelloResultSchema,
   InvokeParamsSchema,
@@ -18,6 +19,7 @@ import {
   UnknownRemoteMethodError,
   UploadPutResultSchema,
   WEB_CONTROLLER_MIN_PROTOCOL_VERSION,
+  expiryOnHostClock,
   unknownMethodMessage,
   type BrowserRemoteIpcTransport,
   type ControllerKind,
@@ -30,6 +32,7 @@ import {
   type RemoteVersion,
   type SecretRequestSettleParams,
   type SecretRequestSettleResult,
+  type SessionClockBase,
 } from '@canopy/protocol/remote-control';
 import {
   HostUnsupportedError,
@@ -38,11 +41,6 @@ import {
 } from './errors';
 import { RpcClosedError, RpcPeer, RpcRemoteError } from './rpc-peer';
 import { defaultScheduler, type SchedulerPort } from './scheduler';
-import {
-  CLOCK_BASE_DRIFT_MS,
-  expiryOnHostClock,
-  type SessionClockBase,
-} from './session-clock';
 import type { RemoteSessionManager, SecureSession } from './session-manager';
 
 /** How this controller identifies itself in `session.hello`. */
@@ -61,6 +59,12 @@ export interface ControllerProfile {
    * A host that agrees lists exact branch catalogues and admits exact bases.
    */
   exactWorktreeBaseBranch?: boolean;
+  /**
+   * Declares `coreCalls` in hello: this controller reaches the operations
+   * the host lists over `core.call`, so the host refuses their channels
+   * (CAN-8398 4b-1).
+   */
+  coreCalls?: boolean;
 }
 
 /**
@@ -69,8 +73,9 @@ export interface ControllerProfile {
  * protocol and accepts any host from `WEB_CONTROLLER_MIN_PROTOCOL_VERSION`
  * up, so a desktop a release behind the web stays controllable. Host
  * features are checked separately (`assertHostSupportsController`). A
- * browser offers the exact worktree base-branch mode (CAN-7437); the hosted
- * agent keeps the legacy short-name catalogue.
+ * browser offers the exact worktree base-branch mode (CAN-7437) and lists
+ * directories over `core.call` (CAN-8398 4b-1); the hosted agent keeps the
+ * legacy short-name catalogue and the channels.
  */
 export function webControllerProfile(
   kind: Extract<ControllerKind, 'browser' | 'hosted'>,
@@ -80,7 +85,9 @@ export function webControllerProfile(
     kind,
     version: { protocolVersion: REMOTE_PROTOCOL_VERSION, appVersion },
     minVersion: WEB_CONTROLLER_MIN_PROTOCOL_VERSION,
-    ...(kind === 'browser' ? { exactWorktreeBaseBranch: true } : {}),
+    ...(kind === 'browser'
+      ? { exactWorktreeBaseBranch: true, coreCalls: true }
+      : {}),
   };
 }
 
@@ -149,6 +156,7 @@ export async function helloHost(
     ...(profile.exactWorktreeBaseBranch === true
       ? { exactWorktreeBaseBranch: true }
       : {}),
+    ...(profile.coreCalls === true ? { coreCalls: true } : {}),
     // This build parses `reason` in a secret-request.settle result.
     secretRequestSettleReason: true,
     // Its core calls carry an expiry on the host's clock (CAN-4182, 8398 4a).
@@ -498,6 +506,16 @@ export class RemoteControllerConnection {
       'not_connected',
       `"${channel}" was not sent: not connected.`,
     );
+  }
+
+  /**
+   * Whether the open session's hello listed `operation` at `version`, waiting
+   * for a session being opened. A caller decides by this, never after a
+   * refused call, whether to use `core.call` or its channel (CAN-8398 4b-1).
+   */
+  async listsCore(operation: string, version: number): Promise<boolean> {
+    await this.openRpc(REMOTE_METHODS.coreCall);
+    return this.helloValue?.coreOperations?.[operation] === version;
   }
 
   /**

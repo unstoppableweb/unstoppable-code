@@ -46,6 +46,7 @@ function accountRoutePath(route: AccountSettingsRoute): string {
     case 'delegation':
     case 'security':
     case 'model-providers':
+    case 'cloud-chats':
     case 'ai-gateway':
     case 'labs':
     case 'appearance':
@@ -112,4 +113,51 @@ export function settingsRouteToPath(route: SettingsRoute): string {
     case 'organization':
       return organizationRoutePath(route);
   }
+}
+
+/**
+ * Pages to read rather than settings to change (CAN-8439): an organization's
+ * Timeline (and its item permalinks), Statistics and Digests (and a digest),
+ * and your own Digests (and a digest). Both hosts show them in the app's main
+ * window, with its sidebar, never in Settings; the scope switcher opens them.
+ * Everything else under `/account` and `/organization` stays in Settings.
+ */
+export function isReadingSettingsRoute(route: SettingsRoute): boolean {
+  switch (route.scope) {
+    case 'account':
+      return route.page === 'digests';
+    case 'organizations':
+      return false;
+    case 'organization':
+      return (
+        route.page === 'feed' ||
+        route.page === 'statistics' ||
+        route.page === 'digests'
+      );
+  }
+}
+
+const READING_ORGANIZATION_SECTIONS: ReadonlySet<string> = new Set([
+  'feed',
+  'statistics',
+  'digests',
+]);
+
+/**
+ * {@link isReadingSettingsRoute} for a web pathname (any query or hash is
+ * ignored), without parsing it into a route, so the app frame can decide its
+ * rail with no schema in its first load. It answers by the path's shape
+ * only: a reading path that names an unknown item still reads as one, and
+ * its page owns the not-found state.
+ */
+export function isReadingSettingsPath(pathname: string): boolean {
+  const path = pathname.split(/[?#]/, 1)[0] ?? '';
+  const [root, second, third] = path.split('/').filter((part) => part !== '');
+  if (root === 'account') return second === 'digests';
+  if (root !== 'organization' || second === undefined) return false;
+  // `/organization/<id>` is the organization's Timeline. This holds while
+  // `[orgId]` is the only route under `/organization` (the Organizations
+  // list's create dialog is `?create=1`, not a segment); a static sibling
+  // such as `/organization/new` would need excluding here.
+  return third === undefined || READING_ORGANIZATION_SECTIONS.has(third);
 }

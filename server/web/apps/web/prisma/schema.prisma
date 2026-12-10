@@ -379,6 +379,7 @@ model User {
   mcpOAuthPendingFlows              McpOAuthPendingFlow[]
   agentConnections                  AgentConnection[]
   channelAccountLinks               ChannelAccountLink[]
+  channelInterestProfiles           ChannelInterestProfile[]
   channelLinkAttempts               ChannelLinkAttempt[]
   channelDispatches                 ChannelDispatch[]
   channelWebhookTokens              ChannelWebhookToken[]
@@ -580,6 +581,11 @@ model User {
   /// `compact`, from `@canopy/protocol/chat-detail`). Null until the user
   /// chooses, which reads as the default level.
   chatDetail                    String?                        @map("chat_detail") @db.VarChar(16)
+  /// Account → Appearance → "When a turn is running" (`steer` or `queue`,
+  /// from `@canopy/protocol/remote-control/shell`, CAN-7352). Null until the
+  /// user chooses; null or an unknown stored value reads as unset, and the
+  /// choice that applies then follows Labs "Steer by default".
+  sendWhileRunning              String?                        @map("send_while_running") @db.VarChar(16)
   /// Account → Delegation (CAN-7571): the most levels of delegates below a
   /// cloud chat (1 to 8) and the most delegates a chat's tree runs at once
   /// (1 to 64), sent to Core on every delegation create. Null until the user
@@ -1350,6 +1356,11 @@ model OrganizationCapabilityDefaults {
   /// Catalog recommendations grant nothing; separate JSON protects old readers.
   /// Written under the same revision.
   recommendedConnectorItems Json @default("[]") @map("recommended_connector_items")
+  /// Bots shared with the organization that its owners and admins suggest to
+  /// every member (CAN-9817): `CapabilitySetupSuggestedBotRef[]`. A suggestion
+  /// installs nothing; separate JSON protects old readers. Written under the
+  /// same revision.
+  suggestedBotItems         Json @default("[]") @map("suggested_bot_items")
   revision                  Int  @default(0)
   /// Who last changed the list; kept when that account is deleted.
   updatedByUserId           Int? @map("updated_by_user_id")
@@ -3111,6 +3122,12 @@ model CustomBot {
   /// audience; cleared when it returns to personal ownership.
   sharedByUserId Int?  @map("shared_by_user_id")
   sharedByUser   User? @relation("CustomBotSharedByUser", fields: [sharedByUserId], references: [id], onDelete: SetNull)
+
+  /// Who the Bot is shared with, as a version: a database trigger adds one on
+  /// every change to the four owner columns, and an update cannot set it
+  /// (CAN-9817). An organization's suggested Bot counts only at the version
+  /// it was approved under.
+  shareVersion Int @default(1) @map("share_version")
 
   publicShare CustomBotPublicShare?
 
@@ -13956,7 +13973,7 @@ model ChannelEvent {
   channel               String           @db.VarChar(16)
   realm                 String           @db.VarChar(128)
   eventKey              String           @map("event_key") @db.VarChar(128)
-  // `mention`, `follow_up` or `direct_message`.
+  // `mention`, `follow_up`, `ambient` or `direct_message`.
   eventType             String           @map("event_type") @db.VarChar(32)
   eventTime             DateTime         @map("event_time")
   conversationId        String           @map("conversation_id") @db.VarChar(128)
@@ -13968,6 +13985,22 @@ model ChannelEvent {
   // Enterprise Grid's id; null when the app sent none.
   senderRealm           String?          @map("sender_realm") @db.VarChar(128)
   enterpriseId          String?          @map("enterprise_id") @db.VarChar(128)
+  // An ambient message (CAN-9801): the person whose agent handles it, and
+  // their own realm; null when the sender is the owner.
+  ownerId               String?          @map("owner_id") @db.VarChar(128)
+  ownerRealm            String?          @map("owner_realm") @db.VarChar(128)
+  // A message that tags people (CAN-9802): the tagged linked people, in the
+  // order the message names them. The dispatch worker gives it to the first
+  // one who is a member of the conversation. Empty on every other row.
+  ownerCandidates       String[]         @default([]) @map("owner_candidates") @db.VarChar(128)
+  // A post on a topic relevant to linked people (CAN-9803): each candidate's
+  // match sum, beside `owner_candidates`, which holds them ranked by it.
+  // Empty on every other row.
+  ownerCandidateWeights Float[]          @default([]) @map("owner_candidate_weights")
+  // When the dispatch worker settled a topic post's owner by the relevance
+  // competition (CAN-9803), so a retry keeps the winner without asking any
+  // computer again. Null until then, and on every other row.
+  ownerSettledAt        DateTime?        @map("owner_settled_at")
   textEnc               String?          @map("text_enc") @db.Text
   keyVersion            String?          @map("key_version") @db.VarChar(16)
   fileCount             Int              @default(0) @map("file_count")
@@ -13983,12 +14016,16 @@ model ChannelEvent {
   statusPostedAt        DateTime?        @map("status_posted_at")
   dispatchCompletedAt   DateTime?        @map("dispatch_completed_at")
   dispatch              ChannelDispatch?
+  claim                 ChannelMessageClaim?
   createdAt             DateTime         @default(now()) @map("created_at")
   updatedAt             DateTime         @default(now()) @updatedAt @map("updated_at")
 
   @@unique([channel, realm, eventKey])
   @@index([publishedAt, abandonedAt, createdAt])
   @@index([createdAt])
+  // Partial (`WHERE event_type = 'topic'`) in its migration: the hourly topic
+  // triage bound reads only an install's recent topic posts (CAN-9803).
+  @@index([channel, realm, createdAt], map: "channel_events_topic_triage_idx")
   @@map("channel_events")
 }
 
@@ -14010,6 +14047,9 @@ model ChannelDispatch {
   threadId                String                  @map("thread_id") @db.VarChar(128)
   messageId               String                  @map("message_id") @db.VarChar(128)
   senderId                String                  @map("sender_id") @db.VarChar(128)
+  // The owner of an ambient row (CAN-9801), whose conversation and tab it
+  // belongs to; null when the sender is the owner.
+  ownerId                 String?                 @map("owner_id") @db.VarChar(128)
   userId                  Int                     @map("user_id")
   user                    User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
   channelAccountLinkId    Int                     @map("channel_account_link_id")
@@ -14020,7 +14060,7 @@ model ChannelDispatch {
   worktreeId              String?                 @map("worktree_id") @db.VarChar(256)
   delivery                String?                 @db.VarChar(16)
   sentAt                  DateTime                @map("sent_at") @db.Timestamptz(3)
-  // `mention`, `follow_up` or `direct_message`.
+  // `mention`, `follow_up`, `ambient` or `direct_message`.
   source                  String                  @default("mention") @db.VarChar(16)
   replyClaimToken         String?                 @map("reply_claim_token") @db.Uuid
   replyClaimedAt          DateTime?               @map("reply_claimed_at") @db.Timestamptz(3)
@@ -14032,6 +14072,9 @@ model ChannelDispatch {
   finalMessageRef         String?                 @map("final_message_ref") @db.VarChar(128)
   approvalReservedAt      DateTime?               @map("approval_reserved_at") @db.Timestamptz(3)
   approvalPostedAt        DateTime?               @map("approval_posted_at") @db.Timestamptz(3)
+  // When the reply worker added a follow-up's pending mark (CAN-9846): once
+  // its turn decided to reply, at most once per row.
+  pendingMarkedAt         DateTime?               @map("pending_marked_at") @db.Timestamptz(3)
   platformRetryAt         DateTime?               @map("platform_retry_at") @db.Timestamptz(3)
   replyOutcome            String?                 @map("reply_outcome") @db.VarChar(48)
   replyCompletedAt        DateTime?               @map("reply_completed_at") @db.Timestamptz(3)
@@ -14071,6 +14114,9 @@ model ChannelDispatch {
   @@index([userId, chatId, sentAt])
   @@index([channel, realm, conversationId, finalMessageRef])
   @@index([channel, realm, conversationId, resultMessageRef])
+  // Serves the ambient hourly limit counts (CAN-9801). Hand-authored partial
+  // index (`WHERE source = 'ambient'`), as `cloud_chats_turn_effects_pending_idx`.
+  @@index([channel, realm, conversationId, finalReservedAt], map: "channel_dispatches_ambient_reserved_idx")
   @@map("channel_dispatches")
 }
 
@@ -14108,6 +14154,140 @@ model ChannelDispatchUpdate {
   @@unique([channelDispatchId, seq])
   @@index([messageRef])
   @@map("channel_dispatch_updates")
+}
+
+/// One message's claim (CAN-9801): at most one agent handles a message, so
+/// at most one replies. One row per channel, realm, conversation and message
+/// id (Slack's team and app, channel and `ts`), held by the event recorded
+/// for it. A mention takes the claim from an untagged path; an untagged path
+/// never takes one. Retention follows the event. No `externalId`: no API
+/// addresses a row.
+model ChannelMessageClaim {
+  id             BigInt       @id @default(autoincrement())
+  channelEventId BigInt       @unique @map("channel_event_id")
+  channelEvent   ChannelEvent @relation(fields: [channelEventId], references: [id], onDelete: Cascade)
+  channel        String       @db.VarChar(16)
+  realm          String       @db.VarChar(128)
+  conversationId String       @map("conversation_id") @db.VarChar(128)
+  messageId      String       @map("message_id") @db.VarChar(128)
+  // `mention`, `follow_up` or `ambient`.
+  kind           String       @db.VarChar(16)
+  // Whose agent the claim is for.
+  ownerId        String       @map("owner_id") @db.VarChar(128)
+  createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime     @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([channel, realm, conversationId, messageId])
+  @@map("channel_message_claims")
+}
+
+/// A thread an agent is in (CAN-9801): the latest human message the ingress
+/// saw there and its sender, and the latest from anyone else (CAN-9835), so
+/// an ambient reply stays silent once someone other than its message's
+/// sender answered, and the thread-wide stop on ambient replies. Rows are
+/// written only for threads with a dispatch row or a recorded tagged message
+/// (CAN-9802), and pruned with the events. No message text; the sender is a
+/// Slack user id, as on the thread's events. No `externalId`: no API
+/// addresses a row.
+model ChannelThread {
+  id                       BigInt    @id @default(autoincrement())
+  channel                  String    @db.VarChar(16)
+  realm                    String    @db.VarChar(128)
+  conversationId           String    @map("conversation_id") @db.VarChar(128)
+  threadId                 String    @map("thread_id") @db.VarChar(128)
+  lastHumanMessageId       String?   @map("last_human_message_id") @db.VarChar(128)
+  // Who sent `lastHumanSenderMessageId`. Only while that is still
+  // `lastHumanMessageId` is it the latest's sender: a writer from before
+  // CAN-9835 moves the latest alone, and its sender then reads as someone
+  // else.
+  lastHumanSenderId        String?   @map("last_human_sender_id") @db.VarChar(128)
+  lastHumanSenderMessageId String?   @map("last_human_sender_message_id") @db.VarChar(128)
+  // The latest human message from anyone other than the latest's sender.
+  lastOtherHumanMessageId  String?   @map("last_other_human_message_id") @db.VarChar(128)
+  ambientStoppedAt         DateTime? @map("ambient_stopped_at") @db.Timestamptz(3)
+  createdAt                DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt                DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([channel, realm, conversationId, threadId])
+  @@index([updatedAt])
+  @@map("channel_threads")
+}
+
+/// A conversation's member list (CAN-9802): when the dispatch worker last
+/// fetched it whole, when a member last left, and when a fetch last failed.
+/// A tagged message reaches only a tagged person in the list, and only while
+/// it is fresh. Membership events change the members of a list that exists,
+/// and never create one. Pruned with the events. No `externalId`: no API
+/// addresses a row.
+model ChannelMemberList {
+  id             BigInt          @id @default(autoincrement())
+  channel        String          @db.VarChar(16)
+  realm          String          @db.VarChar(128)
+  conversationId String          @map("conversation_id") @db.VarChar(128)
+  // Set when a whole fetch commits: the time it started.
+  fetchedAt      DateTime?       @map("fetched_at") @db.Timestamptz(3)
+  // A member left: a fetch that started before this doesn't commit.
+  changedAt      DateTime?       @map("changed_at") @db.Timestamptz(3)
+  // A fetch failed: none is tried again for a while, and nobody is found.
+  fillFailedAt   DateTime?       @map("fill_failed_at") @db.Timestamptz(3)
+  // The running fetch's lease: one fetch per list at a time.
+  fillStartedAt  DateTime?       @map("fill_started_at") @db.Timestamptz(3)
+  // Someone the list didn't know joined: a fetch running then still commits
+  // its members, but the list isn't fresh until the next one.
+  invalidatedAt  DateTime?       @map("invalidated_at") @db.Timestamptz(3)
+  members        ChannelMember[]
+  createdAt      DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime        @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([channel, realm, conversationId])
+  @@index([updatedAt])
+  @@map("channel_member_lists")
+}
+
+/// One person in a conversation's list (CAN-9802), keyed on its list (the
+/// channel, realm and conversation) and the person's id on the app: whether
+/// they are a member, and the app's time of the latest membership event
+/// applied to them, so an older event that arrives late never undoes a newer
+/// one. A leave stays as a row that isn't a member. Only ids. No
+/// `externalId`: no API addresses a row.
+model ChannelMember {
+  id        BigInt            @id @default(autoincrement())
+  listId    BigInt            @map("list_id")
+  list      ChannelMemberList @relation(fields: [listId], references: [id], onDelete: Cascade)
+  memberId  String            @map("member_id") @db.VarChar(128)
+  isMember  Boolean           @default(true) @map("is_member")
+  // The latest join or leave applied; null when only a fetch wrote the row.
+  eventAt   DateTime?         @map("event_at") @db.Timestamptz(3)
+  createdAt DateTime          @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime          @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([listId, memberId])
+  @@map("channel_members")
+}
+
+/// A linked person's interest profile for a channel (CAN-9803): the derived
+/// terms their computer says they work on (project and repo names, open pull
+/// request numbers and titles, assigned issue identifiers and titles, Bot
+/// names and descriptions), never chat text, file contents or memory. One
+/// per channel and account, envelope-encrypted with additional data bound to
+/// both, and counted only until `expires_at`: a computer that stops
+/// refreshing drops out, and the Slack event sweep deletes it. No
+/// `externalId`: no API addresses a row.
+model ChannelInterestProfile {
+  id         BigInt   @id @default(autoincrement())
+  channel    String   @db.VarChar(16)
+  userId     Int      @map("user_id")
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  termsEnc   String   @map("terms_enc") @db.Text
+  keyVersion String   @map("key_version") @db.VarChar(16)
+  termCount  Int      @map("term_count")
+  expiresAt  DateTime @map("expires_at") @db.Timestamptz(3)
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt  DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([channel, userId])
+  @@index([expiresAt])
+  @@map("channel_interest_profiles")
 }
 
 /// The once-per-day setup notice the dispatch worker sends one channel

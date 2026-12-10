@@ -356,6 +356,11 @@ export function getBotProposalsFilePath(): string {
   return join(getDataDir(), 'bot-proposals.json');
 }
 
+/** Shared Bot imports that started a create and have not finished (CAN-9527). */
+export function getBotImportsPendingFilePath(): string {
+  return join(getDataDir(), 'bot-imports-pending.json');
+}
+
 /** The project tasks each Bot monitors (BOTS-21). */
 export function getBotMonitorsFilePath(): string {
   return join(getDataDir(), 'bot-monitors.json');
@@ -619,6 +624,11 @@ export function getModelGatewayMarkerFilePath(): string {
 /** Personal AI gateways this computer opts out of (CAN-7657). */
 export function getModelGatewayDeviceUseFilePath(): string {
   return join(getDataDir(), 'model-gateway-device-use.json');
+}
+
+/** The app-wide usage-limit lock's saved check schedule (CAN-9814). */
+export function getProviderUsageLockFilePath(): string {
+  return join(getDataDir(), 'provider-usage-lock.json');
 }
 
 /** Per-account Personal/organization context selection (CAN-2952). */

@@ -113,16 +113,19 @@ function failureReason(error: unknown): BotCreateFailureReason {
 }
 
 /**
- * Creates the Bot as the person under `bots.new:<key>`, then saves its
+ * Creates the Bot as the person under `<keyScope>:<key>`, then saves its
  * instructions once. A replay of the same request after an unknown outcome
  * returns the Bot already created and saves what is still missing.
+ * `keyScope` keeps one entry point's idempotency keys apart from another's:
+ * the shared Bot importer creates under `bots.import` (CAN-9527).
  */
 export async function createBotAsPerson(
   dependencies: BotCreateDependencies,
   request: BotCreateFields,
+  keyScope: 'bots.new' | 'bots.import' = 'bots.new',
 ): Promise<BotCreateResponse> {
   const { idempotencyKey, instructions, ...fields } = request;
-  const metadata = { idempotencyKey: `bots.new:${idempotencyKey}` };
+  const metadata = { idempotencyKey: `${keyScope}:${idempotencyKey}` };
   let bot: BotRecord;
   try {
     ({ bot } = await dependencies.runtime().instruction(

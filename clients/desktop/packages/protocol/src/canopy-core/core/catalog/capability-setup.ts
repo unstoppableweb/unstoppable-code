@@ -304,6 +304,76 @@ const RecommendedConnectorItemListSchema = z
   .array(CapabilitySetupRecommendedConnectorItemSchema)
   .max(CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_LIMIT);
 
+// --- Suggested Bots (CAN-9817) ---------------------------------------------
+//
+// A Bot shared with the whole organization that its owners and admins suggest
+// to every member. A suggestion installs nothing and grants nothing: each
+// member decides whether to add the Bot. It travels in its own block, so a
+// reader from before suggestions never sees it in `items`.
+
+/** The most Bots an organization suggests at once. */
+export const CAPABILITY_SETUP_SUGGESTED_BOT_LIMIT = 20;
+/** The longest suggested Bot name or description a reader is given. */
+export const CAPABILITY_SETUP_SUGGESTED_BOT_TEXT_MAX_LENGTH = 200;
+/** The most organization Bots an admin is offered to suggest. */
+export const CAPABILITY_SETUP_SUGGESTED_BOT_CANDIDATE_LIMIT = 50;
+
+/**
+ * A suggested Bot: a shared Bot by its id, at the share version an owner or
+ * admin approved it under. Every change to who the Bot is shared with gives it
+ * a new share version, so the suggestion stops counting when the share stops,
+ * moves or starts again; only a new approval at the new version brings it
+ * back.
+ */
+export const CapabilitySetupSuggestedBotRefSchema = z.strictObject({
+  kind: z.literal('suggestedBot'),
+  botId: z.string().uuid(),
+  shareVersion: z.number().int().min(1).max(2_147_483_647),
+});
+export type CapabilitySetupSuggestedBotRef = z.output<
+  typeof CapabilitySetupSuggestedBotRefSchema
+>;
+
+const SuggestedBotRefListSchema = z
+  .array(CapabilitySetupSuggestedBotRefSchema)
+  .max(CAPABILITY_SETUP_SUGGESTED_BOT_LIMIT);
+
+/**
+ * The organization's suggested Bots as stored
+ * (`OrganizationCapabilityDefaults.suggestedBotItems`).
+ */
+export const StoredOrganizationSuggestedBotsSchema = SuggestedBotRefListSchema;
+
+/**
+ * A suggested Bot as a reader sees it: only Bots still shared with the whole
+ * organization, at the share version each was suggested under, are listed.
+ */
+export const CapabilitySetupSuggestedBotItemSchema = z
+  .object({
+    ref: CapabilitySetupSuggestedBotRefSchema,
+    name: z.string().max(CAPABILITY_SETUP_SUGGESTED_BOT_TEXT_MAX_LENGTH),
+    description: z
+      .string()
+      .max(CAPABILITY_SETUP_SUGGESTED_BOT_TEXT_MAX_LENGTH)
+      .nullable(),
+    /** The shared Bot's version: its content hash. */
+    contentHash: z.string().min(1).max(64),
+  })
+  .catchall(CanopyJsonValueSchema);
+export type CapabilitySetupSuggestedBotItem = z.output<
+  typeof CapabilitySetupSuggestedBotItemSchema
+>;
+
+/**
+ * Suggested Bots as a block carries them: JSON entries that each reader
+ * parses on its own with `CapabilitySetupSuggestedBotItemSchema`, so an entry
+ * of a kind a reader does not know is skipped and never fails the read of the
+ * organization's other defaults.
+ */
+const SuggestedBotItemListSchema = z
+  .array(CanopyJsonValueSchema)
+  .max(CAPABILITY_SETUP_SUGGESTED_BOT_LIMIT);
+
 /** An item as a reader sees it. */
 export const CapabilitySetupItemSchema = z
   .object({
@@ -579,6 +649,20 @@ export const CatalogOrganizationDefaultsGetResultSchema = z
       })
       .catchall(CanopyJsonValueSchema)
       .optional(),
+    /**
+     * The Bots suggested to every member (CAN-9817) and, for an owner or
+     * admin, the Bots shared with the organization they can suggest. Absent
+     * from a server from before them.
+     */
+    suggestedBots: z
+      .object({
+        items: SuggestedBotItemListSchema,
+        candidates: z
+          .array(CanopyJsonValueSchema)
+          .max(CAPABILITY_SETUP_SUGGESTED_BOT_CANDIDATE_LIMIT),
+      })
+      .catchall(CanopyJsonValueSchema)
+      .optional(),
   })
   .catchall(CanopyJsonValueSchema);
 export type CatalogOrganizationDefaultsGetResult = z.output<
@@ -599,6 +683,11 @@ export const CatalogOrganizationDefaultsUpdateParamsSchema = z.strictObject({
    * them unchanged.
    */
   recommendedConnectors: RecommendedConnectorRefListSchema.optional(),
+  /**
+   * The Bots suggested to every member (CAN-9817); absent leaves them
+   * unchanged. Each must be shared with the whole organization.
+   */
+  suggestedBots: SuggestedBotRefListSchema.optional(),
   _meta: CanopyRequestMetadataSchema.extend({
     idempotencyKey: z.string().min(1).max(512),
   }),
@@ -615,6 +704,10 @@ export const CatalogOrganizationDefaultsUpdateResultSchema = z
       .optional(),
     recommendedConnectors: z
       .object({ items: RecommendedConnectorItemListSchema })
+      .catchall(CanopyJsonValueSchema)
+      .optional(),
+    suggestedBots: z
+      .object({ items: SuggestedBotItemListSchema })
       .catchall(CanopyJsonValueSchema)
       .optional(),
   })

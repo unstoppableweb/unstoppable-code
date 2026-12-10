@@ -19,7 +19,15 @@
  * followed by exactly one result; every visible post (a reply, a result, the
  * greeting) names its linked owner's Orchestrator as its author, and a
  * private notice names none (CAN-9800); and no log line carries the text or
- * the sender's id.
+ * the sender's id. An ambient message (CAN-9801) on stores that can't hold it
+ * to its claim, stop and limits is acked unsent, and the core asks a channel
+ * to settle whose agent a message goes to (CAN-9802) only for an ambient one.
+ * Topic posts (CAN-9803): the matching rule weighs an id 1.0, a name 0.6 and
+ * a phrase 0.3 and ranks candidates by their sum; the relevance competition
+ * asks at most three reachable computers in rank order, skipping offline
+ * ones, gives the reply to the highest score of at least 60 (ties to the
+ * higher match sum, then the first answer), ignores answers after its window,
+ * and gives it to nobody when no score reaches the cutoff.
  *
  * What it does not prove: the Prisma stores' SQL over the channel tables,
  * or Slack's binding (the Slack goldens pin that).
@@ -71,6 +79,16 @@ import type {
   ChannelReplyFinalKind,
   ChannelReplyResultKind,
 } from '@/lib/messaging-channels/core/ports';
+import {
+  pickRelevanceWinner,
+  runRelevanceCompetition,
+  type RelevanceAsk,
+} from '@/lib/messaging-channels/core/relevance';
+import {
+  prepareInterestTerms,
+  preparePost,
+  rankInterestCandidates,
+} from '@/lib/messaging-channels/core/interest-match';
 
 jest.mock('@/lib/prisma', () => ({ prisma: {} }));
 
@@ -265,6 +283,7 @@ interface MappingState {
   finalPostedAt: Date | null;
   approvalReservedAt: Date | null;
   approvalPostedAt: Date | null;
+  pendingMarkedAt: Date | null;
   resultExpectedAt: Date | null;
   resultMessageId: string | null;
   resultKind: ChannelReplyResultKind | null;
@@ -276,6 +295,8 @@ interface MappingState {
 }
 
 let clock = START;
+/** Ambient owner settlements the core asked for (CAN-9802). */
+let settles: string[] = [];
 let events: EventState[] = [];
 let mappings: MappingState[] = [];
 let notices = new Map<string, { sentAt: Date; reason: string }>();
@@ -441,6 +462,7 @@ const stores: ChannelTableStores<MemRow> = {
         finalPostedAt: null,
         approvalReservedAt: null,
         approvalPostedAt: null,
+        pendingMarkedAt: null,
         resultExpectedAt: null,
         resultMessageId: null,
         resultKind: null,
@@ -475,6 +497,12 @@ const stores: ChannelTableStores<MemRow> = {
   followUps: {
     isEligible: async () => false,
     stopConversation: async () => undefined,
+    // CAN-9802: the core asks a channel whose agent an ambient message goes
+    // to; these stores never hold one, so it is never asked.
+    settleAmbientOwner: async (row) => {
+      settles.push(row.eventKey);
+      return { kind: 'owner', row };
+    },
   },
   replies: {
     load: async (key) => {
@@ -501,6 +529,7 @@ const stores: ChannelTableStores<MemRow> = {
         finalPostedAt: m.finalPostedAt,
         finalMessageRef: null,
         approvalReservedAt: m.approvalReservedAt,
+        pendingMarkedAt: m.pendingMarkedAt,
         resultExpectedAt: m.resultExpectedAt,
         resultMessageId: m.resultMessageId,
         resultKind: m.resultKind,
@@ -576,6 +605,13 @@ const stores: ChannelTableStores<MemRow> = {
         m.approvalReservedAt = null;
         return true;
       }),
+    reservePendingMark: async (key, token, now) => {
+      const m = heldMapping(key, token);
+      if (m === null) return 'claim_lost';
+      if (m.pendingMarkedAt !== null) return 'already';
+      m.pendingMarkedAt = now;
+      return 'reserved';
+    },
     expectResult: (key, token, now) =>
       guarded(key, token, (m) => {
         m.resultExpectedAt = now;
@@ -740,6 +776,7 @@ const workers = (): ChannelWorkers =>
             replies.get(target.userMessageId) ?? null,
           readFollowing: async (target) =>
             following.get(target.userMessageId) ?? null,
+          scoreRelevance: async () => null,
         },
       };
     },
@@ -828,6 +865,7 @@ beforeAll(() => {
 
 beforeEach(() => {
   clock = START;
+  settles = [];
   events = [];
   mappings = [];
   notices = new Map();
@@ -924,6 +962,8 @@ describe('carrying a message end to end', () => {
       'endWorking',
     ]);
     expect(mappingOf(KEY)?.outcome).toBe('replied');
+    // An owner is settled only for an ambient message (CAN-9802).
+    expect(settles).toEqual([]);
   });
 
   it('a redelivered webhook, dispatch job or reply job sends and posts nothing more', async () => {
@@ -1073,6 +1113,27 @@ describe('trusted worker ingress', () => {
     expect(events[0]?.record.textEnc).not.toContain(TEXT);
     expect(await dispatchAll()).toEqual(['ack']);
     expect(sends.map((sent) => sent.text)).toEqual([TEXT]);
+  });
+
+  it('acks an ambient message unsent where the stores cannot hold one (CAN-9801)', async () => {
+    const event = {
+      eventKey: 'gateway-ambient-1',
+      address: { ...address, threadId: 'msg-1' },
+      messageId: 'msg-10',
+      kind: 'ambient' as const,
+      text: TEXT,
+      fileCount: 0,
+      sentAt: new Date(clock),
+    };
+    await workers().receiveTrustedEvent(event);
+    await dispatchAll();
+    // Fail closed: no computer is reached and nothing is posted, and the
+    // channel is never asked whose agent it goes to (CAN-9802).
+    expect(settles).toEqual([]);
+    expect(opens).toBe(0);
+    expect(sends).toHaveLength(0);
+    expect(calls).toHaveLength(0);
+    expect(replyJobs).toHaveLength(0);
   });
 
   it('answers a failed enablement read with a typed error the worker retries', async () => {
@@ -1466,5 +1527,317 @@ describe('ingress hardening (CAN-9039)', () => {
         deps,
       ),
     ).resolves.toEqual({ status: 500, body: '', outcome: 'error' });
+  });
+});
+
+describe('topic posts: the matching rule and the relevance competition (CAN-9803)', () => {
+  /** A clock the competition's window runs on; `sleep` resolves on `advance`. */
+  function virtualTime(): {
+    now: () => number;
+    sleep: (ms: number, signal: AbortSignal) => Promise<void>;
+    advance: (ms: number) => Promise<void>;
+  } {
+    let now = 0;
+    const timers: { at: number; resolve: () => void }[] = [];
+    const flush = async (): Promise<void> => {
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    };
+    return {
+      now: () => now,
+      sleep: (ms, signal) =>
+        new Promise<void>((resolve) => {
+          const timer = { at: now + ms, resolve };
+          timers.push(timer);
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        }),
+      advance: async (ms) => {
+        now += ms;
+        for (const timer of timers.filter((entry) => entry.at <= now))
+          timer.resolve();
+        await flush();
+      },
+    };
+  }
+
+  const answers = (
+    scores: Record<string, number | null>,
+    asked: string[],
+  ): ((person: string) => Promise<RelevanceAsk | null>) => {
+    return async (person) => {
+      if (!(person in scores)) return null;
+      return async () => {
+        asked.push(person);
+        return scores[person] ?? null;
+      };
+    };
+  };
+
+  it('weighs an id 1.0, a name 0.6 and a phrase 0.3, and ranks candidates of at least 1.0 by their sum', () => {
+    const post = preparePost(
+      'Why is PR 12544 failing in canopy? See the deploy pipeline, so do I',
+    );
+    const ranked = rankInterestCandidates(
+      post,
+      [
+        {
+          person: 'phrases',
+          terms: prepareInterestTerms([
+            { text: 'deploy pipeline', kind: 'phrase' },
+            { text: 'failing', kind: 'phrase' },
+            { text: 'do', kind: 'phrase' },
+          ]),
+        },
+        {
+          person: 'name-and-phrase',
+          terms: prepareInterestTerms([
+            { text: 'canopy', kind: 'name' },
+            { text: 'deploy pipeline', kind: 'phrase' },
+          ]),
+        },
+        {
+          person: 'pull-request',
+          terms: prepareInterestTerms([
+            { text: '#12544', kind: 'id' },
+            { text: 'canopy', kind: 'name' },
+          ]),
+        },
+        {
+          person: 'unrelated',
+          terms: prepareInterestTerms([{ text: 'billing', kind: 'name' }]),
+        },
+      ],
+      10,
+    );
+    // Two phrases are 0.6 (a too-short term never matches); a name and a
+    // phrase 0.9; the number and a name 1.6.
+    expect(ranked).toEqual([{ person: 'pull-request', sum: 1.6 }]);
+  });
+
+  it('counts an id only when it looks like one: a pull request number or an issue identifier', () => {
+    const post = preparePost(
+      'the deploy for CAN-9803 and #12544 broke the build',
+    );
+    const ranked = rankInterestCandidates(
+      post,
+      [
+        // An ordinary word marked as an id counts as a phrase: 0.3.
+        {
+          person: 'inflated',
+          terms: prepareInterestTerms([
+            { text: 'the build', kind: 'id' },
+            { text: 'deploy', kind: 'id' },
+          ]),
+        },
+        {
+          person: 'issue',
+          terms: prepareInterestTerms([{ text: 'CAN-9803', kind: 'id' }]),
+        },
+        {
+          person: 'pull',
+          terms: prepareInterestTerms([{ text: '#12544', kind: 'id' }]),
+        },
+      ],
+      10,
+    );
+    expect(ranked.map((candidate) => candidate.person)).toEqual([
+      'issue',
+      'pull',
+    ]);
+  });
+
+  it('asks at most three reachable computers in rank order, skipping offline ones, and the highest score wins', async () => {
+    const time = virtualTime();
+    const asked: string[] = [];
+    const reached: string[] = [];
+    const scores = answers(
+      { second: 70, third: 90, fourth: 80, fifth: 95 },
+      asked,
+    );
+    const outcome = runRelevanceCompetition(
+      ['first', 'second', 'third', 'fourth', 'fifth'].map((person, rank) => ({
+        person,
+        sum: 3 - rank * 0.5,
+      })),
+      {
+        reach: async (person) => {
+          reached.push(person);
+          // `first` is offline.
+          return scores(person);
+        },
+        now: time.now,
+        sleep: time.sleep,
+      },
+    );
+    await time.advance(0);
+    const settled = await outcome;
+    // A post matching five people reaches at most three computers.
+    expect(asked.sort()).toEqual(['fourth', 'second', 'third']);
+    expect(settled).toMatchObject({
+      winner: { person: 'third' },
+      contacted: 3,
+      answered: 3,
+    });
+  });
+
+  it('asks in rank order as each resolve settles: a slow resolve holds its place but never holds back the others', async () => {
+    const time = virtualTime();
+    const asked: string[] = [];
+    let resolveFirst: (ask: RelevanceAsk | null) => void = () => undefined;
+    const scores = answers({ second: 70, third: 80, fourth: 99 }, asked);
+    const outcome = runRelevanceCompetition(
+      ['first', 'second', 'third', 'fourth'].map((person, rank) => ({
+        person,
+        sum: 2 - rank * 0.25,
+      })),
+      {
+        reach: (person) =>
+          person === 'first'
+            ? new Promise<RelevanceAsk | null>((resolve) => {
+                resolveFirst = resolve;
+              })
+            : scores(person),
+        now: time.now,
+        sleep: time.sleep,
+        windowMs: 15_000,
+      },
+    );
+    await time.advance(0);
+    // The first is still resolving: it holds one of the three places, so the
+    // second and third are asked at once and the fourth waits.
+    expect(asked.sort()).toEqual(['second', 'third']);
+    // It turns out unreachable: its place goes to the fourth.
+    resolveFirst(null);
+    await time.advance(0);
+    expect(asked.sort()).toEqual(['fourth', 'second', 'third']);
+    expect(await outcome).toMatchObject({
+      winner: { person: 'fourth' },
+      contacted: 3,
+      answered: 3,
+    });
+  });
+
+  it('a resolve that outlasts the window cancels nothing the others answered', async () => {
+    const time = virtualTime();
+    const outcome = runRelevanceCompetition(
+      [
+        { person: 'stuck', sum: 3 },
+        { person: 'quick', sum: 1 },
+      ],
+      {
+        reach: (person) =>
+          person === 'stuck'
+            ? new Promise<RelevanceAsk | null>(() => undefined)
+            : Promise.resolve(async () => 75),
+        now: time.now,
+        sleep: time.sleep,
+        windowMs: 15_000,
+      },
+    );
+    await time.advance(0);
+    await time.advance(15_000);
+    expect(await outcome).toMatchObject({
+      winner: { person: 'quick' },
+      contacted: 1,
+      answered: 1,
+    });
+  });
+
+  it('settles as soon as the asked computers answer: a resolve below the first three holds nothing', async () => {
+    const time = virtualTime();
+    const outcome = runRelevanceCompetition(
+      ['a', 'b', 'c', 'stuck'].map((person, rank) => ({
+        person,
+        sum: 2 - rank * 0.25,
+      })),
+      {
+        reach: (person) =>
+          person === 'stuck'
+            ? new Promise<RelevanceAsk | null>(() => undefined)
+            : Promise.resolve(async () => 70),
+        now: time.now,
+        sleep: time.sleep,
+        windowMs: 15_000,
+      },
+    );
+    await time.advance(0);
+    // No time passes: the fourth can never be asked, so nothing waits on it.
+    expect(await outcome).toMatchObject({
+      winner: { person: 'a' },
+      contacted: 3,
+      answered: 3,
+      latencyMs: 0,
+    });
+  });
+
+  it('breaks a tie in scores by the higher match sum, then by the first answer', () => {
+    expect(
+      pickRelevanceWinner([
+        { rank: 0, sum: 1, score: 80, arrival: 0 },
+        { rank: 1, sum: 1.6, score: 80, arrival: 1 },
+      ]),
+    ).toMatchObject({ rank: 1 });
+    expect(
+      pickRelevanceWinner([
+        { rank: 0, sum: 1, score: 80, arrival: 1 },
+        { rank: 1, sum: 1, score: 80, arrival: 0 },
+      ]),
+    ).toMatchObject({ rank: 1 });
+  });
+
+  it('gives the reply to nobody when no score reaches 60, or nobody can score', async () => {
+    const time = virtualTime();
+    const below = runRelevanceCompetition(
+      [
+        { person: 'a', sum: 1 },
+        { person: 'b', sum: 1 },
+      ],
+      {
+        reach: answers({ a: 59, b: null }, []),
+        now: time.now,
+        sleep: time.sleep,
+      },
+    );
+    await time.advance(0);
+    expect(await below).toMatchObject({
+      winner: null,
+      contacted: 2,
+      answered: 1,
+    });
+  });
+
+  it('ignores an answer after the window, and a computer that refuses the call', async () => {
+    const time = virtualTime();
+    let late: (score: number) => void = () => undefined;
+    const outcome = runRelevanceCompetition(
+      [
+        { person: 'slow', sum: 2 },
+        { person: 'refuses', sum: 1.5 },
+        { person: 'quick', sum: 1 },
+      ],
+      {
+        reach: async (person) => {
+          if (person === 'slow')
+            return () =>
+              new Promise<number>((resolve) => {
+                late = resolve;
+              });
+          if (person === 'refuses')
+            return () => Promise.reject(new Error('channel unavailable'));
+          return async () => 65;
+        },
+        now: time.now,
+        sleep: time.sleep,
+        windowMs: 15_000,
+      },
+    );
+    await time.advance(0);
+    await time.advance(15_000);
+    late(100);
+    expect(await outcome).toMatchObject({
+      winner: { person: 'quick' },
+      contacted: 3,
+      answered: 1,
+      latencyMs: 15_000,
+    });
   });
 });

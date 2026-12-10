@@ -2,7 +2,6 @@ import type { ReactNode } from 'react';
 import { resolvePortalPluginsPrincipal } from './plugins-access';
 import { PluginsShell } from '@/components/remote-control/plugins/plugins-shell';
 import { RemoteControlUnshareStateProvider } from '@/components/remote-control/plugins/remote-control-shared-unshare-state';
-import { isCustomizeDiscoveryEnabledForRequest } from '@/lib/marketplace/customize-discovery.server';
 import { loadRemoteControlRelatedCatalog } from '@/lib/marketplace/marketplace-catalog';
 import { getBrandForCurrentRequest } from '@/lib/brand';
 import { firstScreenUser } from '@/lib/first-screen/first-screen-read.server';
@@ -34,11 +33,8 @@ export default async function PortalPluginsLayout({
   children: ReactNode;
 }) {
   const principal = await resolvePortalPluginsPrincipal();
-  const customizeDiscovery = await isCustomizeDiscoveryEnabledForRequest(
-    principal.kind,
-  );
   const relatedCatalog =
-    customizeDiscovery && principal.kind === 'account'
+    principal.kind === 'account'
       ? await loadRemoteControlRelatedCatalog(
           (await getBrandForCurrentRequest()).id,
           (await firstScreenUser())?.externalId ?? null,
@@ -50,7 +46,7 @@ export default async function PortalPluginsLayout({
       : 'guest';
   return (
     <RemoteControlUnshareStateProvider key={accountKey}>
-      <PluginsShell customizeDiscovery={customizeDiscovery}>
+      <PluginsShell guest={principal.kind === 'guest'}>
         <RemoteControlRelatedCatalogProvider catalog={relatedCatalog}>
           <MarketplaceComputerProvider>{children}</MarketplaceComputerProvider>
         </RemoteControlRelatedCatalogProvider>

@@ -25,6 +25,7 @@ import {
   isAbsolute,
   join,
   relative as relativeTo,
+  resolve,
   sep,
 } from 'node:path';
 import type {
@@ -1351,11 +1352,15 @@ export class ChatStorageV2 {
           }
           await destination.prepareStorageRoots();
           if ((await destination.authority()) === 'v2') {
+            // A self-capture re-validates a published capture. Files the
+            // capture filter skips (an interrupted append's staged rows or an
+            // unreachable artifact) are not chats, so only closure counts.
             if (
               !updateMetadata &&
               !projection &&
-              (await treeDigest(this.directory, includeCapturePath)) ===
-                (await treeDigest(destination.directory))
+              (resolve(this.directory) === resolve(destination.directory) ||
+                (await treeDigest(this.directory, includeCapturePath)) ===
+                  (await treeDigest(destination.directory)))
             ) {
               await destination.validateClosure(
                 destination.directory,

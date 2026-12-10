@@ -27,7 +27,10 @@ import {
   resolveHelperWorkOwner,
   type HelperInvocation,
 } from '../ollama/helper-invocation';
-import { markProviderQuotaReached } from '../agents/ai-credits-quota-state';
+import {
+  markProviderQuotaReached,
+  startQuotaObservation,
+} from '../agents/ai-credits-quota-state';
 import {
   isHelperNoBillingSourceError,
   type HelperNoBillingSourceProvider,
@@ -305,7 +308,7 @@ function recordNativeUsageLimit(
   const resetsAt = classification.resets_at
     ? Date.parse(classification.resets_at)
     : undefined;
-  markProviderQuotaReached(provider, resetsAt);
+  markProviderQuotaReached(provider, resetsAt, startQuotaObservation());
 }
 
 async function attemptCommitMessageWithModel(

@@ -425,6 +425,16 @@ function buildSharedModelConfig(
 }
 
 /**
+ * The portable model config of a prompt action with no Agent to carry, as a
+ * shared Bot's chat routine sends it (CAN-9528).
+ */
+export function sharedPromptModelConfig(
+  action: PromptAction,
+): SharedAutomationModelConfig | undefined {
+  return buildSharedModelConfig(action, undefined, false);
+}
+
+/**
  * Resolve the portable plugin list for a prompt action. Local
  * `pluginSelections` are only representable through the caller-supplied
  * resolution (the share flow runs the shareable-ref resolver); when

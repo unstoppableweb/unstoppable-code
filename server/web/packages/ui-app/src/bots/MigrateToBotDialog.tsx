@@ -19,6 +19,7 @@ import {
 import {
   MIGRATE_TO_BOT_COPY,
   MIGRATE_TO_BOT_FAILURE_COPY,
+  MIGRATE_TO_BOT_REASON_COPY,
   NEW_BOT_COPY,
   NEW_BOT_FIELD_ERRORS,
 } from './bots-copy';
@@ -28,6 +29,9 @@ export { MIGRATE_TO_BOT_COPY };
 /** The step a migration stopped at; the task it migrates stays where it is. */
 export type MigrateToBotStep = keyof typeof MIGRATE_TO_BOT_FAILURE_COPY;
 
+/** Why a migration stopped, when the host names a reason with its own line. */
+export type MigrateToBotFailureReason = keyof typeof MIGRATE_TO_BOT_REASON_COPY;
+
 /** Where a migration is (CAN-9530); the host maps its result onto this. */
 export type MigrateToBotStatus =
   | { readonly kind: 'idle' }
@@ -35,8 +39,8 @@ export type MigrateToBotStatus =
   | {
       readonly kind: 'failed';
       readonly step: MigrateToBotStep;
-      /** Shown under the step's message; already user-facing copy. */
-      readonly reason?: string;
+      /** Shown instead of the step's line. */
+      readonly reason?: MigrateToBotFailureReason;
     }
   /** A step's outcome isn't known yet; Try again continues from it. */
   | { readonly kind: 'pending' };
@@ -56,10 +60,15 @@ export interface MigrateToBotDialogView {
   readonly showValidation: boolean;
   readonly status: MigrateToBotStatus;
   /**
-   * A migration of this task has begun: the fields are locked so Try again
+   * Main holds a journal for this task: the fields are locked and Try again
    * continues it, never a second Bot.
    */
   readonly locked: boolean;
+  /**
+   * The Bot main's journal names for this task: the dialog is titled
+   * "Archive into" it, and Try again resumes into it (CAN-9556).
+   */
+  readonly destination: string | null;
 }
 
 export interface MigrateToBotDialogControls {
@@ -71,7 +80,7 @@ export interface MigrateToBotDialogControls {
   readonly setGlyph: (glyph: BotGlyph) => void;
   readonly setPins: (pins: readonly string[]) => void;
   readonly setInstructions: (instructions: string) => void;
-  /** Migrate, and Try again after a failed or pending status. */
+  /** Migrate, and Try again while main holds this task's journal. */
   readonly onConfirm: () => void;
 }
 
@@ -125,18 +134,37 @@ function MigrateToBotDialogBody({
   // An error under More options never hides behind it.
   const detailsError =
     show && (validation.description !== null || instructionsMessage !== null);
+  // Once an error opened More options, it stays open after the fix, so the
+  // field being edited keeps its place and focus (CAN-9556).
+  const [errorShown, setErrorShown] = useState(detailsError);
+  if (errorShown !== detailsError) {
+    setErrorShown(detailsError);
+    if (detailsError) setMoreOpen(true);
+  }
+  // Try again continues main's journal; with none, Migrate sends the form.
   const submitLabel = running
     ? MIGRATE_TO_BOT_COPY.migrating
-    : status.kind === 'idle'
-      ? MIGRATE_TO_BOT_COPY.confirm
-      : MIGRATE_TO_BOT_COPY.tryAgain;
+    : locked
+      ? MIGRATE_TO_BOT_COPY.tryAgain
+      : MIGRATE_TO_BOT_COPY.confirm;
   const handleSubmit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
     if (!running) dialog.onConfirm();
   };
   return (
     <DialogModal
-      title={MIGRATE_TO_BOT_COPY.title}
+      title={
+        view.destination === null ? (
+          MIGRATE_TO_BOT_COPY.title
+        ) : (
+          // Rule M (CAN-9556): the Bot's name, often the task's title, is
+          // masked for replay; the static prefix is not.
+          <>
+            {MIGRATE_TO_BOT_COPY.archiveIntoPrefix}{' '}
+            <span className={REPLAY_MASK_CLASS}>{view.destination}</span>
+          </>
+        )
+      }
       onClose={dialog.close}
       closeOnBackdrop={!running}
       closeOnEscape={!running}
@@ -164,10 +192,11 @@ function MigrateToBotDialogBody({
             intent="attention"
             announcement="assertive"
             title={MIGRATE_TO_BOT_COPY.failedTitle}
-            detail={status.reason}
             data-testid="migrate-to-bot-failure"
           >
-            {MIGRATE_TO_BOT_FAILURE_COPY[status.step]}
+            {status.reason === undefined
+              ? MIGRATE_TO_BOT_FAILURE_COPY[status.step]
+              : MIGRATE_TO_BOT_REASON_COPY[status.reason]}
           </Notice>
         )}
         {status.kind === 'pending' && (

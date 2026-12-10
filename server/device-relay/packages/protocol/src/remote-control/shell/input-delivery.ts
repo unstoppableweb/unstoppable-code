@@ -104,6 +104,21 @@ export function resolveSendWhileRunning(
   return value === undefined ? 'queue' : value;
 }
 
+/**
+ * What a send made while a turn runs does by default: the person's saved
+ * "When a turn is running" choice when there is one, else Steer while the
+ * Labs "Steer by default" experiment is on and Queue while it is off
+ * (CAN-7351). `saved` is the stored preference as read, so a value from a
+ * newer or damaged file reads as unset.
+ */
+export function resolveSendWhileRunningPreference(
+  saved: unknown,
+  steerByDefaultEnabled: boolean,
+): SendWhileRunning {
+  if (isSendWhileRunning(saved)) return saved;
+  return steerByDefaultEnabled ? 'steer' : 'queue';
+}
+
 /** Why a running turn cannot take a steer right now, when the host can say. */
 export const CHAT_STEER_BLOCKED_REASONS = [
   'settings_change',

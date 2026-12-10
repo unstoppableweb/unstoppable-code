@@ -68,6 +68,17 @@ export type HeaderActionButtonStateStyle = 'default' | 'toolbar';
 export const HeaderActionDefaultToneContext =
   createContext<HeaderActionButtonTone>('accent');
 
+/**
+ * How an icon-only header action is drawn. `capsule` is the established 28px
+ * circle. `nested` (the Activity card's section headers) is the 24px button
+ * with corners nested inside the 32px header row, a quieter control beside
+ * the section's name.
+ */
+export type HeaderActionIconStyle = 'capsule' | 'nested';
+
+export const HeaderActionIconStyleContext =
+  createContext<HeaderActionIconStyle>('capsule');
+
 /** Each tone is a quiet `Button` variant: ink at rest, a tinted hover. */
 const TONE_VARIANTS: Record<HeaderActionButtonTone, ButtonVariant> = {
   accent: 'ghost',
@@ -103,6 +114,7 @@ export const HeaderActionButton = forwardRef<
   ref,
 ): JSX.Element {
   const defaultTone = useContext(HeaderActionDefaultToneContext);
+  const nestedIcon = useContext(HeaderActionIconStyleContext) === 'nested';
   const tone = toneProp ?? defaultTone;
   const toolbarStates = stateStyle === 'toolbar';
   const states = {
@@ -125,8 +137,9 @@ export const HeaderActionButton = forwardRef<
     iconOnly === true ? (
       <Button
         {...states}
-        size="compact"
+        size={nestedIcon ? 'xs' : 'compact'}
         iconOnly
+        iconShape={nestedIcon ? 'nested' : 'default'}
         aria-label={ariaLabel}
         data-header-action-button="true"
         className={`electron-no-drag ${className}`}

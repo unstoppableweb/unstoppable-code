@@ -147,6 +147,7 @@ import type {
   RemoteControlChatUsage,
   RemoteControlConnectionStatus,
   RemoteControlPluginCatalog,
+  SendWhileRunning,
 } from '@canopy/protocol/remote-control/shell';
 import {
   CLOUD_ATTACHMENT_MAX_BYTES,
@@ -597,6 +598,11 @@ interface ChatInputProps {
   autoFocus?: boolean;
   turnInFlight: boolean;
   /**
+   * What a send does while the turn runs, from the chat's running-turn send
+   * decision (CAN-7353). Queue when the host does not say.
+   */
+  runningTurnSendMode?: SendWhileRunning;
+  /**
    * How the chat's live session applies a model or thinking-level change,
    * from the paired desktop's chat summary; absent for sessions that apply
    * changes live and for older desktops.
@@ -985,6 +991,7 @@ function ChatInputContent({
   modChat = null,
   autoFocus = false,
   turnInFlight,
+  runningTurnSendMode = 'queue',
   settingApplication,
   turnSettings,
   placeholderOverride,
@@ -1998,17 +2005,18 @@ function ChatInputContent({
     },
     [commandsDisabled, sendBlocked],
   );
+  const draftHasSendableContent = composerHasSendableContent({
+    text: composerText,
+    fileReferenceCount: currentFileReferences.length,
+    attachmentCount: pendingAttachments.filter(
+      (attachment) =>
+        attachment.uploaded !== undefined || attachment.state === 'staged',
+    ).length,
+  });
   const sendDisabled =
     commandsDisabled ||
     sendBlocked ||
-    !composerHasSendableContent({
-      text: composerText,
-      fileReferenceCount: currentFileReferences.length,
-      attachmentCount: pendingAttachments.filter(
-        (attachment) =>
-          attachment.uploaded !== undefined || attachment.state === 'staged',
-      ).length,
-    }) ||
+    !draftHasSendableContent ||
     pendingAttachments.some(
       (attachment) =>
         attachment.state !== 'ready' && attachment.state !== 'staged',
@@ -3358,13 +3366,14 @@ function ChatInputContent({
       </div>
     ) : null;
 
-  // `placeholderOverride` sits BELOW the two state placeholders, not above
-  // them: a host's idle copy must never mask "your message will queue" or the
-  // plan-mode prompt, both of which describe what the next Enter actually
-  // does.
+  // `placeholderOverride` sits BELOW the state placeholders, not above them:
+  // a host's idle copy must never mask "your message will queue", the
+  // plan-mode prompt or the running-turn hint, each of which describes what
+  // the next Enter actually does.
   const placeholder = resolveComposerPlaceholder({
     queuedWhileReconnecting,
     planMode: effectivePlanMode,
+    runningTurn: turnInFlight ? runningTurnSendMode : undefined,
     placeholderOverride,
     commandsAvailable,
     fileMentionsAvailable,
@@ -3676,6 +3685,17 @@ function ChatInputContent({
     </>
   );
 
+  // Nothing but the text line (or voice mode's row in its place) fills the
+  // box: no plan card, attachments, file references or errors.
+  const composerHoldsOneRow =
+    !planReviewAvailable &&
+    pendingAttachments.length === 0 &&
+    currentFileReferences.length === 0 &&
+    !attachmentIngestionError &&
+    (fileReferenceError === null ||
+      fileReferenceError.text !== composerText ||
+      fileReferenceError.chatId !== chatId) &&
+    (pluginSelections?.unresolvedCapabilities?.length ?? 0) === 0;
   const composerInline = useOneLineComposer({
     boxRef: composerBoxRef,
     measurementText: composerText,
@@ -3683,17 +3703,9 @@ function ChatInputContent({
     draftRevision: composerText,
     minTextWidth: CHAT_COMPOSER_MIN_TEXT_WIDTH_PX,
     sideContentKey: `${effectivePlanMode}:${plusCompact}`,
-    allowed:
-      !planReviewAvailable &&
-      // Voice mode's row spans the box and its live words wrap.
-      !voiceModeActive &&
-      pendingAttachments.length === 0 &&
-      currentFileReferences.length === 0 &&
-      !attachmentIngestionError &&
-      (fileReferenceError === null ||
-        fileReferenceError.text !== composerText ||
-        fileReferenceError.chatId !== chatId) &&
-      (pluginSelections?.unresolvedCapabilities?.length ?? 0) === 0,
+    // Voice mode's row spans the box and its live words wrap; the shell
+    // keeps it a pill on its own (`voiceOnly`).
+    allowed: composerHoldsOneRow && !voiceModeActive,
   });
   useAnimatedComposerBox(composerBoxRef);
   const pluginCount = countRemoteControlPluginSelections(controlsView.plugins);
@@ -3940,6 +3952,9 @@ function ChatInputContent({
           questionPromptOpen ? 'question' : composerInline ? 'one-line' : 'full'
         }
         tapTarget="touch"
+        voiceOnly={
+          voiceModeActive && composerHoldsOneRow && !questionPromptOpen
+        }
         dragActive={showFileDropOverlay}
         dataTestId="remote-control-chat-composer-container"
         onDragEnter={handleFileDragEnter}
@@ -4025,7 +4040,9 @@ function ChatInputContent({
               >
                 <PlanApprovalPrompt
                   expanded={planReviewOpen}
-                  revised={(planReview?.revisionNumber ?? 0) > 1}
+                  {...(planReview?.revisionNumber === undefined
+                    ? {}
+                    : { revisionNumber: planReview.revisionNumber })}
                   {...(planReviewCopy ? { planCopy: planReviewCopy } : {})}
                   options={[
                     {
@@ -4109,8 +4126,11 @@ function ChatInputContent({
                 inline={composerInline || questionPromptOpen}
                 measureInline
                 dataTestId="remote-control-chat-composer-toolbar"
+                // Beside Stop or a question's action, voice mode stays a
+                // quiet button. With an idle composer it is in the trailing
+                // slot instead, or gives that slot to Send.
                 voiceSlot={
-                  voiceMode !== null ? (
+                  voiceMode !== null && (turnInFlight || questionPromptOpen) ? (
                     <ComposerVoiceModeButton voiceMode={voiceMode} />
                   ) : undefined
                 }
@@ -4221,6 +4241,18 @@ function ChatInputContent({
                       onStop={() => void onStop?.()}
                       disabled={commandsDisabled || onStop === undefined}
                       dataTestId="remote-control-chat-stop"
+                      tapTarget="touch"
+                    />
+                  ) : voiceMode !== null &&
+                    !questionPromptOpen &&
+                    !draftHasSendableContent &&
+                    pendingAttachments.length === 0 ? (
+                    // Nothing to send: voice mode is the primary action, in
+                    // Send's slot and Send's look. Typing swaps only the
+                    // icon there.
+                    <ComposerVoiceModeButton
+                      voiceMode={voiceMode}
+                      primary
                       tapTarget="touch"
                     />
                   ) : (

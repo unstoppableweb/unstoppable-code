@@ -200,6 +200,10 @@ import {
   subscriptionUsageLimits,
 } from '@canopy/desktop-shared/lib/subscription-usage';
 import { recordNativeSubscriptionRestored } from '../agents/native-account-change';
+import {
+  startQuotaObservation,
+  type QuotaObservation,
+} from '../agents/ai-credits-quota-state';
 import type { AccountProxyUsageSnapshot } from '@canopy/desktop-shared/types/account-proxy';
 import { AccountProxyQuotaUsage } from './account-proxy-quota-usage';
 import type * as AccountProxyUsagePorts from '../account-proxy/service';
@@ -3773,6 +3777,16 @@ export class ObservabilityService {
     claude: createEmptyProviderUsage('claude'),
     codex: createEmptyProviderUsage('codex'),
   };
+  /**
+   * When the usage read behind each published Claude/Codex summary started
+   * (CAN-9814 rule 1): consumers judge a
+   * summary by its read's start, not by when it was published. A summary no
+   * read produced has none.
+   */
+  private readonly usageReadBySummary = new WeakMap<
+    ProviderUsageSummary,
+    QuotaObservation
+  >();
   private readonly claudeUsageFetchGate: ClaudeUsageFetchGate<ClaudeUsageDetailsReadResult>;
   private readonly claudeUsageReadOrderByResult = new WeakMap<
     ClaudeUsageDetailsReadResult,
@@ -4159,6 +4173,22 @@ export class ObservabilityService {
     provider: MergedUsageRefreshProvider,
   ): ProviderUsageSummary {
     return this.usageProviders[provider];
+  }
+
+  /** When the current native usage summary's read started. */
+  nativeUsageReadObservation(
+    provider: MergedUsageRefreshProvider,
+  ): QuotaObservation | undefined {
+    return this.usageReadBySummary.get(this.usageProviders[provider]);
+  }
+
+  /** Carry a summary's read observation onto the summary that replaces it. */
+  private carryUsageReadObservation(
+    from: ProviderUsageSummary,
+    to: ProviderUsageSummary,
+  ): void {
+    const read = this.usageReadBySummary.get(from);
+    if (read !== undefined) this.usageReadBySummary.set(to, read);
   }
 
   nativeUsageResumeAuthDisagrees(
@@ -10857,7 +10887,7 @@ export class ObservabilityService {
               : { retryAt: new Date(gateResult.retryAt).toISOString() }),
           };
 
-    this.publishClaudeUsageSummary({
+    const readSummary: ProviderUsageSummary = {
       provider: 'claude',
       authState: 'authenticated',
       accountEmail: authStatus.email,
@@ -10874,7 +10904,15 @@ export class ObservabilityService {
       ...(lastUpdatedAt === undefined ? {} : { lastUpdatedAt }),
       ...(usageError === undefined ? {} : { error: usageError }),
       ...(errorInfo === undefined ? {} : { errorInfo }),
-    });
+    };
+    if (usageDetails !== null)
+      this.usageReadBySummary.set(
+        readSummary,
+        startQuotaObservation(gateResult.startedAt),
+      );
+    else if (retainedFailure)
+      this.carryUsageReadObservation(previousSummary, readSummary);
+    this.publishClaudeUsageSummary(readSummary);
     if (usageResult.status === 'success') {
       this.claudePublishedSuccessfulReadOrderByAccount.set(
         accountKey,
@@ -10970,7 +11008,7 @@ export class ObservabilityService {
       currentSummary.authState === 'authenticated' &&
       normalizeClaudeAccountKey(currentSummary.accountEmail) === accountKey;
     const message = 'Claude usage request failed (HTTP 429).';
-    this.publishClaudeUsageSummary({
+    const cooldownSummary: ProviderUsageSummary = {
       ...(canRetain ? currentSummary : createEmptyProviderUsage('claude')),
       provider: 'claude',
       authState: 'authenticated',
@@ -10991,7 +11029,10 @@ export class ObservabilityService {
         detail: 'GET /api/oauth/usage responded 429',
         retryAt: new Date(retryAt).toISOString(),
       },
-    });
+    };
+    if (canRetain)
+      this.carryUsageReadObservation(currentSummary, cooldownSummary);
+    this.publishClaudeUsageSummary(cooldownSummary);
   }
 
   private mergeClaudeUsageWithSdkPatches(
@@ -11135,15 +11176,18 @@ export class ObservabilityService {
     // Unchanged observations still fence older HTTP reads without a UI update.
     const patched = observation.rateLimits;
     if (patched === null) return;
-    this.usageProviders.claude = {
+    const patchedSummary: ProviderUsageSummary = {
       ...summary,
       hasRemainingLimits: patched.length > 0,
       rateLimits: patched,
     };
+    this.carryUsageReadObservation(summary, patchedSummary);
+    this.usageProviders.claude = patchedSummary;
     this.emit({ type: 'usage', usage: this.buildUsageOverview() });
   }
 
   private async refreshCodexUsage(): Promise<void> {
+    const read = startQuotaObservation();
     const refreshVersion = this.beginProviderUsageRefresh('codex');
     try {
       const sources = await this.readCodexUsageSources(refreshVersion);
@@ -11203,6 +11247,7 @@ export class ObservabilityService {
         error: undefined,
         errorInfo: undefined,
       };
+      this.usageReadBySummary.set(this.usageProviders.codex, read);
       this.recordActiveAccountSnapshot(this.usageProviders.codex);
       this.emit({ type: 'usage', usage: this.buildUsageOverview() });
     } catch (error) {

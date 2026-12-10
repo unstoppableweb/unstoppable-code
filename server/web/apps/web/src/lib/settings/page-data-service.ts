@@ -14,7 +14,10 @@ import { isRemoteControlAvailable } from '@/lib/feature-flags/remote-control-ava
 import { listsAccountLabs } from '@/lib/experiments/account-labs';
 import { isCloudManagedDelegationEnabledFor } from '@/lib/feature-flags/cloud-managed-delegation';
 import { readAiGatewayPageData } from '@/lib/model-gateway/page-data';
-import { readModelProvidersPageData } from '@/lib/model-provider-keys/page-data';
+import {
+  readCloudChatsPageData,
+  readModelProvidersPageData,
+} from '@/lib/model-provider-keys/page-data';
 import { TeamServiceError } from '@/lib/teams/team-permissions';
 import { canAccessAiGatewaySettings } from '@canopy/protocol/settings/organization-permissions';
 import { loggerFor } from '@/lib/logger';
@@ -152,6 +155,14 @@ async function loadAccountPageData(
     case 'model-providers': {
       // Like the web page: not found while the provider-keys flag is off.
       const page = await readModelProvidersPageData(user.id);
+      return page === null ? SETTINGS_NOT_FOUND : settingsReadOk(page);
+    }
+    case 'cloud-chats': {
+      // Like the web page: not found while both of its sections are off.
+      const page = await readCloudChatsPageData(
+        user.id,
+        await isCloudManagedDelegationEnabledFor(settingsFlagUser(viewer)),
+      );
       return page === null ? SETTINGS_NOT_FOUND : settingsReadOk(page);
     }
     case 'ai-gateway':
@@ -626,6 +637,7 @@ export async function loadSettingsBootstrap(
       digestsEnabled: navigation.account.digestsEnabled,
       integrationsEnabled: navigation.account.integrationsEnabled,
       delegationEnabled: navigation.account.delegationEnabled === true,
+      providerApiKeys: navigation.account.providerApiKeys === true,
       freeAccess: navigation.account.freeAccess === true,
     },
     organizations: memberships.map((membership) => ({

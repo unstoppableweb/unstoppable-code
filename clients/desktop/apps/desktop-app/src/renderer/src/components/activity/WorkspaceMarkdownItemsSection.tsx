@@ -29,6 +29,7 @@ import {
   Surface,
   TextArea,
   TextInput,
+  useInActivityCard,
 } from '@canopy/ui-shared/components';
 import {
   PanelSection,
@@ -51,6 +52,7 @@ import {
   TrashIcon,
   useInlineDelete,
 } from './workspace-items-shared';
+import { WorkspaceMarkdownItemsCardList } from './WorkspaceMarkdownItemsCardList';
 
 function isSafeMarkdownImageSource(source: string): boolean {
   const value = source.trim();
@@ -279,28 +281,10 @@ function ItemRow({
     useCallback(() => onDelete(item.id), [item.id, onDelete]),
   );
 
-  const handleMention = useCallback((): void => {
-    // Build the pill's display token exactly like the composer `@` typeahead
-    // (`buildFileReferenceDisplayPath`) so both entry points produce identical
-    // references: prompts get a `Prompt: {title}` label whose body is inlined
-    // at send time (the send-time `expandPromptMentions` matches on this token),
-    // while notes keep their absolute path. Passing the raw path here regressed
-    // prompts into a raw file-path pill that never expanded.
-    dispatchWorkspaceItemMention({
-      displayPath: buildFileReferenceDisplayPath(
-        {
-          kind,
-          filename: item.title,
-          relativePath: item.title,
-          absolutePath: item.absolutePath,
-        },
-        1,
-      ),
-      absolutePath: item.absolutePath,
-      repoName: mentionRepoName,
-      kind,
-    });
-  }, [item.absolutePath, item.title, kind, mentionRepoName]);
+  const handleMention = useCallback(
+    (): void => mentionWorkspaceItem(item, kind, mentionRepoName),
+    [item, kind, mentionRepoName],
+  );
 
   return (
     <Surface
@@ -343,6 +327,36 @@ function ItemRow({
   );
 }
 
+/**
+ * Mentions an item in the chat composer. Builds the pill's display token
+ * exactly like the composer `@` typeahead (`buildFileReferenceDisplayPath`)
+ * so both entry points produce identical references: prompts get a
+ * `Prompt: {title}` label whose body is inlined at send time (the send-time
+ * `expandPromptMentions` matches on this token), while notes keep their
+ * absolute path. Passing the raw path here regressed prompts into a raw
+ * file-path pill that never expanded.
+ */
+function mentionWorkspaceItem(
+  item: WorkspaceNoteItem,
+  kind: 'note' | 'prompt',
+  mentionRepoName: string,
+): void {
+  dispatchWorkspaceItemMention({
+    displayPath: buildFileReferenceDisplayPath(
+      {
+        kind,
+        filename: item.title,
+        relativePath: item.title,
+        absolutePath: item.absolutePath,
+      },
+      1,
+    ),
+    absolutePath: item.absolutePath,
+    repoName: mentionRepoName,
+    kind,
+  });
+}
+
 const EMPTY_ITEMS: readonly WorkspaceNoteItem[] = [];
 
 // eslint-disable-next-line react-refresh/only-export-components
@@ -383,6 +397,7 @@ export function WorkspaceMarkdownItemsSection({
   // Read-only scopes (the shared-container recipient) list and open items
   // from the replica but never add, edit, delete or mention them.
   const readOnly = useWorkspaceIsReadOnly();
+  const inCard = useInActivityCard();
   const headerChrome = useWorkspaceMarkdownItemsHeaderChrome({
     projectId,
     worktreeId,
@@ -516,32 +531,52 @@ export function WorkspaceMarkdownItemsSection({
         )
       }
     >
-      {/* The failure shows where the click happened, not in a toast. */}
-      <ErrorBanner
-        errorSource="workspace-item-open"
-        className=""
-        error={openFailed ? `Couldn't open the ${noun}. Try again.` : null}
-      />
-      <div className="max-h-75 overflow-y-auto">
-        {items.length === 0 ? (
-          <EmptyStateRow title={`No ${noun}s yet`} />
-        ) : (
-          <Stack gap="tight">
-            {items.map((item) => (
-              <ItemRow
-                key={item.id}
-                item={item}
-                kind={kind}
-                mentionRepoName={mentionRepoName}
-                testIdPrefix={testIdPrefix}
-                onView={handleView}
-                onDelete={handleDelete}
-                readOnly={readOnly}
-              />
-            ))}
-          </Stack>
-        )}
-      </div>
+      {inCard ? (
+        <WorkspaceMarkdownItemsCardList
+          items={items}
+          kind={kind}
+          noun={noun}
+          testIdPrefix={testIdPrefix}
+          openFailed={openFailed}
+          onView={handleView}
+          {...(readOnly
+            ? {}
+            : {
+                onMention: (item: WorkspaceNoteItem): void =>
+                  mentionWorkspaceItem(item, kind, mentionRepoName),
+                onDelete: handleDelete,
+              })}
+        />
+      ) : (
+        <>
+          {/* The failure shows where the click happened, not in a toast. */}
+          <ErrorBanner
+            errorSource="workspace-item-open"
+            className=""
+            error={openFailed ? `Couldn't open the ${noun}. Try again.` : null}
+          />
+          <div className="max-h-75 overflow-y-auto">
+            {items.length === 0 ? (
+              <EmptyStateRow title={`No ${noun}s yet`} />
+            ) : (
+              <Stack gap="tight">
+                {items.map((item) => (
+                  <ItemRow
+                    key={item.id}
+                    item={item}
+                    kind={kind}
+                    mentionRepoName={mentionRepoName}
+                    testIdPrefix={testIdPrefix}
+                    onView={handleView}
+                    onDelete={handleDelete}
+                    readOnly={readOnly}
+                  />
+                ))}
+              </Stack>
+            )}
+          </div>
+        </>
+      )}
 
       {creating && (
         <EditorModal

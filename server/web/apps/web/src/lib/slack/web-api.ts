@@ -625,6 +625,27 @@ export function userInfo(
   return callSlackApi(token, 'users.info', { user }, options);
 }
 
+/**
+ * One page of `conversations.members` (CAN-9802); needs `channels:read` for
+ * a public channel and `groups:read` for a private one.
+ */
+export function conversationMembers(
+  token: string,
+  page: {
+    readonly channel: string;
+    readonly limit: number;
+    readonly cursor?: string;
+  },
+  options?: SlackApiOptions,
+): Promise<SlackApiResult> {
+  return callSlackApi(
+    token,
+    'conversations.members',
+    { channel: page.channel, limit: page.limit, cursor: page.cursor },
+    options,
+  );
+}
+
 /** `files.info` for one file; needs `files:read`. */
 export function fileInfo(
   token: string,

@@ -922,6 +922,19 @@ export async function withSignedInCanopyCloudAccount<T>(
   });
 }
 
+/**
+ * Runs `operation` holding the account transition fence, signed in or not:
+ * sign-in, sign-out, refresh and credential replacement wait for it. The
+ * operation reads the account itself (it never takes the account lock), so
+ * what it checks there still holds when it writes (CAN-9527: a shared Bot's
+ * writes are bound to the account that read the share).
+ */
+export async function withCanopyCloudAccountFence<T>(
+  operation: () => Promise<T>,
+): Promise<T> {
+  return withAccountSaveLock(operation);
+}
+
 /** Acknowledge only this durable handoff; never replace a newer refresh. */
 export async function completeOrganizationAccessLoss(
   record: OrganizationAccessLossRecord,

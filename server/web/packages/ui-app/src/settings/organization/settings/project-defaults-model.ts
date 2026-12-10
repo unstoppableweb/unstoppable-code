@@ -47,6 +47,14 @@ export interface ProjectDefaultsState {
   readonly recommendedConnectors?: {
     readonly items: readonly CapabilitySetupRecommendedConnectorItem[];
   };
+  /**
+   * Suggested Bots and the Bots shared with the organization (CAN-9817), as
+   * JSON entries each read on its own; absent from a server before them.
+   */
+  readonly suggestedBots?: {
+    readonly items: readonly unknown[];
+    readonly candidates: readonly unknown[];
+  };
 }
 
 function listedRef(

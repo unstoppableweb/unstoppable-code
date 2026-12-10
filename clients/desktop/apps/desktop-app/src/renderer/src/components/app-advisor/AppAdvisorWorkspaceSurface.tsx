@@ -584,6 +584,9 @@ export function AppAdvisorWorkspaceSurface({
                   hostState={hostState}
                   includeAuxWindowContent={true}
                   onNewChatTab={handleTabStripNewChat}
+                  // The top bar above is the main window's, in another
+                  // renderer: the Activity button rides the tab strip.
+                  activityToggleInTabStrip={true}
                 />
                 <CoworkArchiveOverlay surface="app-advisor" />
               </>

@@ -49,9 +49,43 @@ import {
   type ResolvedProjectConnector,
   type StoredProjectCapabilitySetup,
   type StoredProjectConnectorSetup,
+  CAPABILITY_SETUP_SUGGESTED_BOT_CANDIDATE_LIMIT,
+  CAPABILITY_SETUP_SUGGESTED_BOT_LIMIT,
+  CatalogOrganizationDefaultsUpdateResultSchema,
+  type CapabilitySetupSuggestedBotRef,
 } from '@canopy/protocol/canopy-core';
+import { z } from 'zod';
+import {
+  describeSuggestedBots,
+  storedSuggestedBots,
+  suggestedBotItem,
+  suggestedBotsBlock,
+  uniqueSuggestedBotRefs,
+  staleSuggestedBots,
+} from './suggested-bots';
 
 export type OrganizationItemKind = 'skill' | 'plugin' | 'agent' | 'pipeline';
+
+/** A Bot shared with the whole organization (CAN-9817), as the store finds it. */
+export interface OrganizationBotRecord {
+  /** The shared Bot's external id. */
+  readonly id: string;
+  readonly name: string;
+  readonly description: string | null;
+  readonly contentHash: string;
+  /** The Bot's current share version (rule S). */
+  readonly shareVersion: number;
+}
+
+/**
+ * Whose Bot read it is (CAN-9817, rule K). The store joins this caller's
+ * membership row in the read's own statement, so a membership revoked after
+ * an earlier role check returns no Bot; `editor` asks for an owner or admin.
+ */
+export interface OrganizationBotViewer {
+  readonly userId: number;
+  readonly editor?: boolean;
+}
 
 /** An organization-ownable item as the store finds it. */
 export interface OrganizationItemRecord {
@@ -139,6 +173,15 @@ export interface CapabilitySetupStore {
     organizationId: number,
     userId: number,
   ): Promise<'OWNER' | 'ADMIN' | 'MEMBER' | null>;
+  /**
+   * The caller's role, read with its membership row held (`FOR SHARE`) for
+   * the rest of the write's transaction (CAN-9817, rule L): a demotion waits
+   * for the write to commit, and one that committed first is what this reads.
+   */
+  lockRole(
+    organizationId: number,
+    userId: number,
+  ): Promise<'OWNER' | 'ADMIN' | 'MEMBER' | null>;
   /** Organization-owned projects only; null when the caller can't reach it. */
   projectAccess(
     userId: number,
@@ -148,14 +191,28 @@ export interface CapabilitySetupStore {
     readonly items: unknown;
     readonly connectorItems: unknown;
     readonly recommendedConnectorItems: unknown;
+    /** The suggested Bots (CAN-9817); absent reads as none. */
+    readonly suggestedBotItems?: unknown;
     readonly revision: number;
   }>;
+  /**
+   * Bots shared with the whole organization now, newest first: those `refs`
+   * name, each only at its share version (rule S), or without `refs` the
+   * candidates an admin may suggest. None unless `viewer` is a member (an
+   * owner or admin for `editor`) when it reads (rule K). One statement.
+   */
+  organizationBots(
+    organizationId: number,
+    viewer: OrganizationBotViewer,
+    refs?: readonly CapabilitySetupSuggestedBotRef[],
+  ): Promise<OrganizationBotRecord[]>;
   writeDefaults(
     organizationId: number,
     defaults: {
       readonly items: readonly CapabilitySetupItemRef[];
       readonly connectorItems: readonly CapabilitySetupConnectorRef[];
       readonly recommendedConnectorItems: readonly CapabilitySetupRecommendedConnectorRef[];
+      readonly suggestedBotItems: readonly CapabilitySetupSuggestedBotRef[];
     },
     expectedRevision: number,
     userId: number,
@@ -515,6 +572,68 @@ export async function organizationDefaultsInUse(
 }
 
 /**
+ * What a keyed defaults update stores for its retries (CAN-9817, rule R′):
+ * the result without the suggested Bots. The stored answer replays for a day,
+ * and a server from before this change replays it as it is without checking
+ * membership again, so it names no Bot at all;
+ * `organizationDefaultsUpdateResult` reads the Bots live for each answer.
+ */
+export const OrganizationDefaultsUpdateReceiptSchema =
+  CatalogOrganizationDefaultsUpdateResultSchema.omit({
+    suggestedBots: true,
+  }).extend({
+    /**
+     * Only in a receipt an earlier build of this change stored; parsed so it
+     * still replays, and never echoed.
+     */
+    suggestedBotIds: z
+      .array(z.string().uuid())
+      .max(CAPABILITY_SETUP_SUGGESTED_BOT_LIMIT)
+      .optional(),
+  });
+export type OrganizationDefaultsUpdateReceipt = z.output<
+  typeof OrganizationDefaultsUpdateReceiptSchema
+>;
+
+/**
+ * A defaults update's answer from its receipt, whether the write just ran or
+ * a retry replays it (CAN-9817). The suggested Bots come from a live read of
+ * the defaults, only while they are still at the receipt's revision (the
+ * block answers for that revision), and only Bots still shared with the
+ * organization at each ref's share version (rule S), read in one statement
+ * with the caller's membership (rule K).
+ * A caller who left gets the write's revision and no suggested Bots block.
+ */
+export async function organizationDefaultsUpdateResult(
+  store: Pick<
+    CapabilitySetupStore,
+    'organization' | 'role' | 'readDefaults' | 'organizationBots'
+  >,
+  userId: number,
+  receipt: OrganizationDefaultsUpdateReceipt,
+): Promise<z.output<typeof CatalogOrganizationDefaultsUpdateResultSchema>> {
+  // An earlier build's receipt may name Bots; the answer never echoes them.
+  const result = { ...receipt };
+  delete result.suggestedBotIds;
+  const organization = await store.organization(result.organizationId);
+  const role = organization ? await store.role(organization.id, userId) : null;
+  if (!organization || role === null) return result;
+  const stored = await store.readDefaults(organization.id);
+  if (stored.revision !== result.revision) return result;
+  return {
+    ...result,
+    suggestedBots: suggestedBotsBlock(
+      await describeSuggestedBots(
+        store,
+        organization.id,
+        { userId },
+        storedSuggestedBots(stored.suggestedBotItems),
+      ),
+    ),
+  };
+}
+
+/**
  * The connections a project's members may use now (CAN-6246), with the
  * project's tool limit for each: `added ∪ (default connections − removed)`.
  * No caller check: the shared connections service decides who may use them,
@@ -548,14 +667,28 @@ export async function getOrganizationCapabilityDefaults(
     userId,
     organizationExternalId,
   );
-  const [stored, owned, ownedConnections] = await Promise.all([
+  const [stored, owned, ownedConnections, sharedBots] = await Promise.all([
     store.readDefaults(organization.id),
     store.ownedItems(organization.id),
     store.ownedConnections(organization.id),
+    canEdit
+      ? store.organizationBots(organization.id, { userId, editor: true })
+      : Promise.resolve<OrganizationBotRecord[]>([]),
   ]);
   return {
     organizationId: organization.externalId,
     revision: stored.revision,
+    suggestedBots: suggestedBotsBlock(
+      await describeSuggestedBots(
+        store,
+        organization.id,
+        { userId },
+        storedSuggestedBots(stored.suggestedBotItems),
+      ),
+      sharedBots
+        .slice(0, CAPABILITY_SETUP_SUGGESTED_BOT_CANDIDATE_LIMIT)
+        .map(suggestedBotItem),
+    ),
     items: await describe(store, organization.id, storedDefaults(stored.items)),
     candidates: owned.slice(0, CAPABILITY_SETUP_ITEM_LIMIT * 4).map(
       (record): CapabilitySetupItem => ({
@@ -593,19 +726,35 @@ export async function updateOrganizationCapabilityDefaults(
     /** Absent leaves the default connections unchanged. */
     readonly connectors?: readonly CapabilitySetupConnectorRef[];
     readonly recommendedConnectors?: readonly CapabilitySetupRecommendedConnectorRef[];
+    /** Absent leaves the suggested Bots unchanged (CAN-9817). */
+    readonly suggestedBots?: readonly CapabilitySetupSuggestedBotRef[];
   },
   brandId: string,
 ) {
-  const { organization, canEdit } = await organizationForMember(
-    store,
-    userId,
-    input.organizationId,
-  );
-  if (!canEdit)
+  const editor = async () => {
+    const member = await organizationForMember(
+      store,
+      userId,
+      input.organizationId,
+    );
+    if (!member.canEdit)
+      throw new CapabilitySetupError(
+        'permissionDenied',
+        'Only organization owners and admins change organization defaults.',
+      );
+    return member.organization;
+  };
+  const { id: lockedOrganizationId } = await editor();
+  // Rule L (CAN-9817): the role that authorizes the write is read with the
+  // membership row held until the write commits, so a demotion cannot commit
+  // between this check and the write.
+  const heldRole = await store.lockRole(lockedOrganizationId, userId);
+  if (heldRole !== 'OWNER' && heldRole !== 'ADMIN')
     throw new CapabilitySetupError(
       'permissionDenied',
       'Only organization owners and admins change organization defaults.',
     );
+  const organization = await editor();
   const items = uniqueCapabilitySetupItemRefs(input.items);
   await assertOwnedItems(store, organization.id, items, false);
   let connectorItems: CapabilitySetupConnectorRef[];
@@ -639,9 +788,31 @@ export async function updateOrganizationCapabilityDefaults(
     recommendedConnectorItems,
     currentRecommendations,
   );
+  // Rule S: a writer without the block keeps the stored suggestions as they
+  // are; a ref whose share changed since is inert, never served. An admin's
+  // list must name every Bot at its current share version, read with the
+  // editor's held membership, so a stale page or a ref from before a share
+  // stopped or moved cannot turn an old suggestion back on.
+  let suggestedBotItems: CapabilitySetupSuggestedBotRef[];
+  if (input.suggestedBots === undefined) {
+    suggestedBotItems = storedSuggestedBots(previous.suggestedBotItems);
+  } else {
+    suggestedBotItems = uniqueSuggestedBotRefs(input.suggestedBots);
+    const stale = await staleSuggestedBots(
+      store,
+      organization.id,
+      { userId, editor: true },
+      suggestedBotItems,
+    );
+    if (stale.length > 0)
+      throw new CapabilitySetupError(
+        'invalidItem',
+        'Only Bots shared with the whole organization can be suggested. Read the organization defaults again.',
+      );
+  }
   const written = await store.writeDefaults(
     organization.id,
-    { items, connectorItems, recommendedConnectorItems },
+    { items, connectorItems, recommendedConnectorItems, suggestedBotItems },
     input.expectedRevision,
     userId,
   );

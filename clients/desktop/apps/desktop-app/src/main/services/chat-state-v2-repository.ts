@@ -4159,6 +4159,7 @@ export class ChatStateV2Repository {
       source: ChatStorageV2,
       destination: ChatStorageV2,
     ) => Promise<void> = (source, target) => source.copyTo(target),
+    appendToPublishedCapture = false,
   ): Promise<void> {
     // Capture never re-admits a deleted scope: a retry must observe disposal.
     const entry = this.entry(scope, false);
@@ -4166,6 +4167,14 @@ export class ChatStateV2Repository {
       // A committed capture may be the only surviving payload after deletion
       // removed its live scope. A retry must not replace it with an empty one.
       const captured = (await destination.authority()) === 'v2';
+      // CAN-9637: once the caller's archive manifest is committed, cleanup
+      // may have wiped the live chats, so the capture is append-only. Load it
+      // first: that rolls forward an earlier append a crash interrupted.
+      const capture =
+        captured && appendToPublishedCapture
+          ? new ChatStateV2Backend(destination)
+          : undefined;
+      if (capture) await capture.load();
       if (captured && entry.lifecycle === 'disposed') {
         await captureExecutor(destination, destination);
         return;
@@ -4179,6 +4188,12 @@ export class ChatStateV2Repository {
         !current.live.tabs.length &&
         !current.archive.archived.length
       ) {
+        await captureExecutor(destination, destination);
+        return;
+      }
+      if (capture) {
+        await appendToCapture(capture, entry.store, entry.backend, current);
+        // Validate the capture's closure, as a reused capture is validated.
         await captureExecutor(destination, destination);
         return;
       }
@@ -5054,4 +5069,105 @@ function normalizedChildPin(
       retryable: false,
     });
   return revision;
+}
+
+type CaptureIndexes = Awaited<ReturnType<ChatStateV2Backend['load']>>;
+
+/** The same chat content in a capture and its live scope: the byte-copied
+ * stored descriptor is unchanged, or both hold the same committed hash chain
+ * with nothing outside it (no active sidecar). Never a per-process token. */
+function sameStoredTranscript(
+  captured: TranscriptDescriptor,
+  live: TranscriptDescriptor,
+): boolean {
+  if (canonicalJson(captured) === canonicalJson(live)) return true;
+  return (
+    !captured.hasActiveSidecar &&
+    !live.hasActiveSidecar &&
+    captured.committedDigest !== undefined &&
+    captured.committedDigest === live.committedDigest &&
+    captured.committedMessageCount === live.committedMessageCount &&
+    captured.messageCount === live.messageCount
+  );
+}
+
+/**
+ * CAN-9637: appends a live scope to a committed archive capture. It never
+ * deletes, overwrites or re-keys a captured chat; the merge import itself
+ * refuses an existing id. A live chat captured with the same stored content
+ * is skipped. One whose content differs is kept beside the captured version
+ * under an id derived from its stored version, so both survive. Each chat is
+ * one import keyed by its live stored version; the key is recorded in the
+ * capture, so a retry skips a version it already appended.
+ */
+async function appendToCapture(
+  capture: ChatStateV2Backend,
+  liveStore: ChatStorageV2,
+  live: ChatStateV2Backend,
+  liveIndexes: CaptureIndexes,
+): Promise<void> {
+  const capturedIndexes = await capture.load();
+  const captured = new Map(
+    [
+      ...capturedIndexes.live.tabs,
+      ...capturedIndexes.archive.archived.map((entry) => entry.tab),
+    ].map((tab) => [tab.id, tab]),
+  );
+  const applied = new Set(capturedIndexes.recovery.mutationIds);
+  const liveEntries = new Map(
+    [
+      ...liveIndexes.live.tabs,
+      ...liveIndexes.archive.archived.map((entry) => entry.tab),
+    ].map((tab) => [tab.id, tab]),
+  );
+  // The capture keeps its own file-level fields. The merge already keeps its
+  // pending questions, so passing them again would double them.
+  const { tabsFile, archivesFile } = await capture.state();
+  const fileFields = { ...tabsFile };
+  Reflect.deleteProperty(fileFields, 'pendingQuestions');
+  const append = async (
+    tab: PersistedChatTab,
+    place: (appended: PersistedChatTab) => {
+      tabs: PersistedChatTab[];
+      archived: typeof archivesFile.archived;
+    },
+  ): Promise<void> => {
+    const descriptor = liveEntries.get(tab.id)?.transcript;
+    if (!descriptor) throw new Error('Chat capture source index is missing');
+    const key = createHash('sha256')
+      .update(`${tab.id}\0${canonicalJson(descriptor)}`)
+      .digest('hex');
+    const mutationId = `capture-append:${key}`;
+    if (applied.has(mutationId)) return;
+    const existing = captured.get(tab.id);
+    if (
+      existing &&
+      (tab.kind === 'file' ||
+        sameStoredTranscript(existing.transcript, descriptor))
+    )
+      return;
+    const id = existing ? `${tab.id}-r${key.slice(0, 12)}` : tab.id;
+    if (captured.has(id)) return;
+    // Both copies may name one provider session; restore forks each
+    // restored session, so neither resumes the other's.
+    const appended: PersistedChatTab = { ...tab, id };
+    const { tabs, archived } = place(appended);
+    await capture.importScope(
+      liveStore,
+      {
+        tabsFile: { ...fileFields, tabs },
+        archivesFile: { ...archivesFile, archived },
+      },
+      { merge: true, sourceChatIds: { [id]: tab.id }, mutationId },
+    );
+    captured.set(id, { ...appended, transcript: descriptor });
+  };
+  const liveState = await live.state();
+  for (const tab of liveState.tabsFile.tabs)
+    await append(tab, (appended) => ({ tabs: [appended], archived: [] }));
+  for (const entry of liveState.archivesFile.archived)
+    await append(entry.tab, (appended) => ({
+      tabs: [],
+      archived: [{ ...entry, tab: appended }],
+    }));
 }

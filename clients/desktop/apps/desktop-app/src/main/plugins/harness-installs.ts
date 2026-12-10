@@ -338,6 +338,16 @@ export interface ItemHarnessInstallDeps {
   readonly restoreItem?: (item: HarnessInstallItemRef) => Promise<void>;
   /** The publisher's MCP server for a ChatGPT app (CAN-6818). */
   readonly standIns?: ItemStandInHooks;
+  /**
+   * The harnesses a verified native copy serves for this plugin instead of
+   * the plugin itself (`companionServedHarnesses`, CAN-9832 fix 2). They are
+   * recorded `skipped` and never staged, so the plugin is not converted for
+   * a harness its Add hands to the copy. Read once per operation; absent,
+   * every harness is staged.
+   */
+  readonly companionServed?: (
+    item: HarnessInstallItemRef,
+  ) => Promise<ReadonlySet<HarnessCompatibilityHarness>>;
 }
 
 /**
@@ -435,11 +445,39 @@ function compatibilityOf(item: StagedItem): HarnessCompatibility | undefined {
   return item.kind === 'plugin' ? item.compatibility : undefined;
 }
 
+/** Why a harness a native copy serves is not staged (`companionServed`). */
+function servedByCompanion(
+  harness: HarnessCompatibilityHarness,
+  now: string,
+): ItemHarnessInstallState {
+  return {
+    status: 'skipped',
+    reason: `${HARNESS_LABELS[harness]} uses its own official version of this plugin.`,
+    updatedAt: now,
+  };
+}
+
+const NO_HARNESSES: ReadonlySet<HarnessCompatibilityHarness> = new Set();
+
+/** `deps.companionServed` for a plugin; nothing for a skill or without it. */
+async function companionServedFor(
+  deps: ItemHarnessInstallDeps,
+  item: HarnessInstallItemRef,
+): Promise<ReadonlySet<HarnessCompatibilityHarness>> {
+  if (item.kind !== 'plugin' || deps.companionServed === undefined)
+    return NO_HARNESSES;
+  return deps.companionServed(item);
+}
+
 async function stage(
   deps: ItemHarnessInstallDeps,
   harness: HarnessCompatibilityHarness,
   item: StagedItem,
+  /** Harnesses a native copy serves instead (`companionServed`). */
+  served: ReadonlySet<HarnessCompatibilityHarness>,
 ): Promise<ItemHarnessInstallState> {
+  // The one place the rule holds: a harness a copy serves is never converted.
+  if (served.has(harness)) return servedByCompanion(harness, deps.now());
   const plan = itemHarnessInstallPlan(compatibilityOf(item), harness);
   if (plan?.action === 'skip')
     return { status: 'skipped', reason: plan.reason, updatedAt: deps.now() };
@@ -527,12 +565,14 @@ export async function installItemForHarnesses(
   const harnesses: Partial<
     Record<HarnessCompatibilityHarness, ItemHarnessInstallState>
   > = {};
+  const served = await companionServedFor(deps, request.item);
   for (const harness of targets)
-    harnesses[harness] = await stage(deps, harness, staged);
+    harnesses[harness] = await stage(deps, harness, staged, served);
   for (const harness of pending) {
     const plan = itemHarnessInstallPlan(compatibilityOf(staged), harness);
-    harnesses[harness] =
-      plan?.action === 'skip'
+    harnesses[harness] = served.has(harness)
+      ? servedByCompanion(harness, deps.now())
+      : plan?.action === 'skip'
         ? { status: 'skipped', reason: plan.reason, updatedAt: deps.now() }
         : {
             status: 'failed',
@@ -655,6 +695,15 @@ export async function resyncItemHarnessInstalls(
   const fresh: Partial<
     Record<HarnessCompatibilityHarness, ItemHarnessInstallState>
   > = {};
+  // Only a harness whose row reads Not supported can be a copy's, and an
+  // installed state never does: the catalog is read only when one is not.
+  const served = PLUGIN_HARNESSES.some(
+    (harness) =>
+      existing.harnesses[harness] !== undefined &&
+      existing.harnesses[harness]?.status !== 'installed',
+  )
+    ? await companionServedFor(deps, item)
+    : NO_HARNESSES;
   for (const harness of PLUGIN_HARNESSES) {
     const state = existing.harnesses[harness];
     if (state === undefined) continue;
@@ -665,7 +714,7 @@ export async function resyncItemHarnessInstalls(
       harnessCopy(staged, harness, state.via) === null
     )
       continue;
-    fresh[harness] = await stage(deps, harness, staged);
+    fresh[harness] = await stage(deps, harness, staged, served);
   }
   const now = deps.now();
   let gone = false;
@@ -813,7 +862,12 @@ export async function retryItemHarnessInstall(
   // the publisher's own version for a converted one.
   if (recordedVia !== undefined && missing(staged))
     throw new Error('Its files are still missing. Remove it and add it again.');
-  const state = await stage(deps, request.harness, staged);
+  const state = await stage(
+    deps,
+    request.harness,
+    staged,
+    await companionServedFor(deps, request.item),
+  );
   const now = deps.now();
   // Only the retried harness changes, merged into the latest record, so a
   // concurrent retry of another harness is never undone.

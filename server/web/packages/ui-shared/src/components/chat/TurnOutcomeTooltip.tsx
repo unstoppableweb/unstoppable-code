@@ -39,7 +39,7 @@ export { TURN_OUTCOME_UNKNOWN_IMPACT } from './turn-outcome-label';
 
 /**
  * The count-only sentences for a turn whose rows are not loaded: "1 step was
- * blocked", "2 steps ran into errors" and its unknown effect on the result,
+ * blocked", "2 steps failed" and its unknown effect on the result,
  * "1 step was interrupted".
  */
 export function formatTurnOutcomeSentences(
@@ -56,8 +56,8 @@ export function formatTurnOutcomeSentences(
   if (outcomes && outcomes.failed > 0) {
     sentences.push(
       outcomes.failed === 1
-        ? '1 step ran into an error'
-        : `${outcomes.failed} steps ran into errors`,
+        ? '1 step failed'
+        : `${outcomes.failed} steps failed`,
       TURN_OUTCOME_UNKNOWN_IMPACT,
     );
   }

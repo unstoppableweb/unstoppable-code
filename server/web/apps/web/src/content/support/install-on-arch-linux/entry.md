@@ -2,7 +2,7 @@
 title: 'Install on Arch Linux'
 description: 'Install Unstoppable Code on Arch Linux from the signed pacman repository, keep it updated with pacman, and set up a keyring for your login.'
 date: 2026-10-26
-updated: 2026-12-04
+updated: 2026-12-07
 author: nick-shatilo
 category: getting-started
 keywords:
@@ -96,7 +96,55 @@ If the package is replaced while the app is running, the app shows **Relaunch to
 
 The app never installs updates or requests administrator access. Pamac may ask for your password; the app itself never does.
 
+## Install updates automatically (optional)
+
+You can opt in to a daily system service. If the only pending updates are for Unstoppable Code or its optional auto-update package, it runs a full system update. If any other package has an update, even one held back with `IgnorePkg` or `IgnoreGroup`, it does nothing; update as usual instead. Installing the package does not enable its timer.
+
+```sh
+sudo -k && sudo -k pacman -Syu unstoppable-code-desktop-auto-update
+sudo -k && sudo -k systemctl enable --now unstoppable-code-desktop-auto-update.timer
+```
+
+Check the next run and read the service's journal:
+
+```sh
+systemctl list-timers unstoppable-code-desktop-auto-update.timer
+journalctl -u unstoppable-code-desktop-auto-update.service
+```
+
+Each run ends with a `RESULT=` line:
+
+| Result    | Meaning                                                                                               |
+| --------- | ----------------------------------------------------------------------------------------------------- |
+| `updated` | Unstoppable Code or the optional package was updated.                                                 |
+| `none`    | No updates were waiting.                                                                              |
+| `skipped` | The app is absent, pacman is busy, another package needs updating, or a check failed. Read `reason=`. |
+| `refused` | A safety check failed, including a pending keyring update. Read `reason=`.                            |
+| `aborted` | A new change appeared after the check; no package was installed.                                      |
+| `stopped` | The service was stopped before upgrading.                                                             |
+| `failed`  | Pacman or a post-update check failed; inspect the journal and pacman's log.                           |
+
+If the update installed a new desktop app version while the app was open, it shows **Relaunch to finish**. An update only to this optional package shows nothing in the app. The app never installs updates or asks for a password; the system service does the update.
+
+This service never adds or removes packages, and it never updates `unstoppable-code-keyring`. When a keyring update is waiting, run `sudo -k && sudo -k pacman -Syu` yourself. It only works with pacman's signature checks enabled and the standard file-backed GnuPG setup; it refuses repositories whose `SigLevel` uses `Never`, `TrustAll` or package `Optional`, or a keyboxd or customized GnuPG key store. If an update appears between its check and the upgrade, it aborts without installing anything. The package databases have then been refreshed, so run `sudo -k && sudo -k pacman -Syu` before installing anything else.
+
+The service skips a run when pacman is busy, the network or a repository is down, or the computer is on battery. A normal shutdown or reboot waits for a running update to finish. A forced power-off, or one systemd forces after its shutdown deadline, can leave a pacman lock behind; see [Database lock left behind](#database-lock-left-behind).
+
+To pause automatic updates without removing the package:
+
+```sh
+sudo -k && sudo -k systemctl disable --now unstoppable-code-desktop-auto-update.timer
+```
+
+To turn them off and remove the optional package:
+
+```sh
+sudo -k && sudo -k pacman -Rns unstoppable-code-desktop-auto-update
+```
+
 ## Uninstall the app
+
+If you turned on [automatic updates](#install-updates-automatically-optional), turn them off first.
 
 Remove the repository's keys, the two packages and the repository section:
 

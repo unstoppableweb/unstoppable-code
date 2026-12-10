@@ -25,7 +25,6 @@ import {
   MarketplaceUnshareAction,
   buildCustomizeTabModel,
   customizeFoldsSingleKeyPlugins,
-  customizeTabOffersUpdateFilter,
   effectiveInstalledStatusFilter,
   mcpSharedPluginEntryIds,
   type CustomizeUpdateKind,
@@ -4304,10 +4303,6 @@ export function PluginsPage({
                         CUSTOMIZE_SUPPORTED_UPDATE_KINDS,
                       ) ?? null
                     }
-                    updateFilterAvailable={customizeTabOffersUpdateFilter(
-                      activeTypeTab,
-                      CUSTOMIZE_SUPPORTED_UPDATE_KINDS,
-                    )}
                     onInstalledStatusFilterChange={(value) => {
                       setInstalledStatusFilter(value);
                       setFocusSection(null);

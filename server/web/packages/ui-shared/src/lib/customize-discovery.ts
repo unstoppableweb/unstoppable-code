@@ -6,10 +6,10 @@ import {
 } from './marketplace-type-tabs';
 
 /**
- * New Customize (CAN-6809, the `customize-discovery` Labs experiment): five
- * tabs and one filter menu. Pure model shared by desktop and Portal; the
- * hosts own the state and only read it through these helpers. The Labs
- * entry is `CUSTOMIZE_DISCOVERY_EXPERIMENT` in `@canopy/protocol/experiments`.
+ * Customize's tabs and filter menu (CAN-6809, graduated from the
+ * `customize-discovery` Labs experiment in CAN-9812). Pure model shared by
+ * desktop and Portal; the hosts own the state and only read it through these
+ * helpers.
  */
 
 /** The tabs New Customize keeps. */
@@ -138,9 +138,24 @@ export function customizeHarnessRetryLabel(harness: string): string {
 
 /**
  * The warning a row shows when one Add could not install an MCP server for
- * some harnesses (CAN-6815): which ones and why. `canRetry` adds where to
- * try again; the other harnesses keep the server either way.
+ * some harnesses (CAN-6815): which ones, and where to try again. The other
+ * harnesses keep the server either way.
+ *
+ * `label` and `instruction` are fixed copy: they become visible text and the
+ * attention button's `aria-label`, which session replay records. The raw
+ * failure reasons (stager errors with local paths) travel only in
+ * `blockedDetail`, which a renderer shows inside a replay-blocked element
+ * (`McpRowAttention`'s blocked tooltip), never in a label or attribute
+ * (CAN-9812).
  */
+export interface CustomizeHarnessInstallWarning {
+  readonly label: string;
+  /** Fixed; `undefined` leaves the attention's default sentence. */
+  readonly instruction?: string;
+  /** Raw reasons: render only under replay block. */
+  readonly blockedDetail: string;
+}
+
 export function customizeHarnessInstallWarning(
   failures: readonly {
     readonly harness: string;
@@ -149,7 +164,7 @@ export function customizeHarnessInstallWarning(
     readonly outsideChange?: 'changed' | 'removed';
   }[],
   canRetry: boolean,
-): { readonly label: string; readonly instruction: string } | undefined {
+): CustomizeHarnessInstallWarning | undefined {
   if (failures.length === 0) return undefined;
   const names = failures.map((failure) =>
     customizeHarnessLabel(failure.harness),
@@ -158,7 +173,7 @@ export function customizeHarnessInstallWarning(
     names.length === 1
       ? names[0]
       : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
-  const reasons = failures
+  const blockedDetail = failures
     .map((failure) =>
       failures.length === 1
         ? failure.reason
@@ -175,9 +190,12 @@ export function customizeHarnessInstallWarning(
     label: outside
       ? `Changed outside the app for ${list}`
       : `Couldn't install for ${list}`,
-    instruction: canRetry
-      ? `${reasons} Select ${failures.length === 1 ? customizeHarnessRetryLabel(failures[0].harness) : 'Try again'} in the row menu.`
-      : reasons,
+    ...(canRetry
+      ? {
+          instruction: `Select ${failures.length === 1 ? customizeHarnessRetryLabel(failures[0].harness) : 'Try again'} in the row menu.`,
+        }
+      : {}),
+    blockedDetail,
   };
 }
 

@@ -443,6 +443,14 @@ export const MOBILE_CONTROLLER_CHANNELS = [
  *   WebRTC peer connection, never over the session, with TURN credentials
  *   the computer obtained for the call. A call belongs to the bridge that
  *   started it and ends when that session does.
+ * - An agent's Slack interest terms (CAN-9847): `slack-interest:list-terms`
+ *   and `slack-interest:remove-term`, sent only to a host that announces
+ *   `features.slackInterestTerms`. They read the derived terms an agent
+ *   contributes to the computer's Slack interest profile (project and repo
+ *   names, open pull request and assigned issue numbers and titles, Bot
+ *   names and descriptions) and put one listed term on the computer's block
+ *   list; nothing can add a term. Requests name only the agent and a term's
+ *   text, under strict schemas.
  * - Terminals: none. Remote Control on the web is terminal-free.
  */
 export const BROWSER_CONTROLLER_CHANNELS: readonly string[] = [
@@ -589,6 +597,8 @@ export const BROWSER_CONTROLLER_CHANNELS: readonly string[] = [
   'script:stop',
   'settings:claude-auth-status',
   'settings:codex-auth-status',
+  'slack-interest:list-terms',
+  'slack-interest:remove-term',
   'tracked-plans:delete',
   'tracked-plans:get',
   'tracked-plans:update',

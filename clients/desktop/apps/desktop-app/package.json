@@ -44,7 +44,8 @@
     "micromark-extension-gfm": "3.0.0",
     "qrcode": "^1.5.4",
     "tar": "^8.0.2",
-    "@canopy/copilot-recipient": "workspace:*"
+    "@canopy/copilot-recipient": "workspace:*",
+    "openpgp": "6.3.2"
   },
   "devDependencies": {
     "@babel/core": "7.29.0",

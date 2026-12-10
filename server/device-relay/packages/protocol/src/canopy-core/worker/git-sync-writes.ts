@@ -19,6 +19,7 @@ import {
   WorkerGitExpectedHeadSchema,
   WorkerGitObjectIdSchema,
 } from './git-branch-writes';
+import { WORKER_GIT_PATHS_MAX_ITEMS } from './git-changes';
 
 // Mutations are idempotency `none`: a failed or unknown outcome is retried
 // only after the caller refreshes the checkout.
@@ -168,7 +169,7 @@ export const WorkerGitCommitParamsSchema = z.strictObject({
   /** Absent or blank, a core that can write one does; otherwise refused. */
   message: z.string().max(100_000).optional(),
   /** The paths to commit; absent stages and commits every change (`add -A`). */
-  paths: z.array(z.string()).optional(),
+  paths: z.array(z.string()).max(WORKER_GIT_PATHS_MAX_ITEMS).optional(),
   /** The commit `HEAD` must be at right before the commit. */
   expectedHeadSha: z.string(),
   /** The branch the caller saw checked out; another refuses the commit. */

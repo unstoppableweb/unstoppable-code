@@ -1,4 +1,6 @@
 import { isNativeError } from 'node:util/types';
+import { classifyError } from '@canopy/protocol/app-errors/classification';
+import type { AppErrorCode } from '@canopy/protocol/app-errors';
 import { isWorktreeUuid } from '@canopy/protocol/uuid';
 import { IdentifierValidationError } from '../identifiers';
 import type { W5KeyedAttempt } from '../w5/keyed-operation';
@@ -49,8 +51,25 @@ export type WorktreeCreationRefusal =
   | 'configuration-unavailable';
 
 /**
+ * The refusals a person can act on, by what they do next (CAN-9854). A closed
+ * list: an unlisted reason (a request only our own UI builds, a read-only or
+ * unreadable project, a held checkout path) stays an unexpected failure.
+ */
+const PRESENTED_REFUSALS: Readonly<
+  Partial<Record<WorktreeCreationRefusal, AppErrorCode>>
+> = {
+  'invalid-branch-name': 'input.worktree_branch_name_invalid',
+  'branch-reserved': 'external.worktree_branch_name_taken',
+  'branch-checked-out': 'external.worktree_branch_in_use',
+  'branch-not-found': 'external.worktree_branch_not_found',
+  'base-not-found': 'external.worktree_branch_not_found',
+};
+
+/**
  * Worktree creation was refused at admission or identity validation. The name
- * stays `Error`, so the message a renderer sees through IPC is unchanged.
+ * stays `Error`, so the legacy message is unchanged. A listed reason is
+ * classified here, its one place, so an IPC rejection presents it with fixed
+ * catalog copy that never repeats the branch or the checkout path.
  */
 export class WorktreeCreationRefusedError extends Error {
   /** Internal checkout identity hint; adapters must never serialize this path. */
@@ -65,6 +84,8 @@ export class WorktreeCreationRefusedError extends Error {
   ) {
     super(message);
     this.checkoutPath = options?.checkoutPath;
+    const code = PRESENTED_REFUSALS[reason];
+    if (code !== undefined) classifyError(this, code);
     if (options?.cause !== undefined)
       Object.defineProperty(this, 'cause', {
         value: options.cause,

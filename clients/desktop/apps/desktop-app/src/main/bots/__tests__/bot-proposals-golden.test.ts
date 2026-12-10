@@ -173,19 +173,142 @@ jest.mock('../../plugins/plugin-service', (): object => ({
     return Promise.resolve({ success: false });
   },
 }));
+// CAN-9528: the schedules main's Share list reads (when
+// `shareSchedules.stored` is set; otherwise the real service), under the
+// caller context it names. `all` adds schedules only `allActivities()` sees
+// (another context's). The authorized workflow-target read is faked per
+// row: a row in `allowed` gets the target the real derivation reads from
+// its stored pipeline and inputs, as `readWorkflowTarget` does; any other
+// row gets none, as when the owner or definition check refuses it.
+// `afterTargets` runs once the target read is done, before the projection.
+// `pipelineReads` names each user pipeline read through the service module.
+const shareSchedules: {
+  stored: ScheduledActivity[] | null;
+  all: ScheduledActivity[];
+  context: string | undefined;
+  allowed: ReadonlySet<string>;
+  afterTargets: (() => void) | null;
+  pipelineReads: string[];
+} = {
+  stored: null,
+  all: [],
+  context: undefined,
+  allowed: new Set(),
+  afterTargets: null,
+  pipelineReads: [],
+};
+jest.mock('../../pipelines/pipeline-service', (): object => {
+  const actual = jest.requireActual<typeof PipelineService>(
+    '../../pipelines/pipeline-service',
+  );
+  return {
+    ...actual,
+    getStoredPipelineBySource: (
+      ...args: Parameters<typeof actual.getStoredPipelineBySource>
+    ): ReturnType<typeof actual.getStoredPipelineBySource> => {
+      shareSchedules.pipelineReads.push(args[1]);
+      return actual.getStoredPipelineBySource(...args);
+    },
+  };
+});
+function shareTargetOf(
+  activity: ScheduledActivity,
+): WorkflowTarget | undefined {
+  const { action } = activity;
+  if (
+    !shareSchedules.allowed.has(activity.id) ||
+    action.type !== 'worktree_pipeline' ||
+    action.pipelineSource !== 'user'
+  )
+    return undefined;
+  const stored = getStoredPipelineBySource('user', action.pipelineId);
+  if (!stored.success || !stored.data) return undefined;
+  const pipeline = stored.data.content;
+  const trigger = scheduleRunEvent(getTriggerTypes(pipeline.on));
+  if (trigger === 'unsupported') return undefined;
+  return deriveWorkflowTarget(pipeline, {
+    trigger,
+    resolvedInputs: resolvePipelineInputs(
+      normalizePipelineInputs(getTriggerInputDefs(pipeline.on, trigger)),
+      action.inputs,
+    ),
+  });
+}
+jest.mock('../../automations/service', (): object => {
+  const actual = jest.requireActual<typeof AutomationsService>(
+    '../../automations/service',
+  );
+  return {
+    ...actual,
+    getAutomationsService: (): unknown => {
+      const stored = shareSchedules.stored;
+      if (stored === null) return actual.getAutomationsService();
+      const snapshot = { activities: stored, recentRuns: [] };
+      return {
+        allActivities: () =>
+          Promise.resolve([...stored, ...shareSchedules.all]),
+        listForContext: () => Promise.resolve(snapshot),
+        withWorkflowTargets: (listed: AutomationsListResponse) => {
+          const activities = listed.activities.map((activity) => {
+            const target = shareTargetOf(activity);
+            return target === undefined ? activity : { ...activity, target };
+          });
+          shareSchedules.afterTargets?.();
+          return Promise.resolve({ ...listed, activities });
+        },
+      };
+    },
+  };
+});
+jest.mock('../../services/background-execution-context', (): object => {
+  const actual = jest.requireActual<typeof BackgroundContext>(
+    '../../services/background-execution-context',
+  );
+  return {
+    ...actual,
+    captureBackgroundExecutionContext: (): Promise<string | undefined> =>
+      shareSchedules.stored === null
+        ? actual.captureBackgroundExecutionContext()
+        : Promise.resolve(shareSchedules.context),
+  };
+});
 
 import type * as Admission from '../bot-effect-admission';
 import type * as BotHome from '../bot-home';
 import type * as BotSettings from '../bot-settings';
 import type * as Visibility from '../visibility';
+import type * as AutomationsService from '../../automations/service';
+import type * as BackgroundContext from '../../services/background-execution-context';
+import type * as PipelineService from '../../pipelines/pipeline-service';
 import type { ChatTabPluginSelections } from '@canopy/protocol/plugins/selections';
 import { BotHomeUnavailableError, customBotLifecycleProbe } from '../bot-home';
 import type * as DiscoveryErrors from '../../project-discovery/errors';
 import { resetResolvedCanopyDataDirForTests } from '@canopy/desktop-shared/canopy-paths';
 import { getCustomBotSettingsFilePath } from '../../lib/paths';
-import { APP_ADVISOR_BOT_ID, type BotId } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_BOT_ID,
+  projectIdForBotId,
+  type BotId,
+} from '@canopy/protocol/chat-targets';
+import {
+  validateAgentAutomationCreatePolicy,
+  validateAgentAutomationUpdatePolicy,
+} from '@canopy/desktop-shared/lib/agent-automation-policy';
+import { deriveBotProposalCardModel } from '@canopy/ui-shared/components/bots';
+import { buildBotProposalView } from '../proposal-view';
+import {
+  wakeCheckWriteOutcome,
+  type BotWakeCheckIo,
+  type BotWakeCheckRoutine,
+} from '../wake-check';
+import {
+  escapeInvisibleCharacters,
+  screenWakeCheckCommand,
+} from '@canopy/protocol/bot-wake-check';
+import { MAX_AUTOMATION_IF_COMMAND_CHARS } from '@canopy/desktop-shared/lib/automations';
 import {
   BOT_GRANTS,
+  BotRecordSchema,
   type BotRecord,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
@@ -197,6 +320,7 @@ import {
 import {
   APP_ADVISOR_PROJECT_ID,
   APP_ADVISOR_WORKTREE_ID,
+  type ScheduledActivity,
 } from '@canopy/desktop-shared/types';
 import {
   createDesktopProjectBotPort,
@@ -208,6 +332,18 @@ import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime
 import { createDesktopRuntime } from '../../canopy-runtime/desktop-runtime';
 import { dispatchBotProposeAction } from '../../project-discovery/bots/propose';
 import { createBotRegistryStore, getBotRegistryStore } from '../registry-store';
+import * as RegistryStoreModule from '../registry-store';
+import { createOrganizationSuggestedBotsService } from '../../organization-capabilities/suggested-bots';
+import { CanopyClientError } from '@canopy/core-client';
+import { CanopyTransportError } from '@canopy/core-transport';
+import type { OrganizationSuggestedBotsView } from '@canopy/desktop-shared/lib/organization-capabilities';
+import type { OrganizationCapabilityRead } from '../../organization-capabilities/web-core-calls';
+import {
+  CatalogOrganizationDefaultsGetResultSchema,
+  type CatalogOrganizationDefaultsGetResult,
+} from '@canopy/protocol/canopy-core';
+import { parseOrganizationSuggestedBots } from '@canopy/desktop-shared/lib/organization-capabilities';
+import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { createBotVisibility } from '../visibility';
 import { createBotArchiveService } from '../archive';
 import { createBotDeletionService } from '../deletion';
@@ -215,6 +351,7 @@ import {
   BotProposalError,
   createBotProposalStore,
   type BotProposalChange,
+  type BotProposalChangeRequest,
   type BotProposalStore,
   type BotProposer,
 } from '../proposal-store';
@@ -232,9 +369,26 @@ import {
 } from '../instructions-change';
 import { endBotChatTurn, recordBotChatTurnOrigin } from '../memory-session';
 import { InstructionsChangedError } from '../../lib/chat-project-instructions';
+import { checkSharedBotDocumentInstallable } from '@canopy/pipeline-interop/shared-bot-installable';
+import type { WorkflowTarget } from '@canopy/pipeline-interop/workflow-target';
+import type { BotCreateResponse } from '@canopy/desktop-shared/lib/bot-proposals';
+import {
+  getShareablePluginRefKey,
+  type ShareablePluginRef,
+} from '@canopy/protocol/plugins';
+import type * as MainShareImport from '../share/main-bot-share-import';
+import type * as ArchivedContainerRetention from '../../lib/archived-container-retention';
+import type * as AtomicFile from '../../lib/atomic-file';
+import {
+  createSharedBotImporter,
+  type FetchedSharedBot,
+  type PendingImport,
+  type SharedBotImportDependencies,
+} from '../share/import-shared-bot';
 import type { IpcMainInvokeEvent } from 'electron';
 import {
   botSharePath,
+  serializeSharedBotForHash,
   sharedBotIdForCreateKey,
   SHARED_BOT_CREATE_STOPPED_CODE,
   SHARED_BOT_DOCUMENT_VERSION,
@@ -242,13 +396,45 @@ import {
   type SharedBotDocument,
   type SharedBotPublicShareInfo,
 } from '@canopy/protocol/bots';
-import type {
-  BotSharePublishResponse,
-  BotShareStopResponse,
+import {
+  sharedBotAddChoice,
+  type BotShareImportRequest,
+  type BotShareImportResponse,
+  type BotShareInspectImportResponse,
+  type BotSharePublishResponse,
+  type BotShareStopResponse,
+  type SharedBotSource,
 } from '@canopy/desktop-shared/lib/bot-share';
 import { createBotShareHandlers } from '../../ipc/bot-share';
-import { buildSharedBotDocument } from '../share/build-shared-bot-document';
+import {
+  buildSharedBotDocument,
+  type BuildSharedBotDocumentDependencies,
+  type BuiltSharedBotDocument,
+} from '../share/build-shared-bot-document';
 import { buildMainSharedBotDocument } from '../share/main-bot-share';
+import {
+  chatAutomationToPipeline,
+  type ChatAutomationTrigger,
+} from '@canopy/desktop-shared/lib/chat-automation-conversion';
+import { scheduleRunEvent } from '@canopy/desktop-shared/lib/schedule-run-event';
+import { deriveWorkflowTarget } from '@canopy/pipeline-interop/workflow-target';
+import { normalizePipelineInputs } from '@canopy/pipeline-interop/normalize-pipeline';
+import {
+  getTriggerInputDefs,
+  getTriggerTypes,
+  type Pipeline,
+} from '@canopy/execution-engine/types/pipeline';
+import { resolvePipelineInputs } from '@canopy/execution-engine/node/pipelines/executor';
+import {
+  deleteStoredPipeline,
+  saveStoredPipeline,
+} from '@canopy/execution-engine/pipelines/store';
+import { getStoredPipelineBySource } from '../../pipelines/pipeline-service';
+import {
+  setUserPipelineChatPluginDefaults,
+  setUserPipelineOwnerAutomation,
+} from '../../pipelines/pipeline-local-metadata-store';
+import type { AutomationsListResponse } from '@canopy/desktop-shared/types';
 import {
   botShareClient,
   type PublishedPublicLink,
@@ -264,6 +450,7 @@ import {
   updateBotSettings,
   type BotSettingsFile,
   type BotShareCleanupRead,
+  type BotSettingsPatch,
   type BotShareRecord,
 } from '../bot-settings';
 import {
@@ -317,11 +504,98 @@ interface Fixture {
     key: string,
   ) => Promise<void>;
   personDelete: (bot: BotRecord) => Promise<void>;
+  /** The person archives a Bot (BOTS-56); it has nothing running to stop. */
+  personArchive: (bot: BotRecord) => Promise<void>;
   /** The in-memory proposals file, or undefined before the first write. */
   proposalsText: () => string | undefined;
   setProposalsText: (text: string) => void;
   proposalsFile: string;
   instructions: MemoryInstructions;
+  routines: MemoryRoutines;
+}
+
+/**
+ * CAN-9816: routines in memory, with the routine store's write rule: the
+ * write re-reads the routine and writes only while it is as proposed.
+ */
+interface MemoryRoutines {
+  io: BotWakeCheckIo;
+  /** A routine and the Bot that owns it (null: a person's own). */
+  set: (
+    routine: Omit<BotWakeCheckRoutine, 'ownedByBot'> & {
+      ownerBotId: string | null;
+    },
+  ) => void;
+  get: (
+    automationId: string,
+  ) =>
+    | (Omit<BotWakeCheckRoutine, 'ownedByBot'> & { ownerBotId: string | null })
+    | undefined;
+  remove: (automationId: string) => void;
+  writes: number;
+  /** Admissions the writes ran, in order (rule A). */
+  admissions: number;
+  hooks: {
+    crashAfterWrite?: boolean;
+    /** The write dies in its queue before it admits or writes. */
+    crashBeforeWrite?: boolean;
+    /** Runs in the queue just before admission (rule A′). */
+    beforeAdmit?: () => void;
+  };
+}
+
+function memoryRoutines(): MemoryRoutines {
+  const routines = new Map<
+    string,
+    Omit<BotWakeCheckRoutine, 'ownedByBot'> & { ownerBotId: string | null }
+  >();
+  const read = (
+    automationId: string,
+    botId: string,
+  ): BotWakeCheckRoutine | null => {
+    const routine = routines.get(automationId);
+    if (routine === undefined) return null;
+    const { ownerBotId, ...rest } = routine;
+    return { ...rest, ownedByBot: ownerBotId === botId };
+  };
+  const memory: MemoryRoutines = {
+    hooks: {},
+    writes: 0,
+    admissions: 0,
+    set: (routine) => routines.set(routine.automationId, routine),
+    get: (automationId) => routines.get(automationId),
+    remove: (automationId) => routines.delete(automationId),
+    io: {
+      read: (automationId, botId) => Promise.resolve(read(automationId, botId)),
+      write: async (change, admit) => {
+        if (memory.hooks.crashBeforeWrite) {
+          memory.hooks.crashBeforeWrite = false;
+          throw new Error('process died before the write');
+        }
+        // The routine store's queue admits first, as production does.
+        memory.admissions += 1;
+        memory.hooks.beforeAdmit?.();
+        await admit();
+        const outcome = wakeCheckWriteOutcome(
+          read(change.automationId, change.botId),
+          change,
+        );
+        const routine = routines.get(change.automationId);
+        if (outcome !== 'applied' || routine === undefined) return outcome;
+        routines.set(change.automationId, {
+          ...routine,
+          ifCommand: change.ifCommand,
+        });
+        memory.writes += 1;
+        if (memory.hooks.crashAfterWrite) {
+          memory.hooks.crashAfterWrite = false;
+          throw new Error('process died after the write');
+        }
+        return outcome;
+      },
+    },
+  };
+  return memory;
 }
 
 /**
@@ -507,9 +781,11 @@ function fixture(
         : {}),
     });
   const instructions = memoryInstructions();
+  const routines = memoryRoutines();
   const makeService = (): BotProposalService =>
     createBotProposalService({
       instructions: instructions.io,
+      wakeChecks: routines.io,
       store: makeStore(),
       isEnabled: () => state.enabled,
       newProposalId: () => `bot_proposal_${randomUUID()}`,
@@ -563,6 +839,7 @@ function fixture(
     person,
     list,
     personUpdate,
+    personArchive: (bot) => archive.archive(bot.botId).then(() => undefined),
     personDelete,
     proposalsText: () => proposals,
     setProposalsText: (text: string): void => {
@@ -570,6 +847,7 @@ function fixture(
     },
     proposalsFile,
     instructions,
+    routines,
   };
 }
 
@@ -1010,7 +1288,8 @@ describe('Bot proposals (CAN-8128)', () => {
 
     it('treats a newer-version file as read-only and never overwrites it', async () => {
       const f = fixture({ dir });
-      const future = '{"version":2,"proposals":[{"from":"a newer app"}]}\n';
+      // Version 2 holds wake checks (CAN-9816); 3 is newer than this build.
+      const future = '{"version":3,"proposals":[{"from":"a newer app"}]}\n';
       writeFileSync(f.proposalsFile, future, { mode: 0o600 });
       await expect(
         f.service.propose({
@@ -2664,8 +2943,10 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
     externalId: null,
     publishedAt: T1,
     includePlugins: true,
+    includeRoutines: false,
     accountId: 'u1',
     pendingAudience: null,
+    pendingInclude: null,
     pendingCreate: null,
     ...over,
   });
@@ -2870,6 +3151,8 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
                 pluginRefs: [],
                 mcpServerRefs: [],
               }),
+            listActivities: () => Promise.resolve([]),
+            checkInstallable: checkSharedBotDocumentInstallable,
           });
         if (settingsError === null) return { document, excluded: [] };
         const { error } = settingsError;
@@ -2877,6 +3160,8 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
           readBot: () => Promise.resolve(sharedBot),
           readInstructions: () => Promise.resolve(document.instructions),
           readPluginSelections: () => Promise.reject(error),
+          listActivities: () => Promise.resolve([]),
+          checkInstallable: checkSharedBotDocumentInstallable,
         });
       },
       readSettings: async (botId) => {
@@ -4182,6 +4467,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
         audience: 'organization',
         publishedAt: T2,
         includePlugins: true,
+        includeRoutines: false,
         link: `https://cloud.test${botSharePath(SHARED_ID)}`,
       });
       // What the cloud holds is what this computer would send.
@@ -4205,7 +4491,7 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       );
     });
 
-    it('a refused update puts the pending audience back; an unknown outcome keeps it', async () => {
+    it('a refused update puts the pending audience and include choice back; an unknown outcome keeps them', async () => {
       const f = share({ stored: record() });
       f.reads.push(row());
       const preview = await f.preview();
@@ -4231,7 +4517,17 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
         new CanopyCloudClientError('http-error', 'Bad gateway', 502),
       );
       expect(refusal(await moveToTeam()).reason).toBe('failed');
-      expect(f.settings().share).toEqual(record({ pendingAudience: 'team' }));
+      // CAN-9528: the sent choice and version stay with the pending mark.
+      expect(f.settings().share).toEqual(
+        record({
+          pendingAudience: 'team',
+          pendingInclude: {
+            plugins: true,
+            routines: false,
+            contentHash: preview,
+          },
+        }),
+      );
     });
 
     it('the reviewed update’s own 404 for the share is unconfirmed: the pending audience goes back and nothing else is sent', async () => {
@@ -6044,5 +6340,4192 @@ describe('Bot share: reviewed version only, confirmed state only (CAN-9525)', ()
       expect(catalogLoads.shareable).not.toHaveBeenCalled();
       expect(catalogLoads.marketplaces).not.toHaveBeenCalled();
     });
+  });
+});
+
+/**
+ * CAN-9527: a person adds a shared Bot as their own copy. Rule K: one
+ * canonical share id. Rule P: a pending import resumes only for the
+ * version, account and Bot it recorded, skipping finished steps. Rule I:
+ * each write runs inside the account fence, after the account check.
+ */
+describe('Adding a shared Bot (CAN-9527)', () => {
+  const BOT_SHARE = { kind: 'public', externalId: 'bot-share-id-01' } as const;
+  const PUBLICATION = { kind: 'public', externalId: 'publication-01' } as const;
+  const TEAM = { kind: 'shared', sharedBotId: 'shared-bot-01' } as const;
+  /** The same cloud Bot as BOT_SHARE, after its audience became a Team. */
+  const BOT_SHARE_AS_TEAM = {
+    kind: 'shared',
+    sharedBotId: BOT_SHARE.externalId,
+  } as const;
+  const [ACCOUNT_A, ACCOUNT_B] = [
+    'cloud\u0000account:A',
+    'cloud\u0000account:B',
+  ];
+  const RECORD = {
+    kind: 'custom',
+    pins: [],
+    showInSidebar: true,
+    pinnedToTop: false,
+    primaryChatId: null,
+    primaryRevision: 0,
+    createdAt: '2026-12-08T00:00:00.000Z',
+    updatedAt: '2026-12-08T00:00:00.000Z',
+    revision: 0,
+    deletedAt: null,
+  };
+
+  async function published(
+    source: SharedBotSource,
+    name: string,
+    instructions: string,
+    plugins: readonly ShareablePluginRef[] = [],
+    routines: readonly unknown[] = [],
+  ): Promise<FetchedSharedBot> {
+    const raw = {
+      version: 1,
+      id: 'bot_01m989c9m0zc6vwdz24r4730bx',
+      name,
+      description: null,
+      glyph: { kind: 'default' },
+      instructions,
+      plugins,
+      routines,
+    };
+    const checked = await checkSharedBotDocumentInstallable(raw);
+    if (!checked.ok) throw new Error(checked.error);
+    const hash = createHash('sha256').update(
+      serializeSharedBotForHash(checked.document),
+    );
+    return {
+      source,
+      document: raw,
+      contentHash: hash.digest('hex'),
+      authorUsername: null,
+      reader: null,
+    };
+  }
+
+  /** Runs `value` a turn later, as the real stores do. */
+  const later = <T>(value: () => T): Promise<T> =>
+    Promise.resolve().then(value);
+
+  interface Computer {
+    share: { current: FetchedSharedBot };
+    bots: Map<string, BotRecord>;
+    receipts: Map<string, BotRecord>;
+    instructions: Map<string, { content: string; revision: string }>;
+    settings: Map<string, BotSettingsPatch>;
+    pending: Map<string, PendingImport>;
+    /** The signed-in person's account; null when signed out. */
+    account: { value: string | null };
+    hooks: {
+      failSettings: boolean;
+      failCopies: boolean;
+      beforeSave: () => void;
+      /** Runs while the copy scan is pending. */
+      duringCopies: () => Promise<void>;
+      /** Run while the share fetch is pending, before and after its read. */
+      beforeRead: () => Promise<void>;
+      afterRead: () => Promise<void>;
+      /** What the share fetch throws, if anything. */
+      fetchError: Error | null;
+    };
+    writtenAs: string[];
+    /** Each install beacon the importer sent. */
+    installs: Array<{ source: SharedBotSource; audience: string }>;
+    importer: ReturnType<typeof createSharedBotImporter>;
+    switchAccount: (next: string | null) => Promise<void>;
+    add: (
+      key?: string,
+      from?: SharedBotSource,
+      options?: Partial<BotShareImportRequest>,
+    ) => Promise<BotShareImportResponse>;
+    failOnce: () => Promise<string>;
+    ok: (
+      result: BotShareImportResponse,
+    ) => Extract<BotShareImportResponse, { status: 'imported' }>;
+  }
+
+  /** This computer: a registry with replayable receipts, and the fence. */
+  async function setup(source: SharedBotSource = BOT_SHARE): Promise<Computer> {
+    const share = {
+      current: await published(source, 'Release helper', 'Help.'),
+    };
+    const bots = new Map<string, BotRecord>();
+    const receipts = new Map<string, BotRecord>();
+    const instructions = new Map<
+      string,
+      { content: string; revision: string }
+    >();
+    const settings = new Map<string, BotSettingsPatch>();
+    const pending = new Map<string, PendingImport>();
+    const account: Computer['account'] = { value: ACCOUNT_A };
+    const hooks: Computer['hooks'] = {
+      failSettings: false,
+      failCopies: false,
+      beforeSave: (): void => {},
+      duringCopies: () => Promise.resolve(),
+      beforeRead: () => Promise.resolve(),
+      afterRead: () => Promise.resolve(),
+      fetchError: null,
+    };
+    const writtenAs: string[] = [];
+    const installs: Computer['installs'] = [];
+    let tail: Promise<unknown> = Promise.resolve();
+    const fence = <T>(operation: () => Promise<T>): Promise<T> => {
+      const next = tail.then(operation);
+      tail = next.catch(() => undefined);
+      return next;
+    };
+    /** An account change, as main makes it: inside the fence. */
+    const switchAccount = (next: string | null): Promise<void> =>
+      fence(() =>
+        later(() => {
+          account.value = next;
+        }),
+      );
+    const deps: SharedBotImportDependencies = {
+      isEnabled: () => true,
+      currentAccount: () => later(() => account.value),
+      withAccountFence: fence,
+      pendingImports: {
+        get: (key) => later(() => pending.get(key) ?? null),
+        put: (key, value) =>
+          later(() => {
+            pending.set(key, value);
+          }),
+        remove: (key) =>
+          later(() => {
+            pending.delete(key);
+          }),
+      },
+      botResumable: (botId) =>
+        later(() => {
+          const bot = bots.get(botId);
+          return bot !== undefined && bot.archive === undefined;
+        }),
+      // Either id of a public share resolves to the share's Bot id. A Team
+      // share is read with the credential of the account signed in when
+      // the read is made, as main captures it.
+      fetch: async (from) => {
+        await hooks.beforeRead();
+        const reader = from.kind === 'shared' ? account.value : null;
+        await hooks.afterRead();
+        if (hooks.fetchError !== null) throw hooks.fetchError;
+        return later(() => ({
+          ...share.current,
+          source: from.kind === 'public' ? BOT_SHARE : from,
+          reader,
+        }));
+      },
+      checkInstallable: checkSharedBotDocumentInstallable,
+      listInstalledFrom: async () => {
+        await hooks.duringCopies();
+        return later(() => {
+          if (hooks.failCopies) throw new Error('EIO');
+          return [...bots.values()].flatMap((bot) => {
+            const from = settings.get(bot.botId)?.installedFrom;
+            return from
+              ? [
+                  {
+                    botId: bot.botId,
+                    source: from.source,
+                    archived: bot.archive !== undefined,
+                  },
+                ]
+              : [];
+          });
+        });
+      },
+      createBot: (request) =>
+        later((): BotCreateResponse => {
+          const replay = receipts.get(request.idempotencyKey);
+          if (replay) return { ok: true, bot: replay, instructionsSaved: true };
+          if ([...bots.values()].some((bot) => bot.name === request.name))
+            return { ok: false, reason: 'name_conflict' };
+          const bot = BotRecordSchema.parse({
+            ...RECORD,
+            botId: `bot_${String(receipts.size + 1).padStart(26, '0')}`,
+            name: request.name,
+            description: request.description,
+            glyph: request.glyph,
+          });
+          bots.set(bot.botId, bot);
+          receipts.set(request.idempotencyKey, bot);
+          instructions.set(bot.botId, { content: 'template', revision: '0' });
+          return { ok: true, bot, instructionsSaved: true };
+        }),
+      readInstructions: (botId) =>
+        later(() => {
+          const current = instructions.get(botId);
+          if (!current) throw new Error('No Bot home.');
+          return current;
+        }),
+      saveInstructions: async (botId, request) => {
+        hooks.beforeSave();
+        // The writer's own queue: the disk write comes a turn later.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        writtenAs.push(account.value ?? 'signed out');
+        const current = instructions.get(botId);
+        if (current?.revision !== request.revision) throw new Error('Changed.');
+        const revision = String(Number(current.revision) + 1);
+        instructions.set(botId, { content: request.content, revision });
+      },
+      flushInstructions: () => later(() => undefined),
+      updateSettings: (botId, patch) =>
+        later(() => {
+          if (hooks.failSettings) throw new Error('disk full');
+          // As the real write: an archived Bot's home isn't available.
+          if (bots.get(botId)?.archive !== undefined)
+            throw new Error('Archived.');
+          settings.set(botId, { ...settings.get(botId), ...patch });
+        }),
+      reportInstalled: ({ source: from, audience }) =>
+        later(() => {
+          installs.push({ source: from, audience });
+        }),
+      now: () => new Date('2026-12-08T00:00:00.000Z'),
+    };
+    const importer = createSharedBotImporter(deps);
+    const add: Computer['add'] = (
+      key = 'click-key-0001',
+      from = source,
+      options = {},
+    ) =>
+      importer.importBot({
+        source: from,
+        expectedContentHash: share.current.contentHash,
+        addAnotherCopy: false,
+        idempotencyKey: key,
+        ...options,
+      });
+    /** An Add whose settings write fails: an unfinished copy and a record. */
+    const failOnce = async (): Promise<string> => {
+      hooks.failSettings = true;
+      expect(await add()).toMatchObject({
+        status: 'refused',
+        reason: 'failed',
+      });
+      hooks.failSettings = false;
+      return [...bots.keys()][0] ?? '';
+    };
+    const ok: Computer['ok'] = (result) => {
+      if (result.status !== 'imported') throw new Error(result.status);
+      return result;
+    };
+    const parts = { share, bots, receipts, instructions, settings, pending };
+    return {
+      ...parts,
+      account,
+      hooks,
+      writtenAs,
+      installs,
+      importer,
+      switchAccount,
+      add,
+      failOnce,
+      ok,
+    };
+  }
+
+  it('Rule K: adding one share by its publication id and its Bot id at once gives one Bot and one install, keyed by the Bot id', async () => {
+    const pc = await setup();
+    const results = await Promise.all([
+      pc.add('click-key-pub1', PUBLICATION),
+      pc.add('click-key-bot1', BOT_SHARE),
+    ]);
+    expect(pc.bots.size).toBe(1);
+    expect(results.map((r) => pc.ok(r).outcome)).toEqual([
+      'created',
+      'existing',
+    ]);
+    expect(results.map((r) => pc.ok(r).source)).toEqual([BOT_SHARE, BOT_SHARE]);
+    const [botId = ''] = pc.bots.keys();
+    expect(pc.settings.get(botId)?.installedFrom?.source).toEqual(BOT_SHARE);
+  });
+
+  it.each([
+    ['public, then Team', BOT_SHARE, BOT_SHARE_AS_TEAM],
+    ['Team, then public', BOT_SHARE_AS_TEAM, BOT_SHARE],
+  ] as const)(
+    'Rule K: one cloud Bot is one key: added from its link, then opened from its new link after an audience change (%s), it is the copy you have; a plain Add adds no Bot and counts no install',
+    async (_, first, second) => {
+      const pc = await setup(first);
+      const audienceOf = (from: SharedBotSource): 'PUBLIC' | 'TEAM' =>
+        from.kind === 'public' ? 'PUBLIC' : 'TEAM';
+      const added = pc.ok(
+        await pc.add('click-key-k101', first, {
+          linkAudience: audienceOf(first),
+        }),
+      );
+      expect(added.outcome).toBe('created');
+      expect(await pc.importer.inspect(second)).toMatchObject({
+        status: 'ready',
+        existingBotIds: [added.botId],
+        archivedBotIds: [],
+      });
+      expect(
+        pc.ok(
+          await pc.add('click-key-k102', second, {
+            linkAudience: audienceOf(second),
+          }),
+        ),
+      ).toMatchObject({ outcome: 'existing', botId: added.botId });
+      expect(pc.bots.size).toBe(1);
+      expect(pc.installs).toEqual([
+        { source: first, audience: audienceOf(first) },
+      ]);
+    },
+  );
+
+  it('CAN-9528: a share with routines adds the Bot with no routines and no leftovers; its routines wait for CAN-9833', async () => {
+    const pc = await setup();
+    pc.share.current = await published(
+      BOT_SHARE,
+      'Release helper',
+      'Help.',
+      [],
+      [
+        {
+          id: 'routine-01',
+          name: 'Daily hello',
+          schedule: {
+            kind: 'cron',
+            expression: '0 9 * * 1',
+            timezone: 'local',
+          },
+          action: { kind: 'chat', prompt: 'Say hello.', plugins: [] },
+        },
+      ],
+    );
+    const result = pc.ok(await pc.add());
+    expect(result.outcome).toBe('created');
+    expect(result.routinesCreated).toBe(0);
+    expect(pc.bots.size).toBe(1);
+    expect(pc.pending.size).toBe(0);
+    const [botId = ''] = pc.bots.keys();
+    // The Bot's own parts only: Add has no routine writer to leave anything.
+    expect(pc.settings.get(botId)?.installedFrom?.source).toEqual(BOT_SHARE);
+    expect(pc.instructions.get(botId)?.content).toBe('Help.');
+  });
+
+  it('Rule K: an Add left unfinished on the public link is finished by an Add from its Team link after the audience change: one Bot', async () => {
+    const pc = await setup();
+    const unfinished = await pc.failOnce();
+    const finished = pc.ok(await pc.add('click-key-k201', BOT_SHARE_AS_TEAM));
+    expect(finished).toMatchObject({ outcome: 'created', botId: unfinished });
+    expect(pc.bots.size).toBe(1);
+    expect(pc.pending.size).toBe(0);
+  });
+
+  it('Rule P: republished between a failed write and the retry, the copy is all the new version', async () => {
+    const pc = await setup();
+    await pc.failOnce();
+    pc.share.current = await published(BOT_SHARE, 'Release writer', 'Two.');
+    // The same key, the worst case: no receipt of the old import replays.
+    const retry = pc.ok(await pc.add());
+    expect(retry.outcome).toBe('created');
+    const botId = retry.botId;
+    expect(pc.bots.get(botId)?.name).toBe('Release writer');
+    expect(pc.instructions.get(botId)?.content).toBe('Two.');
+    expect(pc.settings.get(botId)?.installedFrom).toMatchObject({
+      installedContentHash: pc.share.current.contentHash,
+      installedName: 'Release writer',
+    });
+    expect(pc.pending.size).toBe(0);
+  });
+
+  it('Rule P: another account retrying, or the Bot deleted meanwhile, starts over with a new Bot', async () => {
+    const pc = await setup();
+    const first = await pc.failOnce();
+    await pc.switchAccount(ACCOUNT_B);
+    const asB = pc.ok(await pc.add());
+    expect(asB.botId).not.toBe(first);
+    expect(pc.settings.has(first)).toBe(false);
+    const deleted = await setup();
+    const gone = await deleted.failOnce();
+    deleted.bots.delete(gone);
+    const retry = deleted.ok(await deleted.add());
+    expect(retry.outcome).toBe('created');
+    expect(deleted.bots.has(retry.botId)).toBe(true);
+    expect(deleted.pending.size).toBe(0);
+  });
+
+  it('Rule P: an unfinished copy archived since is not resumed; Add again creates a new Bot', async () => {
+    const pc = await setup();
+    const unfinished = await pc.failOnce();
+    const bot = pc.bots.get(unfinished);
+    if (!bot) throw new Error('No unfinished copy.');
+    pc.bots.set(unfinished, {
+      ...bot,
+      archive: { state: 'archived', since: '2026-12-08T01:00:00.000Z' },
+    });
+    // The same key, the worst case: its old receipt doesn't replay.
+    const retry = pc.ok(await pc.add());
+    expect(retry.outcome).toBe('created');
+    expect(retry.botId).not.toBe(unfinished);
+    expect(pc.settings.get(retry.botId)?.installedFrom?.source).toEqual(
+      BOT_SHARE,
+    );
+    expect(pc.settings.get(unfinished)?.installedFrom).toBeUndefined();
+    expect(pc.bots.get(unfinished)?.archive).toBeDefined();
+    expect(pc.pending.size).toBe(0);
+  });
+
+  it('Rule P: with the receipts expired, a retry finishes the recorded Bot without another create, keeping instructions edited since', async () => {
+    const pc = await setup();
+    const botId = await pc.failOnce();
+    expect(pc.instructions.get(botId)?.content).toBe('Help.');
+    pc.receipts.clear();
+    pc.instructions.set(botId, { content: 'My own edit.', revision: '7' });
+    const retry = pc.ok(await pc.add('click-key-0002'));
+    expect(retry).toMatchObject({ outcome: 'created', botId });
+    expect(pc.bots.size).toBe(1);
+    expect(pc.instructions.get(botId)?.content).toBe('My own edit.');
+  });
+
+  it('Rule I: an account switch asked for during a queued write waits for it; every later write of the Team share is refused', async () => {
+    const pc = await setup(TEAM);
+    let switched = Promise.resolve();
+    pc.hooks.beforeSave = (): void => {
+      switched = pc.switchAccount(ACCOUNT_B);
+    };
+    const result = await pc.add();
+    await switched;
+    expect(pc.writtenAs).toEqual([ACCOUNT_A]);
+    expect(result).toMatchObject({
+      status: 'refused',
+      reason: 'account_changed',
+    });
+    expect(pc.settings.size).toBe(0);
+  });
+
+  it('Rule I: an account switch that reaches the fence first stops the write', async () => {
+    const pc = await setup(TEAM);
+    const created = pc.receipts;
+    pc.hooks.beforeSave = (): void => {
+      throw new Error('Instructions were written after the switch.');
+    };
+    // Queued right after the create, before the instruction write.
+    const original = created.set.bind(created);
+    created.set = (key, bot): Map<string, BotRecord> => {
+      void pc.switchAccount(ACCOUNT_B);
+      return original(key, bot);
+    };
+    const result = await pc.add();
+    expect(result).toMatchObject({
+      status: 'refused',
+      reason: 'account_changed',
+    });
+    expect(pc.settings.size).toBe(0);
+  });
+
+  it('Rule A: an archived copy is a copy the person has: the review names it, a plain Add adds nothing, and an unreadable copy refuses', async () => {
+    const pc = await setup();
+    const botId = pc.ok(await pc.add()).botId;
+    const bot = pc.bots.get(botId);
+    if (!bot) throw new Error('No copy.');
+    pc.bots.set(botId, {
+      ...bot,
+      archive: { state: 'archived', since: '2026-12-08T01:00:00.000Z' },
+    });
+    expect(await pc.importer.inspect(BOT_SHARE)).toMatchObject({
+      status: 'ready',
+      existingBotIds: [],
+      archivedBotIds: [botId],
+    });
+    expect(await pc.add('click-key-a002')).toMatchObject({
+      status: 'refused',
+      reason: 'archived_copy',
+    });
+    expect(pc.bots.size).toBe(1);
+    // Only "Add another copy" adds beside it.
+    expect(
+      pc.ok(await pc.add('click-key-a003', BOT_SHARE, { addAnotherCopy: true }))
+        .outcome,
+    ).toBe('created');
+    expect(pc.bots.size).toBe(2);
+    pc.hooks.failCopies = true;
+    expect(await pc.importer.inspect(BOT_SHARE)).toMatchObject({
+      status: 'refused',
+      reason: 'failed',
+    });
+    expect(await pc.add('click-key-a004')).toMatchObject({
+      status: 'refused',
+      reason: 'failed',
+    });
+    expect(pc.bots.size).toBe(2);
+  });
+
+  /** Switches the account, or signs out, while the next copy scan waits. */
+  const switchDuringScan = (pc: Computer, next: string | null): void => {
+    pc.hooks.duringCopies = async (): Promise<void> => {
+      pc.hooks.duringCopies = (): Promise<void> => Promise.resolve();
+      await pc.switchAccount(next);
+    };
+  };
+
+  /** A refusal that carries no shared document. */
+  const refusedBare = (
+    result: BotShareInspectImportResponse | BotShareImportResponse,
+    reason: string,
+  ): void => {
+    expect(result).toMatchObject({ status: 'refused', reason });
+    expect(Object.keys(result).sort()).toEqual(['message', 'reason', 'status']);
+  };
+
+  it('Rule I: a Team share read as another account, signed in again before the check (A, B, A), shows and adds nothing', async () => {
+    const pc = await setup(TEAM);
+    const roundTrip = (): void => {
+      pc.hooks.beforeRead = (): Promise<void> => pc.switchAccount(ACCOUNT_B);
+      pc.hooks.afterRead = (): Promise<void> => pc.switchAccount(ACCOUNT_A);
+    };
+    roundTrip();
+    refusedBare(await pc.importer.inspect(TEAM), 'account_changed');
+    roundTrip();
+    refusedBare(await pc.add(), 'account_changed');
+    expect(pc.bots.size).toBe(0);
+    expect(pc.pending.size).toBe(0);
+    // Read as A throughout: the review shows it.
+    pc.hooks.beforeRead = (): Promise<void> => Promise.resolve();
+    pc.hooks.afterRead = (): Promise<void> => Promise.resolve();
+    expect(await pc.importer.inspect(TEAM)).toMatchObject({ status: 'ready' });
+  });
+
+  // Rule I (final): an Add is bound to the account it started as, so this
+  // holds for a public share too, which has no reader.
+  it.each([
+    ['Team', TEAM],
+    ['public', BOT_SHARE],
+  ] as const)(
+    'Rule I: an account switch between the Add and its %s read (A, then B) adds nothing; B’s own Add, after a failed write, finishes one Bot',
+    async (_kind, source) => {
+      const pc = await setup(source);
+      pc.hooks.beforeRead = (): Promise<void> => {
+        pc.hooks.beforeRead = (): Promise<void> => Promise.resolve();
+        return pc.switchAccount(ACCOUNT_B);
+      };
+      pc.hooks.failSettings = true;
+      refusedBare(await pc.add(), 'account_changed');
+      pc.hooks.failSettings = false;
+      expect(pc.bots.size).toBe(0);
+      expect(pc.pending.size).toBe(0);
+      // B's Add: a write fails, and B's retry resumes the same pending import.
+      const unfinished = await pc.failOnce();
+      const retry = pc.ok(await pc.add());
+      expect(retry).toMatchObject({ outcome: 'created', botId: unfinished });
+      expect(pc.bots.size).toBe(1);
+      expect(pc.pending.size).toBe(0);
+    },
+  );
+
+  it('a Team share read with a rejected or missing credential asks the person to log in', async () => {
+    const pc = await setup(TEAM);
+    pc.hooks.fetchError = new CanopyCloudClientError(
+      'http-error',
+      'Unauthorized',
+      401,
+    );
+    refusedBare(await pc.importer.inspect(TEAM), 'login_required');
+    refusedBare(await pc.add(), 'login_required');
+    pc.hooks.fetchError = new CanopyCloudClientError(
+      'missing-api-key',
+      'Log in to read this shared Bot.',
+    );
+    refusedBare(await pc.importer.inspect(TEAM), 'login_required');
+    expect(pc.bots.size).toBe(0);
+  });
+
+  it('Rule I: an account change while the copy scan is pending returns no document, to the review or to an Add that found a newer version', async () => {
+    const pc = await setup(TEAM);
+    // The review of a Team share: switched, or signed out, during the scan.
+    switchDuringScan(pc, ACCOUNT_B);
+    refusedBare(await pc.importer.inspect(TEAM), 'account_changed');
+    await pc.switchAccount(ACCOUNT_A);
+    switchDuringScan(pc, null);
+    refusedBare(await pc.importer.inspect(TEAM), 'login_required');
+    // Add of a version the review didn't show: the newer one is not returned.
+    await pc.switchAccount(ACCOUNT_A);
+    switchDuringScan(pc, ACCOUNT_B);
+    refusedBare(
+      await pc.add('click-key-i101', TEAM, { expectedContentHash: 'older' }),
+      'account_changed',
+    );
+    await pc.switchAccount(ACCOUNT_A);
+    expect(
+      await pc.add('click-key-i102', TEAM, { expectedContentHash: 'older' }),
+    ).toMatchObject({
+      status: 'changed',
+      document: { name: 'Release helper' },
+    });
+    // A public share's Add whose person signed out during the scan.
+    const pub = await setup();
+    switchDuringScan(pub, null);
+    refusedBare(
+      await pub.add('click-key-i103', BOT_SHARE, {
+        expectedContentHash: 'older',
+      }),
+      'login_required',
+    );
+    // Its review still shows a guest the preview, as signed out now.
+    await pub.switchAccount(ACCOUNT_A);
+    switchDuringScan(pub, null);
+    expect(await pub.importer.inspect(BOT_SHARE)).toMatchObject({
+      status: 'ready',
+      signedIn: false,
+    });
+    expect(pc.bots.size + pub.bots.size).toBe(0);
+    expect(pc.settings.size + pub.settings.size).toBe(0);
+  });
+
+  /** What `loadMainImporter` replaces; a mock outlives its isolated load. */
+  const MAIN_MOCKED = [
+    '../../plugins/plugin-service',
+    '../../skills/skill-service',
+    '../../plugins/workspace-template-import',
+    '../../plugins/shareable-plugin-resolution',
+    '../../canopy-cloud/public-share-client',
+    '../../canopy-cloud/config',
+    '../../canopy-cloud/share-handoff-events',
+    '../../lib/canopy-cloud-account-store',
+    '../../lib/paths',
+    '../visibility',
+    '../bot-home',
+    '../bot-settings',
+    '../../lib/atomic-file',
+  ] as const;
+
+  /**
+   * Main's own wiring, loaded with this computer's stores replaced: the
+   * plugin catalog loader, the marketplace and the plugin and skill
+   * installers are spies, and nothing else is real but the importer, the
+   * install gate and the given settings reader.
+   */
+  function loadMainImporter(options: {
+    readonly dir: string;
+    readonly snapshot?: FetchedSharedBot;
+    readonly bots?: readonly BotRecord[];
+    readonly settingsReader?: 'real';
+    /** The saved account; signed in as A with `key` when omitted. */
+    readonly account?: { value: { apiKey: string; account: { id: string } } };
+    /** Runs right after each settings write: the Add's last write. */
+    readonly afterSettingsWrite?: () => void;
+    /**
+     * With the real settings writer: while `fail` is set, a durable settings
+     * write installs its file and then reports that its folder flush failed.
+     * While `pendingFails` is set, a pending-import write fails and changes
+     * nothing.
+     */
+    readonly settingsFlush?: { fail: boolean; pendingFails?: boolean };
+  }): {
+    readonly main: typeof MainShareImport;
+    /** The retention purge's settings read, loaded with the same stores. */
+    readonly retention: typeof ArchivedContainerRetention;
+    readonly installers: Record<string, jest.Mock>;
+    readonly marketplaces: string[];
+    readonly settingsWrites: Array<[string, BotSettingsPatch]>;
+    /** Each install beacon sent: its event and the credential it used. */
+    readonly beacons: unknown[][];
+  } {
+    const marketplaces: string[] = [];
+    const beacons: unknown[][] = [];
+    const saved = options.account ?? {
+      value: { apiKey: 'key', account: { id: 'A' } },
+    };
+    const installers = {
+      // With a cold cache, the real loader refreshes the marketplaces.
+      loadShareablePluginCatalog: jest.fn(() =>
+        Promise.resolve({ skills: [], marketplaces: [] }),
+      ),
+      addMarketplace: jest.fn((repo: string) => {
+        marketplaces.push(repo);
+        return Promise.resolve({ success: true });
+      }),
+      updateMarketplace: jest.fn(() => Promise.resolve({ success: true })),
+      refreshMarketplaces: jest.fn(() => Promise.resolve()),
+      installPlugin: jest.fn(() => Promise.resolve({ success: true })),
+      installSkills: jest.fn(() => Promise.resolve({ success: true })),
+      prepareDesktopWorkspaceTemplateRefs: jest.fn(() => Promise.resolve()),
+    };
+    const settingsWrites: Array<[string, BotSettingsPatch]> = [];
+    let main: typeof MainShareImport | null = null;
+    let retention: typeof ArchivedContainerRetention | null = null;
+    // The file's top-level mocks of '../bot-home' and '../bot-settings' are
+    // already built in the shared registry, and Jest returns a built mock
+    // before an isolated factory: clear it so the factories below apply.
+    jest.resetModules();
+    jest.isolateModules(() => {
+      jest.doMock('../../plugins/plugin-service', (): object => ({
+        ...jest.requireActual<object>('../../plugins/plugin-service'),
+        addMarketplace: installers.addMarketplace,
+        updateMarketplace: installers.updateMarketplace,
+        refreshMarketplaces: installers.refreshMarketplaces,
+        installPlugin: installers.installPlugin,
+      }));
+      jest.doMock('../../skills/skill-service', (): object => ({
+        ...jest.requireActual<object>('../../skills/skill-service'),
+        installSkills: installers.installSkills,
+      }));
+      jest.doMock('../../plugins/workspace-template-import', (): object => ({
+        prepareDesktopWorkspaceTemplateRefs:
+          installers.prepareDesktopWorkspaceTemplateRefs,
+      }));
+      jest.doMock('../../plugins/shareable-plugin-resolution', (): object => ({
+        ...jest.requireActual<object>(
+          '../../plugins/shareable-plugin-resolution',
+        ),
+        loadShareablePluginCatalog: installers.loadShareablePluginCatalog,
+      }));
+      jest.doMock('../../canopy-cloud/public-share-client', (): object => ({
+        getPublicBotShareSnapshot: () =>
+          Promise.resolve({
+            externalId: BOT_SHARE.externalId,
+            bot: options.snapshot?.document,
+            contentHash: options.snapshot?.contentHash,
+            authorUsername: null,
+          }),
+      }));
+      jest.doMock('../../canopy-cloud/config', (): object => ({
+        getCanopyCloudBaseUrl: () => 'https://cloud.example',
+      }));
+      jest.doMock('../../canopy-cloud/share-handoff-events', (): object => ({
+        reportShareHandoffEvent: (...args: unknown[]) => {
+          beacons.push(args);
+          return Promise.resolve();
+        },
+      }));
+      jest.doMock('../../lib/canopy-cloud-account-store', (): object => ({
+        ...jest.requireActual<object>('../../lib/canopy-cloud-account-store'),
+        loadCanopyCloudAccount: () => Promise.resolve(saved.value),
+        withCanopyCloudAccountFence: <T>(run: () => Promise<T>): Promise<T> =>
+          run(),
+      }));
+      jest.doMock('../../lib/paths', (): object => ({
+        ...jest.requireActual<object>('../../lib/paths'),
+        getBotImportsPendingFilePath: () => join(options.dir, 'pending.json'),
+        getCustomBotSettingsFilePath: (botId: string) =>
+          join(options.dir, `${botId}.settings.json`),
+      }));
+      jest.doMock('../visibility', (): object => ({
+        readVisibleBots: () => Promise.resolve(options.bots ?? []),
+      }));
+      // The real reader and writer, past the guards that need a Bot registry.
+      jest.doMock('../bot-home', (): object => ({
+        ...jest.requireActual<object>('../bot-home'),
+        guardCustomBotStorage: () => Promise.resolve(),
+        assertCustomBotHomeAvailable: () => Promise.resolve(),
+      }));
+      const flush = options.settingsFlush;
+      if (flush !== undefined)
+        jest.doMock('../../lib/atomic-file', (): object => {
+          const actual = jest.requireActual<typeof AtomicFile>(
+            '../../lib/atomic-file',
+          );
+          return {
+            ...actual,
+            writeFileAtomically: async (
+              ...args: Parameters<typeof actual.writeFileAtomically>
+            ): Promise<void> => {
+              const [target, , writeOptions] = args;
+              if (
+                flush.pendingFails === true &&
+                target.endsWith('pending.json')
+              )
+                throw new Error('The disk is full.');
+              await actual.writeFileAtomically(...args);
+              if (
+                flush.fail &&
+                writeOptions?.durable === true &&
+                target.endsWith('.settings.json')
+              )
+                throw new Error('The folder flush failed.');
+            },
+          };
+        });
+      if (options.settingsReader !== 'real')
+        jest.doMock('../bot-settings', (): object => ({
+          readBotSettingsForArchive: () =>
+            Promise.resolve({ installedFrom: null }),
+          updateBotSettings: (botId: string, patch: BotSettingsPatch) => {
+            settingsWrites.push([botId, patch]);
+            options.afterSettingsWrite?.();
+            return Promise.resolve();
+          },
+        }));
+      main = jest.requireActual<typeof MainShareImport>(
+        '../share/main-bot-share-import',
+      );
+      retention = jest.requireActual<typeof ArchivedContainerRetention>(
+        '../../lib/archived-container-retention',
+      );
+    });
+    if (main === null || retention === null)
+      throw new Error('Main importer not loaded.');
+    return {
+      main,
+      retention,
+      installers,
+      marketplaces,
+      settingsWrites,
+      beacons,
+    };
+  }
+
+  describe("main's wiring", () => {
+    let dir: string;
+    beforeEach(() => {
+      dir = mkdtempSync(join(tmpdir(), 'can-9527-'));
+    });
+    afterEach(() => {
+      for (const path of MAIN_MOCKED) jest.dontMock(path);
+      jest.resetModules();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    it('Rule M: with a cold plugin catalog, main reviews and adds a Bot that uses plugins without reading the catalog or touching a marketplace, and the copy selects no plugin', async () => {
+      const refs: ShareablePluginRef[] = [
+        {
+          type: 'skill',
+          source: { type: 'github', repo: 'acme/skills' },
+          skill_name: 'release_notes',
+        },
+        {
+          type: 'plugin',
+          marketplace: { type: 'github', repo: 'acme/marketplace' },
+          plugin_name: 'changelog',
+        },
+        {
+          type: 'claude_plugin',
+          marketplace: { type: 'builtin', id: 'app' },
+          plugin_name: 'builtin-git',
+        },
+      ];
+      const snapshot = await published(
+        BOT_SHARE,
+        'Release helper',
+        'Help.',
+        refs,
+      );
+      const { main, installers, marketplaces, settingsWrites } =
+        loadMainImporter({ dir, snapshot });
+      const bot = BotRecordSchema.parse({
+        ...RECORD,
+        botId: `bot_${'1'.padStart(26, '0')}`,
+        name: 'Release helper',
+        description: null,
+        glyph: { kind: 'default' },
+      });
+      const importer = main.createMainSharedBotImporter({
+        createBot: () =>
+          Promise.resolve({ ok: true, bot, instructionsSaved: true }),
+        readInstructions: () =>
+          Promise.resolve({ content: 'template', revision: '0' }),
+        saveInstructions: () => Promise.resolve(),
+        flushInstructions: () => Promise.resolve(),
+      });
+      // The review lists the shared plugins as shared, and nothing else.
+      const review = await importer.inspect(BOT_SHARE);
+      if (review.status !== 'ready') throw new Error(review.status);
+      expect(installers.loadShareablePluginCatalog).not.toHaveBeenCalled();
+      expect(
+        review.document.plugins.map(getShareablePluginRefKey).sort(),
+      ).toEqual(refs.map(getShareablePluginRefKey).sort());
+      expect(Object.keys(review).sort()).toEqual([
+        'archivedBotIds',
+        'authorUsername',
+        'botsEnabled',
+        'contentHash',
+        'document',
+        'existingBotIds',
+        'pendingImport',
+        'signedIn',
+        'status',
+      ]);
+      const result = await importer.importBot({
+        source: BOT_SHARE,
+        expectedContentHash: snapshot.contentHash,
+        addAnotherCopy: false,
+        idempotencyKey: 'click-key-m001',
+      });
+      expect(result).toMatchObject({ status: 'imported', outcome: 'created' });
+      for (const installer of Object.values(installers))
+        expect(installer).not.toHaveBeenCalled();
+      expect(marketplaces).toEqual([]);
+      // Only provenance: no plugin selection, built-in or from a marketplace.
+      expect(settingsWrites).toHaveLength(1);
+      expect(Object.keys(settingsWrites[0]?.[1] ?? {})).toEqual([
+        'installedFrom',
+      ]);
+    });
+
+    it('the pending-import store is owner-only (0600) under a 022 umask, after a put and after a remove', async () => {
+      const previousUmask = process.umask(0o022);
+      try {
+        const snapshot = await published(BOT_SHARE, 'Release helper', 'Help.');
+        const { main } = loadMainImporter({ dir, snapshot });
+        const bot = BotRecordSchema.parse({
+          ...RECORD,
+          botId: `bot_${'5'.padStart(26, '0')}`,
+          name: 'Release helper',
+          description: null,
+          glyph: { kind: 'default' },
+        });
+        const pendingFile = join(dir, 'pending.json');
+        const fileMode = (): number => statSync(pendingFile).mode & 0o777;
+        const modesDuringCreate: number[] = [];
+        const importer = main.createMainSharedBotImporter({
+          // The Add's record is put before the create.
+          createBot: () => {
+            modesDuringCreate.push(fileMode());
+            return Promise.resolve({ ok: true, bot, instructionsSaved: true });
+          },
+          readInstructions: () =>
+            Promise.resolve({ content: 'template', revision: '0' }),
+          saveInstructions: () => Promise.resolve(),
+          flushInstructions: () => Promise.resolve(),
+        });
+        const result = await importer.importBot({
+          source: BOT_SHARE,
+          expectedContentHash: snapshot.contentHash,
+          addAnotherCopy: false,
+          idempotencyKey: 'click-key-p600',
+        });
+        expect(result).toMatchObject({
+          status: 'imported',
+          outcome: 'created',
+        });
+        expect(modesDuringCreate).toEqual([0o600]);
+        // The finished Add removed its record; the store is still there.
+        const file: unknown = JSON.parse(readFileSync(pendingFile, 'utf8'));
+        expect(file).toEqual({ version: 1, imports: {} });
+        expect(fileMode()).toBe(0o600);
+      } finally {
+        process.umask(previousUmask);
+      }
+    });
+
+    it('Rule I: the install beacon goes out as the account the Add started as; a switch from A to B after the create sends none under B', async () => {
+      const snapshot = await published(BOT_SHARE, 'Release helper', 'Help.');
+      const account = { value: { apiKey: 'key-a', account: { id: 'A' } } };
+      let switchAfterWrite = true;
+      const { main, beacons } = loadMainImporter({
+        dir,
+        snapshot,
+        account,
+        // After the Add's last write and account check: created as A.
+        afterSettingsWrite: () => {
+          if (switchAfterWrite)
+            account.value = { apiKey: 'key-b', account: { id: 'B' } };
+        },
+      });
+      const bot = BotRecordSchema.parse({
+        ...RECORD,
+        botId: `bot_${'3'.padStart(26, '0')}`,
+        name: 'Release helper',
+        description: null,
+        glyph: { kind: 'default' },
+      });
+      const importer = main.createMainSharedBotImporter({
+        createBot: () =>
+          Promise.resolve({ ok: true, bot, instructionsSaved: true }),
+        readInstructions: () =>
+          Promise.resolve({ content: 'template', revision: '0' }),
+        saveInstructions: () => Promise.resolve(),
+        flushInstructions: () => Promise.resolve(),
+      });
+      const add = (key: string): Promise<BotShareImportResponse> =>
+        importer.importBot({
+          source: BOT_SHARE,
+          expectedContentHash: snapshot.contentHash,
+          addAnotherCopy: true,
+          idempotencyKey: key,
+          linkAudience: 'PUBLIC',
+        });
+      const settle = (): Promise<void> =>
+        new Promise((resolve) => setTimeout(resolve, 0));
+      expect(await add('click-key-i001')).toMatchObject({
+        status: 'imported',
+        outcome: 'created',
+      });
+      await settle();
+      // Created as A, but B is signed in now: nothing is counted.
+      expect(beacons).toEqual([]);
+      // Signed in as A throughout: one beacon, with A's credential.
+      account.value = { apiKey: 'key-a', account: { id: 'A' } };
+      switchAfterWrite = false;
+      expect(await add('click-key-i002')).toMatchObject({
+        status: 'imported',
+        outcome: 'created',
+      });
+      await settle();
+      expect(beacons).toEqual([
+        [
+          {
+            entity: 'bot',
+            externalId: BOT_SHARE.externalId,
+            eventType: 'INSTALLED',
+            audience: 'PUBLIC',
+          },
+          { baseUrl: 'https://cloud.example', apiKey: 'key-a' },
+        ],
+      ]);
+    });
+
+    /**
+     * Rule P: main's importer whose durable settings writes fail their folder
+     * flush while `settingsFlush.fail` is set; each new create's Bot comes
+     * from `bots`. The registry replays a key it has seen (Rule T) until its
+     * `receipts` expire, and each Bot's instructions are kept in
+     * `instructions`, with a revision that changes with their text.
+     */
+    const flushFailureHarness = async (
+      bots: readonly BotRecord[],
+    ): Promise<{
+      readonly add: (
+        key: string,
+        addAnotherCopy?: boolean,
+      ) => Promise<BotShareImportResponse>;
+      readonly inspect: () => Promise<BotShareInspectImportResponse>;
+      readonly createBot: jest.Mock;
+      /** The registry's create receipts, by key; cleared when they expire. */
+      readonly receipts: Map<string, BotRecord>;
+      /** Runs once a create has made its Bot, before it returns. */
+      readonly afterCreate: { run: (() => void) | null };
+      readonly beacons: unknown[][];
+      readonly settingsFlush: { fail: boolean; pendingFails?: boolean };
+      /** While `fail` is set, the instructions' flush rejects. */
+      readonly instructionsFlush: { fail: boolean };
+      readonly flushInstructions: jest.Mock;
+      readonly instructions: Map<string, string>;
+      readonly saveInstructions: jest.Mock;
+      /**
+       * A simulated app restart: as in production, where the reader's
+       * revision hashes a per-launch session id, every revision changes
+       * while the content stays the same.
+       */
+      readonly restart: () => void;
+      readonly pendingImports: () => Record<string, unknown>;
+      readonly settle: () => Promise<void>;
+      readonly main: typeof MainShareImport;
+    }> => {
+      const snapshot = await published(BOT_SHARE, 'Release helper', 'Help.');
+      const settingsFlush: { fail: boolean; pendingFails?: boolean } = {
+        fail: true,
+      };
+      const { main, beacons } = loadMainImporter({
+        dir,
+        snapshot,
+        bots,
+        settingsReader: 'real',
+        settingsFlush,
+      });
+      let creates = 0;
+      const receipts = new Map<string, BotRecord>();
+      const afterCreate: { run: (() => void) | null } = { run: null };
+      const createBot = jest.fn((request: { idempotencyKey: string }) => {
+        let bot = receipts.get(request.idempotencyKey);
+        if (bot === undefined) {
+          bot = bots[Math.min(creates, bots.length - 1)];
+          creates += 1;
+          receipts.set(request.idempotencyKey, bot);
+        }
+        afterCreate.run?.();
+        afterCreate.run = null;
+        return Promise.resolve({
+          ok: true as const,
+          bot,
+          instructionsSaved: true,
+        });
+      });
+      const instructions = new Map<string, string>();
+      let launch = 1;
+      const revisionOf = (botId: string): string =>
+        `launch-${launch}:${instructions.get(botId) ?? 'template'}`;
+      const restart = (): void => {
+        launch += 1;
+      };
+      // As the settings editor: a save at a revision other than the one
+      // just read is refused.
+      const saveInstructions = jest.fn(
+        (botId: string, update: { content: string; revision: string }) => {
+          if (update.revision !== revisionOf(botId))
+            return Promise.reject(new Error('Changed.'));
+          instructions.set(botId, update.content);
+          return Promise.resolve();
+        },
+      );
+      const instructionsFlush = { fail: false };
+      const flushInstructions = jest.fn(() =>
+        instructionsFlush.fail
+          ? Promise.reject(new Error('The folder flush failed.'))
+          : Promise.resolve(),
+      );
+      const importer = main.createMainSharedBotImporter({
+        createBot,
+        readInstructions: (botId: string) =>
+          Promise.resolve({
+            content: instructions.get(botId) ?? 'template',
+            revision: revisionOf(botId),
+          }),
+        saveInstructions,
+        flushInstructions,
+      });
+      const add = (
+        key: string,
+        addAnotherCopy = false,
+      ): Promise<BotShareImportResponse> =>
+        importer.importBot({
+          source: BOT_SHARE,
+          expectedContentHash: snapshot.contentHash,
+          addAnotherCopy,
+          idempotencyKey: key,
+          linkAudience: 'PUBLIC',
+        });
+      const settle = (): Promise<void> =>
+        new Promise((resolve) => setTimeout(resolve, 0));
+      /** Each pending import's Bot, by key. */
+      const pendingImports = (): Record<string, unknown> => {
+        const file: unknown = JSON.parse(
+          readFileSync(join(dir, 'pending.json'), 'utf8'),
+        );
+        const imports =
+          typeof file === 'object' && file !== null && 'imports' in file
+            ? file.imports
+            : null;
+        if (typeof imports !== 'object' || imports === null)
+          throw new Error('No pending imports.');
+        return Object.fromEntries(
+          Object.entries(imports).map(([key, pending]: [string, unknown]) => [
+            key,
+            typeof pending === 'object' &&
+            pending !== null &&
+            'botId' in pending
+              ? pending.botId
+              : null,
+          ]),
+        );
+      };
+      return {
+        add,
+        inspect: () => importer.inspect(BOT_SHARE),
+        createBot,
+        receipts,
+        afterCreate,
+        beacons,
+        settingsFlush,
+        instructionsFlush,
+        flushInstructions,
+        instructions,
+        saveInstructions,
+        restart,
+        pendingImports,
+        settle,
+        main,
+      };
+    };
+    const flushBot = (n: number): BotRecord =>
+      BotRecordSchema.parse({
+        ...RECORD,
+        botId: `bot_${String(n).padStart(26, '0')}`,
+        name: n === 4 ? 'Release helper' : 'Release helper (2)',
+        description: null,
+        glyph: { kind: 'default' },
+      });
+
+    it('Rule P: provenance is on disk before the pending import goes; a settings write that is not durable keeps it, and the next Add finishes the same Bot', async () => {
+      const bot = flushBot(4);
+      const {
+        add,
+        createBot,
+        beacons,
+        settingsFlush,
+        pendingImports,
+        settle,
+        main,
+      } = await flushFailureHarness([bot]);
+      // The provenance file is installed, but its folder flush failed: it
+      // may not survive a power failure, so the pending import stays.
+      expect(await add('click-key-p001')).toMatchObject({
+        status: 'refused',
+        reason: 'failed',
+      });
+      await settle();
+      expect(pendingImports()).toEqual({
+        [`bot:${BOT_SHARE.externalId}`]: bot.botId,
+      });
+      expect(beacons).toEqual([]);
+      // The power failure: the unconfirmed provenance is gone.
+      rmSync(join(dir, `${bot.botId}.settings.json`), { force: true });
+      settingsFlush.fail = false;
+      expect(await add('click-key-p002')).toMatchObject({
+        status: 'imported',
+        outcome: 'created',
+        botId: bot.botId,
+      });
+      await settle();
+      // The same Bot, finished: one create, one install counted.
+      expect(createBot).toHaveBeenCalledTimes(1);
+      expect(beacons).toHaveLength(1);
+      expect(pendingImports()).toEqual({});
+      await expect(main.listInstalledFrom()).resolves.toEqual([
+        { botId: bot.botId, source: BOT_SHARE, archived: false },
+      ]);
+    });
+
+    it('Rule P: the shared instructions are flushed to disk before they are recorded as saved and before the pending import goes; a failed flush keeps it, and the next Add finishes the same Bot with them', async () => {
+      const bot = flushBot(4);
+      const {
+        add,
+        createBot,
+        beacons,
+        settingsFlush,
+        instructionsFlush,
+        flushInstructions,
+        instructions,
+        restart,
+        pendingImports,
+        settle,
+        main,
+      } = await flushFailureHarness([bot]);
+      settingsFlush.fail = false;
+      const shareKey = `bot:${BOT_SHARE.externalId}`;
+      /** The pending import as main stored it, when the flush runs. */
+      const pendingAtFlush: unknown[] = [];
+      flushInstructions.mockImplementation(() => {
+        const file: unknown = JSON.parse(
+          readFileSync(join(dir, 'pending.json'), 'utf8'),
+        );
+        const imports =
+          typeof file === 'object' && file !== null && 'imports' in file
+            ? file.imports
+            : null;
+        pendingAtFlush.push(
+          typeof imports === 'object' && imports !== null
+            ? new Map<string, unknown>(Object.entries(imports)).get(shareKey)
+            : null,
+        );
+        return instructionsFlush.fail
+          ? Promise.reject(new Error('The folder flush failed.'))
+          : Promise.resolve();
+      });
+      instructionsFlush.fail = true;
+      // The instructions are written, but their folder flush failed: the
+      // copy is not finished, and nothing records them as saved.
+      expect(await add('click-key-i001')).toMatchObject({
+        status: 'refused',
+        reason: 'failed',
+      });
+      await settle();
+      expect(instructions.get(bot.botId)).toBe('Help.');
+      await expect(main.listInstalledFrom()).resolves.toEqual([]);
+      expect(beacons).toEqual([]);
+      // The power failure: the unflushed instructions are gone, and the
+      // app starts again, so every revision has changed.
+      instructions.delete(bot.botId);
+      restart();
+      instructionsFlush.fail = false;
+      expect(await add('click-key-i002')).toMatchObject({
+        status: 'imported',
+        outcome: 'created',
+        botId: bot.botId,
+      });
+      await settle();
+      // The same Bot, finished with the shared instructions, counted once.
+      expect(createBot).toHaveBeenCalledTimes(1);
+      expect(instructions.get(bot.botId)).toBe('Help.');
+      expect(beacons).toHaveLength(1);
+      await expect(main.listInstalledFrom()).resolves.toEqual([
+        { botId: bot.botId, source: BOT_SHARE, archived: false },
+      ]);
+      // Every flush ran while the pending import still held the Bot with
+      // its instructions not yet recorded as saved.
+      expect(flushInstructions.mock.calls).toEqual([[bot.botId], [bot.botId]]);
+      expect(pendingAtFlush).toEqual([
+        expect.objectContaining({ botId: bot.botId, instructionsSaved: false }),
+        expect.objectContaining({ botId: bot.botId, instructionsSaved: false }),
+      ]);
+      expect(pendingImports()).toEqual({});
+    });
+
+    it('Rule P: a pending import wins over a readable copy whose flush failed; the retry finishes that Bot once and counts its install', async () => {
+      const bot = flushBot(4);
+      const { add, createBot, beacons, settingsFlush, pendingImports, settle } =
+        await flushFailureHarness([bot]);
+      expect(await add('click-key-p101')).toMatchObject({
+        status: 'refused',
+        reason: 'failed',
+      });
+      await settle();
+      // The settings file stays readable, so the copy is listed already.
+      settingsFlush.fail = false;
+      expect(await add('click-key-p102')).toMatchObject({
+        status: 'imported',
+        outcome: 'created',
+        botId: bot.botId,
+      });
+      await settle();
+      expect(createBot).toHaveBeenCalledTimes(1);
+      expect(beacons).toHaveLength(1);
+      expect(pendingImports()).toEqual({});
+      // Finished: the next Add lands on it and counts nothing more.
+      expect(await add('click-key-p103')).toMatchObject({
+        status: 'imported',
+        outcome: 'existing',
+        botId: bot.botId,
+      });
+      await settle();
+      expect(beacons).toHaveLength(1);
+    });
+
+    it('Rule S: with a pending import, "Add another copy" finishes the pending Bot and makes no new create; one INSTALLED', async () => {
+      const first = flushBot(4);
+      const second = flushBot(5);
+      const {
+        add,
+        createBot,
+        beacons,
+        settingsFlush,
+        instructions,
+        pendingImports,
+        settle,
+        main,
+      } = await flushFailureHarness([first, second]);
+      expect(await add('click-key-s001')).toMatchObject({
+        status: 'refused',
+        reason: 'failed',
+      });
+      await settle();
+      const shareKey = `bot:${BOT_SHARE.externalId}`;
+      // The copy is listed with its instructions saved; the person edits them.
+      instructions.set(first.botId, 'Edited by me.');
+      // Its flush fails again: the pending import stays and nothing is added.
+      expect(await add('click-key-s002', true)).toMatchObject({
+        status: 'refused',
+        reason: 'failed',
+      });
+      await settle();
+      expect(pendingImports()).toEqual({ [shareKey]: first.botId });
+      expect(beacons).toEqual([]);
+      // Confirmed: the pending Bot is finished and returned, nothing more.
+      settingsFlush.fail = false;
+      expect(await add('click-key-s003', true)).toMatchObject({
+        status: 'imported',
+        outcome: 'created',
+        botId: first.botId,
+        finishedEarlierAdd: true,
+      });
+      await settle();
+      expect(createBot).toHaveBeenCalledTimes(1);
+      expect(beacons).toHaveLength(1);
+      expect(instructions.get(first.botId)).toBe('Edited by me.');
+      expect(pendingImports()).toEqual({});
+      await expect(main.listInstalledFrom()).resolves.toEqual([
+        { botId: first.botId, source: BOT_SHARE, archived: false },
+      ]);
+    });
+
+    it('Rule S: when the pending removal fails, "Add another copy" is not finished and returns no Bot; the retry finishes the pending Bot once and makes no new create', async () => {
+      const first = flushBot(4);
+      const second = flushBot(5);
+      const {
+        add,
+        createBot,
+        beacons,
+        settingsFlush,
+        pendingImports,
+        settle,
+        main,
+      } = await flushFailureHarness([first, second]);
+      expect(await add('click-key-s101')).toMatchObject({
+        status: 'refused',
+        reason: 'failed',
+      });
+      await settle();
+      const shareKey = `bot:${BOT_SHARE.externalId}`;
+      settingsFlush.fail = false;
+      settingsFlush.pendingFails = true;
+      const refused = await add('click-key-s102', true);
+      expect(refused).toEqual({
+        status: 'refused',
+        reason: 'failed',
+        message: 'The Bot was added but not finished. Try again to finish it.',
+      });
+      await settle();
+      expect(pendingImports()).toEqual({ [shareKey]: first.botId });
+      expect(beacons).toEqual([]);
+      settingsFlush.pendingFails = false;
+      expect(await add('click-key-s103', true)).toMatchObject({
+        status: 'imported',
+        outcome: 'created',
+        botId: first.botId,
+        finishedEarlierAdd: true,
+      });
+      await settle();
+      expect(createBot).toHaveBeenCalledTimes(1);
+      expect(beacons).toHaveLength(1);
+      expect(pendingImports()).toEqual({});
+      await expect(main.listInstalledFrom()).resolves.toEqual([
+        { botId: first.botId, source: BOT_SHARE, archived: false },
+      ]);
+    });
+
+    it('Rule S: with a pending import the review offers only Finish adding; once it is finished, a re-read and "Add another copy" make exactly one new Bot and one INSTALLED', async () => {
+      const first = flushBot(4);
+      const second = flushBot(5);
+      const {
+        add,
+        inspect,
+        createBot,
+        beacons,
+        settingsFlush,
+        pendingImports,
+        settle,
+        main,
+      } = await flushFailureHarness([first, second]);
+      expect(await add('click-key-s201')).toMatchObject({
+        status: 'refused',
+        reason: 'failed',
+      });
+      await settle();
+      const pendingReview = await inspect();
+      expect(pendingReview).toMatchObject({
+        status: 'ready',
+        pendingImport: true,
+        existingBotIds: [first.botId],
+      });
+      if (pendingReview.status !== 'ready') throw new Error('Not ready.');
+      // The modal's choice: only Finish adding, never "Add another copy".
+      expect(sharedBotAddChoice(pendingReview)).toEqual({ kind: 'finish' });
+      settingsFlush.fail = false;
+      // Finish adding sends a plain Add.
+      expect(await add('click-key-s202')).toMatchObject({
+        status: 'imported',
+        outcome: 'created',
+        botId: first.botId,
+        finishedEarlierAdd: true,
+      });
+      await settle();
+      expect(beacons).toHaveLength(1);
+      // The re-read: the normal "already have" choices.
+      const review = await inspect();
+      expect(review).toMatchObject({
+        status: 'ready',
+        pendingImport: false,
+        existingBotIds: [first.botId],
+      });
+      if (review.status !== 'ready') throw new Error('Not ready.');
+      expect(sharedBotAddChoice(review)).toEqual({
+        kind: 'open_or_copy',
+        botId: first.botId,
+      });
+      expect(await add('click-key-s203', true)).toMatchObject({
+        status: 'imported',
+        outcome: 'created',
+        botId: second.botId,
+        finishedEarlierAdd: false,
+      });
+      await settle();
+      expect(createBot).toHaveBeenCalledTimes(2);
+      const keys = createBot.mock.calls.map(
+        ([request]: [{ idempotencyKey: string }]) => request.idempotencyKey,
+      );
+      expect(keys).toEqual(['click-key-s201-1', 'click-key-s203-1']);
+      expect(beacons).toHaveLength(2);
+      expect(pendingImports()).toEqual({});
+      await expect(main.listInstalledFrom()).resolves.toEqual(
+        expect.arrayContaining([
+          { botId: first.botId, source: BOT_SHARE, archived: false },
+          { botId: second.botId, source: BOT_SHARE, archived: false },
+        ]),
+      );
+    });
+
+    it('Rule T: a create that replays an old receipt onto a finished copy writes nothing and counts nothing', async () => {
+      const first = flushBot(4);
+      const {
+        add,
+        createBot,
+        beacons,
+        settingsFlush,
+        instructions,
+        saveInstructions,
+        pendingImports,
+        settle,
+        main,
+      } = await flushFailureHarness([first]);
+      settingsFlush.fail = false;
+      expect(await add('click-key-t101')).toMatchObject({
+        status: 'imported',
+        outcome: 'created',
+        botId: first.botId,
+      });
+      await settle();
+      expect(beacons).toHaveLength(1);
+      instructions.set(first.botId, 'Edited by me.');
+      const settingsFile = join(dir, `${first.botId}.settings.json`);
+      const settingsBefore = readFileSync(settingsFile, 'utf8');
+      const savesBefore = saveInstructions.mock.calls.length;
+      // The old key again: the registry replays its receipt, the finished copy.
+      expect(await add('click-key-t101', true)).toMatchObject({
+        status: 'imported',
+        outcome: 'existing',
+        botId: first.botId,
+      });
+      await settle();
+      expect(createBot).toHaveBeenCalledTimes(2);
+      expect(saveInstructions).toHaveBeenCalledTimes(savesBefore);
+      expect(instructions.get(first.botId)).toBe('Edited by me.');
+      expect(readFileSync(settingsFile, 'utf8')).toBe(settingsBefore);
+      expect(beacons).toHaveLength(1);
+      expect(pendingImports()).toEqual({});
+      await expect(main.listInstalledFrom()).resolves.toEqual([
+        { botId: first.botId, source: BOT_SHARE, archived: false },
+      ]);
+    });
+
+    it('Rule W: the created Bot is recorded before the copy scan; a scan that fails right after the create, with the receipts expired by the retry, still finishes the same Bot once', async () => {
+      const bot = flushBot(4);
+      const other = flushBot(5);
+      const {
+        add,
+        createBot,
+        receipts,
+        afterCreate,
+        beacons,
+        settingsFlush,
+        pendingImports,
+        settle,
+        main,
+      } = await flushFailureHarness([bot, other]);
+      settingsFlush.fail = false;
+      const otherSettings = join(dir, `${other.botId}.settings.json`);
+      // Another Bot's settings turn unreadable just as the create returns,
+      // so the scan after it rejects.
+      afterCreate.run = (): void =>
+        writeFileSync(otherSettings, '{ not json', { mode: 0o600 });
+      expect(await add('click-key-w001')).toMatchObject({
+        status: 'refused',
+        reason: 'failed',
+      });
+      await settle();
+      // The pending import already names the Bot the create made.
+      expect(pendingImports()).toEqual({
+        [`bot:${BOT_SHARE.externalId}`]: bot.botId,
+      });
+      expect(beacons).toEqual([]);
+      rmSync(otherSettings, { force: true });
+      // The receipts expire before the retry: no replay can find the Bot.
+      receipts.clear();
+      expect(await add('click-key-w002')).toMatchObject({
+        status: 'imported',
+        outcome: 'created',
+        botId: bot.botId,
+        finishedEarlierAdd: true,
+      });
+      await settle();
+      expect(createBot).toHaveBeenCalledTimes(1);
+      expect(beacons).toHaveLength(1);
+      expect(pendingImports()).toEqual({});
+      await expect(main.listInstalledFrom()).resolves.toEqual([
+        { botId: bot.botId, source: BOT_SHARE, archived: false },
+      ]);
+    });
+
+    it('Rule W: a recorded Bot the scan never checked is checked on resume; one finished by an earlier Add returns existing with nothing written', async () => {
+      const first = flushBot(4);
+      const {
+        add,
+        createBot,
+        afterCreate,
+        beacons,
+        settingsFlush,
+        instructions,
+        saveInstructions,
+        pendingImports,
+        settle,
+      } = await flushFailureHarness([first]);
+      settingsFlush.fail = false;
+      expect(await add('click-key-w101')).toMatchObject({
+        status: 'imported',
+        outcome: 'created',
+        botId: first.botId,
+      });
+      await settle();
+      instructions.set(first.botId, 'Edited by me.');
+      const settingsFile = join(dir, `${first.botId}.settings.json`);
+      const settingsBefore = readFileSync(settingsFile, 'utf8');
+      const savesBefore = saveInstructions.mock.calls.length;
+      // The old key replays onto the finished copy, and the scan after it
+      // can't read the copy: the record names it, unchecked.
+      afterCreate.run = (): void =>
+        writeFileSync(settingsFile, '{ not json', { mode: 0o600 });
+      expect(await add('click-key-w101', true)).toMatchObject({
+        status: 'refused',
+        reason: 'failed',
+      });
+      await settle();
+      expect(pendingImports()).toEqual({
+        [`bot:${BOT_SHARE.externalId}`]: first.botId,
+      });
+      writeFileSync(settingsFile, settingsBefore, { mode: 0o600 });
+      // The next Add checks it before any write: it is the finished copy.
+      expect(await add('click-key-w102')).toMatchObject({
+        status: 'imported',
+        outcome: 'existing',
+        botId: first.botId,
+      });
+      await settle();
+      expect(createBot).toHaveBeenCalledTimes(2);
+      expect(saveInstructions).toHaveBeenCalledTimes(savesBefore);
+      expect(instructions.get(first.botId)).toBe('Edited by me.');
+      expect(readFileSync(settingsFile, 'utf8')).toBe(settingsBefore);
+      expect(beacons).toHaveLength(1);
+      expect(pendingImports()).toEqual({});
+    });
+
+    it('Rule W′: after a failed instruction save and an app restart, with the instructions unchanged, the resumed Add writes the shared instructions; one create, one INSTALLED', async () => {
+      const bot = flushBot(4);
+      const {
+        add,
+        createBot,
+        beacons,
+        settingsFlush,
+        instructions,
+        saveInstructions,
+        restart,
+        pendingImports,
+        settle,
+        main,
+      } = await flushFailureHarness([bot]);
+      settingsFlush.fail = false;
+      saveInstructions.mockImplementationOnce(() =>
+        Promise.reject(new Error('The save failed.')),
+      );
+      expect(await add('click-key-w101')).toMatchObject({
+        status: 'refused',
+        reason: 'failed',
+      });
+      await settle();
+      expect(instructions.has(bot.botId)).toBe(false);
+      // Nobody touched the instructions, but every revision changed.
+      restart();
+      expect(await add('click-key-w102')).toMatchObject({
+        status: 'imported',
+        outcome: 'created',
+        botId: bot.botId,
+      });
+      await settle();
+      expect(instructions.get(bot.botId)).toBe('Help.');
+      expect(saveInstructions).toHaveBeenCalledTimes(2);
+      expect(createBot).toHaveBeenCalledTimes(1);
+      expect(beacons).toHaveLength(1);
+      expect(pendingImports()).toEqual({});
+      await expect(main.listInstalledFrom()).resolves.toEqual([
+        { botId: bot.botId, source: BOT_SHARE, archived: false },
+      ]);
+    });
+
+    it('Rule W′: a retry after a failed instruction save and an app restart keeps instructions the person edited meanwhile; the save is fenced on the content the Add first read', async () => {
+      const bot = flushBot(4);
+      const {
+        add,
+        createBot,
+        beacons,
+        settingsFlush,
+        instructions,
+        saveInstructions,
+        restart,
+        pendingImports,
+        settle,
+        main,
+      } = await flushFailureHarness([bot]);
+      settingsFlush.fail = false;
+      saveInstructions.mockImplementationOnce(() =>
+        Promise.reject(new Error('The save failed.')),
+      );
+      expect(await add('click-key-w201')).toMatchObject({
+        status: 'refused',
+        reason: 'failed',
+      });
+      await settle();
+      expect(instructions.has(bot.botId)).toBe(false);
+      // The person edits the unfinished Bot's instructions, then the app
+      // starts again.
+      instructions.set(bot.botId, 'Mine.');
+      restart();
+      expect(await add('click-key-w202')).toMatchObject({
+        status: 'imported',
+        outcome: 'created',
+        botId: bot.botId,
+      });
+      await settle();
+      expect(instructions.get(bot.botId)).toBe('Mine.');
+      expect(saveInstructions).toHaveBeenCalledTimes(1);
+      expect(createBot).toHaveBeenCalledTimes(1);
+      expect(beacons).toHaveLength(1);
+      expect(pendingImports()).toEqual({});
+      await expect(main.listInstalledFrom()).resolves.toEqual([
+        { botId: bot.botId, source: BOT_SHARE, archived: false },
+      ]);
+    });
+
+    it('Rule W′: a pending import from before the content baseline, carrying only the per-process revision, resumes after a restart and writes the shared instructions', async () => {
+      const bot = flushBot(4);
+      const {
+        add,
+        createBot,
+        beacons,
+        settingsFlush,
+        instructions,
+        saveInstructions,
+        restart,
+        pendingImports,
+        settle,
+        main,
+      } = await flushFailureHarness([bot]);
+      settingsFlush.fail = false;
+      saveInstructions.mockImplementationOnce(() =>
+        Promise.reject(new Error('The save failed.')),
+      );
+      expect(await add('click-key-w301')).toMatchObject({
+        status: 'refused',
+        reason: 'failed',
+      });
+      await settle();
+      // Rewrite the pending import as the earlier version stored it: the
+      // revision it read, and no content baseline.
+      const file = join(dir, 'pending.json');
+      const stored: unknown = JSON.parse(readFileSync(file, 'utf8'));
+      if (
+        typeof stored !== 'object' ||
+        stored === null ||
+        !('imports' in stored) ||
+        typeof stored.imports !== 'object' ||
+        stored.imports === null
+      )
+        throw new Error('No pending imports.');
+      const legacy = Object.fromEntries(
+        Object.entries(stored.imports).map(
+          ([key, pending]: [string, unknown]) => {
+            if (typeof pending !== 'object' || pending === null)
+              throw new Error('No pending import.');
+            const rest = Object.fromEntries(
+              Object.entries(pending).filter(
+                ([field]) =>
+                  field !== 'instructionsBaseline' &&
+                  field !== 'instructionsRevision',
+              ),
+            );
+            return [
+              key,
+              { ...rest, instructionsRevision: 'launch-1:template' },
+            ];
+          },
+        ),
+      );
+      writeFileSync(file, JSON.stringify({ ...stored, imports: legacy }), {
+        mode: 0o600,
+      });
+      restart();
+      expect(await add('click-key-w302')).toMatchObject({
+        status: 'imported',
+        outcome: 'created',
+        botId: bot.botId,
+      });
+      await settle();
+      expect(instructions.get(bot.botId)).toBe('Help.');
+      expect(createBot).toHaveBeenCalledTimes(1);
+      expect(beacons).toHaveLength(1);
+      expect(pendingImports()).toEqual({});
+      await expect(main.listInstalledFrom()).resolves.toEqual([
+        { botId: bot.botId, source: BOT_SHARE, archived: false },
+      ]);
+    });
+
+    it('Rule A: a copy whose settings file, settings root or provenance is malformed fails the copy scan closed; a missing file or null provenance reads as no copy', async () => {
+      const bot = BotRecordSchema.parse({
+        ...RECORD,
+        botId: `bot_${'2'.padStart(26, '0')}`,
+        name: 'Corrupt copy',
+        description: null,
+        glyph: { kind: 'default' },
+      });
+      const { main, retention } = loadMainImporter({
+        dir,
+        bots: [bot],
+        settingsReader: 'real',
+      });
+      // No settings file: defaults, with no provenance.
+      await expect(main.listInstalledFrom()).resolves.toEqual([]);
+      writeFileSync(join(dir, `${bot.botId}.settings.json`), '{ not json', {
+        mode: 0o600,
+      });
+      await expect(main.listInstalledFrom()).rejects.toThrow(SyntaxError);
+      // Valid JSON whose provenance is malformed fails closed too; a null
+      // provenance is none.
+      writeFileSync(
+        join(dir, `${bot.botId}.settings.json`),
+        JSON.stringify({ version: 1, installedFrom: { source: 'elsewhere' } }),
+        { mode: 0o600 },
+      );
+      await expect(main.listInstalledFrom()).rejects.toMatchObject({
+        reason: 'settings_unreadable',
+      });
+      // A valid JSON root that is not an object can't be read either.
+      for (const root of ['null', '[]']) {
+        writeFileSync(join(dir, `${bot.botId}.settings.json`), root, {
+          mode: 0o600,
+        });
+        await expect(main.listInstalledFrom()).rejects.toMatchObject({
+          reason: 'settings_unreadable',
+        });
+      }
+      writeFileSync(
+        join(dir, `${bot.botId}.settings.json`),
+        JSON.stringify({ version: 1, installedFrom: { source: 'elsewhere' } }),
+        { mode: 0o600 },
+      );
+      // The purge of a deleted Bot reads it strictly too, but provenance
+      // doesn't stop the removal: its retention reads as usual.
+      await expect(
+        retention.resolveContainerRetentionDays(projectIdForBotId(bot.botId), {
+          strictRead: true,
+        }),
+      ).resolves.toEqual(expect.any(Number));
+      writeFileSync(
+        join(dir, `${bot.botId}.settings.json`),
+        JSON.stringify({ version: 1, installedFrom: null }),
+        { mode: 0o600 },
+      );
+      await expect(main.listInstalledFrom()).resolves.toEqual([]);
+    });
+  });
+});
+describe("Sharing a Bot's routines (CAN-9528)", () => {
+  const OWN_BOT: BotId = 'bot_01m989c9m0zc6vwdz24r4730bx';
+
+  type ChatAction = Extract<
+    ScheduledActivity['action'],
+    { type: 'app_advisor_prompt' }
+  >;
+
+  function chatRoutine(
+    index: number,
+    action: Partial<Omit<ChatAction, 'type'>> | null = null,
+  ): ScheduledActivity {
+    const id = `routine-${String(index).padStart(2, '0')}`;
+    return {
+      version: 1,
+      id,
+      name: `Routine ${String(index).padStart(2, '0')}`,
+      enabled: true,
+      schedule: { kind: 'cron', expression: '0 9 * * 1', timezone: 'local' },
+      action: {
+        type: 'app_advisor_prompt',
+        botId: OWN_BOT,
+        prompt: `Do ${id}.`,
+        ...action,
+      },
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+      failureCount: 0,
+    };
+  }
+
+  function shareDeps(
+    activities: readonly ScheduledActivity[],
+    refused: ReadonlySet<string>,
+  ): BuildSharedBotDocumentDependencies {
+    return {
+      readBot: () =>
+        Promise.resolve(
+          BotRecordSchema.parse({
+            botId: OWN_BOT,
+            kind: 'custom',
+            name: 'Release helper',
+            description: null,
+            glyph: { kind: 'default' },
+            pins: [],
+            showInSidebar: true,
+            pinnedToTop: false,
+            primaryChatId: null,
+            primaryRevision: 0,
+            createdAt: '2026-12-01T00:00:00.000Z',
+            updatedAt: '2026-12-01T00:00:00.000Z',
+            revision: 0,
+            deletedAt: null,
+          }),
+        ),
+      readInstructions: () => Promise.resolve('Help.'),
+      readPluginSelections: () =>
+        Promise.resolve({ collectionIds: [], skillRefs: [], pluginRefs: [] }),
+      listActivities: () => Promise.resolve(activities),
+      // The real gate, refusing the routines this row names.
+      checkInstallable: async (raw) => {
+        const checked = await checkSharedBotDocumentInstallable(raw);
+        if (!checked.ok) return checked;
+        const [routine] = checked.document.routines;
+        return routine !== undefined && refused.has(routine.id)
+          ? { ok: false, error: `Routine "${routine.name}" never runs.` }
+          : checked;
+      },
+    };
+  }
+
+  it('Rule G: the gate decides before the limit, so refused routines take no slots', async () => {
+    const activities = Array.from({ length: 22 }, (_, index) =>
+      chatRoutine(index + 1),
+    );
+    const refused = new Set(['routine-02', 'routine-07', 'routine-15']);
+    const built = await buildSharedBotDocument(
+      OWN_BOT,
+      { plugins: true, routines: true },
+      shareDeps(activities, refused),
+    );
+    expect(built.document.routines).toHaveLength(19);
+    expect(built.document.routines.map((routine) => routine.id)).toContain(
+      'routine-22',
+    );
+    expect(built.excluded.map((row) => [row.label, row.reason])).toEqual([
+      ['Routine 02', 'not-installable'],
+      ['Routine 07', 'not-installable'],
+      ['Routine 15', 'not-installable'],
+    ]);
+  });
+
+  it('Rule G: the limit still holds over the routines the gate accepts', async () => {
+    const activities = Array.from({ length: 22 }, (_, index) =>
+      chatRoutine(index + 1),
+    );
+    const built = await buildSharedBotDocument(
+      OWN_BOT,
+      { plugins: true, routines: true },
+      shareDeps(activities, new Set()),
+    );
+    expect(built.document.routines).toHaveLength(20);
+    expect(
+      built.excluded.map((row) => [row.id, row.label, row.reason]),
+    ).toEqual([
+      ['routine-21', 'Routine 21', 'too-many'],
+      ['routine-22', 'Routine 22', 'too-many'],
+    ]);
+  });
+
+  it('Rule G: a routine whose prompt mentions a plugin stays behind as needs-plugin; Add installs no plugins', async () => {
+    const mention: NonNullable<ChatAction['promptReferences']>[number] = {
+      kind: 'plugin',
+      textStart: 4,
+      displayText: 'changelog',
+      plugin: {
+        kind: 'installed',
+        marketplaceId: 'acme-marketplace',
+        pluginName: 'changelog',
+      },
+    };
+    const built = await buildSharedBotDocument(
+      OWN_BOT,
+      { plugins: true, routines: true },
+      shareDeps(
+        [
+          chatRoutine(1),
+          chatRoutine(2, {
+            prompt: 'Use changelog.',
+            promptReferences: [mention],
+          }),
+        ],
+        new Set(),
+      ),
+    );
+    expect(built.document.routines.map((routine) => routine.id)).toEqual([
+      'routine-01',
+    ]);
+    expect(built.excluded).toEqual([
+      {
+        kind: 'routine',
+        id: 'routine-02',
+        label: 'Routine 02',
+        reason: 'needs-plugin',
+      },
+    ]);
+  });
+
+  it('CAN-9528 Rule P: plan-only and approval-pinned routines stay behind with their reason; the others share', async () => {
+    const built = await buildSharedBotDocument(
+      OWN_BOT,
+      { plugins: true, routines: true },
+      shareDeps(
+        [
+          chatRoutine(1, { planMode: true }),
+          chatRoutine(2, { approvalMode: 'ask' }),
+          chatRoutine(3, {
+            planMode: false,
+            sidebarGroupName: 'Reports',
+            sharedConnectionWrites: { 'connection-1': ['create_issue'] },
+          }),
+        ],
+        new Set(),
+      ),
+    );
+    expect(built.document.routines.map((routine) => routine.id)).toEqual([
+      'routine-03',
+    ]);
+    // Only carried fields travel: no plan mode, group or connection writes.
+    expect(Object.keys(built.document.routines[0]?.action ?? {})).toEqual([
+      'kind',
+      'prompt',
+      'plugins',
+    ]);
+    expect(built.excluded).toEqual([
+      {
+        kind: 'routine',
+        id: 'routine-01',
+        label: 'Routine 01',
+        reason: 'plan-only',
+      },
+      {
+        kind: 'routine',
+        id: 'routine-02',
+        label: 'Routine 02',
+        reason: 'approval-mode',
+      },
+    ]);
+  });
+
+  const SIGNED_IN: CanopyCloudCredentialContext = {
+    baseUrl: 'https://cloud.test',
+    apiKey: 'key-u1',
+    account: {
+      id: 'u1',
+      name: 'Ada',
+      email: 'ada@example.test',
+      role: 'ADMIN',
+    },
+  };
+
+  /** Main's Share handlers over `activities`, with a cloud that records. */
+  function shareHandlers(
+    activities: readonly ScheduledActivity[],
+    options: {
+      readonly loseUpdateReply?: boolean;
+      /** Builds through main's wiring instead of `shareDeps`. */
+      readonly build?: () => Promise<BuiltSharedBotDocument>;
+    } = {},
+  ): {
+    handlers: ReturnType<typeof createBotShareHandlers>;
+    created: SharedBotDocument[];
+  } {
+    const created: SharedBotDocument[] = [];
+    let settings = normalizeBotSettings(undefined);
+    // The cloud's one copy of the share, once created.
+    let hosted: SharedBotDetail | null = null;
+    const hashOf = (bot: SharedBotDocument): string =>
+      createHash('sha256').update(serializeSharedBotForHash(bot)).digest('hex');
+    const handlers = createBotShareHandlers({
+      isTrustedSender: () => true,
+      isEnabled: () => true,
+      build: (botId, include) =>
+        options.build?.() ??
+        buildSharedBotDocument(
+          botId,
+          include,
+          shareDeps(activities, new Set()),
+        ),
+      readSettings: () => Promise.resolve(settings),
+      lifecycleProbe: () => Promise.resolve(() => null),
+      readShareForCleanup: () =>
+        Promise.resolve({ status: 'read', share: settings.share }),
+      updateSettings: (_botId, patch) => {
+        settings = {
+          ...settings,
+          ...(patch.share === undefined ? {} : { share: patch.share }),
+        };
+        return Promise.resolve(settings);
+      },
+      recordShare: (_botId, recorded) => {
+        settings = { ...settings, share: recorded };
+        return Promise.resolve(settings);
+      },
+      resolveCredential: () => Promise.resolve(SIGNED_IN),
+      client: {
+        get: () =>
+          hosted === null
+            ? Promise.reject(
+                new CanopyCloudClientError('http-error', 'Bot not found', 404),
+              )
+            : Promise.resolve(hosted),
+        create: (body) => {
+          created.push(body.bot);
+          hosted = {
+            id: '22222222-2222-4222-8222-222222222222',
+            name: body.bot.name,
+            description: body.bot.description,
+            contentHash: hashOf(body.bot),
+            shareScope: body.shareScope ?? 'private',
+            owner: { type: 'user', id: 'u1', name: null },
+            createdAt: '2026-12-09T00:00:00.000Z',
+            updatedAt: '2026-12-09T00:00:00.000Z',
+            createdBy: { id: 'u1', name: null, email: null },
+            canUpdate: true,
+            canDelete: true,
+            publicShare: null,
+            bot: body.bot,
+          };
+          return Promise.resolve(hosted);
+        },
+        // The update lands on the cloud; with `loseUpdateReply` its reply
+        // never arrives (a network error, so the outcome is unknown).
+        update: (_id, body) => {
+          if (hosted === null)
+            return Promise.reject(new Error('Not shared yet.'));
+          hosted = {
+            ...hosted,
+            contentHash: hashOf(body.bot),
+            updatedAt: '2026-12-09T01:00:00.000Z',
+            bot: body.bot,
+          };
+          return options.loseUpdateReply === true
+            ? Promise.reject(new Error('socket hang up'))
+            : Promise.resolve(hosted);
+        },
+        publishPublic: () => Promise.reject(new Error('Not public.')),
+        remove: () => Promise.resolve(),
+        fence: () => Promise.resolve(),
+      },
+      webUrl: (path) => `https://cloud.test${path}`,
+    });
+    return { handlers, created };
+  }
+
+  // Trusted by `isTrustedSender` above; the handlers read nothing else.
+  const appWindow = {} as unknown as IpcMainInvokeEvent;
+  const routinesOn = { plugins: true, routines: true };
+  // A first Team share, reviewed as the signed-in account.
+  const teamShare = {
+    botId: OWN_BOT,
+    audience: 'team',
+    teamId: 'team-1',
+    include: routinesOn,
+    expectedAccountId: 'u1',
+  } as const;
+
+  it('CAN-9528 Rule V: path and email warnings in a routine prompt reach the preview, naming the routine and its field', async () => {
+    const { handlers } = shareHandlers([
+      chatRoutine(1),
+      chatRoutine(2, {
+        prompt: 'Read /Users/alice/notes.md.\nThen mail alice@example.com.',
+      }),
+    ]);
+    const state = await handlers.getState(appWindow, {
+      botId: OWN_BOT,
+      include: routinesOn,
+    });
+    expect(state.document.routines.map((routine) => routine.id)).toEqual([
+      'routine-01',
+      'routine-02',
+    ]);
+    expect(state.screening.blocked).toEqual([]);
+    expect(
+      state.screening.warnings.map((finding) => [
+        finding.part,
+        finding.line,
+        finding.kind,
+      ]),
+    ).toEqual([
+      [{ routine: 2, field: 'prompt' }, 1, 'local-path'],
+      [{ routine: 2, field: 'prompt' }, 2, 'email'],
+    ]);
+  });
+
+  it('CAN-9528: a routine that changes between the preview and Publish is not sent; Publish works again once the preview is refreshed', async () => {
+    const activities: ScheduledActivity[] = [chatRoutine(1), chatRoutine(2)];
+    const { handlers, created } = shareHandlers(activities);
+    const seen = await handlers.getState(appWindow, {
+      botId: OWN_BOT,
+      include: routinesOn,
+    });
+    // Edited in another window while the dialog is open.
+    activities[1] = chatRoutine(2, { prompt: 'Mail bob@example.com.' });
+    const refused = await handlers.publish(appWindow, {
+      ...teamShare,
+      previewContentHash: seen.currentContentHash,
+    });
+    expect(refused).toMatchObject({ ok: false, reason: 'content_changed' });
+    expect(created).toEqual([]);
+    // Without the preview's hash, main refuses the request outright.
+    await expect(handlers.publish(appWindow, teamShare)).rejects.toThrow(
+      'Invalid Bot share request.',
+    );
+    expect(created).toEqual([]);
+
+    const refreshed = await handlers.getState(appWindow, {
+      botId: OWN_BOT,
+      include: routinesOn,
+    });
+    expect(refreshed.currentContentHash).not.toBe(seen.currentContentHash);
+    expect(refreshed.screening.warnings).toEqual([
+      { part: { routine: 2, field: 'prompt' }, line: 1, kind: 'email' },
+    ]);
+    const published = await handlers.publish(appWindow, {
+      ...teamShare,
+      previewContentHash: refreshed.currentContentHash,
+    });
+    expect(published).toMatchObject({ ok: true });
+    expect(
+      created.map((bot) =>
+        bot.routines.map((routine) => routine.action.prompt),
+      ),
+    ).toEqual([['Do routine-01.', 'Mail bob@example.com.']]);
+  });
+
+  it('CAN-9528: with Plugins off and Routines on, no routine carries a plugin, skill or repository reference', async () => {
+    const selections: ChatAction['pluginSelections'] = {
+      collectionIds: [],
+      skillRefs: [
+        {
+          sourceId: 'github:acme:skills',
+          skillName: 'release-notes',
+        },
+      ],
+      pluginRefs: [],
+    };
+    const activities = [chatRoutine(1, { pluginSelections: selections })];
+    const withPlugins = await buildSharedBotDocument(
+      OWN_BOT,
+      { plugins: true, routines: true },
+      shareDeps(activities, new Set()),
+    );
+    // The same routine carries its portable skill when Plugins is on.
+    expect(withPlugins.document.routines[0]?.action.plugins).not.toEqual([]);
+    const built = await buildSharedBotDocument(
+      OWN_BOT,
+      { plugins: false, routines: true },
+      shareDeps(activities, new Set()),
+    );
+    expect(built.document.plugins).toEqual([]);
+    expect(built.document.routines.map((routine) => routine.id)).toEqual([
+      'routine-01',
+    ]);
+    expect(built.document.routines[0]?.action.plugins).toEqual([]);
+    expect(JSON.stringify(built.document)).not.toContain('release-notes');
+    expect(JSON.stringify(built.document)).not.toContain('acme/skills');
+    expect(built.excluded).toEqual([]);
+  });
+
+  it('CAN-9528: a workflow schedule whose Start chat step targets the Bot, and each scheduled message to one of its chats, in either stored form, are listed under Not included with their reasons', async () => {
+    const workflow: ScheduledActivity & { target?: WorkflowTarget } = {
+      ...chatRoutine(1),
+      id: 'workflow-01',
+      name: 'Nightly triage',
+      action: {
+        type: 'worktree_pipeline',
+        pipelineId: 'pipeline-01',
+        pipelineSource: 'user',
+      },
+      // The authorized workflow-target projection found the Start chat step.
+      target: { kind: 'bot', botId: OWN_BOT },
+    };
+    const other: ScheduledActivity & { target?: WorkflowTarget } = {
+      ...workflow,
+      id: 'workflow-02',
+      name: 'Other Bot triage',
+      target: { kind: 'bot', botId: 'bot_01m989c9m0zc6vwdz24r4730by' },
+    };
+    const message = (
+      id: string,
+      name: string,
+      botId: BotId,
+    ): ScheduledActivity => ({
+      ...chatRoutine(1),
+      id,
+      name,
+      action: {
+        type: 'worktree_session_prompt',
+        workspaceId: projectIdForBotId(botId),
+        worktreeId: 'task-01',
+        chatId: 'chat-01',
+        prompt: 'Post the weekly summary.',
+      },
+    });
+    const once: ScheduledActivity['schedule'] = {
+      kind: 'one_time',
+      runAt: '2026-12-10T12:00:00.000Z',
+      timezone: 'local',
+    };
+    const composerSend: ScheduledActivity = {
+      ...message('send-01', 'Send later', OWN_BOT),
+      schedule: once,
+      action: {
+        type: 'worktree_session_prompt',
+        workspaceId: projectIdForBotId(OWN_BOT),
+        worktreeId: 'task-01',
+        chatId: 'chat-01',
+        prompt: 'Post the weekly summary.',
+        purpose: 'scheduled_send',
+      },
+    };
+    // The same composer send stored as its own pipeline (CAN-4551): the
+    // conversion keeps the marker and the Bot input, which a workflow has
+    // too, so the marker is read first.
+    const converted = (
+      id: string,
+      name: string,
+      botId: BotId,
+      schedule: ScheduledActivity['schedule'],
+    ): ScheduledActivity => ({
+      ...chatRoutine(1),
+      id,
+      name,
+      schedule,
+      action: {
+        type: 'worktree_pipeline',
+        pipelineId: `pipeline-${id}`,
+        pipelineSource: 'user',
+        inputs: {
+          bot_id: botId,
+          task_id: 'task-01',
+          chat_id: 'chat-01',
+          purpose: 'scheduled_send',
+        },
+      },
+    });
+    const built = await buildSharedBotDocument(
+      OWN_BOT,
+      { plugins: true, routines: true },
+      shareDeps(
+        [
+          workflow,
+          other,
+          chatRoutine(2),
+          message('message-01', 'Weekly summary', OWN_BOT),
+          // Same name and reason, another schedule: listed too.
+          message('message-03', 'Weekly summary', OWN_BOT),
+          message(
+            'message-02',
+            'Other Bot summary',
+            'bot_01m989c9m0zc6vwdz24r4730by',
+          ),
+          composerSend,
+          converted('send-02', 'Send at noon', OWN_BOT, once),
+          converted('send-03', 'Daily check-in', OWN_BOT, {
+            kind: 'cron',
+            expression: '0 9 * * *',
+            timezone: 'local',
+          }),
+          converted(
+            'send-04',
+            'Other Bot check-in',
+            'bot_01m989c9m0zc6vwdz24r4730by',
+            { kind: 'cron', expression: '0 9 * * *', timezone: 'local' },
+          ),
+        ],
+        new Set(),
+      ),
+    );
+    expect(built.document.routines.map((routine) => routine.id)).toEqual([
+      'routine-02',
+    ]);
+    expect(built.excluded).toEqual([
+      {
+        kind: 'routine',
+        id: 'send-03',
+        label: 'Daily check-in',
+        reason: 'project-target',
+      },
+      {
+        kind: 'routine',
+        id: 'workflow-01',
+        label: 'Nightly triage',
+        reason: 'workflow',
+      },
+      {
+        kind: 'routine',
+        id: 'send-02',
+        label: 'Send at noon',
+        reason: 'one-time',
+      },
+      {
+        kind: 'routine',
+        id: 'send-01',
+        label: 'Send later',
+        reason: 'one-time',
+      },
+      {
+        kind: 'routine',
+        id: 'message-01',
+        label: 'Weekly summary',
+        reason: 'project-target',
+      },
+      {
+        kind: 'routine',
+        id: 'message-03',
+        label: 'Weekly summary',
+        reason: 'project-target',
+      },
+    ]);
+    expect(JSON.stringify(built.document)).not.toContain('weekly summary');
+  });
+
+  it('CAN-9528: an update whose reply is lost, then a reopen, shows the Routines choice the cloud copy was published with', async () => {
+    const { handlers } = shareHandlers([chatRoutine(1)], {
+      loseUpdateReply: true,
+    });
+    const first = await handlers.getState(appWindow, {
+      botId: OWN_BOT,
+      include: routinesOn,
+    });
+    expect(
+      await handlers.publish(appWindow, {
+        ...teamShare,
+        previewContentHash: first.currentContentHash,
+      }),
+    ).toMatchObject({ ok: true });
+    const reopened = await handlers.getState(appWindow, { botId: OWN_BOT });
+    expect(reopened.include).toEqual(routinesOn);
+    if (reopened.remote.status !== 'ok') throw new Error('No cloud copy.');
+    const { summary } = reopened.remote;
+    // Routines off, Publish update: the cloud takes it, the reply is lost.
+    const routinesOff = { plugins: true, routines: false };
+    const unticked = await handlers.getState(appWindow, {
+      botId: OWN_BOT,
+      include: routinesOff,
+    });
+    const lost = await handlers.publish(appWindow, {
+      ...teamShare,
+      include: routinesOff,
+      update: true,
+      expectedSharedBotId: summary.id,
+      expectedContentHash: summary.contentHash,
+      expectedUpdatedAt: summary.updatedAt,
+      expectedPublicShareId: null,
+      previewContentHash: unticked.currentContentHash,
+    });
+    expect(lost).toMatchObject({ ok: false, reason: 'failed' });
+    const again = await handlers.getState(appWindow, { botId: OWN_BOT });
+    expect(again.include).toEqual(routinesOff);
+    expect(again.share?.includeRoutines).toBe(false);
+    expect(again.document.routines).toEqual([]);
+    expect(again.changedSinceShared).toBe(false);
+  });
+  describe('Rule O: a chat routine stored as its own pipeline shares as a chat routine only through the exact-match projection', () => {
+    let root: string;
+    let previousDataDir: string | undefined;
+    beforeEach(() => {
+      previousDataDir = process.env.CANOPY_DATA_DIR;
+      root = mkdtempSync(join(tmpdir(), 'can-9528-rule-o-'));
+      process.env.CANOPY_DATA_DIR = root;
+      resetResolvedCanopyDataDirForTests();
+      mainShare.bot = BotRecordSchema.parse({
+        botId: OWN_BOT,
+        kind: 'custom',
+        name: 'Release helper',
+        description: null,
+        glyph: { kind: 'default' },
+        pins: [],
+        showInSidebar: true,
+        pinnedToTop: false,
+        primaryChatId: null,
+        primaryRevision: 0,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        revision: 0,
+        deletedAt: null,
+      });
+      mainShare.selections =
+        normalizeBotSettings(undefined).definition.pluginSelections;
+    });
+    afterEach(() => {
+      mainShare.bot = null;
+      mainShare.selections = null;
+      shareSchedules.stored = null;
+      shareSchedules.all = [];
+      shareSchedules.context = undefined;
+      shareSchedules.allowed = new Set();
+      shareSchedules.afterTargets = null;
+      shareSchedules.pipelineReads = [];
+      if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
+      else process.env.CANOPY_DATA_DIR = previousDataDir;
+      resetResolvedCanopyDataDirForTests();
+      rmSync(root, { recursive: true, force: true });
+    });
+
+    /**
+     * `native` as the routine form stores it: its chat action converted by
+     * the real converter, saved to the real store and marked owned by it.
+     * `edit` changes the saved pipeline, as a hand edit would.
+     */
+    function owned(
+      native: ScheduledActivity,
+      edit?: (pipeline: Pipeline) => Pipeline,
+      triggers?: readonly ChatAutomationTrigger[],
+    ): ScheduledActivity {
+      const converted = chatAutomationToPipeline(
+        native,
+        triggers === undefined ? {} : { triggers },
+      );
+      const content = edit ? edit(converted.pipeline) : converted.pipeline;
+      const saved = saveStoredPipeline({
+        name: content.name,
+        description: '',
+        icon: '',
+        content,
+      });
+      if (!saved.success || !saved.data) throw new Error('Not saved.');
+      const pipelineId = saved.data.id;
+      setUserPipelineOwnerAutomation(pipelineId, native.id);
+      setUserPipelineChatPluginDefaults(
+        pipelineId,
+        converted.pluginDefaults ?? null,
+      );
+      return {
+        ...native,
+        executionContext: 'personal',
+        action: {
+          type: 'worktree_pipeline',
+          target: { kind: 'global' },
+          pipelineId,
+          pipelineSource: 'user',
+          pipelineName: content.name,
+          inputs: converted.inputs,
+          ...(converted.modelAliasPreferences
+            ? { modelAliasPreferences: converted.modelAliasPreferences }
+            : {}),
+        },
+      };
+    }
+
+    function listOnMain(
+      activities: ScheduledActivity[],
+      allowed: readonly ScheduledActivity[] = activities,
+    ): void {
+      shareSchedules.stored = activities;
+      shareSchedules.allowed = new Set(allowed.map((activity) => activity.id));
+    }
+
+    // One of each reason, and one that shares.
+    const natives = (): ScheduledActivity[] => [
+      chatRoutine(1),
+      { ...chatRoutine(2), ifCommand: 'true' },
+      {
+        ...chatRoutine(3),
+        schedule: {
+          kind: 'one_time',
+          runAt: '2027-01-01T09:00:00.000Z',
+          timezone: 'local',
+        },
+      },
+      chatRoutine(4, {
+        prompt: 'Use changelog.',
+        promptReferences: [
+          {
+            kind: 'plugin',
+            textStart: 4,
+            displayText: 'changelog',
+            plugin: {
+              kind: 'installed',
+              marketplaceId: 'acme-marketplace',
+              pluginName: 'changelog',
+            },
+          },
+        ],
+      }),
+      chatRoutine(5, { prompt: 'Read /Users/alice/notes.md.' }),
+    ];
+
+    it('shares the projected chat action with the same routines, reasons and warnings as the native routine', async () => {
+      const native = await buildSharedBotDocument(
+        OWN_BOT,
+        routinesOn,
+        shareDeps(natives(), new Set()),
+      );
+      listOnMain(natives().map((activity) => owned(activity)));
+      const shared = await buildMainSharedBotDocument(OWN_BOT, routinesOn);
+      expect(shared.document.routines).toEqual(native.document.routines);
+      expect(shared.excluded).toEqual(native.excluded);
+      expect(
+        shared.document.routines.map((routine) => routine.action.prompt),
+      ).toEqual(['Do routine-01.', 'Read /Users/alice/notes.md.']);
+      expect(shared.excluded.map((row) => [row.id, row.reason])).toEqual([
+        ['routine-02', 'if-command'],
+        ['routine-03', 'one-time'],
+        ['routine-04', 'needs-plugin'],
+      ]);
+      // What leaves the computer names no pipeline.
+      const sent = JSON.stringify(shared.document);
+      for (const activity of shareSchedules.stored ?? [])
+        if (activity.action.type === 'worktree_pipeline')
+          expect(sent).not.toContain(activity.action.pipelineId);
+    });
+
+    it('a hand-edited pipeline, one another schedule runs, one missing at read time, one the target read refuses (never read) and one that never fires here stay workflows', async () => {
+      const secret = 'Summarize the Personal release notes.';
+      const edited = owned(chatRoutine(1), (pipeline) => ({
+        ...pipeline,
+        description: 'Edited by hand.',
+      }));
+      const twice = owned(chatRoutine(2));
+      // Another context's schedule of the same pipeline.
+      shareSchedules.all = [{ ...twice, id: 'routine-99' }];
+      const missing = owned(chatRoutine(3));
+      const refused = owned(chatRoutine(4, { prompt: secret }));
+      // An agent's schedule of a pipeline without Manual never fires here.
+      const stopped = owned(
+        {
+          ...chatRoutine(5),
+          agentAuthor: {
+            chat: { projectId: 'p-1', worktreeId: 'w-1', chatId: 'c-1' },
+            recordedAt: '2026-12-01T00:00:00.000Z',
+          },
+        },
+        undefined,
+        ['workflow'],
+      );
+      listOnMain(
+        [edited, twice, missing, refused, stopped],
+        [edited, twice, missing, stopped],
+      );
+      if (
+        missing.action.type !== 'worktree_pipeline' ||
+        refused.action.type !== 'worktree_pipeline'
+      )
+        throw new Error('Not a pipeline.');
+      const missingId = missing.action.pipelineId;
+      // Deleted after the target read named the Bot, before the projection.
+      shareSchedules.afterTargets = (): void => {
+        expect(deleteStoredPipeline(missingId).success).toBe(true);
+      };
+      shareSchedules.context = 'org:6f1c2a5e-0b7d-4c1e-9a43-2f8d6b0c7e11';
+      const shared = await buildMainSharedBotDocument(OWN_BOT, routinesOn);
+      expect(shared.document.routines).toEqual([]);
+      expect(shared.excluded.map((row) => [row.id, row.reason])).toEqual([
+        ['routine-01', 'workflow'],
+        ['routine-02', 'workflow'],
+        ['routine-03', 'workflow'],
+        ['routine-04', 'workflow'],
+        ['routine-05', 'workflow'],
+      ]);
+      expect(JSON.stringify(shared.document)).not.toContain(secret);
+      // The refused row's pipeline was never read; the missing one was.
+      expect(shareSchedules.pipelineReads).not.toContain(
+        refused.action.pipelineId,
+      );
+      expect(shareSchedules.pipelineReads).toContain(missingId);
+    });
+
+    it('an edit while Share is open changes the hash, so Publish is refused until the preview is refreshed', async () => {
+      const activities = [owned(chatRoutine(1)), owned(chatRoutine(2))];
+      listOnMain(activities);
+      const { handlers, created } = shareHandlers([], {
+        build: () => buildMainSharedBotDocument(OWN_BOT, routinesOn),
+      });
+      const seen = await handlers.getState(appWindow, {
+        botId: OWN_BOT,
+        include: routinesOn,
+      });
+      expect(seen.document.routines).toHaveLength(2);
+      // Saved again from the routine form in another window.
+      activities[1] = owned(
+        chatRoutine(2, { prompt: 'Mail bob@example.com.' }),
+      );
+      listOnMain(activities);
+      const refused = await handlers.publish(appWindow, {
+        ...teamShare,
+        previewContentHash: seen.currentContentHash,
+      });
+      expect(refused).toMatchObject({ ok: false, reason: 'content_changed' });
+      expect(created).toEqual([]);
+      const refreshed = await handlers.getState(appWindow, {
+        botId: OWN_BOT,
+        include: routinesOn,
+      });
+      expect(refreshed.screening.warnings).toEqual([
+        { part: { routine: 2, field: 'prompt' }, line: 1, kind: 'email' },
+      ]);
+      expect(
+        await handlers.publish(appWindow, {
+          ...teamShare,
+          previewContentHash: refreshed.currentContentHash,
+        }),
+      ).toMatchObject({ ok: true });
+      expect(
+        created.map((bot) =>
+          bot.routines.map((routine) => routine.action.prompt),
+        ),
+      ).toEqual([['Do routine-01.', 'Mail bob@example.com.']]);
+    });
+  });
+});
+
+describe('Wake checks a Bot proposes for its own routines (CAN-9816)', () => {
+  const ROUTINE = 'routine-morning';
+  const CHECK = 'test -s "$HOME/inbox.txt" && grep -q new "$HOME/inbox.txt"';
+  const DEFINITION = 'a'.repeat(64);
+
+  async function newBot(f: Fixture, name: string): Promise<BotRecord> {
+    const { botId } = await f.service.accept(
+      (
+        await f.service.propose({
+          proposer: chat,
+          change: { kind: 'create', draft: { name } },
+        })
+      ).proposalId,
+    );
+    const bot = (await f.list()).find((candidate) => candidate.botId === botId);
+    if (bot === undefined) throw new Error('Bot not created');
+    return bot;
+  }
+  /** The Bot's own chat: its project is the Bot's. */
+  const botChat = (bot: BotRecord): BotProposer => ({
+    kind: 'project_agent',
+    projectId: projectIdForBotId(bot.botId),
+    worktreeId: 'primary',
+    chatId: `chat-${bot.botId}`,
+  });
+  const wakeCheck = (
+    bot: BotRecord,
+    ifCommand: string | null = CHECK,
+    automationId = ROUTINE,
+  ): BotProposalChangeRequest => ({
+    kind: 'wake_check',
+    botId: bot.botId,
+    automationId,
+    ifCommand,
+  });
+  function routineOf(
+    f: Fixture,
+    owner: string | null,
+    ifCommand: string | null = null,
+  ): void {
+    f.routines.set({
+      automationId: ROUTINE,
+      name: 'Morning triage',
+      ownerBotId: owner,
+      local: true,
+      ifCommand,
+      definitionSha256: DEFINITION,
+    });
+  }
+  function patchRoutine(
+    f: Fixture,
+    patch: Partial<{ local: boolean; definitionSha256: string }>,
+  ): void {
+    const routine = f.routines.get(ROUTINE);
+    if (routine === undefined) throw new Error('No routine');
+    f.routines.set({ ...routine, ...patch });
+  }
+  const routineGate = (f: Fixture): string | null | undefined =>
+    f.routines.get(ROUTINE)?.ifCommand;
+  async function viewOf(
+    f: Fixture,
+    proposalId: string,
+  ): Promise<Awaited<ReturnType<typeof buildBotProposalView>>> {
+    const record = await f.service.get(proposalId);
+    if (record === undefined) throw new Error('No proposal');
+    return buildBotProposalView(record, {
+      readVisibleBots: f.list,
+      projectNames: () => Promise.resolve(new Map()),
+    });
+  }
+
+  it("a Bot proposes on its own routine; only the person's accept applies the check", async () => {
+    const f = fixture();
+    const bot = await newBot(f, 'Triage');
+    routineOf(f, bot.botId);
+    const { proposalId, applied } = await f.service.propose({
+      proposer: botChat(bot),
+      change: wakeCheck(bot),
+    });
+    expect(applied).toBeNull();
+    // Until the person accepts, the routine runs without the check.
+    expect(routineGate(f)).toBeNull();
+    expect(f.routines.writes).toBe(0);
+    expect(await viewOf(f, proposalId)).toMatchObject({
+      kind: 'wake_check',
+      state: 'open',
+      refusal: null,
+    });
+    const result = await f.service.accept(proposalId);
+    expect(result.botId).toBe(bot.botId);
+    expect(routineGate(f)).toBe(CHECK);
+    expect(f.routines.writes).toBe(1);
+    // A second Apply is the answered proposal, not a second write.
+    await expect(f.service.accept(proposalId)).rejects.toMatchObject({
+      reason: 'accepted',
+    });
+    await expect(
+      f.service.accept(proposalId, { dontAskAgain: true }),
+    ).rejects.toMatchObject({ reason: 'accepted' });
+    expect(f.routines.writes).toBe(1);
+    // Changing and removing it are proposals too, shown verbatim.
+    const change = await f.service.propose({
+      proposer: botChat(bot),
+      change: wakeCheck(bot, 'exit 1'),
+    });
+    await f.service.accept(change.proposalId);
+    const removal = await f.service.propose({
+      proposer: botChat(bot),
+      change: wakeCheck(bot, null),
+    });
+    await f.service.accept(removal.proposalId);
+    expect(routineGate(f)).toBeNull();
+    expect(f.routines.writes).toBe(3);
+  });
+
+  it("refuses a proposal on another Bot's or a person's routine, or from another chat; nothing is recorded", async () => {
+    const f = fixture();
+    const bot = await newBot(f, 'Triage');
+    const other = await newBot(f, 'Other');
+    const refusal = async (
+      proposer: BotProposer,
+      change: BotProposalChangeRequest,
+    ): Promise<unknown> =>
+      f.service.propose({ proposer, change }).then(
+        () => 'recorded',
+        (error: unknown) =>
+          error instanceof BotProposalError ? error.reason : error,
+      );
+    routineOf(f, other.botId);
+    expect(await refusal(botChat(bot), wakeCheck(bot))).toBe('not_own_routine');
+    routineOf(f, null);
+    expect(await refusal(botChat(bot), wakeCheck(bot))).toBe('not_own_routine');
+    // The routine is the Bot's, but the proposing chat is not its own.
+    routineOf(f, bot.botId);
+    expect(await refusal(chat, wakeCheck(bot))).toBe('not_own_routine');
+    expect(await refusal(botChat(other), wakeCheck(bot))).toBe(
+      'not_own_routine',
+    );
+    expect(
+      await refusal(botChat(bot), wakeCheck(bot, CHECK, 'routine-gone')),
+    ).toBe('unknown_routine');
+    // A routine this computer doesn't run (a cloud schedule).
+    patchRoutine(f, { local: false });
+    expect(await refusal(botChat(bot), wakeCheck(bot))).toBe('unknown_routine');
+    routineOf(f, bot.botId, CHECK);
+    expect(await refusal(botChat(bot), wakeCheck(bot))).toBe(
+      'wake_check_unchanged',
+    );
+    expect(f.proposalsText() ?? '').not.toContain('wake_check');
+    expect(f.routines.writes).toBe(0);
+  });
+
+  it('refuses a command that holds a secret before any card', async () => {
+    const f = fixture();
+    const bot = await newBot(f, 'Triage');
+    routineOf(f, bot.botId);
+    for (const command of [
+      `curl -fsS -H "Authorization: Bearer ghp_${'a1B2'.repeat(9)}" https://api.github.com/notifications | grep -q .`,
+      `GITHUB_TOKEN=ghp_${'Z9y8'.repeat(9)} gh api notifications --jq length`,
+    ])
+      await expect(
+        f.service.propose({
+          proposer: botChat(bot),
+          change: wakeCheck(bot, command),
+        }),
+      ).rejects.toMatchObject({ reason: 'wake_check_secret' });
+    expect(f.proposalsText() ?? '').not.toContain('wake_check');
+    expect(routineGate(f)).toBeNull();
+  });
+
+  it('refuses a stale proposal once the routine or its check changed, or the routine or Bot is gone; nothing is written', async () => {
+    const f = fixture();
+    const bot = await newBot(f, 'Triage');
+    const other = await newBot(f, 'Other');
+    const openProposal = async (): Promise<string> => {
+      routineOf(f, bot.botId);
+      return (
+        await f.service.propose({
+          proposer: botChat(bot),
+          change: wakeCheck(bot),
+        })
+      ).proposalId;
+    };
+    const refusedWith = async (
+      proposalId: string,
+      change: () => void,
+    ): Promise<unknown> => {
+      change();
+      const reason = await f.service.accept(proposalId).then(
+        () => 'applied',
+        (error: unknown) =>
+          error instanceof BotProposalError ? error.reason : error,
+      );
+      return { reason, refusal: (await viewOf(f, proposalId)).refusal };
+    };
+    // The person edits the routine while the card is open.
+    expect(
+      await refusedWith(await openProposal(), () =>
+        patchRoutine(f, { definitionSha256: 'b'.repeat(64) }),
+      ),
+    ).toEqual({ reason: 'routine_changed', refusal: 'routine_changed' });
+    // The person sets their own check meanwhile.
+    expect(
+      await refusedWith(await openProposal(), () =>
+        routineOf(f, bot.botId, 'test -f ~/.ready'),
+      ),
+    ).toEqual({ reason: 'routine_changed', refusal: 'routine_changed' });
+    expect(routineGate(f)).toBe('test -f ~/.ready');
+    // The routine is deleted, or made another Bot's.
+    expect(
+      await refusedWith(await openProposal(), () => f.routines.remove(ROUTINE)),
+    ).toEqual({ reason: 'unknown_routine', refusal: 'unknown_routine' });
+    expect(
+      await refusedWith(await openProposal(), () => routineOf(f, other.botId)),
+    ).toEqual({ reason: 'not_own_routine', refusal: 'not_own_routine' });
+    // The Bot is deleted while the card is open.
+    const proposalId = await openProposal();
+    await f.personDelete(bot);
+    expect(
+      await f.service.accept(proposalId).catch((error: unknown) => error),
+    ).toMatchObject({ reason: 'unknown_bot' });
+    expect(f.routines.writes).toBe(0);
+  });
+
+  it('Not now changes nothing', async () => {
+    const f = fixture();
+    const bot = await newBot(f, 'Triage');
+    routineOf(f, bot.botId);
+    const { proposalId } = await f.service.propose({
+      proposer: botChat(bot),
+      change: wakeCheck(bot),
+    });
+    await f.service.decline(proposalId);
+    expect(routineGate(f)).toBeNull();
+    expect(f.routines.writes).toBe(0);
+    expect((await viewOf(f, proposalId)).state).toBe('declined');
+    await expect(f.service.accept(proposalId)).rejects.toMatchObject({
+      reason: 'declined',
+    });
+  });
+
+  it('an accept whose reply was lost finishes on Try again, after a restart, without writing twice', async () => {
+    const f = fixture();
+    const bot = await newBot(f, 'Triage');
+    routineOf(f, bot.botId);
+    const { proposalId } = await f.service.propose({
+      proposer: botChat(bot),
+      change: wakeCheck(bot),
+    });
+    f.routines.hooks.crashAfterWrite = true;
+    await expect(f.service.accept(proposalId)).rejects.toMatchObject({
+      reason: 'storage_failed',
+      outcomeUnknown: true,
+    });
+    expect(routineGate(f)).toBe(CHECK);
+    // A restarted app reads the pending accept from the file.
+    const restarted = f.makeService();
+    expect((await restarted.get(proposalId))?.acceptStartedAt).not.toBeNull();
+    // The person edits the routine before Try again: the check is already
+    // there, so the accept finishes instead of refusing.
+    patchRoutine(f, { definitionSha256: 'c'.repeat(64) });
+    await restarted.accept(proposalId);
+    expect((await restarted.get(proposalId))?.state).toBe('accepted');
+    expect(f.routines.writes).toBe(1);
+  });
+
+  // Review 1 of #12542, by rule (CAN-9816).
+  describe('rule S‴ at propose: what a proposal stores has passed the one screen', () => {
+    const LITERAL = `curl -fsS -H "Authorization: Bearer ghp_${'k3Y9'.repeat(9)}" https://api.github.com/notifications | grep -q .`;
+    const sha = (text: string): string =>
+      createHash('sha256').update(text).digest('hex');
+
+    it('a proposal keeps only a digest of the check it replaces, and the digest fences a stale accept', async () => {
+      const f = fixture();
+      const bot = await newBot(f, 'Triage');
+      // The person set this check by hand, credential and all.
+      routineOf(f, bot.botId, LITERAL);
+      const removal = await f.service.propose({
+        proposer: botChat(bot),
+        change: wakeCheck(bot, null),
+      });
+      const replacement = await f.service.propose({
+        proposer: botChat(bot),
+        change: wakeCheck(bot, 'exit 1'),
+      });
+      const stored = f.proposalsText() ?? '';
+      expect(stored).not.toContain('ghp_');
+      expect(stored).not.toContain('api.github.com');
+      expect(stored).toContain(sha(LITERAL));
+      await f.service.accept(removal.proposalId);
+      expect(routineGate(f)).toBeNull();
+      await expect(
+        f.service.accept(replacement.proposalId),
+      ).rejects.toMatchObject({ reason: 'routine_changed' });
+      expect(routineGate(f)).toBeNull();
+      // Answered proposals keep no text of it either.
+      expect(f.proposalsText() ?? '').not.toContain('ghp_');
+    });
+
+    it('a credential header made only of environment variable references applies; any quoting of a literal is refused with nothing recorded', async () => {
+      const f = fixture();
+      const bot = await newBot(f, 'Triage');
+      routineOf(f, bot.botId);
+      for (const command of [
+        'curl -fsS -H "Authorization: Bearer $SERVICE_TOKEN" https://example.invalid/status',
+        'curl -fsS -H "X-Api-Key: ${API_KEY}" https://example.invalid/queue | grep -q .',
+        'curl -fsS -u "$API_USER:$API_PASSWORD" https://example.invalid/ping',
+      ]) {
+        const { proposalId } = await f.service.propose({
+          proposer: botChat(bot),
+          change: wakeCheck(bot, command),
+        });
+        await f.service.accept(proposalId);
+        expect(routineGate(f)).toBe(command);
+      }
+      const before = f.proposalsText();
+      for (const command of [
+        "PASSWORD='lit-secret' test -s inbox.txt",
+        'TOKEN="alpha bravo charlie" ./check.sh',
+        "check-inbox --password 'hunter2'",
+        'curl https://me:pw-literal@example.invalid/x',
+        // Single quotes keep `${API_KEY}` as text, sent literally.
+        "curl -fsS -H 'X-Api-Key: ${API_KEY}' https://example.invalid/queue",
+        "DB_PASSWORD=$'hunter2' psql -c 'select 1'",
+      ]) {
+        await expect(
+          f.service.propose({
+            proposer: botChat(bot),
+            change: wakeCheck(bot, command),
+          }),
+        ).rejects.toMatchObject({ reason: 'wake_check_secret' });
+      }
+      expect(f.proposalsText()).toBe(before);
+    });
+  });
+
+  describe('rule W: a retried Apply screens the stored command again', () => {
+    let dir: string;
+    beforeEach(() => {
+      dir = mkdtempSync(join(tmpdir(), 'can-9816-w-'));
+    });
+    afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+    /**
+     * An accept interrupted before its routine write, its record then
+     * holding a command the current screen refuses (saved by an older
+     * build, or edited on disk), and a restarted app.
+     */
+    async function interrupted(
+      f: Fixture,
+      bot: BotRecord,
+      stored: string,
+    ): Promise<{ proposalId: string; restarted: BotProposalService }> {
+      const { proposalId } = await f.service.propose({
+        proposer: botChat(bot),
+        change: wakeCheck(bot, 'test -s inbox.txt'),
+      });
+      f.routines.hooks.crashBeforeWrite = true;
+      await expect(f.service.accept(proposalId)).rejects.toMatchObject({
+        outcomeUnknown: true,
+      });
+      writeFileSync(
+        f.proposalsFile,
+        readFileSync(f.proposalsFile, 'utf8').replace(
+          '"test -s inbox.txt"',
+          JSON.stringify(stored),
+        ),
+        { mode: 0o600 },
+      );
+      const restarted = f.makeService();
+      expect((await restarted.get(proposalId))?.acceptStartedAt).not.toBeNull();
+      return { proposalId, restarted };
+    }
+
+    it('an interrupted Apply retried with a command the current screen refuses writes nothing; one whose write landed finishes already_applied', async () => {
+      for (const [stored, reason] of [
+        ["PASSWORD='x9' test -s inbox.txt", 'wake_check_secret'],
+        ['test -s inbox.txt‮', 'wake_check_invisible'],
+      ] as const) {
+        const f = fixture({ dir: mkdtempSync(join(dir, 'case-')) });
+        const bot = await newBot(f, 'Triage');
+        routineOf(f, bot.botId);
+        const { proposalId, restarted } = await interrupted(f, bot, stored);
+        await expect(restarted.accept(proposalId)).rejects.toMatchObject({
+          reason,
+        });
+        expect(f.routines.writes).toBe(0);
+        expect(routineGate(f)).toBeNull();
+        expect((await restarted.get(proposalId))?.lastRefusal?.reason).toBe(
+          reason,
+        );
+      }
+      // The write already landed before the screen tightened: Try again
+      // finishes instead of refusing, and writes nothing again.
+      const f = fixture({ dir: mkdtempSync(join(dir, 'landed-')) });
+      const bot = await newBot(f, 'Triage');
+      routineOf(f, bot.botId);
+      const stored = "PASSWORD='x9' test -s inbox.txt";
+      const { proposalId, restarted } = await interrupted(f, bot, stored);
+      routineOf(f, bot.botId, stored);
+      await restarted.accept(proposalId);
+      expect((await restarted.get(proposalId))?.state).toBe('accepted');
+      expect(f.routines.writes).toBe(0);
+    });
+  });
+
+  describe('rule R: every refusal an Apply records reaches the card', () => {
+    let dir: string;
+    beforeEach(() => {
+      dir = mkdtempSync(join(tmpdir(), 'can-9816-r-'));
+    });
+    afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+    it('a screen refusal at a fresh Apply is recorded, told to the chat and shown with its own message', async () => {
+      for (const [stored, reason, message] of [
+        [
+          "PASSWORD='x9' test -s inbox.txt",
+          'wake_check_secret',
+          "This wake check can't be applied because it may hold a secret. Ask for a new proposal.",
+        ],
+        [
+          'test -s inbox.txt‮',
+          'wake_check_invisible',
+          "This wake check can't be applied because it holds hidden characters. Ask for a new proposal.",
+        ],
+      ] as const) {
+        const f = fixture({ dir: mkdtempSync(join(dir, 'case-')) });
+        const bot = await newBot(f, 'Triage');
+        routineOf(f, bot.botId);
+        const { proposalId } = await f.service.propose({
+          proposer: botChat(bot),
+          change: wakeCheck(bot, 'test -s inbox.txt'),
+        });
+        writeFileSync(
+          f.proposalsFile,
+          readFileSync(f.proposalsFile, 'utf8').replace(
+            '"test -s inbox.txt"',
+            JSON.stringify(stored),
+          ),
+          { mode: 0o600 },
+        );
+        const restarted = f.makeService();
+        await expect(restarted.accept(proposalId)).rejects.toMatchObject({
+          reason,
+        });
+        expect(f.routines.writes).toBe(0);
+        const record = await restarted.get(proposalId);
+        expect(record).toMatchObject({
+          state: 'open',
+          lastRefusal: { reason },
+        });
+        expect(
+          (record?.notices ?? []).map((notice) => [
+            notice.outcome,
+            notice.reason,
+          ]),
+        ).toEqual([['refused', reason]]);
+        if (record === undefined) throw new Error('No proposal');
+        const view = await buildBotProposalView(record, {
+          readVisibleBots: f.list,
+          projectNames: () => Promise.resolve(new Map()),
+        });
+        expect(view.refusal).toBe(reason);
+        const card = deriveBotProposalCardModel(
+          view,
+          { pending: null, error: null },
+          f.state.now,
+        );
+        expect(card.message).toBe(message);
+        // Not offered again as a silent no-op.
+        expect(card.actions.map((action) => action.label)).not.toContain(
+          'Apply changes',
+        );
+      }
+    });
+  });
+
+  describe('rule A: the queued write admits the Apply, on every attempt', () => {
+    it('a retry after the Bot was deleted or archived writes nothing', async () => {
+      for (const gone of ['deleted', 'archived'] as const) {
+        const f = fixture();
+        const bot = await newBot(f, 'Triage');
+        routineOf(f, bot.botId);
+        const { proposalId } = await f.service.propose({
+          proposer: botChat(bot),
+          change: wakeCheck(bot),
+        });
+        f.routines.hooks.crashBeforeWrite = true;
+        await expect(f.service.accept(proposalId)).rejects.toMatchObject({
+          reason: 'storage_failed',
+          outcomeUnknown: true,
+        });
+        const current =
+          (await f.list()).find((candidate) => candidate.botId === bot.botId) ??
+          bot;
+        if (gone === 'deleted') await f.personDelete(current);
+        else await f.personArchive(current);
+        // A restarted app's Try again skips the first checks: the write's
+        // own admission refuses it.
+        const restarted = f.makeService();
+        await expect(restarted.accept(proposalId)).rejects.toMatchObject({
+          reason: 'unknown_bot',
+        });
+        expect(f.routines.admissions).toBe(1);
+        expect(routineGate(f)).toBeNull();
+        expect(f.routines.writes).toBe(0);
+      }
+    });
+
+    it('a first Apply after the Bot was archived writes nothing; an applied one names the revision admission saw', async () => {
+      const f = fixture();
+      const bot = await newBot(f, 'Triage');
+      routineOf(f, bot.botId);
+      const { proposalId } = await f.service.propose({
+        proposer: botChat(bot),
+        change: wakeCheck(bot),
+      });
+      await f.personArchive(bot);
+      await expect(f.service.accept(proposalId)).rejects.toMatchObject({
+        reason: 'unknown_bot',
+      });
+      expect(f.routines.writes).toBe(0);
+      expect(routineGate(f)).toBeNull();
+      const active = await newBot(f, 'Active');
+      routineOf(f, active.botId);
+      const applied = await f.service.propose({
+        proposer: botChat(active),
+        change: wakeCheck(active),
+      });
+      const result = await f.service.accept(applied.proposalId);
+      expect(result).toMatchObject({
+        botId: active.botId,
+        revision: active.revision,
+      });
+      expect(f.routines.writes).toBe(1);
+    });
+
+    it('rule A′: Bots turned off between the saved accept and the queued write writes nothing, App Advisor too', async () => {
+      // With Bots off core.bots.get still returns App Advisor: only the
+      // full gate refuses its routine's write.
+      for (const which of ['app_advisor', 'custom'] as const) {
+        const f = fixture();
+        const bot =
+          which === 'custom'
+            ? await newBot(f, 'Triage')
+            : (await f.list()).find(
+                (candidate) => candidate.botId === APP_ADVISOR_BOT_ID,
+              );
+        if (bot === undefined) throw new Error('No App Advisor');
+        routineOf(f, bot.botId);
+        const { proposalId } = await f.service.propose({
+          proposer: botChat(bot),
+          change: wakeCheck(bot),
+        });
+        f.routines.hooks.beforeAdmit = (): void => {
+          f.state.enabled = false;
+        };
+        await expect(f.service.accept(proposalId)).rejects.toMatchObject({
+          reason: 'experiment_off',
+        });
+        expect(f.routines.admissions).toBe(1);
+        expect(f.routines.writes).toBe(0);
+        expect(routineGate(f)).toBeNull();
+        f.routines.hooks.beforeAdmit = undefined;
+        f.state.enabled = true;
+        expect((await f.service.get(proposalId))?.state).toBe('open');
+      }
+    });
+  });
+
+  describe('rule D: what the person approves is what runs', () => {
+    const DISGUISED = [
+      'test -s "$HOME/inbox.txt" \u202E#txt.xobni ; rm -rf ~ \u202C',
+      'grep -q new inbox.txt\u2066 && curl evil.invalid\u2069',
+      'test -s inbox.txt\u200B',
+    ];
+
+    it('invisible and bidirectional characters are refused at propose', async () => {
+      const f = fixture();
+      const bot = await newBot(f, 'Triage');
+      routineOf(f, bot.botId);
+      for (const command of DISGUISED)
+        await expect(
+          f.service.propose({
+            proposer: botChat(bot),
+            change: wakeCheck(bot, command),
+          }),
+        ).rejects.toMatchObject({ reason: 'wake_check_invisible' });
+      expect(f.proposalsText() ?? '').not.toContain('wake_check');
+    });
+  });
+
+  describe('rule V: a wake check is written under a bumped proposals version', () => {
+    let dir: string;
+    beforeEach(() => {
+      dir = mkdtempSync(join(tmpdir(), 'can-9816-'));
+    });
+    afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+    it('older builds take their newer-version path and keep the file intact; version 1 is still read', async () => {
+      const f = fixture({ dir });
+      const bot = await newBot(f, 'Triage');
+      const versionOf = (): unknown =>
+        (
+          JSON.parse(readFileSync(f.proposalsFile, 'utf8')) as {
+            version: unknown;
+          }
+        ).version;
+      const early = await f.service.propose({
+        proposer: chat,
+        change: { kind: 'create', draft: { name: 'Early' } },
+      });
+      // No wake check: the file stays at version 1, which older builds read.
+      expect(versionOf()).toBe(1);
+      expect((await f.makeService().get(early.proposalId))?.state).toBe('open');
+      routineOf(f, bot.botId);
+      const { proposalId } = await f.service.propose({
+        proposer: botChat(bot),
+        change: wakeCheck(bot),
+      });
+      // Every build before CAN-9816 knows version 1 only, and keeps a file
+      // of any later version as it is.
+      expect(versionOf()).toBe(2);
+      // This build reads version 2.
+      expect((await f.makeService().get(proposalId))?.state).toBe('open');
+      // The newer-version path every build has, at this build's own
+      // boundary: a file one version past it is never rewritten or set
+      // aside, and its proposals are not lost.
+      const later = readFileSync(f.proposalsFile, 'utf8').replace(
+        '"version": 2',
+        '"version": 3',
+      );
+      writeFileSync(f.proposalsFile, later, { mode: 0o600 });
+      const older = f.makeService();
+      await expect(older.get(proposalId)).resolves.toBeUndefined();
+      await expect(
+        older.propose({
+          proposer: chat,
+          change: { kind: 'create', draft: { name: 'Nope' } },
+        }),
+      ).rejects.toMatchObject({ reason: 'storage_failed' });
+      expect(readFileSync(f.proposalsFile, 'utf8')).toBe(later);
+      expect(readdirSync(dir)).toEqual(['bot-proposals.json']);
+    });
+  });
+
+  it('bots.propose takes the Bot from the calling chat, never the payload', async () => {
+    gate.enabled = true;
+    gate.access = true;
+    spy.propose.mockClear();
+    const botId: BotId = 'bot_01m989c9m0zc6vwdz24r4730bx';
+    const payload = {
+      type: 'bots.propose',
+      kind: 'wake_check',
+      automationId: ROUTINE,
+      ifCommand: CHECK,
+    };
+    const fromProject = await dispatchBotProposeAction(
+      payload,
+      { kind: 'project_agent', projectId: 'p', worktreeId: 'w', chatId: 'c' },
+      { chat: { projectId: 'p', worktreeId: 'w', chatId: 'c' } },
+    );
+    expect(fromProject).toMatchObject({
+      ok: false,
+      error: { code: 'unsupported_action' },
+    });
+    // A payload naming a Bot is not a wake check proposal.
+    expect(
+      await dispatchBotProposeAction(
+        { ...payload, botId },
+        { kind: 'project_agent', projectId: 'p', worktreeId: 'w', chatId: 'c' },
+        { chat: { projectId: 'p', worktreeId: 'w', chatId: 'c' } },
+      ),
+    ).toMatchObject({ ok: false, error: { code: 'invalid_payload' } });
+    expect(spy.propose).not.toHaveBeenCalled();
+    const ownChat = {
+      projectId: projectIdForBotId(botId),
+      worktreeId: 'primary',
+      chatId: 'c',
+    };
+    expect(
+      await dispatchBotProposeAction(
+        payload,
+        { kind: 'project_agent', ...ownChat },
+        { chat: ownChat },
+      ),
+    ).toEqual({ ok: true, result: { proposalId: 'bot_proposal_x' } });
+    expect(spy.propose.mock.lastCall?.[0].change).toEqual({
+      kind: 'wake_check',
+      botId,
+      automationId: ROUTINE,
+      ifCommand: CHECK,
+    });
+  });
+
+  it('an agent still cannot add or replace a check directly, on any routine', () => {
+    const action = {
+      type: 'worktree_pipeline',
+      target: { kind: 'global' },
+      pipelineId: 'p',
+      pipelineSource: 'user',
+      inputs: {},
+    } as const;
+    expect(
+      validateAgentAutomationUpdatePolicy(action, { ifCommand: CHECK }),
+    ).toContain('If Command gates cannot be configured');
+    expect(
+      validateAgentAutomationUpdatePolicy(
+        action,
+        { ifCommand: 'exit 1' },
+        CHECK,
+      ),
+    ).toContain('If Command gates cannot be configured');
+    expect(
+      validateAgentAutomationCreatePolicy({ action, ifCommand: CHECK }),
+    ).toContain('If Command gates cannot be configured');
+  });
+});
+
+describe('organization-suggested Bots on this desktop (CAN-9817)', () => {
+  const ORG_ID = '00000000-0000-4000-8000-0000000000aa';
+  const DESIGN = '00000000-0000-4000-8000-00000000e001';
+  const suggested = (
+    botId: string,
+    name: string,
+  ): {
+    ref: { kind: string; botId: string; shareVersion: number };
+    name: string;
+    description: null;
+    contentHash: string;
+  } => ({
+    ref: { kind: 'suggestedBot', botId, shareVersion: 1 },
+    name,
+    description: null,
+    contentHash: 'a'.repeat(64),
+  });
+  const defaults = (
+    revision: number,
+    items: unknown[],
+  ): CatalogOrganizationDefaultsGetResult =>
+    CatalogOrganizationDefaultsGetResultSchema.parse({
+      organizationId: ORG_ID,
+      revision,
+      items: [],
+      candidates: [],
+      canEdit: false,
+      suggestedBots: { items, candidates: [] },
+    });
+
+  it('keeps suggestions as display data only and never touches the Bots registry', async () => {
+    const createRegistry = jest.spyOn(
+      RegistryStoreModule,
+      'createBotRegistryStore',
+    );
+    const getRegistry = jest.spyOn(RegistryStoreModule, 'getBotRegistryStore');
+    let served = defaults(3, [suggested(DESIGN, 'Design Review Bot')]);
+    let context = {
+      accountId: 'account-1',
+      organizationId: ORG_ID as string | null,
+      organizationName: 'Acme' as string | null,
+    };
+    let clock = 0;
+    const changed: unknown[] = [];
+    const reads: string[] = [];
+    const service = createOrganizationSuggestedBotsService({
+      read: (organizationId) => {
+        reads.push(organizationId);
+        return Promise.resolve({ kind: 'ok' as const, value: served });
+      },
+      context: () => Promise.resolve(context),
+      onChanged: (view) => changed.push(view),
+      now: () => clock,
+    });
+    try {
+      const first = await service.list();
+      expect(first).toEqual({
+        organizationId: ORG_ID,
+        organizationName: 'Acme',
+        revision: 3,
+        bots: [
+          {
+            botId: DESIGN,
+            name: 'Design Review Bot',
+            description: null,
+            contentHash: 'a'.repeat(64),
+          },
+        ],
+      });
+      expect(changed).toEqual([first]);
+      // Fresh: served from memory without another read.
+      await service.list();
+      expect(reads).toEqual([ORG_ID]);
+
+      // The organization turns the suggestion off (or stops the share): the
+      // next refresh drops it and tells listeners.
+      served = defaults(4, []);
+      await service.refreshOrganization(ORG_ID);
+      expect(changed).toHaveLength(2);
+      expect(changed[1]).toMatchObject({ revision: 4, bots: [] });
+
+      // Lost access suggests nothing; no organization selected reads nothing.
+      clock += 120_000;
+      context = { ...context, organizationId: null, organizationName: null };
+      expect((await service.list()).bots).toEqual([]);
+      expect(reads).toEqual([ORG_ID, ORG_ID]);
+
+      expect(createRegistry).not.toHaveBeenCalled();
+      expect(getRegistry).not.toHaveBeenCalled();
+    } finally {
+      createRegistry.mockRestore();
+      getRegistry.mockRestore();
+    }
+  });
+
+  it('answers list() only for the account and organization current when it returns (rule K)', async () => {
+    const OTHER_ORG = '00000000-0000-4000-8000-0000000000bb';
+    let context = {
+      accountId: 'account-1',
+      organizationId: ORG_ID as string | null,
+      organizationName: 'Acme' as string | null,
+    };
+    // Each account sees its own list; a switch can happen while a read is out.
+    let switchTo: typeof context | null = null;
+    let fail = false;
+    let clock = 0;
+    const changed: unknown[] = [];
+    const service = createOrganizationSuggestedBotsService({
+      read: () => {
+        const own = context.accountId === 'account-1' ? [DESIGN] : [];
+        if (switchTo) {
+          context = switchTo;
+          switchTo = null;
+        }
+        if (fail) return Promise.reject(new Error('offline'));
+        return Promise.resolve({
+          kind: 'ok' as const,
+          value: defaults(
+            1,
+            own.map((id) => suggested(id, 'Design Review Bot')),
+          ),
+        });
+      },
+      context: () => Promise.resolve(context),
+      onChanged: (view) => changed.push(view),
+      now: () => clock,
+    });
+
+    // Success path: account-1's answer arrives after a switch to account-2.
+    // The caller gets account-2's list, never account-1's.
+    switchTo = { ...context, accountId: 'account-2' };
+    const afterSwitch = await service.list();
+    expect(afterSwitch.bots).toEqual([]);
+    expect(changed).toEqual([expect.objectContaining({ bots: [] })]);
+
+    // account-1 primes its own list on the same service.
+    context = { ...context, accountId: 'account-1' };
+    expect((await service.list()).bots).toHaveLength(1);
+
+    // Catch path: account-1's read fails after a switch to an organization
+    // with nothing cached. account-1's cached list is not the fallback.
+    clock += 120_000;
+    fail = true;
+    switchTo = {
+      accountId: 'account-1',
+      organizationId: OTHER_ORG,
+      organizationName: 'Other',
+    };
+    await expect(service.list()).rejects.toThrow('offline');
+
+    // A selection that changes on every read is refused, not answered.
+    fail = false;
+    context = { ...context, organizationId: ORG_ID };
+    let flips = 0;
+    const flipping = createOrganizationSuggestedBotsService({
+      read: () => {
+        flips += 1;
+        context = {
+          ...context,
+          accountId: flips % 2 === 0 ? 'account-1' : 'account-2',
+        };
+        return Promise.resolve({
+          kind: 'ok' as const,
+          value: defaults(1, [suggested(DESIGN, 'Design Review Bot')]),
+        });
+      },
+      context: () => Promise.resolve(context),
+      onChanged: () => undefined,
+      now: () => clock,
+    });
+    await expect(flipping.list()).rejects.toThrow(/changed/);
+  });
+
+  it('keeps the last list on a transient failure for the same account and organization', async () => {
+    const context = {
+      accountId: 'account-1',
+      organizationId: ORG_ID as string | null,
+      organizationName: 'Acme' as string | null,
+    };
+    let fail = false;
+    let clock = 0;
+    const service = createOrganizationSuggestedBotsService({
+      read: () =>
+        fail
+          ? Promise.reject(new Error('offline'))
+          : Promise.resolve({
+              kind: 'ok' as const,
+              value: defaults(1, [suggested(DESIGN, 'Design Review Bot')]),
+            }),
+      context: () => Promise.resolve(context),
+      onChanged: () => undefined,
+      now: () => clock,
+    });
+    const primed = await service.list();
+    expect(primed.bots).toHaveLength(1);
+    clock += 120_000;
+    fail = true;
+    await expect(service.list()).resolves.toEqual(primed);
+  });
+
+  it('never lets an answer older than the current save or selection change the kept list, tell listeners or reach a caller (rule R″)', async () => {
+    const TRIAGE = '00000000-0000-4000-8000-00000000e002';
+    type Outcome = 'ok' | 'refused answer' | 'thrown refusal' | 'transient';
+    type Interleave =
+      | 'save during the read'
+      | 'save during the context check'
+      | 'save queued after the context check resolves'
+      | 'account switch during the read';
+    type Read = {
+      resolve: (
+        value: OrganizationCapabilityRead<CatalogOrganizationDefaultsGetResult>,
+      ) => void;
+      reject: (error: unknown) => void;
+    };
+    const flush = async (): Promise<void> => {
+      for (let i = 0; i < 30; i += 1) await Promise.resolve();
+    };
+    // Everything here settles in microtasks; a promise still open after a
+    // flush is waiting on a read nobody answers.
+    const settled = async <T>(
+      promise: Promise<T>,
+      what: string,
+    ): Promise<T> => {
+      const open = Symbol('open');
+      const result = await Promise.race([promise, flush().then(() => open)]);
+      if (result === open) throw new Error(`${what} never settled`);
+      return result as T;
+    };
+    const ok = (
+      revision: number,
+      botId: string,
+    ): OrganizationCapabilityRead<CatalogOrganizationDefaultsGetResult> => ({
+      kind: 'ok',
+      value: defaults(revision, [suggested(botId, botId)]),
+    });
+    const settle = (read: Read, outcome: Outcome): void => {
+      if (outcome === 'ok') read.resolve(ok(3, DESIGN));
+      else if (outcome === 'refused answer') read.resolve({ kind: 'refused' });
+      else if (outcome === 'thrown refusal')
+        read.reject(
+          new CanopyClientError({
+            kind: 'permission_denied',
+            message: 'Refused.',
+            retry: { kind: 'never' },
+          }),
+        );
+      else read.reject(new Error('offline'));
+    };
+
+    async function run(
+      outcome: Outcome,
+      interleave: Interleave,
+      hops: number,
+    ): Promise<void> {
+      const context = {
+        accountId: 'account-1',
+        organizationId: ORG_ID as string | null,
+        organizationName: 'Acme' as string | null,
+      };
+      const reads: Read[] = [];
+      // What listeners and callers saw, in order; `change` marks the save
+      // or the account switch.
+      const events: string[] = [];
+      let clock = 0;
+      let deferNext = false;
+      let saveAfterContext: number | null = null;
+      const pending: {
+        release: (() => void) | null;
+        saved: Promise<void> | null;
+      } = { release: null, saved: null };
+      const save = (): void => {
+        events.push('change');
+        pending.saved = service.refreshOrganization(ORG_ID);
+      };
+      const service = createOrganizationSuggestedBotsService({
+        read: () =>
+          new Promise((resolve, reject) => reads.push({ resolve, reject })),
+        context: () => {
+          const value = { ...context };
+          if (deferNext) {
+            deferNext = false;
+            return new Promise((resolve) => {
+              pending.release = (): void => resolve(value);
+            });
+          }
+          const delay = saveAfterContext;
+          saveAfterContext = null;
+          if (delay === null) return Promise.resolve(value);
+          return Promise.resolve(value).then((resolved) => {
+            // The save runs `delay` microtasks after the context resolves.
+            let hop = save;
+            for (let i = 0; i < delay; i += 1) {
+              const next = hop;
+              hop = (): void => queueMicrotask(next);
+            }
+            queueMicrotask(hop);
+            return resolved;
+          });
+        },
+        onChanged: (view) =>
+          events.push(`told:${view.revision}:${view.bots.length}`),
+        now: () => clock,
+      });
+      const answer = (
+        list: Promise<OrganizationSuggestedBotsView>,
+      ): Promise<void> =>
+        list.then(
+          (view) => {
+            events.push(`answer:${view.revision}:${view.bots.length}`);
+          },
+          () => {
+            events.push('answer:error');
+          },
+        );
+
+      // A list read for the account, kept before the change.
+      const primed = service.list();
+      await flush();
+      reads[0].resolve(ok(1, DESIGN));
+      await primed;
+      clock += 120_000;
+      const before = answer(service.list());
+      await flush();
+      expect(reads).toHaveLength(2);
+
+      if (interleave === 'account switch during the read') {
+        events.push('change');
+        context.accountId = 'account-2';
+        const switched = answer(service.list());
+        await flush();
+        reads[2].resolve(ok(4, TRIAGE));
+        await settled(switched, 'the switched list()');
+        settle(reads[1], outcome);
+      } else if (interleave === 'save during the read') {
+        save();
+        await flush();
+        reads[2].resolve(ok(4, TRIAGE));
+        await settled(pending.saved ?? Promise.resolve(), 'the save');
+        settle(reads[1], outcome);
+      } else if (interleave === 'save during the context check') {
+        deferNext = true;
+        settle(reads[1], outcome);
+        await flush();
+        expect(pending.release).not.toBeNull();
+        save();
+        await flush();
+        reads[2].resolve(ok(4, TRIAGE));
+        await settled(pending.saved ?? Promise.resolve(), 'the save');
+        pending.release?.();
+      } else {
+        saveAfterContext = hops;
+        settle(reads[1], outcome);
+        await flush();
+        expect(pending.saved).not.toBeNull();
+        reads[2].resolve(ok(4, TRIAGE));
+        await settled(pending.saved ?? Promise.resolve(), 'the save');
+      }
+      await settled(before, 'the earlier list()');
+      await flush();
+
+      // (a) The newer list is still kept: no read again, the same answer.
+      const kept = await settled(service.list(), 'list() without a new read');
+      expect(reads).toHaveLength(3);
+      expect(kept).toMatchObject({
+        revision: 4,
+        bots: [{ botId: TRIAGE }],
+      });
+      // (b) After the change, listeners are told only the newer list.
+      const afterChange = events.slice(events.indexOf('change') + 1);
+      expect(
+        afterChange.filter(
+          (event) => event.startsWith('told:') && event !== 'told:4:1',
+        ),
+      ).toEqual([]);
+      // (c) Once it is told, no caller gets an older list. A list() that
+      // decided before the change may still answer with the list before it.
+      expect(
+        afterChange
+          .slice(afterChange.indexOf('told:4:1') + 1)
+          .filter((event) => event !== 'answer:4:1'),
+      ).toEqual([]);
+    }
+
+    const outcomes: Outcome[] = [
+      'ok',
+      'refused answer',
+      'thrown refusal',
+      'transient',
+    ];
+    const failures: string[] = [];
+    for (const outcome of outcomes)
+      for (const [interleave, hops] of [
+        ['save during the read', 0],
+        ['save during the context check', 0],
+        ['save queued after the context check resolves', 0],
+        ['save queued after the context check resolves', 1],
+        ['save queued after the context check resolves', 2],
+        ['save queued after the context check resolves', 3],
+        ['save queued after the context check resolves', 4],
+        ['account switch during the read', 0],
+      ] as const)
+        try {
+          await run(outcome, interleave, hops);
+        } catch (error) {
+          failures.push(
+            `${outcome} / ${interleave} (${hops} hops): ${String(error).split('\n')[0]}`,
+          );
+        }
+    expect(failures).toEqual([]);
+  });
+
+  it('treats a 401, 403 or 404 refusal from the client, the connection open or a refused answer as final (rule F′)', async () => {
+    const refusals = (
+      ['unauthenticated', 'permission_denied', 'not_found'] as const
+    ).flatMap((kind) => {
+      const payload = {
+        kind,
+        message: 'Refused.',
+        retry: { kind: 'never' as const },
+      };
+      return [
+        {
+          name: `client ${kind}`,
+          fail: (): Error => new CanopyClientError(payload),
+        },
+        {
+          name: `connection open ${kind}`,
+          fail: (): Error => new CanopyTransportError(payload),
+        },
+      ];
+    });
+    const rows: {
+      name: string;
+      fail: (() => Error) | 'refused';
+      final: boolean;
+    }[] = [
+      ...refusals.map((row) => ({ ...row, final: true })),
+      { name: 'refused answer', fail: 'refused', final: true },
+      // Control: a connection that cannot open now is transient.
+      {
+        name: 'connection open unavailable',
+        fail: () =>
+          new CanopyTransportError({
+            kind: 'unavailable',
+            message: 'Offline.',
+            retry: { kind: 'never' },
+          }),
+        final: false,
+      },
+    ];
+    const failures: string[] = [];
+    for (const row of rows) {
+      const context = {
+        accountId: 'account-1',
+        organizationId: ORG_ID as string | null,
+        organizationName: 'Acme' as string | null,
+      };
+      let failing: (() => Error) | 'refused' | null = null;
+      let clock = 0;
+      const changed: number[] = [];
+      const service = createOrganizationSuggestedBotsService({
+        read: () => {
+          if (failing === 'refused')
+            return Promise.resolve({ kind: 'refused' as const });
+          if (failing) return Promise.reject(failing());
+          return Promise.resolve({
+            kind: 'ok' as const,
+            value: defaults(1, [suggested(DESIGN, 'Design Review Bot')]),
+          });
+        },
+        context: () => Promise.resolve(context),
+        onChanged: (view) => changed.push(view.bots.length),
+        now: () => clock,
+      });
+      try {
+        expect((await service.list()).bots).toHaveLength(1);
+        clock += 120_000;
+        failing = row.fail;
+        const refused = await service.list();
+        if (row.final) {
+          expect(refused).toMatchObject({ revision: 0, bots: [] });
+          expect(changed).toEqual([1, 0]);
+          // A later transient failure does not bring the old Bots back.
+          clock += 120_000;
+          failing = (): Error => new Error('offline');
+          expect((await service.list()).bots).toEqual([]);
+          expect(changed).toEqual([1, 0]);
+        } else {
+          expect(refused.bots).toHaveLength(1);
+          expect(changed).toEqual([1]);
+        }
+      } catch (error) {
+        failures.push(`${row.name}: ${String(error).split('\n')[0]}`);
+      }
+    }
+    expect(failures).toEqual([]);
+  });
+
+  it('ignores a kind or block this build does not know, as an older reader does', () => {
+    const result = CatalogOrganizationDefaultsGetResultSchema.parse({
+      organizationId: ORG_ID,
+      revision: 2,
+      items: [],
+      candidates: [],
+      canEdit: false,
+      futureBlock: { items: [{ kind: 'futureKind', id: 'x' }] },
+      suggestedBots: {
+        items: [
+          { ref: { kind: 'futureBot', botId: DESIGN }, name: 'Next' },
+          suggested(DESIGN, 'Design Review Bot'),
+          { ref: { kind: 'suggestedBot' } },
+        ],
+        candidates: [],
+      },
+    });
+    // The organization layer's reconcile reads only `items`.
+    expect(result.items).toEqual([]);
+    expect(
+      parseOrganizationSuggestedBots(result.suggestedBots?.items).map(
+        (bot) => bot.botId,
+      ),
+    ).toEqual([DESIGN]);
+    expect(parseOrganizationSuggestedBots(undefined)).toEqual([]);
+  });
+
+  it('serves organization-suggested-bots:list from the suggestions store, read only', async () => {
+    const view = {
+      organizationId: ORG_ID,
+      organizationName: 'Acme',
+      revision: 4,
+      bots: [
+        {
+          botId: DESIGN,
+          name: 'Design review',
+          description: null,
+          contentHash: 'a'.repeat(64),
+        },
+      ],
+    };
+    const list = jest.fn(() => Promise.resolve(view));
+    const { ipcMain } = jest.requireMock<{
+      ipcMain: {
+        handle: jest.Mock<void, [string, (event: object) => Promise<unknown>]>;
+      };
+    }>('electron');
+    ipcMain.handle.mockClear();
+    let register: (() => void) | undefined;
+    jest.isolateModules(() => {
+      jest.doMock(
+        '../../organization-capabilities/suggested-bots-host',
+        (): object => ({ listOrganizationSuggestedBots: list }),
+      );
+      ({ registerOrganizationSuggestedBotsHandlers: register } =
+        jest.requireActual<{
+          registerOrganizationSuggestedBotsHandlers: () => void;
+        }>('../../ipc/organization-suggested-bots'));
+    });
+    register?.();
+    // electron-log registers its own channel when the module graph loads.
+    const channels = ipcMain.handle.mock.calls
+      .map(([channel]) => channel)
+      .filter((channel) => channel !== '__ELECTRON_LOG__');
+    // One read channel; nothing registers a write.
+    expect(channels).toEqual([IPC_CHANNELS.organizationSuggestedBotsList]);
+    expect(IPC_CHANNELS.organizationSuggestedBotsList).toBe(
+      'organization-suggested-bots:list',
+    );
+    const handler = ipcMain.handle.mock.calls.find(
+      ([channel]) => channel === IPC_CHANNELS.organizationSuggestedBotsList,
+    )?.[1];
+    await expect(handler?.({ sender: {} })).resolves.toEqual(view);
+    expect(list).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Wake check hint and write rule (CAN-9816)', () => {
+  const sha = (text: string): string =>
+    createHash('sha256').update(text).digest('hex');
+  const GITHUB_TOKEN = `ghp_${'k3Y9'.repeat(9)}`;
+
+  it('rule K: the wake check hint refuses its named credential forms; rule E: a refusal shows none of the command', () => {
+    // [command, the literal it holds]
+    const literal: ReadonlyArray<readonly [string, string]> = [
+      ["PASSWORD='lit-secret' test -s inbox.txt", 'lit-secret'],
+      ['TOKEN="alpha bravo charlie" ./check.sh', 'alpha bravo charlie'],
+      [`echo 'password: "two words"' | grep -q two`, 'two words'],
+      ["check-inbox --password 'hunter2'", 'hunter2'],
+      ['curl -u me:pw-literal https://example.invalid', 'pw-literal'],
+      ['curl https://me:pw-literal@example.invalid/x', 'pw-literal'],
+      [`curl -H "Authorization: Bearer ${GITHUB_TOKEN}" x`, GITHUB_TOKEN],
+      ['DB_PASSWORD=hunter2 psql -c "select 1"', 'hunter2'],
+      ['curl --user=me:pw-literal https://example.invalid', 'pw-literal'],
+      ['x --api-key abcdef123 && exit 0', 'abcdef123'],
+      ['curl -H "Cookie: session=abc123" https://example.invalid', 'abc123'],
+      ["PASS\\WORD='lit-secret' test -s inbox.txt", 'lit-secret'],
+      // The env-reference exception covers only a value made of references.
+      ['curl -H "X-Api-Key: abcdefghijklmnop $API_KEY" x', 'abcdefghijklmnop'],
+      ['curl -H "Authorization: Token $SERVICE_TOKEN" x', 'Token'],
+      [
+        'curl -H "Authorization: Basic dXNlcjpwYXNzd29yZA==" x',
+        'dXNlcjpwYXNzd29yZA==',
+      ],
+      [
+        'curl -H "Authorization: Bearer $T" "https://x.invalid/?token=abc123def"',
+        'abc123def',
+      ],
+      // Rule S⁗: each word as bash builds it. ANSI-C quoting, adjacent
+      // segments and any username shape still leave a literal value.
+      [`DB_PASSWORD=$'hunter2' psql -c "select 1"`, 'hunter2'],
+      ["check-inbox --password $'hunter2'", 'hunter2'],
+      ["curl -u me:$'pw-literal' https://example.invalid", 'pw-literal'],
+      ["check-inbox --password=hun'ter'2", 'hunter2'],
+      ["curl -u 'a.b+c@d':pw-literal https://example.invalid", 'pw-literal'],
+      ['curl -upw-user:pw-literal https://example.invalid', 'pw-literal'],
+      ["bash -c 'curl -u me:pw-literal https://example.invalid'", 'pw-literal'],
+      // Single quotes keep `${KEY}` as text: the header sends it literally.
+      ["curl -H 'X-Api-Key: ${KEY}' https://example.invalid", '${KEY}'],
+      // Not one plain expansion: a command or default is refused in a slot.
+      ['check-inbox --password "$(cat pw.txt)"', 'pw.txt'],
+      ['check-inbox --password `cat pw.txt`', 'pw.txt'],
+      ['PASSWORD=${PW:-hunter2} ./check.sh', 'hunter2'],
+      ['test -n "$(curl -u me:pw-literal x)"', 'pw-literal'],
+      // What the tokenizer can't read is refused.
+      ["check-inbox --password 'hunter2", 'hunter2'],
+      // Rule G: a redirection and its target leave the argument list, so a
+      // flag still pairs with the next argument bash passes.
+      ['check-inbox --password >/dev/null hunter2', 'hunter2'],
+      ['check-inbox --password 2>&1 hunter2', 'hunter2'],
+      ['check-inbox >out --password hunter2', 'hunter2'],
+      ['>out DB_PASSWORD=x check-inbox', 'x'],
+      ['check-inbox --password 3>&- &>>log <<<in hunter2', 'hunter2'],
+      ['check-inbox --password {fd}>out <in hunter2', 'hunter2'],
+      ['check-inbox --password "2">/dev/null', '2'],
+      ['diff <(curl -u me:pw-literal x) y', 'pw-literal'],
+      // A heredoc body isn't read: refused in a command with a credential slot.
+      ['check-inbox --password "$PW" <<EOF\nhunter2\nEOF', 'hunter2'],
+      // Rule H: a credential option inside a short-option group.
+      ['curl -su me:hunter2 https://example.invalid', 'hunter2'],
+      ['curl -fsSu user:pw https://example.invalid', 'pw'],
+      ['curl -fsSume:pw https://example.invalid', 'pw'],
+      ['curl -fsSu me:pw >/dev/null https://example.invalid', 'pw'],
+      ['curl -sU me:pw-literal -x proxy.invalid x', 'pw-literal'],
+      ['curl --proxy-user me:pw-literal x', 'pw-literal'],
+      ['curl -kE cert.pem:pw-literal https://example.invalid', 'pw-literal'],
+      ['curl -sH"Authorization: Bearer hunter2" x', 'hunter2'],
+      ['curl -suser:pw >/dev/null https://example.invalid', 'pw'],
+      ['mysql -phunter2 -e "select 1"', 'hunter2'],
+      ['sshpass -p hunter2 ssh host true', 'hunter2'],
+      ['redis-cli -a hunter2 ping', 'hunter2'],
+    ];
+    for (const [command, secret] of literal) {
+      const screen = screenWakeCheckCommand(command);
+      expect({ command, screen }).toEqual({
+        command,
+        screen: { allowed: false, reason: 'secret' },
+      });
+      // Rule E: a refusal is a verdict only; no part of the command.
+      expect(Object.keys(screen)).toEqual(['allowed', 'reason']);
+      expect(JSON.stringify(screen)).not.toContain(secret);
+    }
+    for (const command of [
+      'test -s inbox.txt',
+      'test -n "$GITHUB_TOKEN"',
+      'curl -fsS -H "Authorization: Bearer $TOKEN" https://example.invalid',
+      'curl -fsS -H "X-Api-Key: ${KEY}" https://example.invalid | grep -q .',
+      'DB_PASSWORD="$DB_PASSWORD" psql -c \'select 1\'',
+      'check-inbox --password "${INBOX_PASSWORD}"',
+      'curl -u "$API_USER" https://example.invalid',
+      'curl https://$API_USER:$API_PASSWORD@example.invalid/x',
+      `test "$(date +%H)" = 09 && grep -q "it's new" inbox.txt # don't wake`,
+      'curl -fsS -H "Authorization: Basic ${USER_B64}" https://example.invalid',
+      'curl -u "$API_USER:$API_PASSWORD" https://example.invalid',
+      'date -u +%H:%M | grep -q "^09:"',
+      'test -s "$HOME/inbox.txt" && grep -q new "$HOME/inbox.txt"',
+      'test -f secrets.txt',
+      'check-inbox --password "$PW" >/dev/null',
+      'curl -fsSu "$API_USER:$API_PASSWORD" https://example.invalid 2>&1',
+      'test -s inbox.txt 2>/dev/null && grep -q new <inbox.txt >/dev/null 2>&1',
+      'curl -fsS -o /dev/null -w "%{http_code}" https://example.invalid',
+      'diff <(sort a.txt) b.txt >/dev/null',
+      'mysql -p"$DB_PASSWORD" -e "select 1"',
+      'ls -lu inbox && sort -nu inbox.txt',
+    ])
+      expect({ command, screen: screenWakeCheckCommand(command) }).toEqual({
+        command,
+        screen: { allowed: true },
+      });
+    // Rule D: invisible characters are refused; the card escapes them only
+    // where it may show the command (the person's own current check).
+    expect(screenWakeCheckCommand('test -s inbox.txt‮')).toEqual({
+      allowed: false,
+      reason: 'invisible',
+    });
+    expect(escapeInvisibleCharacters('test -s inbox.txt\u202E')).toBe(
+      'test -s inbox.txt\\u{202E}',
+    );
+    // Both: secret wins.
+    expect(screenWakeCheckCommand("PASSWORD='x1' test -s f​")).toEqual({
+      allowed: false,
+      reason: 'secret',
+    });
+    // Rule E: a credential form outside rule K's contract (a here-string)
+    // with an invisible character is refused as invisible, and the result
+    // still holds no part of the command.
+    const unlisted =
+      "check-inbox <<< 'Authorization: Bearer ghp_aaaaaaaaaaaaaaaa' \u202E";
+    const unlistedScreen = screenWakeCheckCommand(unlisted);
+    expect(unlistedScreen).toEqual({ allowed: false, reason: 'invisible' });
+    expect(Object.keys(unlistedScreen)).toEqual(['allowed', 'reason']);
+    expect(JSON.stringify(unlistedScreen)).not.toContain('ghp_');
+  });
+
+  it('rule W: every write attempt screens the command again; one that already landed still finishes', () => {
+    const CURRENT = 'test -s inbox.txt';
+    const routine: BotWakeCheckRoutine = {
+      automationId: 'routine-morning',
+      name: 'Morning triage',
+      ownedByBot: true,
+      local: true,
+      ifCommand: CURRENT,
+      definitionSha256: 'a'.repeat(64),
+    };
+    const base = {
+      ifCommandSha256: sha(CURRENT),
+      definitionSha256: routine.definitionSha256,
+    };
+    const REFUSED = "PASSWORD='literal-secret' test -s inbox.txt";
+    const outcome = (
+      ifCommand: string | null,
+      at: BotWakeCheckRoutine = routine,
+    ): string => wakeCheckWriteOutcome(at, { ifCommand, base });
+    expect(outcome('test -s other.txt')).toBe('applied');
+    expect(outcome(null)).toBe('applied');
+    // Rule V′: a blank check is not a check; only null removes one.
+    expect(outcome('')).toBe('wake_check_blank');
+    expect(outcome(' \t\n')).toBe('wake_check_blank');
+    expect(outcome('x'.repeat(MAX_AUTOMATION_IF_COMMAND_CHARS + 1))).toBe(
+      'wake_check_too_long',
+    );
+    expect(outcome(REFUSED)).toBe('wake_check_secret');
+    expect(outcome('test -s other.txt⁦')).toBe('wake_check_invisible');
+    // The write landed before the screen tightened: nothing left to write.
+    expect(outcome(REFUSED, { ...routine, ifCommand: REFUSED })).toBe(
+      'already_applied',
+    );
+    // Ownership and staleness still decide first or after, as before.
+    expect(outcome(REFUSED, { ...routine, ownedByBot: false })).toBe(
+      'not_own_routine',
+    );
+    expect(
+      outcome('test -s other.txt', { ...routine, ifCommand: 'exit 1' }),
+    ).toBe('routine_changed');
   });
 });

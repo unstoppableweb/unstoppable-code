@@ -1,34 +1,5 @@
 import type { JSX, ReactNode } from 'react';
 
-export type CostBreakdownEntryLayout = 'stack' | 'inline';
-
-function costBreakdownEntryClass(layout: CostBreakdownEntryLayout): string {
-  return `flex w-full rounded-md px-2 py-2 text-left text-xs pointer-coarse:min-h-11 ${layout === 'stack' ? 'flex-col gap-1.5' : 'items-center gap-3'}`;
-}
-
-export function CostBreakdownEntry({
-  layout,
-  children,
-  labelledBy,
-  testId,
-}: {
-  readonly layout: CostBreakdownEntryLayout;
-  readonly children: ReactNode;
-  readonly labelledBy?: string;
-  readonly testId?: string;
-}): JSX.Element {
-  return (
-    <div
-      role={labelledBy === undefined ? undefined : 'group'}
-      aria-labelledby={labelledBy}
-      data-testid={testId}
-      className={costBreakdownEntryClass(layout)}
-    >
-      {children}
-    </div>
-  );
-}
-
 export function CostSourceSwatch({
   color,
 }: {

@@ -21,7 +21,25 @@
  * notices, statuses and greeting are unprefixed thread messages posted at
  * most once per event and never suppressed; a mention or DM gets the
  * "thinking" status on its first handoff (titled only at a DM's root) and 👀
- * only when that call fails, a follow-up keeps 👀, and a resend sets neither.
+ * only when that call fails, a follow-up gets neither at handoff (CAN-9846: its
+ * 👀 waits for its turn to decide to reply), and a resend sets neither.
+ * Ambient messages (CAN-9801): an ambient row resolves and sends to its
+ * owner's computer, in the owner's tab, with the ambient note and the
+ * ambient turn flag; it re-checks its claim under the dispatch claim; and
+ * none of its exits posts a status, notice, greeting, mark or status to its
+ * sender, whose computer it isn't.
+ * Tagged messages (CAN-9802): a `tagged` row goes, as an ambient turn with
+ * the tagged note, to the first tagged person who is a member of the
+ * channel, from a fresh cached member list or a whole paginated fill; the
+ * owner is rewritten under the claim when that isn't the first one tagged;
+ * nobody being a member, a failed or overtaken fill, an install without
+ * `channels:read` and `groups:read`, or a guest sender ends it silently.
+ * Topic posts (CAN-9803): a `topic` row's member candidates compete on
+ * relevance; at most three online computers are asked, the highest score of
+ * at least 60 gets the ambient turn with the topic note (the owner rewritten
+ * under the claim), and an offline computer, scores under the cutoff, or a
+ * person answering in the thread during the window end it silently; logs
+ * carry counts and timings only.
  * Context notes: a mention that replies inside a thread is sent with the
  * thread-reply note, a message with files with the attachment note after any
  * follow-up or DM note, and a message with files and no text is sent instead
@@ -80,9 +98,23 @@ import {
   slackFollowUpText,
 } from '@/lib/slack/follow-up-copy';
 import type {
+  SlackAmbientMessage,
   SlackConversationKey,
   SlackFollowUpMessage,
 } from '@/lib/slack/follow-up-store';
+import {
+  SLACK_AMBIENT_NOTE,
+  slackAmbientText,
+  slackTaggedText,
+  slackTopicText,
+} from '@/lib/slack/ambient-copy';
+import {
+  SLACK_MEMBER_FILL_COOLDOWN_MS,
+  SLACK_MEMBER_LIST_MAX_AGE_MS,
+  SLACK_MEMBER_MAX_PAGES,
+  SLACK_MEMBER_PAGE_LIMIT,
+  type SlackConversationRef,
+} from '@/lib/slack/channel-members';
 import type {
   SlackDispatchStore,
   SlackMentionDispatchRecord,
@@ -142,6 +174,9 @@ const THREAD_JUST_CLOSED =
 const THREAD_TOO_LONG =
   "This Slack thread's chat is too long to check for a repeated message.";
 const UNKNOWN_REFUSAL = 'sentinel unknown refusal prose';
+// CAN-9801: a computer that can't hold an ambient turn to its policy.
+const AMBIENT_UNAVAILABLE =
+  "This computer can't answer Slack messages from other people.";
 
 const logs: { level: string; message: string; meta: unknown }[] = [];
 
@@ -184,6 +219,23 @@ let botTokenAnswer: () => Promise<{
 let failNext: Partial<Record<'insertMapping' | 'complete', number>>;
 /** Runs inside a waiter's sleep, to model the other copy's progress. */
 let onSleep: (() => void) | null = null;
+/** Replaces the fake clock's sleep, for the relevance window (CAN-9803). */
+let sleepImpl: ((ms: number, signal: AbortSignal) => Promise<void>) | null =
+  null;
+/** Each computer's relevance score, by relay device (CAN-9803). */
+let relevanceAnswer: (relayDeviceId: string) => Promise<number | null>;
+let relevanceAsks: { relayDeviceId: string; text: string }[] = [];
+/** The channel's ambient reply budget as the topic triage reads it (CAN-9803). */
+let budgetAnswer: () => Promise<{
+  channelFull: boolean;
+  ownersFull: ReadonlySet<string>;
+}>;
+let budgetReads: string[][] = [];
+/** How many topic posts went to triage in the hour (CAN-9803). */
+let loadAnswer: () => Promise<{
+  channel: number;
+  people: ReadonlyMap<string, number>;
+}>;
 let eligibilityReads: {
   key: SlackConversationKey;
   message: SlackFollowUpMessage;
@@ -195,6 +247,34 @@ let stopWrites: {
   now: Date;
 }[] = [];
 let stopAnswer: () => Promise<void>;
+let ambientReads: SlackAmbientMessage[] = [];
+let ambientAnswer: () => Promise<boolean>;
+let userInfoReads: string[] = [];
+let userInfoAnswer: () => SlackApiResult;
+// CAN-9802: the cached member lists, Slack's member pages and the owner
+// rewrites.
+let memberLists: Map<
+  string,
+  { fresh: boolean; cooling?: boolean; leased?: boolean; members: Set<string> }
+>;
+let fillReleases: SlackConversationRef[];
+let fillFailures: SlackConversationRef[];
+let memberReads: { ref: SlackConversationRef; userIds: readonly string[] }[];
+let memberPages: SlackApiResult[];
+let memberCalls: { channel: string; limit: number; cursor?: string }[];
+let fillCommits: { ref: SlackConversationRef; members: readonly string[] }[];
+let commitAnswer: () => 'committed' | 'changed';
+let ownerWrites: { eventId: string; token: string; userId: string }[];
+let ownerLost = false;
+/** Another worker holds the fill lease. */
+let fillBusy = false;
+/** How long each `conversations.members` call takes on the fake clock. */
+let memberCallMs = 0;
+const FILL_STARTED = new Date('2026-11-24T11:59:00.000Z');
+const MEMBER: SlackApiResult = {
+  ok: true,
+  body: { user: { is_restricted: false, is_ultra_restricted: false } },
+};
 
 const keyOf = (row: SlackEventKey): string =>
   [row.teamId, row.appId, row.eventId].join('/');
@@ -214,6 +294,10 @@ function rowFixture(overrides: Partial<Row> = {}): Row {
     enterpriseId: null,
     messageTs: MESSAGE_TS,
     threadTs: MESSAGE_TS,
+    owner: null,
+    ownerCandidates: [],
+    ownerCandidateWeights: [],
+    ownerSettledAt: null,
     textEnc: `enc:<@${BOT}> ${TEXT}`,
     keyVersion: 'v1',
     fileCount: 0,
@@ -280,6 +364,21 @@ const eventStore: SlackDispatchEventStore = {
     ) {
       row.statusPostedAt = null;
     }
+  },
+  setOwner: async (key, token, owner) => {
+    const row = find(key);
+    if (
+      ownerLost ||
+      !row ||
+      row.claimToken !== token ||
+      row.dispatchSendStartedAt
+    ) {
+      return 'claim_lost';
+    }
+    ownerWrites.push({ eventId: key.eventId, token, userId: owner.userId });
+    row.owner = owner;
+    row.ownerSettledAt = new Date(clock);
+    return 'ok';
   },
   complete: async (key, token, outcome, now) => {
     if ((failNext.complete ?? 0) > 0) {
@@ -420,9 +519,72 @@ const deps = (): SlackDispatchDeps => ({
       eligibilityReads.push({ key, message });
       return eligibleAnswer();
     },
+    isAmbientEligible: async (message) => {
+      ambientReads.push(message);
+      return ambientAnswer();
+    },
+    ambientBudget: async (_channel, owners) => {
+      budgetReads.push([...owners]);
+      return budgetAnswer();
+    },
+    topicTriageLoad: async () => loadAnswer(),
     stopConversation: async (key, beforeMessageTs, now) => {
       stopWrites.push({ key, beforeMessageTs, now });
       return stopAnswer();
+    },
+  },
+  members: {
+    readMembers: async (ref, userIds, maxAgeMs, failureCooldownMs) => {
+      expect(maxAgeMs).toBe(SLACK_MEMBER_LIST_MAX_AGE_MS);
+      expect(failureCooldownMs).toBe(SLACK_MEMBER_FILL_COOLDOWN_MS);
+      memberReads.push({ ref, userIds });
+      const list = memberLists.get(ref.channelId);
+      if (list?.fresh === true) {
+        return {
+          kind: 'fresh',
+          members: new Set(userIds.filter((id) => list.members.has(id))),
+        };
+      }
+      return list?.cooling === true ? { kind: 'cooling' } : { kind: 'stale' };
+    },
+    markFillFailed: async (ref, startedAt) => {
+      expect(startedAt).toEqual(FILL_STARTED);
+      fillFailures.push(ref);
+      const list = memberLists.get(ref.channelId);
+      if (list !== undefined) {
+        list.cooling = true;
+        list.leased = false;
+      }
+    },
+    releaseFill: async (ref, startedAt) => {
+      expect(startedAt).toEqual(FILL_STARTED);
+      fillReleases.push(ref);
+      const list = memberLists.get(ref.channelId);
+      if (list !== undefined) list.leased = false;
+    },
+    beginFill: async (ref) => {
+      // One fill per list at a time, as the store's lease holds it.
+      const list = memberLists.get(ref.channelId) ?? {
+        fresh: false,
+        members: new Set<string>(),
+      };
+      if (fillBusy || list.leased === true) return null;
+      memberLists.set(ref.channelId, { ...list, leased: true });
+      return FILL_STARTED;
+    },
+    commitFill: async (ref, startedAt, members) => {
+      expect(startedAt).toEqual(FILL_STARTED);
+      const answer = commitAnswer();
+      const held = memberLists.get(ref.channelId);
+      if (held !== undefined) held.leased = false;
+      if (answer === 'committed') {
+        fillCommits.push({ ref, members });
+        memberLists.set(ref.channelId, {
+          fresh: true,
+          members: new Set(members),
+        });
+      }
+      return answer;
     },
   },
   resolve: async (input) => {
@@ -447,6 +609,10 @@ const deps = (): SlackDispatchDeps => ({
         turnStatus: () => Promise.reject(new Error('unused')),
         readReply: () => Promise.reject(new Error('unused')),
         readFollowing: () => Promise.reject(new Error('unused')),
+        scoreRelevance: async (text) => {
+          relevanceAsks.push({ relayDeviceId: input.relayDeviceId, text });
+          return relevanceAnswer(input.relayDeviceId);
+        },
       },
       release: () => {
         releases += 1;
@@ -467,6 +633,15 @@ const deps = (): SlackDispatchDeps => ({
     addReaction: async (token, target) => {
       posts.push({ method: 'addReaction', token, args: { ...target } });
       return slackResult('addReaction');
+    },
+    userInfo: async (_token, user) => {
+      userInfoReads.push(user);
+      return userInfoAnswer();
+    },
+    conversationMembers: async (_token, page) => {
+      memberCalls.push({ ...page });
+      clock += memberCallMs;
+      return memberPages.shift() ?? { ok: false, error: 'unexpected_call' };
     },
     setAgentSessionStatus: async (token, target) => {
       posts.push({ method: 'setStatus', token, args: { ...target } });
@@ -496,6 +671,7 @@ const deps = (): SlackDispatchDeps => ({
   },
   now: () => new Date(clock),
   sleep: async (ms, signal) => {
+    if (sleepImpl !== null) return sleepImpl(ms, signal);
     if (signal.aborted) return;
     clock += ms;
     onSleep?.();
@@ -573,14 +749,36 @@ beforeEach(() => {
   botTokenAnswer = async () => ({
     botToken: BOT_TOKEN,
     botUserId: BOT,
-    scopes: [],
+    scopes: ['users:read'],
   });
   failNext = {};
   onSleep = null;
+  sleepImpl = null;
+  relevanceAnswer = () => Promise.reject(new Error('unused'));
+  relevanceAsks = [];
+  budgetAnswer = async () => ({ channelFull: false, ownersFull: new Set() });
+  budgetReads = [];
+  loadAnswer = async () => ({ channel: 1, people: new Map() });
   eligibilityReads = [];
   eligibleAnswer = async () => true;
   stopWrites = [];
   stopAnswer = async () => undefined;
+  ambientReads = [];
+  ambientAnswer = async () => true;
+  userInfoReads = [];
+  userInfoAnswer = () => MEMBER;
+  memberLists = new Map();
+  fillFailures = [];
+  fillReleases = [];
+  memberReads = [];
+  memberPages = [];
+  memberCalls = [];
+  fillCommits = [];
+  commitAnswer = () => 'committed';
+  ownerWrites = [];
+  ownerLost = false;
+  fillBusy = false;
+  memberCallMs = 0;
   logs.length = 0;
 });
 
@@ -1081,6 +1279,9 @@ describe('the refusal contract', () => {
       'thread_just_closed',
     );
     expect(classifySlackSendRefusal(THREAD_TOO_LONG)).toBe('thread_too_long');
+    expect(classifySlackSendRefusal(AMBIENT_UNAVAILABLE)).toBe(
+      'ambient_unavailable',
+    );
     expect(classifySlackSendRefusal(UNKNOWN_REFUSAL)).toBe('other');
     expect(classifySlackSendRefusal(undefined)).toBe('other');
   });
@@ -1594,8 +1795,9 @@ describe('thread follow-ups', () => {
         chatId: slackTabChatId(conversation),
       }),
     ]);
-    expect(reactions().map((post) => post.args.name)).toEqual(['eyes']);
-    // CAN-8124: a follow-up keeps the quiet 👀 and never sets the status.
+    // CAN-9846: a follow-up gets no 👀 at handoff and never the status (CAN-8124);
+    // the reply worker adds 👀 only once its turn decided to reply.
+    expect(reactions()).toEqual([]);
     expect(statuses()).toEqual([]);
     expect(outcomeOf()).toBe('dispatched');
   });
@@ -1636,6 +1838,8 @@ describe('thread follow-ups', () => {
     await deliver();
     expect(eligibilityReads).toEqual([]);
     expect(sends).toHaveLength(1);
+    // A resend's handoff adds no 👀 either (CAN-9846).
+    expect(reactions()).toEqual([]);
     expect(outcomeOf()).toBe('dispatched');
   });
 
@@ -1763,6 +1967,580 @@ describe('thread follow-ups', () => {
     expect(logs.map((line) => line.message)).toContain(
       'slack_dispatch.event_type_mismatch',
     );
+  });
+});
+
+describe('ambient messages (CAN-9801)', () => {
+  // Carol (SENDER) wrote in a thread Aaron's agent replied in.
+  const OWNER = 'U0OWNER001';
+  const OWNER_TEAM = 'T0OWNTEAM1';
+  const REPLY_TS = '1732450100.000200';
+  const ambient = (overrides: Partial<Row> = {}): Row =>
+    rowFixture({
+      eventType: 'ambient',
+      messageTs: REPLY_TS,
+      threadTs: THREAD_TS,
+      owner: { userId: OWNER, teamId: OWNER_TEAM },
+      textEnc: `enc:${TEXT}`,
+      ...overrides,
+    });
+  const deliverAmbient = (): Promise<'ack' | 'nack'> =>
+    handleSlackDispatchJob(
+      { ...jobFor(rows[0] ?? ambient()), eventType: 'ambient' },
+      { deliveryAttempt: 1, signal: new AbortController().signal },
+      deps(),
+    );
+
+  afterEach(() => {
+    const recorded = inspect(logs, { depth: 8 });
+    for (const sentinel of [OWNER, OWNER_TEAM, REPLY_TS]) {
+      expect(recorded).not.toContain(sentinel);
+    }
+  });
+
+  it("resolves the owner, never the sender, and sends to the owner's tab as an ambient turn", async () => {
+    rows = [ambient()];
+    expect(await deliverAmbient()).toBe('ack');
+    expect(resolverInputs).toEqual([
+      expect.objectContaining({ slackUserId: OWNER, userTeamId: OWNER_TEAM }),
+    ]);
+    expect(ambientReads).toEqual([
+      {
+        teamId: TEAM,
+        appId: APP,
+        channelId: CHANNEL,
+        threadTs: THREAD_TS,
+        eventId: 'Ev0000000001',
+        messageTs: REPLY_TS,
+        // The sender, so their own later messages never read as an answer
+        // (CAN-9835).
+        senderUserId: SENDER,
+      },
+    ]);
+    // One conversation per owner per thread: the owner's own tab.
+    const ownerTab = slackTabChatId({
+      teamId: TEAM,
+      channelId: CHANNEL,
+      threadTs: THREAD_TS,
+      senderUserId: OWNER,
+    });
+    expect(sends).toEqual([
+      expect.objectContaining({
+        chatId: ownerTab,
+        text: slackAmbientText(TEXT),
+        turn: 'ambient',
+      }),
+    ]);
+    // The computer reads the turn's restriction from its message ID.
+    expect(sends[0]?.userMessageId).toBe(
+      `ambient-${slackUserMessageId({ teamId: TEAM, channelId: CHANNEL, messageTs: REPLY_TS })}`,
+    );
+    expect(sends[0]?.userMessageId).toMatch(ID_PATTERN);
+    expect(SLACK_AMBIENT_NOTE).toContain(SLACK_NO_REPLY_MARKER);
+    expect(mappings).toEqual([
+      expect.objectContaining({ source: 'ambient', chatId: ownerTab }),
+    ]);
+    // Silent until it has something useful: no 👀 and no status.
+    expect(posts).toEqual([]);
+    expect(replyJobs).toHaveLength(1);
+    expect(outcomeOf()).toBe('dispatched');
+  });
+
+  it('a mention or follow-up is never sent as an ambient turn', async () => {
+    await deliver();
+    expect(sends[0]?.turn).toBeUndefined();
+    expect(ambientReads).toEqual([]);
+  });
+
+  it('an ambient message that lost its claim, was stopped or answered never resolves or sends', async () => {
+    rows = [ambient()];
+    ambientAnswer = async () => false;
+    expect(await deliverAmbient()).toBe('ack');
+    expect(outcomeOf()).toBe('ambient_ineligible');
+    expect(resolverInputs).toEqual([]);
+    expect(sends).toEqual([]);
+    expect(posts).toEqual([]);
+  });
+
+  it("tells the sender nothing about the owner's computer: offline, refused, stale, outdated or given up", async () => {
+    const cases: [string, () => void][] = [
+      ['offline', () => (resolveAnswer = () => linked({ online: false }))],
+      [
+        'refused:not_linked',
+        () => (resolveAnswer = () => ({ ok: false, reason: 'not_linked' })),
+      ],
+      [
+        'stale',
+        () => {
+          clock = START + SLACK_DISPATCH_STALE_AFTER_MS + 1;
+        },
+      ],
+      [
+        'refused:desktop_gate_off',
+        () =>
+          (sendAnswer = async (message) => ({
+            commandId: message.commandId,
+            revision: 1,
+            outcome: 'rejected',
+            reason: GATE_OFF,
+          })),
+      ],
+      [
+        'refused:ambient_unavailable',
+        () =>
+          (sendAnswer = async (message) => ({
+            commandId: message.commandId,
+            revision: 1,
+            outcome: 'rejected',
+            reason: AMBIENT_UNAVAILABLE,
+          })),
+      ],
+    ];
+    for (const [outcome, arrange] of cases) {
+      clock = START;
+      rows = [ambient()];
+      resolveAnswer = () => linked();
+      sendAnswer = dedupingComputer();
+      arrange();
+      expect(await deliverAmbient()).toBe('ack');
+      expect([outcome, outcomeOf()]).toEqual([outcome, outcome]);
+    }
+    // The final attempt of a send that never settles gives up silently.
+    clock = START;
+    rows = [ambient()];
+    sendAnswer = async () => {
+      throw new Error('relay down');
+    };
+    expect(
+      await handleSlackDispatchJob(
+        { ...jobFor(rows[0] ?? ambient()), eventType: 'ambient' },
+        { deliveryAttempt: 5, signal: new AbortController().signal },
+        deps(),
+      ),
+    ).toBe('ack');
+    expect(outcomeOf()).toBe('failed');
+    expect(posts).toEqual([]);
+    expect(notices.size).toBe(0);
+  });
+
+  it('a guest, a bot or a sender whose lookup fails never reaches the owner, silently', async () => {
+    const answers: SlackApiResult[] = [
+      {
+        ok: true,
+        body: { user: { is_restricted: true, is_ultra_restricted: false } },
+      },
+      {
+        ok: true,
+        body: { user: { is_restricted: false, is_ultra_restricted: true } },
+      },
+      {
+        ok: true,
+        body: {
+          user: {
+            is_restricted: false,
+            is_ultra_restricted: false,
+            is_bot: true,
+          },
+        },
+      },
+      { ok: true, body: { user: {} } },
+      { ok: false, error: 'user_not_found' },
+    ];
+    for (const answer of answers) {
+      rows = [ambient()];
+      userInfoAnswer = () => answer;
+      expect(await deliverAmbient()).toBe('ack');
+      expect(outcomeOf()).toBe('ambient_ineligible');
+    }
+    expect(userInfoReads.every((user) => user === SENDER)).toBe(true);
+    expect(resolverInputs).toEqual([]);
+    expect(sends).toEqual([]);
+    expect(posts).toEqual([]);
+  });
+
+  it('an ambient send an older desktop refuses ends silently and logs at info, not error (CAN-9801)', async () => {
+    rows = [ambient()];
+    resolveAnswer = () => linked();
+    sendAnswer = async (message) => ({
+      commandId: message.commandId,
+      revision: 1,
+      outcome: 'rejected',
+      reason: UNKNOWN_REFUSAL,
+    });
+    expect(await deliverAmbient()).toBe('ack');
+    const logged = logs.filter(
+      (entry) => entry.message === 'slack_dispatch.send_rejected',
+    );
+    expect(logged.map((entry) => entry.level)).toEqual(['info']);
+    expect(logged[0]?.meta).toMatchObject({ refusal: 'other' });
+    expect(posts).toEqual([]);
+  });
+
+  it('an install without users:read drops every ambient message without a lookup, and says so in the log', async () => {
+    botTokenAnswer = async () => ({
+      botToken: BOT_TOKEN,
+      botUserId: BOT,
+      scopes: ['chat:write'],
+    });
+    rows = [ambient()];
+    expect(await deliverAmbient()).toBe('ack');
+    expect(outcomeOf()).toBe('ambient_ineligible');
+    expect(userInfoReads).toEqual([]);
+    expect(resolverInputs).toEqual([]);
+    expect(sends).toEqual([]);
+    expect(posts).toEqual([]);
+    expect(
+      logs.filter(
+        (entry) => entry.message === 'slack.ambient.users_read_missing',
+      ),
+    ).toEqual([
+      {
+        level: 'warn',
+        message: 'slack.ambient.users_read_missing',
+        meta: undefined,
+      },
+    ]);
+  });
+
+  it('an ambient message that is empty after preparing completes with no greeting', async () => {
+    rows = [ambient({ textEnc: `enc:<@${BOT}>` })];
+    await deliverAmbient();
+    expect(outcomeOf()).toBe('ambient_ineligible');
+    expect(posts).toEqual([]);
+    expect(sends).toEqual([]);
+  });
+});
+
+describe('tagged messages (CAN-9802)', () => {
+  // Carol (SENDER) posts "@Aaron is staging down?" at the top level; Bea is
+  // tagged too, and isn't in the channel.
+  const AARON = 'U0AARON001';
+  const BEA = 'U0BEA00001';
+  const DANA = 'U0DANA0001';
+  const REPLY_TS = '1732450200.000300';
+  const SCOPED = ['users:read', 'channels:read', 'groups:read'];
+  const QUESTION = `<@${AARON}> is staging down?`;
+  const tagged = (overrides: Partial<Row> = {}): Row =>
+    rowFixture({
+      eventType: 'tagged',
+      owner: { userId: AARON, teamId: TEAM },
+      ownerCandidates: [AARON],
+      textEnc: `enc:${QUESTION}`,
+      ...overrides,
+    });
+  const deliverTagged = (attempt = 1): Promise<'ack' | 'nack'> =>
+    handleSlackDispatchJob(
+      { ...jobFor(rows[0] ?? tagged()), eventType: 'tagged' },
+      { deliveryAttempt: attempt, signal: new AbortController().signal },
+      deps(),
+    );
+  const page = (members: string[], next = ''): SlackApiResult => ({
+    ok: true,
+    body: { members, response_metadata: { next_cursor: next } },
+  });
+  const tabOf = (owner: string): string =>
+    slackTabChatId({
+      teamId: TEAM,
+      channelId: CHANNEL,
+      threadTs: MESSAGE_TS,
+      senderUserId: owner,
+    });
+  const ref = { teamId: TEAM, appId: APP, channelId: CHANNEL };
+
+  beforeEach(() => {
+    botTokenAnswer = async () => ({
+      botToken: BOT_TOKEN,
+      botUserId: BOT,
+      scopes: SCOPED,
+    });
+  });
+
+  afterEach(() => {
+    const recorded = inspect(logs, { depth: 8 });
+    for (const sentinel of [AARON, BEA, DANA, MESSAGE_TS]) {
+      expect(recorded).not.toContain(sentinel);
+    }
+  });
+
+  it("a top-level post tagging Aaron, a member, goes to Aaron's tab as an ambient turn, in a thread under the post", async () => {
+    rows = [tagged()];
+    memberPages = [page([DANA, AARON], 'cursor-2'), page([BEA])];
+    expect(await deliverTagged()).toBe('ack');
+    // The whole list, page by page, then committed.
+    expect(memberCalls).toEqual([
+      { channel: CHANNEL, limit: SLACK_MEMBER_PAGE_LIMIT },
+      { channel: CHANNEL, limit: SLACK_MEMBER_PAGE_LIMIT, cursor: 'cursor-2' },
+    ]);
+    expect(fillCommits).toEqual([{ ref, members: [DANA, AARON, BEA] }]);
+    expect(resolverInputs).toEqual([
+      expect.objectContaining({ slackUserId: AARON, userTeamId: TEAM }),
+    ]);
+    expect(sends).toEqual([
+      expect.objectContaining({
+        chatId: tabOf(AARON),
+        text: slackTaggedText(QUESTION),
+        turn: 'ambient',
+      }),
+    ]);
+    expect(sends[0]?.userMessageId).toBe(
+      `ambient-${slackUserMessageId({ teamId: TEAM, channelId: CHANNEL, messageTs: MESSAGE_TS })}`,
+    );
+    // The reply job reads the post's own ts as its thread.
+    expect(mappings).toEqual([
+      expect.objectContaining({
+        source: 'ambient',
+        chatId: tabOf(AARON),
+        threadTs: MESSAGE_TS,
+      }),
+    ]);
+    expect(ownerWrites).toEqual([]);
+    expect(posts).toEqual([]);
+    expect(replyJobs).toHaveLength(1);
+    expect(outcomeOf()).toBe('dispatched');
+  });
+
+  it("the same post in a private channel Aaron isn't in reaches nobody, silently", async () => {
+    rows = [tagged()];
+    memberPages = [page([DANA, BEA])];
+    expect(await deliverTagged()).toBe('ack');
+    expect(outcomeOf()).toBe('ambient_ineligible');
+    expect(resolverInputs).toEqual([]);
+    expect(opens).toEqual([]);
+    expect(sends).toEqual([]);
+    expect(posts).toEqual([]);
+  });
+
+  it('goes to the first tagged linked person who is a member, rewriting the owner under the claim', async () => {
+    rows = [
+      tagged({
+        owner: { userId: BEA, teamId: TEAM },
+        ownerCandidates: [BEA, AARON],
+        textEnc: `enc:<@${BEA}> <@${AARON}> is staging down?`,
+      }),
+    ];
+    memberLists.set(CHANNEL, { fresh: true, members: new Set([AARON]) });
+    expect(await deliverTagged()).toBe('ack');
+    expect(memberReads).toEqual([{ ref, userIds: [BEA, AARON] }]);
+    expect(memberCalls).toEqual([]);
+    expect(ownerWrites).toEqual([
+      {
+        eventId: 'Ev0000000001',
+        token: '00000000-0000-4000-8000-000000000001',
+        userId: AARON,
+      },
+    ]);
+    expect(rows[0]?.owner).toEqual({ userId: AARON, teamId: TEAM });
+    expect(resolverInputs).toEqual([
+      expect.objectContaining({ slackUserId: AARON }),
+    ]);
+    expect(sends.map((sent) => sent.chatId)).toEqual([tabOf(AARON)]);
+  });
+
+  it('a fresh cached list answers without Slack; a missing or stale one is filled first', async () => {
+    memberLists.set(CHANNEL, { fresh: true, members: new Set([AARON]) });
+    rows = [tagged()];
+    await deliverTagged();
+    expect(memberCalls).toEqual([]);
+    expect(outcomeOf()).toBe('dispatched');
+    memberLists.set(CHANNEL, { fresh: false, members: new Set([AARON]) });
+    memberPages = [page([DANA])];
+    rows = [tagged({ eventId: 'Ev0000000002', messageTs: REPLY_TS })];
+    await deliverTagged();
+    expect(memberCalls).toHaveLength(1);
+    // Aaron left since the last fill: the new list doesn't have him.
+    expect(outcomeOf()).toBe('ambient_ineligible');
+  });
+
+  it('a fill that fails, runs past its page cap or its deadline finds nobody (fail closed)', async () => {
+    const cases: [string, () => void][] = [
+      [
+        'slack_error',
+        () => (memberPages = [{ ok: false, error: 'channel_not_found' }]),
+      ],
+      [
+        'too_slow',
+        () => {
+          // Each page takes 15 seconds: the third would start past 40.
+          memberCallMs = 15_000;
+          memberPages = Array.from({ length: 5 }, () => page([], 'more'));
+        },
+      ],
+      ['malformed', () => (memberPages = [{ ok: true, body: {} }])],
+      [
+        'too_large',
+        () =>
+          (memberPages = Array.from({ length: SLACK_MEMBER_MAX_PAGES }, () =>
+            page([AARON], 'more'),
+          )),
+      ],
+    ];
+    for (const [failure, arrange] of cases) {
+      memberLists = new Map();
+      memberCalls = [];
+      memberCallMs = 0;
+      clock = START;
+      logs.length = 0;
+      rows = [tagged()];
+      arrange();
+      expect(await deliverTagged()).toBe('ack');
+      expect([failure, outcomeOf()]).toEqual([failure, 'ambient_ineligible']);
+      expect(
+        logs.filter(
+          (line) => line.message === 'slack.tagged.members_unavailable',
+        ),
+      ).toEqual([
+        {
+          level: 'warn',
+          message: 'slack.tagged.members_unavailable',
+          meta: { teamId: TEAM, appId: APP, eventId: 'Ev0000000001', failure },
+        },
+      ]);
+    }
+    expect(fillCommits).toEqual([]);
+    // Each starts the cooldown.
+    expect(fillFailures).toHaveLength(4);
+    expect(resolverInputs).toEqual([]);
+    expect(sends).toEqual([]);
+    expect(posts).toEqual([]);
+  });
+
+  it('a fill a leave or newer fill overtook, or one another worker runs, retries the message without cooling the channel', async () => {
+    rows = [tagged()];
+    memberPages = [page([AARON])];
+    commitAnswer = () => 'changed';
+    expect(await deliverTagged()).toBe('nack');
+    fillBusy = true;
+    expect(await deliverTagged(2)).toBe('nack');
+    expect(memberCalls).toHaveLength(1);
+    fillBusy = false;
+    commitAnswer = () => 'committed';
+    memberPages = [page([AARON])];
+    expect(await deliverTagged(3)).toBe('ack');
+    expect(outcomeOf()).toBe('dispatched');
+    expect(fillFailures).toEqual([]);
+    expect(
+      logs
+        .filter((line) => line.message === 'slack.tagged.members_unavailable')
+        .map((line) => (line.meta as { failure?: unknown }).failure),
+    ).toEqual(['changed', 'busy']);
+  });
+
+  it('a tagged row without candidates never reaches anyone', async () => {
+    rows = [tagged({ ownerCandidates: [] })];
+    expect(await deliverTagged()).toBe('ack');
+    expect(outcomeOf()).toBe('ambient_ineligible');
+    expect(memberReads).toEqual([]);
+    expect(resolverInputs).toEqual([]);
+    expect(sends).toEqual([]);
+  });
+
+  it('a transient Slack error retries the message without cooling the channel, and the last attempt ends silently', async () => {
+    rows = [tagged()];
+    memberPages = [{ ok: false, error: 'ratelimited' }];
+    expect(await deliverTagged()).toBe('nack');
+    expect(outcomeOf()).toBeNull();
+    expect(fillFailures).toEqual([]);
+    // The lease is given back, so the retry fills at once.
+    expect(fillReleases).toEqual([ref]);
+    // The retry fills the list and sends.
+    memberPages = [page([AARON])];
+    expect(await deliverTagged(2)).toBe('ack');
+    expect(outcomeOf()).toBe('dispatched');
+    expect(sends.map((sent) => sent.chatId)).toEqual([tabOf(AARON)]);
+    // On the final attempt a transient error ends as any silent ambient
+    // exit, with nothing posted.
+    rows = [tagged({ eventId: 'Ev0000000002', messageTs: REPLY_TS })];
+    memberLists = new Map();
+    memberPages = [{ ok: false, error: 'request_failed' }];
+    expect(await deliverTagged(5)).toBe('ack');
+    expect(outcomeOf()).toBe('ambient_ineligible');
+    expect(sends).toHaveLength(1);
+    expect(posts).toEqual([]);
+  });
+
+  it('a failed fill holds off the next one for the cooldown: nobody is found, with no Slack call', async () => {
+    rows = [tagged()];
+    memberPages = [{ ok: false, error: 'missing_scope' }];
+    await deliverTagged();
+    expect(memberCalls).toHaveLength(1);
+    expect(fillFailures).toEqual([ref]);
+    rows = [tagged({ eventId: 'Ev0000000002', messageTs: REPLY_TS })];
+    memberPages = [page([AARON])];
+    expect(await deliverTagged()).toBe('ack');
+    expect(memberCalls).toHaveLength(1);
+    expect(outcomeOf()).toBe('ambient_ineligible');
+    expect(
+      logs
+        .filter((line) => line.message === 'slack.tagged.members_unavailable')
+        .map((line) => (line.meta as { failure?: unknown }).failure),
+    ).toEqual(['slack_error', 'cooling']);
+    expect(sends).toEqual([]);
+  });
+
+  it('an install without channels:read and groups:read reaches nobody, with no Slack call', async () => {
+    botTokenAnswer = async () => ({
+      botToken: BOT_TOKEN,
+      botUserId: BOT,
+      scopes: ['users:read', 'channels:read'],
+    });
+    rows = [tagged()];
+    expect(await deliverTagged()).toBe('ack');
+    expect(outcomeOf()).toBe('ambient_ineligible');
+    expect(memberReads).toEqual([]);
+    expect(memberCalls).toEqual([]);
+    expect(sends).toEqual([]);
+    expect(
+      logs.filter(
+        (line) => line.message === 'slack.tagged.membership_scopes_missing',
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("a guest's tag, a stopped thread or a lost claim never reaches anyone, before any member read", async () => {
+    rows = [tagged()];
+    userInfoAnswer = () => ({
+      ok: true,
+      body: { user: { is_restricted: true, is_ultra_restricted: false } },
+    });
+    await deliverTagged();
+    expect(outcomeOf()).toBe('ambient_ineligible');
+    userInfoAnswer = () => MEMBER;
+    ambientAnswer = async () => false;
+    rows = [tagged()];
+    await deliverTagged();
+    expect(outcomeOf()).toBe('ambient_ineligible');
+    expect(memberReads).toEqual([]);
+    expect(sends).toEqual([]);
+  });
+
+  it('a send that already started keeps the owner written before it, with no member read', async () => {
+    rows = [
+      tagged({
+        owner: { userId: AARON, teamId: TEAM },
+        ownerCandidates: [BEA, AARON],
+        dispatchSendStartedAt: new Date(START),
+      }),
+    ];
+    expect(await deliverTagged()).toBe('ack');
+    expect(memberReads).toEqual([]);
+    expect(ownerWrites).toEqual([]);
+    expect(sends.map((sent) => sent.chatId)).toEqual([tabOf(AARON)]);
+  });
+
+  it('an owner rewrite that finds the claim gone sends nothing and retries', async () => {
+    rows = [
+      tagged({
+        owner: { userId: BEA, teamId: TEAM },
+        ownerCandidates: [BEA, AARON],
+      }),
+    ];
+    memberLists.set(CHANNEL, { fresh: true, members: new Set([AARON]) });
+    // Another copy took over the row before the write.
+    ownerLost = true;
+    expect(await deliverTagged()).toBe('nack');
+    expect(ownerWrites).toEqual([]);
+    expect(rows[0]?.owner).toEqual({ userId: BEA, teamId: TEAM });
+    expect(sends).toEqual([]);
   });
 });
 
@@ -2143,5 +2921,362 @@ describe('constants and outcomes', () => {
     for (const outcome of slackDispatchOutcomes()) {
       expect(outcome.length).toBeLessThanOrEqual(48);
     }
+  });
+});
+
+describe('topic posts (CAN-9803)', () => {
+  // Carol (SENDER) asks at the top level, tagging nobody, about Aaron's open
+  // pull request. The prefilter matched Aaron, Bea, Dee, Eve and Fay, best
+  // first.
+  const AARON = 'U0AARON001';
+  const BEA = 'U0BEA00001';
+  const DEE = 'U0DEE00001';
+  const EVE = 'U0EVE00001';
+  const FAY = 'U0FAY00001';
+  const SCOPED = ['users:read', 'channels:read', 'groups:read'];
+  const QUESTION = 'anyone know why #12544 is red on main?';
+  const topicRow = (overrides: Partial<Row> = {}): Row =>
+    rowFixture({
+      eventType: 'topic',
+      owner: { userId: AARON, teamId: TEAM },
+      ownerCandidates: [AARON],
+      ownerCandidateWeights: [1.6],
+      textEnc: `enc:${QUESTION}`,
+      ...overrides,
+    });
+  const deliverTopic = (): Promise<'ack' | 'nack'> =>
+    handleSlackDispatchJob(
+      { ...jobFor(rows[0] ?? topicRow()), eventType: 'topic' },
+      { deliveryAttempt: 1, signal: new AbortController().signal },
+      deps(),
+    );
+  const tabOf = (owner: string): string =>
+    slackTabChatId({
+      teamId: TEAM,
+      channelId: CHANNEL,
+      threadTs: MESSAGE_TS,
+      senderUserId: owner,
+    });
+  /** Each person's own computer, online unless listed. */
+  const computers = (offline: readonly string[] = []): void => {
+    resolveAnswer = (input) => ({
+      ...linked({ online: !offline.includes(input.slackUserId) }),
+      desktop: {
+        remoteId: `remote-${input.slackUserId}`,
+        relayDeviceId: `relay-${input.slackUserId}`,
+        name: COMPUTER,
+        online: !offline.includes(input.slackUserId),
+      },
+    });
+  };
+  const scores = (byPerson: Record<string, number | null>): void => {
+    relevanceAnswer = async (relayDeviceId) =>
+      byPerson[relayDeviceId.replace(/^relay-/, '')] ?? null;
+  };
+  /** The window never ends on its own: it closes when every answer is in. */
+  let windowEnds: (() => void)[] = [];
+  const triageLogs = (): unknown[] =>
+    logs
+      .filter((line) => line.message === 'slack.topic.triage')
+      .map((line) => line.meta);
+
+  beforeEach(() => {
+    botTokenAnswer = async () => ({
+      botToken: BOT_TOKEN,
+      botUserId: BOT,
+      scopes: SCOPED,
+    });
+    windowEnds = [];
+    sleepImpl = (_ms, signal) =>
+      new Promise<void>((resolve) => {
+        if (signal.aborted) return resolve();
+        signal.addEventListener('abort', () => resolve(), { once: true });
+        windowEnds.push(resolve);
+      });
+    computers();
+  });
+
+  afterEach(() => {
+    // Counts and timings only: never a person, the post, the channel or ts.
+    const recorded = inspect(logs, { depth: 8 });
+    for (const sentinel of [
+      AARON,
+      BEA,
+      DEE,
+      EVE,
+      FAY,
+      QUESTION,
+      '#12544',
+      MESSAGE_TS,
+    ]) {
+      expect(recorded).not.toContain(sentinel);
+    }
+  });
+
+  it("a top-level post naming Aaron's open pull request gets one reply, from Aaron's agent, in a thread under the post", async () => {
+    rows = [topicRow()];
+    memberLists.set(CHANNEL, { fresh: true, members: new Set([AARON]) });
+    scores({ [AARON]: 88 });
+    expect(await deliverTopic()).toBe('ack');
+    // Asked once for a score, with the post as data, then sent once.
+    expect(relevanceAsks).toEqual([
+      { relayDeviceId: `relay-${AARON}`, text: QUESTION },
+    ]);
+    expect(sends).toEqual([
+      expect.objectContaining({
+        chatId: tabOf(AARON),
+        text: slackTopicText(QUESTION),
+        turn: 'ambient',
+      }),
+    ]);
+    expect(sends[0]?.userMessageId).toBe(
+      `ambient-${slackUserMessageId({ teamId: TEAM, channelId: CHANNEL, messageTs: MESSAGE_TS })}`,
+    );
+    expect(mappings).toEqual([
+      expect.objectContaining({
+        source: 'ambient',
+        chatId: tabOf(AARON),
+        threadTs: MESSAGE_TS,
+      }),
+    ]);
+    // Nothing is posted to the sender: only the reply, later.
+    expect(posts).toEqual([]);
+    // The winner is written even when the endpoint already named them, so
+    // a retry keeps it.
+    expect(ownerWrites).toEqual([expect.objectContaining({ userId: AARON })]);
+    expect(triageLogs()).toEqual([
+      expect.objectContaining({
+        candidates: 1,
+        contacted: 1,
+        answered: 1,
+        granted: true,
+      }),
+    ]);
+    expect(outcomeOf()).toBe('dispatched');
+  });
+
+  it('a post matching five people reaches at most three computers and gets at most one reply', async () => {
+    rows = [
+      topicRow({
+        ownerCandidates: [AARON, BEA, DEE, EVE, FAY],
+        ownerCandidateWeights: [1.6, 1.3, 1, 1, 1],
+      }),
+    ];
+    memberLists.set(CHANNEL, {
+      fresh: true,
+      members: new Set([AARON, BEA, DEE, EVE, FAY]),
+    });
+    // Aaron's computer is offline: the next three are asked.
+    computers([AARON]);
+    scores({ [BEA]: 72, [DEE]: 91, [EVE]: 64, [FAY]: 99 });
+    expect(await deliverTopic()).toBe('ack');
+    expect(relevanceAsks.map((ask) => ask.relayDeviceId).sort()).toEqual([
+      `relay-${BEA}`,
+      `relay-${DEE}`,
+      `relay-${EVE}`,
+    ]);
+    // Dee scored highest: the owner is rewritten under the claim.
+    expect(ownerWrites).toEqual([expect.objectContaining({ userId: DEE })]);
+    expect(sends.map((sent) => sent.chatId)).toEqual([tabOf(DEE)]);
+    expect(triageLogs()).toEqual([
+      expect.objectContaining({
+        candidates: 5,
+        contacted: 3,
+        answered: 3,
+        granted: true,
+      }),
+    ]);
+  });
+
+  it('a retry after the competition keeps its winner and asks nobody again', async () => {
+    rows = [
+      topicRow({
+        ownerCandidates: [AARON, BEA],
+        ownerCandidateWeights: [1.6, 1],
+      }),
+    ];
+    memberLists.set(CHANNEL, { fresh: true, members: new Set([AARON, BEA]) });
+    scores({ [AARON]: 70, [BEA]: 90 });
+    // Both computers are reached for a score, then resolving the winner for
+    // the turn fails for now: the delivery is retried before any send.
+    const online = resolveAnswer;
+    let resolvesLeft = 2;
+    resolveAnswer = (input) => {
+      if (resolvesLeft-- > 0) return online(input);
+      throw new Error('resolver unavailable');
+    };
+    expect(await deliverTopic()).toBe('nack');
+    expect(relevanceAsks).toHaveLength(2);
+    expect(sends).toEqual([]);
+    resolveAnswer = online;
+    // Asked again, the scores would differ; nobody is asked again.
+    scores({ [AARON]: 95, [BEA]: 10 });
+    expect(await deliverTopic()).toBe('ack');
+    expect(relevanceAsks).toHaveLength(2);
+    expect(sends.map((sent) => sent.chatId)).toEqual([tabOf(BEA)]);
+    expect(triageLogs()).toHaveLength(1);
+  });
+
+  it('a tie in scores goes to the higher match sum', async () => {
+    rows = [
+      topicRow({
+        ownerCandidates: [AARON, BEA],
+        ownerCandidateWeights: [1, 1.6],
+      }),
+    ];
+    memberLists.set(CHANNEL, { fresh: true, members: new Set([AARON, BEA]) });
+    scores({ [AARON]: 80, [BEA]: 80 });
+    await deliverTopic();
+    expect(sends.map((sent) => sent.chatId)).toEqual([tabOf(BEA)]);
+  });
+
+  it("scores under 60, an offline computer or one that can't score end it silently", async () => {
+    rows = [
+      topicRow({
+        ownerCandidates: [AARON, BEA, DEE],
+        ownerCandidateWeights: [1.6, 1, 1],
+      }),
+    ];
+    memberLists.set(CHANNEL, {
+      fresh: true,
+      members: new Set([AARON, BEA, DEE]),
+    });
+    computers([DEE]);
+    scores({ [AARON]: 59, [BEA]: null });
+    expect(await deliverTopic()).toBe('ack');
+    expect(outcomeOf()).toBe('ambient_ineligible');
+    expect(sends).toEqual([]);
+    expect(posts).toEqual([]);
+    expect(triageLogs()).toEqual([
+      expect.objectContaining({ contacted: 2, answered: 1, granted: false }),
+    ]);
+  });
+
+  it('a person answering in the thread during the window keeps every agent silent', async () => {
+    rows = [topicRow()];
+    memberLists.set(CHANNEL, { fresh: true, members: new Set([AARON]) });
+    scores({ [AARON]: 95 });
+    // Eligible at the dispatch check, answered by the time the score is in.
+    let reads = 0;
+    ambientAnswer = async () => {
+      reads += 1;
+      return reads === 1;
+    };
+    expect(await deliverTopic()).toBe('ack');
+    expect(relevanceAsks).toHaveLength(1);
+    expect(sends).toEqual([]);
+    expect(outcomeOf()).toBe('ambient_ineligible');
+  });
+
+  it('an answer after the window counts for nothing', async () => {
+    rows = [topicRow()];
+    memberLists.set(CHANNEL, { fresh: true, members: new Set([AARON]) });
+    let answer: (score: number) => void = () => undefined;
+    relevanceAnswer = () =>
+      new Promise<number>((resolve) => {
+        answer = resolve;
+        // The window ends before the computer answers.
+        for (const end of windowEnds) end();
+      });
+    expect(await deliverTopic()).toBe('ack');
+    answer(100);
+    expect(sends).toEqual([]);
+    expect(outcomeOf()).toBe('ambient_ineligible');
+  });
+
+  it("asks nobody when the channel's ambient replies are spent, and skips an owner at their own limit", async () => {
+    rows = [
+      topicRow({
+        ownerCandidates: [AARON, BEA],
+        ownerCandidateWeights: [1.6, 1],
+      }),
+    ];
+    memberLists.set(CHANNEL, { fresh: true, members: new Set([AARON, BEA]) });
+    scores({ [AARON]: 95, [BEA]: 70 });
+    budgetAnswer = async () => ({
+      channelFull: false,
+      ownersFull: new Set([AARON]),
+    });
+    await deliverTopic();
+    expect(budgetReads).toEqual([[AARON, BEA]]);
+    expect(relevanceAsks.map((ask) => ask.relayDeviceId)).toEqual([
+      `relay-${BEA}`,
+    ]);
+    expect(sends.map((sent) => sent.chatId)).toEqual([tabOf(BEA)]);
+
+    rows = [topicRow({ eventId: 'Ev0000000002' })];
+    relevanceAsks = [];
+    budgetAnswer = async () => ({ channelFull: true, ownersFull: new Set() });
+    const resolved = resolverInputs.length;
+    await deliverTopic();
+    expect(relevanceAsks).toEqual([]);
+    // Nobody resolved either.
+    expect(resolverInputs).toHaveLength(resolved);
+    expect(outcomeOf()).toBe('ambient_ineligible');
+  });
+
+  it('bounds scoring itself: a channel past 20 topic posts an hour asks nobody, and a person named in more than 30 is skipped', async () => {
+    rows = [
+      topicRow({
+        ownerCandidates: [AARON, BEA],
+        ownerCandidateWeights: [1.6, 1],
+      }),
+    ];
+    memberLists.set(CHANNEL, { fresh: true, members: new Set([AARON, BEA]) });
+    scores({ [AARON]: 95, [BEA]: 70 });
+    loadAnswer = async () => ({
+      channel: 20,
+      people: new Map([
+        [AARON, 31],
+        [BEA, 30],
+      ]),
+    });
+    await deliverTopic();
+    expect(relevanceAsks.map((ask) => ask.relayDeviceId)).toEqual([
+      `relay-${BEA}`,
+    ]);
+
+    rows = [topicRow({ eventId: 'Ev0000000002' })];
+    relevanceAsks = [];
+    loadAnswer = async () => ({ channel: 21, people: new Map() });
+    await deliverTopic();
+    expect(relevanceAsks).toEqual([]);
+    expect(outcomeOf()).toBe('ambient_ineligible');
+    expect(triageLogs().at(-1)).toEqual(
+      expect.objectContaining({ contacted: 0, granted: false }),
+    );
+  });
+
+  it('a stale topic post asks nobody and checks nothing', async () => {
+    rows = [topicRow({ eventTime: new Date(START - 6 * 60_000) })];
+    memberLists.set(CHANNEL, { fresh: true, members: new Set([AARON]) });
+    scores({ [AARON]: 95 });
+    await deliverTopic();
+    expect(ambientReads).toEqual([]);
+    expect(userInfoReads).toEqual([]);
+    expect(relevanceAsks).toEqual([]);
+    expect(outcomeOf()).toBe('stale');
+  });
+
+  it('only members of the channel are asked; nobody a member reaches nobody', async () => {
+    rows = [
+      topicRow({
+        ownerCandidates: [AARON, BEA],
+        ownerCandidateWeights: [1.6, 1],
+      }),
+    ];
+    memberLists.set(CHANNEL, { fresh: true, members: new Set([BEA]) });
+    scores({ [AARON]: 100, [BEA]: 70 });
+    await deliverTopic();
+    expect(relevanceAsks.map((ask) => ask.relayDeviceId)).toEqual([
+      `relay-${BEA}`,
+    ]);
+    expect(sends.map((sent) => sent.chatId)).toEqual([tabOf(BEA)]);
+    memberLists.set(CHANNEL, { fresh: true, members: new Set<string>() });
+    rows = [topicRow({ eventId: 'Ev0000000002' })];
+    relevanceAsks = [];
+    await deliverTopic();
+    expect(relevanceAsks).toEqual([]);
+    expect(outcomeOf()).toBe('ambient_ineligible');
   });
 });

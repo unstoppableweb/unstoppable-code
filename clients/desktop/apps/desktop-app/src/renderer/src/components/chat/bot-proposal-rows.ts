@@ -4,11 +4,26 @@ import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import {
   deriveBotProposalCardModel,
   readBotProposalToolCall,
+  type BotProposalCardRefusal,
 } from '@canopy/ui-shared/components/bots';
-import type { BotProposalView } from '@canopy/desktop-shared/lib/bot-proposals';
+import type {
+  BotProposalRefusalReason,
+  BotProposalView,
+} from '@canopy/desktop-shared/lib/bot-proposals';
 import { brand } from '@/lib/brand';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import type { KeepsOwnRow } from './tool-step-groups';
+
+type Assert<T extends true> = T;
+type Equals<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+/**
+ * Rule R (CAN-9816): stops compiling when main's refusal list and the
+ * card's copy of it drift, so every refusal an Apply records has card copy
+ * and the card names no refusal main can't record.
+ */
+export type BotProposalRefusalsMatchCard = Assert<
+  Equals<BotProposalRefusalReason, BotProposalCardRefusal>
+>;
 
 /**
  * Keeps a Bot proposal that waits for an answer on its own row when its

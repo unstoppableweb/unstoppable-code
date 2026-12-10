@@ -302,6 +302,13 @@ export interface SettingsUiHost {
    * `null` while the host can't download (desktop signed out).
    */
   readonly useDownloadFile?: () => SettingsFileDownload | null;
+  /**
+   * The host's `providerApiKeys` capability: it can save the person's own
+   * Claude and ChatGPT API keys for cloud chats, so Cloud chats shows its API
+   * keys section where the server offers it. Web and desktop set it; a host
+   * whose cloud chats can't run on those keys leaves it unset. Default-deny.
+   */
+  readonly providerApiKeys?: boolean;
 }
 
 const SettingsHostContext = createContext<SettingsUiHost | null>(null);
@@ -374,6 +381,11 @@ export function useSettingsWorkspaceContext(): SettingsWorkspaceContext {
 }
 
 const NO_DOWNLOAD = (): null => null;
+
+/** The host can save cloud provider API keys (`providerApiKeys`). */
+export function useSettingsProviderApiKeys(): boolean {
+  return useSettingsHost().providerApiKeys === true;
+}
 
 /** The host's file download, or `null` when it has none right now. */
 export function useSettingsDownloadFile(): SettingsFileDownload | null {

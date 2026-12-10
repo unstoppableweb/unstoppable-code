@@ -1,4 +1,5 @@
 export * from './session';
+export * from './session-clock';
 export * from './constants';
 export * from './security';
 export * from './pairing-link';

@@ -131,11 +131,11 @@ function readPluginFileMap(pluginPath: string): Map<string, PluginFileContent> {
       .sort((left, right) => comparePluginPaths(left.name, right.name))) {
       const entryPath = path.join(directory, entry.name);
       const stat = fs.lstatSync(entryPath);
-      if (stat.isSymbolicLink()) {
-        throw new Error(
-          'Refusing Claude plugin compatibility projection through a symlinked source path.',
-        );
-      }
+      // A link inside the plugin is skipped, never followed or copied: the
+      // projection reads only the plugin's own files. Plugins ship aliases
+      // for other tools (Canva's `.cursor/skills -> ../skills`), and one
+      // must not refuse the whole plugin.
+      if (stat.isSymbolicLink()) continue;
       if (stat.isDirectory()) {
         walk(entryPath);
       } else if (stat.isFile()) {
@@ -157,9 +157,14 @@ function readPluginFileMap(pluginPath: string): Map<string, PluginFileContent> {
   return files;
 }
 
+/**
+ * Files under a path, never through a link below it, as the projection reads
+ * them. A link in a declared path's parent folders is still followed here;
+ * the projection never copies what it reaches.
+ */
 function collectRecursiveFiles(targetPath: string, files: string[]): void {
   if (!fs.existsSync(targetPath)) return;
-  const stat = fs.statSync(targetPath);
+  const stat = fs.lstatSync(targetPath);
   if (stat.isFile()) {
     files.push(targetPath);
     return;
@@ -220,7 +225,7 @@ function computePathMtimeMs(targetPath: string): number {
   if (!fs.existsSync(targetPath)) return 0;
   const files: string[] = [];
   collectRecursiveFiles(targetPath, files);
-  if (files.length === 0) return fs.statSync(targetPath).mtimeMs;
+  if (files.length === 0) return fs.lstatSync(targetPath).mtimeMs;
   let latest = 0;
   for (const filePath of files) {
     latest = Math.max(latest, fs.statSync(filePath).mtimeMs);
@@ -306,6 +311,28 @@ function titleCaseKebab(value: string): string {
     .join(' ');
 }
 
+/**
+ * Whether a path under the plugin is missing or goes through a link below the
+ * root. The cache-hit MCP read must skip what `readPluginFileMap` skipped, or
+ * it would read a link's target the projection never copied.
+ */
+function missingOrReachedThroughLink(
+  pluginPath: string,
+  target: string,
+): boolean {
+  const segments = path.relative(pluginPath, target).split(path.sep);
+  let current = pluginPath;
+  for (const segment of segments) {
+    current = path.join(current, segment);
+    try {
+      if (fs.lstatSync(current).isSymbolicLink()) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
 function mcpConfigFileMap(
   source: ClaudePluginCompatibilitySource,
 ): Map<string, PluginFileContent> {
@@ -323,7 +350,7 @@ function mcpConfigFileMap(
     const resolved = path.resolve(source.pluginPath, relativePath);
     if (
       !isPathInside(source.pluginPath, resolved) ||
-      !fs.existsSync(resolved)
+      missingOrReachedThroughLink(source.pluginPath, resolved)
     ) {
       continue;
     }

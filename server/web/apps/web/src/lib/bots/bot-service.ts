@@ -1255,6 +1255,10 @@ export async function revokeBotPublicShare(
 /**
  * The pinned public snapshot, found by its share id or by the Bot's id (the
  * share path), or null. Owners whose organization is deleted go dark.
+ *
+ * Its `externalId` is always the Bot's id, whichever id found it: the page's
+ * view count, the Add deep link and the share counters key on the Bot's id,
+ * the same id Team and Organization links carry.
  */
 export async function getPublicBotShare(
   externalId: string,
@@ -1263,7 +1267,6 @@ export async function getPublicBotShare(
   const id = externalId.toLowerCase();
   const select = {
     bot: { select: { externalId: true } },
-    externalId: true,
     pinnedBot: true,
     pinnedContentHash: true,
     updatedAt: true,
@@ -1293,12 +1296,30 @@ export async function getPublicBotShare(
   const profile = share.publishedByUser?.publicProfile;
   return {
     entity: 'bot',
-    externalId: share.externalId,
+    externalId: share.bot.externalId,
     bot: parsed.document,
     contentHash: share.pinnedContentHash,
     authorUsername: profile?.enabled ? profile.username : null,
     updatedAt: share.updatedAt.toISOString(),
   };
+}
+
+/**
+ * Whether a live Bot with this id is owned by a team or an organization, so
+ * its link needs a member's sign-in. A guest's link to anything else (no
+ * public share, a revoked one, or a private Bot) is simply not found.
+ */
+export async function isBotSharedWithMembers(botId: string): Promise<boolean> {
+  if (!isUuid(botId)) return false;
+  const bot = await prisma.customBot.findFirst({
+    where: {
+      ...LIVE_OWNER_ORGANIZATION_FILTER,
+      externalId: botId.toLowerCase(),
+      ownerType: { in: ['TEAM', 'ORGANIZATION'] },
+    },
+    select: { id: true },
+  });
+  return bot !== null;
 }
 
 export function serializeBotError(error: unknown): Response | null {

@@ -24,6 +24,14 @@
 // `follow_up`. A mention whose whole text is "stop" closes the sender's
 // follow-up window in that thread and gets the stop mark, with no send.
 //
+// Ambient messages (CAN-9801): another person's message for an owner's agent.
+// It re-checks its eligibility under the claim (a channel whose stores can't
+// tell never sends one), is sent as an ambient turn, and nothing but its
+// reply is ever posted for it: no mark, status, notice or greeting. Before
+// anything reads its owner, the channel may settle whose agent it goes to
+// (CAN-9802: the first tagged person who is a member of the conversation),
+// or that nobody's does.
+//
 // Direct messages: handled like a mention, with no eligibility check and no
 // stop command ("stop" is ordinary text). Only the sender is in a DM, so its
 // statuses, notices and greeting are in-thread messages under the per-event
@@ -31,9 +39,10 @@
 //
 // The pending signal: a mention or a DM gets the conversation's "working"
 // status on its first handoff, and the pending mark only when that call
-// fails. A follow-up keeps the pending mark on every handoff, since it can
-// end with the bot staying silent. A resend sets neither: the reply worker
-// may already have posted and cleared them.
+// fails. A resend sets neither: the reply worker may already have posted and
+// cleared them. A follow-up gets nothing here (CAN-9846): most end with the
+// bot staying silent, so the reply worker adds its mark only once the turn
+// decided to reply.
 //
 // No silent dead ends: a resolved sender always sees something (the mark and
 // a reply, a greeting, a setup notice or a private status), apart from the
@@ -54,6 +63,8 @@ import type { PublishResult } from '@canopy/pubsub';
 import {
   HOSTED_MESSAGING_REQUESTS_OFF_REFUSALS,
   HOSTED_MESSAGING_REQUESTS_UNAVAILABLE_REFUSALS,
+  HOSTED_SLACK_AMBIENT_TURN,
+  SLACK_AMBIENT_UNAVAILABLE_REFUSAL,
   SLACK_THREAD_JUST_CLOSED_REFUSAL,
   SLACK_THREAD_REMOVED_REFUSAL,
   SLACK_THREAD_TOO_LONG_REFUSAL,
@@ -116,6 +127,7 @@ export function isChannelStopCommand(text: string): boolean {
 export type ChannelSendRefusalClass =
   | 'gate_off'
   | 'gate_unavailable'
+  | 'ambient_unavailable'
   | 'thread_just_closed'
   | 'thread_too_long'
   | 'thread_removed'
@@ -151,6 +163,8 @@ export function classifyChannelSendRefusal(
   if (gate !== null && reason === gate.off) return 'gate_off';
   if (gate !== null && reason === gate.unavailable) return 'gate_unavailable';
   switch (reason) {
+    case SLACK_AMBIENT_UNAVAILABLE_REFUSAL:
+      return 'ambient_unavailable';
     case SLACK_THREAD_JUST_CLOSED_REFUSAL:
       return 'thread_just_closed';
     case SLACK_THREAD_TOO_LONG_REFUSAL:
@@ -199,6 +213,8 @@ export function channelDispatchOutcomes(
     'duplicate_message',
     'dispatched',
     'follow_up_ineligible',
+    'ambient_ineligible',
+    'refused:ambient_unavailable',
     'stopped',
   ];
 }
@@ -242,6 +258,8 @@ export interface ChannelDispatchCopy<N> {
       readonly kind: ChannelMessageKind;
       readonly threadReply: boolean;
       readonly fileCount: number;
+      /** The row, for an ambient message's owner (CAN-9801). */
+      readonly row: ChannelDispatchRow<N>;
     },
   ): string;
   /** A DM's session title from its first message; null sends none. */
@@ -361,9 +379,22 @@ class DispatchRun<K, N, C, T extends ChannelTarget> {
   resolved: ResolvedTarget | null = null;
   private credentialRead: Promise<C | null> | null = null;
 
+  /**
+   * An ambient message (CAN-9801): its sender isn't the computer's owner, so
+   * nothing but a useful reply is ever posted for it: no status, notice,
+   * greeting or mark.
+   */
+  get silent(): boolean {
+    return this.kind === 'ambient';
+  }
+
   constructor(
     readonly key: K,
-    readonly row: ChannelDispatchRow<N>,
+    /**
+     * Replaced only by the ambient owner settlement (CAN-9802), before
+     * anything reads the owner.
+     */
+    public row: ChannelDispatchRow<N>,
     kind: ChannelMessageKind,
     readonly token: string,
     readonly attempt: number,
@@ -603,6 +634,7 @@ class DispatchRun<K, N, C, T extends ChannelTarget> {
     outcome: string,
     postKind: string,
   ): Promise<WorkEnd> {
+    if (this.silent) return complete(outcome);
     return this.endAfterPost(await this.postStatus(text), outcome, postKind);
   }
 
@@ -611,6 +643,7 @@ class DispatchRun<K, N, C, T extends ChannelTarget> {
     reason: string,
     outcome: string,
   ): Promise<WorkEnd> {
+    if (this.silent) return complete(outcome);
     return this.endAfterPost(
       await this.postNotice(
         this.binding.copy.setupNotice(notice, this.surface),
@@ -711,6 +744,7 @@ async function sendWithTimeout<K, N, C, T extends ChannelTarget>(
         chatId: tab.chatId,
         userMessageId: tab.userMessageId,
         text,
+        ...(run.kind === 'ambient' ? { turn: HOSTED_SLACK_AMBIENT_TURN } : {}),
       });
       return { kind: 'reply', reply };
     } finally {
@@ -830,9 +864,10 @@ async function recordAndHandOff<K, N, C, T extends ChannelTarget>(
     if (inserted === 'claim_lost') throw new ClaimLostError();
     if (inserted === 'duplicate_message') return complete('duplicate_message');
   }
-  if (run.kind === 'follow_up') {
-    // A follow-up keeps the quiet pending mark on every handoff.
-    await addPendingMark(run);
+  if (run.kind === 'follow_up' || run.silent) {
+    // No mark or status: a follow-up may end in silence, and gets its mark
+    // from the reply worker once its turn decided to reply (CAN-9846). An
+    // ambient message never gets one: its sender didn't ask this agent.
   } else if (inserted === 'inserted' && !run.stopped) {
     // Only the first handoff: on a resend the reply worker may already have
     // posted, and a late status or mark would never be cleared.
@@ -901,7 +936,7 @@ async function stopCommand<K, N, C, T extends ChannelTarget>(
 async function runClaimed<K, N, C, T extends ChannelTarget>(
   run: AnyRun<K, N, C, T>,
 ): Promise<WorkEnd> {
-  const { binding, row } = run;
+  const { binding } = run;
   // Already sent before a crash: hand off without resending.
   if (await binding.dispatches.hasMapping(run.key)) {
     return recordAndHandOff(run, null);
@@ -911,9 +946,37 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
   // endpoint checked. Once a send started the computer may hold the turn,
   // and its dedupe makes the resend safe. A throw retries.
   if (run.kind === 'follow_up' && !run.sendStarted) {
-    const eligible = await binding.followUps.isEligible(row.native);
+    const eligible = await binding.followUps.isEligible(run.row.native);
     if (!eligible) return complete('follow_up_ineligible');
   }
+  // An ambient message re-checks its claim, the thread's stop and whether
+  // someone answered since (CAN-9801). A channel that can't tell never sends
+  // one. Then the channel settles whose agent it goes to (CAN-9802), before
+  // the resolver, the tab or the mapping read the owner; once a send started
+  // the owner is the one written before it.
+  if (run.kind === 'ambient' && !run.sendStarted) {
+    // A stale ambient message ends silently anyway: before its re-checks
+    // and its settlement, which may ask computers for a score (CAN-9803).
+    const age = binding.now().getTime() - run.row.eventTime.getTime();
+    if (age > CHANNEL_DISPATCH_STALE_AFTER_MS) return complete('stale');
+    const isAmbientEligible = binding.followUps.isAmbientEligible;
+    const eligible =
+      isAmbientEligible !== undefined &&
+      (await isAmbientEligible(run.row.native));
+    if (!eligible) return complete('ambient_ineligible');
+    const settle = binding.followUps.settleAmbientOwner;
+    if (settle !== undefined) {
+      const settled = await settle(run.row.native, run.token);
+      if (settled.kind === 'claim_lost') throw new ClaimLostError();
+      if (settled.kind === 'none') return complete('ambient_ineligible');
+      // The final attempt ends as any other silent ambient exit.
+      if (settled.kind === 'retry') {
+        return transient('ambient_owner_unsettled', 'ambient_ineligible');
+      }
+      run.row = { ...run.row, native: settled.row };
+    }
+  }
+  const { row } = run;
 
   // A mention that is the stop command: no resolve, no send. A DM that says
   // "stop" is ordinary text.
@@ -940,9 +1003,11 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
   if (!run.sendStarted) {
     const age = binding.now().getTime() - row.eventTime.getTime();
     if (age > CHANNEL_DISPATCH_STALE_AFTER_MS) {
-      // A follow-up didn't address the bot: a late one stays quiet.
+      // A follow-up or an ambient message didn't address the bot: a late
+      // one stays quiet.
       if (
         run.kind !== 'follow_up' &&
+        !run.silent &&
         target.ok &&
         age < CHANNEL_DISPATCH_SILENT_AFTER_MS
       ) {
@@ -956,9 +1021,12 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
   if (isRefusal(target)) {
     const refusal = target;
     const outcome = `refused:${refusal.reason}`;
-    // A follow-up gets no setup notice; the next mention does.
+    // A follow-up gets no setup notice; the next mention does. An ambient
+    // message's refusal is its owner's, and never told to its sender.
     const notice =
-      run.kind === 'follow_up' ? null : binding.noticeForRefusal(refusal);
+      run.kind === 'follow_up' || run.silent
+        ? null
+        : binding.noticeForRefusal(refusal);
     if (notice === null) {
       binding.logger.info(run.event('refused_silently'), {
         ...run.logIds(),
@@ -985,8 +1053,10 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
   const prepared = binding.prepareText(raw, credential);
   const isRoot = row.target.threadId === row.target.messageId;
   if (prepared === '') {
-    // The endpoint drops an empty follow-up; never greet one.
+    // The endpoint drops an empty follow-up or ambient message; never greet
+    // one.
     if (run.kind === 'follow_up') return complete('follow_up_ineligible');
+    if (run.silent) return complete('ambient_ineligible');
     // A file with no text is the request itself. Retention clears the text
     // but keeps the count; such a row is stale long before then, so only a
     // started send reaches here, and the computer dedupes that resend by its
@@ -999,6 +1069,7 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
     // continues a conversation the tab holds.
     threadReply: run.kind === 'mention' && !isRoot,
     fileCount: row.fileCount,
+    row,
   });
   // Only a DM's root names its session; an app ignores a later title anyway.
   // A file-only DM has no text to title it, so the app's default stays.
@@ -1115,6 +1186,9 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
             'desktop_gate_unavailable',
             'refused:desktop_gate_unavailable',
           );
+        // The computer can't hold an ambient turn to its policy: silent.
+        case 'ambient_unavailable':
+          return complete('refused:ambient_unavailable');
         case 'thread_just_closed':
           return transient('send_thread_just_closed');
         case 'thread_too_long':
@@ -1124,17 +1198,23 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
             'send_rejected',
             'thread',
           );
-        case 'other':
-          binding.logger.error(run.event('send_rejected'), {
+        case 'other': {
+          const meta = {
             ...run.logIds(),
             refusal,
             ...reasonFingerprint(reply.reason ?? ''),
-          });
+          };
+          // An ambient send to a desktop that predates `turn` lands here on
+          // every message during a desktop rollout; it ends silently, so it
+          // isn't an error (CAN-9801).
+          if (run.silent) binding.logger.info(run.event('send_rejected'), meta);
+          else binding.logger.error(run.event('send_rejected'), meta);
           return run.status(
             binding.copy.desktopRefused(run.surface),
             'send_rejected',
             'desktop_refused',
           );
+        }
       }
     }
     // An outcome this worker doesn't know; the retry resends the same IDs.
@@ -1248,7 +1328,7 @@ async function giveUp<K, N, C, T extends ChannelTarget>(
   if (end.onFinal !== undefined)
     return completeRun(run, end.onFinal, startedAt);
   let outcome = 'failed';
-  if (run.resolved !== null && !run.context.signal.aborted) {
+  if (run.resolved !== null && !run.context.signal.aborted && !run.silent) {
     try {
       const posted = await run.postStatus(binding.copy.gaveUp(run.surface));
       outcome =

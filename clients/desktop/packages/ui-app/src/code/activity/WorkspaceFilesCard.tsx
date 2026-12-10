@@ -211,6 +211,7 @@ export function WorkspaceFilesCard({
         id: row.id,
         name: row.name,
         meta: row.meta,
+        ...(row.size === undefined ? {} : { size: row.size }),
         ...(row.unavailable === undefined
           ? {}
           : { unavailable: row.unavailable }),

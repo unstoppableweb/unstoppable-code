@@ -20,7 +20,10 @@ import type {
   ConnectionStatusEvent,
   Unsubscribe,
 } from '@canopy/app-core';
-import { createIpcCanopyClient } from '@canopy/ipc-canopy-client';
+import {
+  createIpcCanopyClient,
+  type IpcCanopyClientPorts,
+} from '@canopy/ipc-canopy-client';
 import type {
   BrowserRemoteIpcTransport,
   RemoteIpcTransport,
@@ -223,6 +226,7 @@ export const WEB_DIRECT_REMOTE_OPERATIONS: {
     'bots',
     'harnessSetup',
     'sharedMultiRepo',
+    'slackInterestTerms',
     'transcripts',
     'voiceCalls',
     'workflowAgentTranscripts',
@@ -284,6 +288,9 @@ export const BROWSER_CONTROLLER_CHANNEL_SET: ReadonlySet<string> = new Set(
  * transcript from a computer that announces
  * `features.chatWorkflowAgentTranscripts`; elsewhere the agent keeps its
  * result preview.
+ * `slackInterestTerms` is on: the child lists an agent's Slack interest terms
+ * and removes one on a computer that announces `features.slackInterestTerms`
+ * (CAN-9847); against any other computer the read reports unsupported.
  * `cloneJobs` is on: the child lists the computer's Add project clones and
  * cancels or dismisses them (CAN-7433). `providerQuotas` is on: the child
  * reads the computer's curated quota projection and refreshes it (CAN-7433).
@@ -385,6 +392,7 @@ export const DIRECT_REMOTE_BASE_CAPABILITIES: CanopyCapabilities = {
   delegationTranscriptReads: true,
   delegationBlockReads: true,
   chatWorkflowRuns: true,
+  slackInterestTerms: true,
   chatWorkflowAgentTranscripts: true,
   voiceCalls: true,
   cloneJobs: true,
@@ -438,6 +446,8 @@ export interface DirectRemoteChildInput {
   readonly settleSecretRequest: (
     params: SecretRequestSettleParams,
   ) => Promise<SecretRequestSettleResult>;
+  /** Core calls on the same session (CAN-8398 4b-1). Absent: the channels. */
+  readonly core?: IpcCanopyClientPorts['core'];
   /**
    * Whether the computer's open session serves Bot targets
    * (`features.bots`, CAN-7400), read at call time.
@@ -463,6 +473,11 @@ export interface DirectRemoteChildInput {
    * (`features.chatWorkflowAgentTranscripts`, CAN-9286), read at call time.
    */
   readonly chatWorkflowAgentTranscriptsSupported?: () => boolean;
+  /**
+   * Whether the computer's open session serves an agent's Slack interest
+   * terms (`features.slackInterestTerms`, CAN-9847), read at call time.
+   */
+  readonly slackInterestTermsSupported?: () => boolean;
   /**
    * Whether the computer's open session takes a plan approval's revision
    * guard (`features.planApprovalRevision`, CAN-9483), read at call time.
@@ -499,6 +514,7 @@ export function createDirectRemoteChild(
     appAdvisorTransport: input.appAdvisorTransport,
     uploadFile: input.uploadFile,
     settleSecretRequest: input.settleSecretRequest,
+    ...(input.core === undefined ? {} : { core: input.core }),
     ...(input.botsSupport === undefined
       ? {}
       : { botsSupport: input.botsSupport }),
@@ -522,6 +538,9 @@ export function createDirectRemoteChild(
     ...(input.chatWorkflowRunsSupported === undefined
       ? {}
       : { chatWorkflowRunsSupported: input.chatWorkflowRunsSupported }),
+    ...(input.slackInterestTermsSupported === undefined
+      ? {}
+      : { slackInterestTermsSupported: input.slackInterestTermsSupported }),
     ...(input.chatWorkflowAgentTranscriptsSupported === undefined
       ? {}
       : {

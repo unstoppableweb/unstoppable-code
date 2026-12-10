@@ -6,6 +6,7 @@ import type {
   SettingsNavModel,
 } from '@canopy/protocol/settings';
 import {
+  accountNavItem,
   matchAccountNavKey,
   visibleAccountNavItems,
 } from './account-nav-items';
@@ -52,7 +53,12 @@ export interface SettingsNavGroup<Id extends string = SettingsNavGroupId> {
   readonly rows: readonly SettingsNavRow[];
   /** A muted line under the rows, such as who manages the rest. */
   readonly note?: string;
+  /** What the note offers; drawn only when the host can do it. */
+  readonly noteAction?: SettingsNavNoteAction;
 }
+
+/** A way out the rail can offer beside a group's note. */
+export type SettingsNavNoteAction = 'retry' | 'signIn';
 
 /** The Settings page row prefix; the page is the rest of the key. */
 const SETTINGS_SUBTAB_ROW_PREFIX = 'organization-settings-';
@@ -92,6 +98,45 @@ function organizationTabRow(
     disabled: organization.disabledTabs.includes(tab),
     attention: false,
   };
+}
+
+/** The pages to read, in the scope switcher's order. */
+const ORGANIZATION_READING_TABS: readonly OrganizationSettingsNavTab[] = [
+  'feed',
+  'statistics',
+  'digests',
+];
+
+/**
+ * An organization's pages to read (Timeline, Statistics, Digests) that the
+ * viewer gets. No group draws them: they open in the main window from the
+ * scope switcher (CAN-8439), and a rail search lists them so their names
+ * still find them. Your own Digests stand in for Personal's.
+ */
+export function organizationReadingRows(
+  organization: OrganizationSettingsNavModel,
+  account: SettingsNavModel['account'],
+): SettingsNavRow[] {
+  const visible = new Set(organization.visibleTabs);
+  const rows = ORGANIZATION_READING_TABS.filter(
+    (tab) => tab !== 'digests' && visible.has(tab),
+  ).map((tab) => organizationTabRow(organization, tab));
+  if (organization.isPersonal === true) {
+    if (account.digestsEnabled) {
+      const item = accountNavItem('digests');
+      rows.push({
+        key: accountNavRowKey('digests'),
+        label: item.label,
+        icon: item.icon,
+        href: item.href,
+        disabled: false,
+        attention: false,
+      });
+    }
+  } else if (visible.has('digests')) {
+    rows.push(organizationTabRow(organization, 'digests'));
+  }
+  return rows;
 }
 
 /**

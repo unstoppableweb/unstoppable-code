@@ -70,7 +70,6 @@
     "./charts/charts": "./src/charts/charts.tsx",
     "./billing": "./src/billing.ts",
     "./credits": "./src/credits/index.ts",
-    "./settings": "./src/settings.ts",
     "./billing/stripe-browser": "./src/billing/stripe-browser.ts",
     "./billing/stripe-appearance": "./src/billing/stripe-appearance.ts",
     "./workflows": "./src/workflows/index.ts",

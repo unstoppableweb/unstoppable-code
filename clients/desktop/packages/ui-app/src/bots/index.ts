@@ -39,6 +39,7 @@ export {
   type MigrateToBotDialogControls,
   type MigrateToBotDialogProps,
   type MigrateToBotDialogView,
+  type MigrateToBotFailureReason,
   type MigrateToBotStatus,
   type MigrateToBotStep,
 } from './MigrateToBotDialog';
@@ -84,3 +85,10 @@ export {
 } from './share/BotShareIncludedList';
 export { BOT_SHARE_COPY } from './bots-copy';
 export type { BotArchiveStopSharing } from './BotArchiveDialog';
+export {
+  SharedBotPreview,
+  sharedBotNeededPlugins,
+  type SharedBotPreviewProps,
+  type SharedBotPreviewVariant,
+} from './share/SharedBotPreview';
+export { SHARED_BOT_PREVIEW_COPY } from './bots-copy';

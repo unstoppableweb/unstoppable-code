@@ -5,11 +5,17 @@ import {
   useState,
   type ChangeEvent,
   type DragEvent,
+  type MouseEvent,
   type JSX,
   type ReactNode,
   type RefObject,
 } from 'react';
 import {
+  ActivityCardIconAction,
+  ActivityCardItem,
+  ActivityCardLinkAction,
+  ActivityCardNote,
+  ActivityCardState,
   AttachmentDropZone,
   AttachmentItemRow,
   Button,
@@ -20,7 +26,10 @@ import {
   RowActionButton,
   RowActionTray,
   Skeleton,
+  StatusGlyph,
   Surface,
+  useInActivityCard,
+  type TabContextMenuItem,
 } from '@canopy/ui-shared/components';
 import { FileTypeIcon, MentionIcon } from '@canopy/ui-shared/icons';
 import {
@@ -33,6 +42,7 @@ import {
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { dataTransferHasFiles } from '../../terminal/terminal-file-drop';
 import { GuestFilesState } from '../GuestFilesState';
+import { ActivityCardRowMenu } from '../ActivityCardRowMenu';
 
 /** One attachment the section lists. */
 export interface AttachmentListRow {
@@ -366,6 +376,7 @@ export function AttachmentsSectionBody({
   addTriggerRef,
 }: AttachmentsSectionBodyProps): JSX.Element {
   const { scopeKey, load, add, guest } = source;
+  const inCard = useInActivityCard();
   const [uploads, setUploads] = useState<readonly PendingUpload[]>([]);
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const [deletePending, setDeletePending] = useState(false);
@@ -724,9 +735,11 @@ export function AttachmentsSectionBody({
   return (
     <div
       className={
-        fill
-          ? 'flex min-h-0 flex-1 flex-col gap-2'
-          : 'flex min-h-0 flex-col gap-2'
+        inCard
+          ? 'flex min-h-0 flex-col'
+          : fill
+            ? 'flex min-h-0 flex-1 flex-col gap-2'
+            : 'flex min-h-0 flex-col gap-2'
       }
       data-testid={testIds.root}
     >
@@ -742,9 +755,15 @@ export function AttachmentsSectionBody({
       ) : null}
       <div
         className={
-          fill
-            ? 'relative min-h-28 flex-1 overflow-y-auto'
-            : 'relative min-h-28 max-h-75 overflow-y-auto'
+          inCard
+            ? // The card lists plain rows with Show more instead of a
+              // scrolling box; the drop zone takes room only while dragging.
+              drag.dragging
+              ? 'relative min-h-28'
+              : 'relative'
+            : fill
+              ? 'relative min-h-28 flex-1 overflow-y-auto'
+              : 'relative min-h-28 max-h-75 overflow-y-auto'
         }
         ref={dropTargetRef}
         data-testid={testIds.dropzone}
@@ -755,6 +774,43 @@ export function AttachmentsSectionBody({
           <GuestFilesState onSignIn={guest.onSignIn} />
         ) : drag.dragging ? (
           <AttachmentDropZone active testId={testIds.activeDropzone} />
+        ) : inCard ? (
+          <AttachmentsCardRows
+            source={source}
+            testIds={testIds}
+            rows={rows}
+            uploads={uploads}
+            confirmingId={confirmingId}
+            deletePending={deletePending}
+            uploadPending={uploadPending}
+            mutationsPending={mutationsPending}
+            onOpen={(row): void => {
+              const open = source.open;
+              if (open === undefined) return;
+              runFileAction(
+                () => open.run(row),
+                open.failureMessage ?? 'Open failed. Try again.',
+              );
+            }}
+            onRequestDelete={(row): void => setConfirmingId(row.id)}
+            onCancelDelete={(row): void => handleCancelDelete(row)}
+            onConfirmDelete={(row): void => handleDelete(row)}
+            onReveal={(row): void => {
+              const reveal = source.reveal;
+              if (reveal === undefined) return;
+              runFileAction(
+                () => reveal.run(row),
+                reveal.failureMessage ?? 'Reveal failed. Try again.',
+              );
+            }}
+            onDownload={(row): void => handleDownload(row)}
+            onRetryUpload={handleRetryUpload}
+            onDismissUpload={(upload): void =>
+              setUploads((previous) =>
+                previous.filter((entry) => entry.localId !== upload.localId),
+              )
+            }
+          />
         ) : (
           <>
             {load.kind === 'loading' ? (
@@ -891,7 +947,12 @@ export function AttachmentsSectionBody({
       <p role="status" className="sr-only">
         {announcement}
       </p>
-      {guest === undefined && visibleActionError !== null ? (
+      {guest === undefined && visibleActionError !== null && inCard ? (
+        <ActivityCardNote tone="warning" testId={testIds.actionError}>
+          {visibleActionError}
+        </ActivityCardNote>
+      ) : null}
+      {guest === undefined && visibleActionError !== null && !inCard ? (
         <ErrorBanner
           errorSource="attachments-action-error"
           className=""
@@ -899,6 +960,253 @@ export function AttachmentsSectionBody({
           testId={testIds.actionError}
         />
       ) : null}
+    </div>
+  );
+}
+
+/**
+ * The Activity card's size fact, as the card shows it: whole kilobytes,
+ * megabytes to one place (`624 KB`, `1.2 MB`).
+ */
+function formatCardAttachmentSize(bytes: number): string {
+  if (bytes < 1024) return `${String(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${String(Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+type CardAttachmentEntry =
+  | { readonly kind: 'row'; readonly row: AttachmentListRow }
+  | { readonly kind: 'upload'; readonly upload: PendingUpload };
+
+/**
+ * The section inside the Activity card: one plain row per file (its type
+ * icon, name and size), uploads after them with a running glyph, and Show
+ * more past five. A click opens the file; its other actions (mention,
+ * reveal, download, delete) are on the row's right-click menu, and a delete
+ * asks on the row before it runs.
+ */
+function AttachmentsCardRows({
+  source,
+  testIds,
+  rows,
+  uploads,
+  confirmingId,
+  deletePending,
+  uploadPending,
+  mutationsPending,
+  onOpen,
+  onRequestDelete,
+  onCancelDelete,
+  onConfirmDelete,
+  onReveal,
+  onDownload,
+  onRetryUpload,
+  onDismissUpload,
+}: {
+  readonly source: AttachmentsSource;
+  readonly testIds: AttachmentsSectionTestIds;
+  readonly rows: readonly AttachmentListRow[];
+  readonly uploads: readonly PendingUpload[];
+  readonly confirmingId: string | null;
+  readonly deletePending: boolean;
+  readonly uploadPending: boolean;
+  readonly mutationsPending: boolean;
+  readonly onOpen: (row: AttachmentListRow) => void;
+  readonly onRequestDelete: (row: AttachmentListRow) => void;
+  readonly onCancelDelete: (row: AttachmentListRow) => void;
+  readonly onConfirmDelete: (row: AttachmentListRow) => void;
+  readonly onReveal: (row: AttachmentListRow) => void;
+  readonly onDownload: (row: AttachmentListRow) => void;
+  readonly onRetryUpload: (upload: PendingUpload) => void;
+  readonly onDismissUpload: (upload: PendingUpload) => void;
+}): JSX.Element {
+  const { load } = source;
+  const entries: readonly CardAttachmentEntry[] = [
+    ...rows.map((row): CardAttachmentEntry => ({ kind: 'row', row })),
+    ...uploads.map(
+      (upload): CardAttachmentEntry => ({ kind: 'upload', upload }),
+    ),
+  ];
+  const visible = entries;
+  if (load.kind === 'loading' && entries.length === 0) {
+    return (
+      <ActivityCardNote testId={testIds.loading}>
+        Loading attachments…
+      </ActivityCardNote>
+    );
+  }
+  if (load.kind === 'error' && entries.length === 0) {
+    return (
+      <ActivityCardItem
+        label="Couldn't load attachments."
+        testId={testIds.error}
+        actions={
+          <ActivityCardLinkAction onClick={load.retry}>
+            Try again
+          </ActivityCardLinkAction>
+        }
+      />
+    );
+  }
+  if (entries.length === 0) {
+    return (
+      <ActivityCardNote testId={testIds.empty}>
+        {source.emptyMessage ?? 'Drop files here to attach them.'}
+      </ActivityCardNote>
+    );
+  }
+  return (
+    <div className="flex flex-col" role="list" aria-label="Attachments">
+      {visible.map((entry) => {
+        if (entry.kind === 'upload') {
+          const { upload } = entry;
+          return (
+            <div
+              key={upload.localId}
+              role="listitem"
+              data-testid={testIds.uploadRow}
+              data-state={upload.state}
+              data-upload-id={upload.localId}
+            >
+              <ActivityCardItem
+                icon={
+                  upload.state === 'error' ? (
+                    <StatusGlyph state="failed" />
+                  ) : (
+                    <span
+                      className="inline-flex"
+                      data-testid={
+                        upload.state === 'uploading'
+                          ? testIds.uploadSpinner
+                          : undefined
+                      }
+                    >
+                      <StatusGlyph
+                        state={
+                          upload.state === 'uploading' ? 'running' : 'queued'
+                        }
+                      />
+                    </span>
+                  )
+                }
+                label={
+                  <span className={REPLAY_BLOCK_CLASS}>{upload.file.name}</span>
+                }
+                actions={
+                  upload.state === 'error' ? (
+                    <>
+                      <ActivityCardLinkAction
+                        onClick={(): void => onRetryUpload(upload)}
+                        testId={testIds.uploadRetry}
+                      >
+                        Try again
+                      </ActivityCardLinkAction>
+                      <ActivityCardIconAction
+                        label="Dismiss upload"
+                        onClick={(): void => onDismissUpload(upload)}
+                        testId={testIds.uploadDismiss}
+                      >
+                        <CloseIcon size={12} />
+                      </ActivityCardIconAction>
+                    </>
+                  ) : undefined
+                }
+              />
+            </div>
+          );
+        }
+        const { row } = entry;
+        const open = source.open;
+        const opens = open?.canOpen(row) === true;
+        const hover = source.hover?.shows(row) === true;
+        const confirming = confirmingId === row.id;
+        const menuItems: TabContextMenuItem[] = [];
+        if (source.mention !== undefined) {
+          const mention = source.mention;
+          menuItems.push({
+            key: 'mention',
+            label: 'Mention in chat',
+            icon: <MentionIcon />,
+            testId: testIds.mention,
+            onSelect: (): void => mention(row),
+          });
+        }
+        if (source.reveal !== undefined) {
+          menuItems.push({
+            key: 'reveal',
+            label: source.reveal.label,
+            icon: <FolderIcon size="sm" />,
+            testId: testIds.reveal,
+            onSelect: (): void => onReveal(row),
+          });
+        }
+        if (source.download !== undefined) {
+          menuItems.push({
+            key: 'download',
+            label: 'Download attachment',
+            icon: <DownloadIcon size={12} />,
+            testId: testIds.download,
+            onSelect: (): void => onDownload(row),
+          });
+        }
+        if (source.remove !== undefined) {
+          menuItems.push({
+            key: 'delete',
+            label: 'Delete attachment',
+            icon: <TrashIcon size={12} />,
+            tone: 'destructive',
+            separatorBefore: menuItems.length > 0,
+            disabled: mutationsPending,
+            testId: testIds.delete,
+            onSelect: (): void => onRequestDelete(row),
+          });
+        }
+        return (
+          <div
+            key={row.id}
+            role="listitem"
+            data-attachment-id={row.domId}
+            {...(hover
+              ? {
+                  onMouseEnter: (event: MouseEvent<HTMLDivElement>): void =>
+                    source.hover?.onEnter(row, event.currentTarget),
+                  onMouseLeave: source.hover?.onLeave,
+                }
+              : {})}
+          >
+            <ActivityCardRowMenu items={menuItems}>
+              <ActivityCardItem
+                icon={<FileTypeIcon filename={row.filename} size="sm" />}
+                label={
+                  <span className={REPLAY_BLOCK_CLASS}>{row.filename}</span>
+                }
+                testId={testIds.row}
+                {...(opens ? { onClick: (): void => onOpen(row) } : {})}
+                actions={
+                  confirming ? (
+                    <InlineDeleteConfirm
+                      onConfirm={(): void => onConfirmDelete(row)}
+                      onCancel={(): void => onCancelDelete(row)}
+                      deleting={deletePending}
+                      disabled={uploadPending}
+                      confirmTestId={testIds.deleteConfirm}
+                      cancelTestId={testIds.deleteCancel}
+                      autoFocusConfirm
+                    />
+                  ) : undefined
+                }
+              >
+                {confirming || row.sizeBytes === undefined ? null : (
+                  <ActivityCardState>
+                    {formatCardAttachmentSize(row.sizeBytes)}
+                  </ActivityCardState>
+                )}
+              </ActivityCardItem>
+            </ActivityCardRowMenu>
+          </div>
+        );
+      })}
+      {rows.length > 0 ? source.hover?.overlay : null}
     </div>
   );
 }

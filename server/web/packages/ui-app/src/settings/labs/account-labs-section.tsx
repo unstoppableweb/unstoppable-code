@@ -36,15 +36,32 @@ function parseExperiments(value: unknown): AccountLabsExperiment[] {
 }
 
 /**
- * A sample experiment for the loading state. It never shows: `Skeleton`
- * measures the real section rendered with it into bars.
+ * Sample experiments for the loading state, about as many as Labs usually
+ * lists. They never show: `Skeleton` measures the real section rendered with
+ * them into bars.
  */
 const SAMPLE_PORT: LabsSettingsPort = {
   rows: [
     {
-      id: 'sample-experiment',
+      id: 'sample-pages',
       name: 'Sample experiment',
       description: 'Try a page before it ships.',
+      checked: false,
+      disabled: true,
+      group: 'pages',
+    },
+    {
+      id: 'sample-tools',
+      name: 'Another experiment',
+      description: 'Try a new tool early.',
+      checked: false,
+      disabled: true,
+      group: 'pages',
+    },
+    {
+      id: 'sample-views',
+      name: 'Third experiment',
+      description: 'Try a new view of your work.',
       checked: false,
       disabled: true,
       group: 'pages',

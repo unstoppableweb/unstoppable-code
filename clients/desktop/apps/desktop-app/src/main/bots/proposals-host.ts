@@ -25,6 +25,7 @@ import {
   type BotProposalService,
 } from './proposals';
 import { readVisibleBots } from './visibility';
+import type { BotWakeCheckIo } from './wake-check';
 
 let singleton: BotProposalService | null = null;
 let instructionChangesSingleton: BotInstructionsChatChanges | null = null;
@@ -89,6 +90,21 @@ export async function readBotProposalProjectNames(
 }
 
 /**
+ * Main's routines for a Bot's wake check proposals (CAN-9816). Deferred:
+ * the automations service imports much of main.
+ */
+const BOT_WAKE_CHECK_IO: BotWakeCheckIo = {
+  read: async (automationId, botId) => {
+    const { getAutomationsService } = await import('../automations/service');
+    return getAutomationsService().readBotWakeCheckRoutine(automationId, botId);
+  },
+  write: async (change, admit) => {
+    const { getAutomationsService } = await import('../automations/service');
+    return getAutomationsService().writeBotWakeCheck(change, admit);
+  },
+};
+
+/**
  * Main's Bot proposals. Accept and decline have no agent route; their one
  * caller is the trusted window route in `ipc/bot-proposals.ts` (CAN-8133).
  */
@@ -106,6 +122,7 @@ export function getBotProposalService(): BotProposalService {
       ),
     runtime: getDesktopCanopyRuntime,
     instructions: BOT_INSTRUCTIONS_IO,
+    wakeChecks: BOT_WAKE_CHECK_IO,
   }));
 }
 

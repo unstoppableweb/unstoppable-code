@@ -11,6 +11,7 @@ import {
   defineCanopyQueryRegistry,
 } from '../../definitions';
 import { canopyJsonValueSchemaWithin } from '../../errors';
+import { boundedRecord } from '../../bounded-record';
 import {
   inherentOperationErrorSchema,
   keyedOperationErrorSchema,
@@ -24,6 +25,9 @@ const Keyed = CanopyRequestMetadataSchema.extend({ idempotencyKey: IdSchema });
 export const CATALOG_SKILL_SOURCE_MAX_SKILLS = 5000;
 /** The UTF-8 bytes one frontmatter value may take; 40x the largest measured value (CAN-5873). */
 export const CATALOG_SKILL_FRONTMATTER_VALUE_MAX_BYTES = 262_144;
+
+/** The most frontmatter keys a save may set or preserve (CAN-9223). */
+export const CATALOG_SKILL_METADATA_MAX_ENTRIES = 256;
 
 /** A skill's frontmatter on the wire, read or preserved through a save. */
 export const CatalogSkillFrontmatterSchema = z.record(
@@ -198,10 +202,15 @@ export const CatalogSkillCustomSaveParamsSchema = z.strictObject({
   originalName: z.string().max(512).nullable(),
   description: z.string().max(65_536),
   body: z.string().max(2_000_000),
-  extraMetadata: z
-    .record(z.string().max(512), z.string().max(65_536))
-    .nullable(),
-  preservedMetadata: CatalogSkillFrontmatterSchema.nullable(),
+  extraMetadata: boundedRecord(
+    z.record(z.string().max(512), z.string().max(65_536)),
+    CATALOG_SKILL_METADATA_MAX_ENTRIES,
+  ).nullable(),
+  // Reads keep the frontmatter as the file has it; only a save is capped.
+  preservedMetadata: boundedRecord(
+    CatalogSkillFrontmatterSchema,
+    CATALOG_SKILL_METADATA_MAX_ENTRIES,
+  ).nullable(),
   /** Null keeps the supporting files; an array is the full desired set. A null content keeps that file's bytes. */
   files: z
     .array(

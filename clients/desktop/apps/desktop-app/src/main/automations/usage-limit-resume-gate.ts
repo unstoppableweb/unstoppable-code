@@ -15,6 +15,11 @@ import {
   USAGE_RESUME_FRESHNESS_MS,
   USAGE_RESUME_UNCHECKABLE,
 } from '@canopy/desktop-shared/lib/usage-limit-resume-outlook';
+import {
+  getProviderUsageLock,
+  getProviderUsageLockState,
+  type ProviderUsageLock,
+} from '../agents/provider-usage-lock';
 
 export const USAGE_RESUME_INELIGIBLE =
   'This scheduled resume no longer matches an eligible interruption.';
@@ -124,6 +129,19 @@ interface GateDependencies {
   readRegistry: () => Promise<UsageLimitedChatEntry[]>;
   refresh: (provider: Provider) => Promise<UsageRead>;
   waitForTimeout?: (signal: AbortSignal) => Promise<undefined>;
+  /**
+   * While the provider's usage-limit lock is held, when to look again: just
+   * after its next check settles (CAN-9814). A deferral never runs later.
+   */
+  wakeBy?: (provider: Provider) => number | undefined;
+  /**
+   * Whether the provider's usage-limit lock is held (CAN-9814 rule 2). While
+   * it is, the lock answers and the usage summary is not read: only the
+   * lock's own check releases it.
+   */
+  lockHeld?: (provider: Provider) => boolean;
+  /** The current usage, without a new read, for the final dispatch guard. */
+  peek?: (provider: Provider) => Promise<UsageRead>;
 }
 
 export interface UsageResumeCheck {
@@ -143,6 +161,22 @@ export interface UsageResumeQualification {
   decision: UsageResumeDecision;
 }
 
+/**
+ * The gate's usage read. Every waiting item shares the app-wide lock's one
+ * check (CAN-9814): a fresh result answers without another read, else this
+ * joins its check. Rule F: the gate owns freshness, so a result whose read
+ * started longer ago than the window the summary is classified against
+ * (`USAGE_RESUME_FRESHNESS_MS`) is read again through the lock.
+ */
+export function readResumeUsageThroughLock(
+  provider: Provider,
+  lock: Pick<ProviderUsageLock, 'readThroughLock'> = getProviderUsageLock(),
+): Promise<void> {
+  return lock.readThroughLock(provider, {
+    maxAgeMs: USAGE_RESUME_FRESHNESS_MS,
+  });
+}
+
 async function readNativeUsage(
   provider: Provider,
   refresh: boolean,
@@ -154,8 +188,7 @@ async function readNativeUsage(
     peekUsageResumeAuthProbeFailed,
   } = await import('../auth/provider-auth-state');
   const service = getObservabilityService();
-  if (refresh)
-    await service.refreshProviderUsage(provider, { joinInFlight: true });
+  if (refresh) await readResumeUsageThroughLock(provider);
   const summary = service.nativeUsageForResume(provider);
   const nativeAvailability = peekProviderNativeAuthAvailability()[provider];
   return {
@@ -175,18 +208,6 @@ async function readNativeUsage(
   };
 }
 
-export async function usageStillClear(
-  interruption: UsageLimitResumeInterruption,
-): Promise<boolean> {
-  return (
-    classifyUsageLimitResume({
-      ...(await readNativeUsage(interruption.provider, false)),
-      interruption,
-      now: Date.now(),
-    }).kind === 'clear'
-  );
-}
-
 export const desktopUsageResumeGate: GateDependencies = {
   now: () => Date.now(),
   readRegistry: async () =>
@@ -194,7 +215,32 @@ export const desktopUsageResumeGate: GateDependencies = {
       true,
     ),
   refresh: (provider) => readNativeUsage(provider, true),
+  wakeBy: (provider) => getProviderUsageLockState(provider).wakeBy,
+  lockHeld: (provider) => getProviderUsageLockState(provider).locked,
+  peek: (provider) => readNativeUsage(provider, false),
 };
+
+export async function usageStillClear(
+  interruption: UsageLimitResumeInterruption,
+  dependencies: Pick<
+    GateDependencies,
+    'lockHeld' | 'peek'
+  > = desktopUsageResumeGate,
+): Promise<boolean> {
+  // Rule 2 (CAN-9814): a held lock is not clear, whatever the summary says.
+  if (dependencies.lockHeld?.(interruption.provider)) return false;
+  const peek =
+    dependencies.peek ??
+    ((provider: Provider): Promise<UsageRead> =>
+      readNativeUsage(provider, false));
+  return (
+    classifyUsageLimitResume({
+      ...(await peek(interruption.provider)),
+      interruption,
+      now: Date.now(),
+    }).kind === 'clear'
+  );
+}
 
 function waitForCheckDeadline(signal: AbortSignal): Promise<undefined> {
   const deadline = AbortSignal.any([
@@ -241,19 +287,29 @@ export async function qualifyUsageResumeChecks(
           now: number,
           retryAt?: string,
           usageResetAt?: string,
-        ): UsageResumeQualification => ({
-          ...basis,
-          decision: {
-            kind: 'defer',
-            runAt: nextUsageLimitResumeCheckAt({
-              now,
-              createdAt,
-              retryAt,
-              usageResetAt,
-              bannerResetAt: entry?.resetsAt,
-            }),
-          },
-        });
+        ): UsageResumeQualification => {
+          const runAt = nextUsageLimitResumeCheckAt({
+            now,
+            createdAt,
+            retryAt,
+            usageResetAt,
+            bannerResetAt: entry?.resetsAt,
+          });
+          // Rule W (CAN-9814): never sleep past the lock's next check.
+          const wakeBy = binding && dependencies.wakeBy?.(binding.provider);
+          return {
+            ...basis,
+            decision: {
+              kind: 'defer',
+              runAt:
+                wakeBy !== undefined &&
+                wakeBy > now &&
+                wakeBy < Date.parse(runAt)
+                  ? new Date(wakeBy).toISOString()
+                  : runAt,
+            },
+          };
+        };
         const expires = (): UsageResumeQualification => ({
           ...basis,
           decision: { kind: 'stop', reason: USAGE_RESUME_EXPIRED },
@@ -299,6 +355,10 @@ export async function qualifyUsageResumeChecks(
         const now = dependencies.now();
         if (usageResumeExpired(createdAt, now)) return expires();
         if (!read || now >= deadline) return defer(now);
+        // Rule 2 (CAN-9814): while the lock is held it answers, never the
+        // summary, so a summary that predates the limit or speaks for another
+        // window cannot dispatch; the deferral wakes just after its next check.
+        if (dependencies.lockHeld?.(binding.provider)) return defer(now);
         const outlook = classifyUsageLimitResume({
           ...read,
           interruption: binding,

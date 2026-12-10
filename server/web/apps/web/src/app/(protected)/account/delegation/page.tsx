@@ -1,30 +1,23 @@
-import { headers } from 'next/headers';
-import { notFound, redirect } from 'next/navigation';
-import type { JSX } from 'react';
-import { DelegationPage } from '@canopy/ui-app/settings/delegation/DelegationPage';
-import { auth } from '@/lib/auth';
+import { redirect } from 'next/navigation';
+import { isCloudProviderKeysEnabled } from '@/lib/feature-flags/ai-gateway';
 import { isCloudManagedDelegationEnabledFor } from '@/lib/feature-flags/cloud-managed-delegation';
+import { loadSettingsNavViewer } from '@/lib/settings-nav/load-organization-settings-nav-model';
 
 /**
- * Delegation tab: the owner's limits for delegates in their cloud chats
- * (CAN-7571). The rail lists it only while cloud managed delegation is on
- * for this user; this page re-checks the same answer for direct navigation.
- * The session/PENDING gate and the page header live in the account layout,
- * and the shared page loads the saved limits client side.
+ * Delegation is a section of Cloud chats (CAN-7571's limits): old links,
+ * App Advisor and the settings.open action land there, at Delegation while
+ * it shows. While Cloud chats has nothing to show, they land on the account
+ * page. The account layout keeps the session gate.
  */
-export default async function AccountDelegationPage(): Promise<JSX.Element> {
-  const session = await auth.api.getSession({
-    headers: await headers(),
-  });
-
-  if (!session) {
-    redirect('/login');
-  }
-
-  if (!(await isCloudManagedDelegationEnabledFor(session.user))) {
-    notFound();
-  }
-
-  // `account.delegation` page data is empty; the page takes no props.
-  return <DelegationPage />;
+export default async function AccountDelegationPage(): Promise<never> {
+  const user = await loadSettingsNavViewer();
+  if (user === null) redirect('/login');
+  // The flags alone decide, as they decide which sections Cloud chats shows,
+  // so an old link never waits on (or fails with) the key store.
+  const [keys, delegation] = await Promise.all([
+    isCloudProviderKeysEnabled(user),
+    isCloudManagedDelegationEnabledFor(user),
+  ]);
+  if (!keys && !delegation) redirect('/account');
+  redirect(`/account/cloud-chats#${delegation ? 'delegation' : 'api-keys'}`);
 }

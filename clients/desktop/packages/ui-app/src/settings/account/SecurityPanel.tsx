@@ -7,14 +7,7 @@ import {
   useState,
   type FormEvent,
   type JSX,
-  type ReactNode,
 } from 'react';
-import { GitHubIcon, Globe, Lock } from '@canopy/ui-shared/icons/AppIcons';
-import {
-  GoogleIcon,
-  SingleSignOnIcon,
-  UnstoppableDomainsIcon,
-} from '@canopy/ui-shared/icons';
 import {
   Button,
   DelayedLoadingPlaceholder,
@@ -22,11 +15,7 @@ import {
   EmptyStateRow,
   ErrorBanner,
   FormField,
-  SettingsMarkLabel,
   SettingsRowsGroup,
-  SettingsRowsRow,
-  SettingsRowsSection,
-  Skeleton,
   TextInput,
 } from '@canopy/ui-shared/components';
 import {
@@ -36,8 +25,6 @@ import {
   PASSWORD_COMPROMISED_ERROR,
   PASSWORD_MIN_LENGTH,
   SOCIAL_PROVIDER_IDS,
-  SSO_SERVER_PROVIDER_ID,
-  UD_PROVIDER_ID,
   authSourceLabel,
   isAuthSourcesResponse,
   type AuthSource,
@@ -55,6 +42,11 @@ import type {
   AccountPageDataLoad,
   AccountSignInData,
 } from './account-page-data';
+import {
+  SignInRowsSkeleton,
+  SignInSectionFrame,
+} from './account-page-skeleton';
+import { SignInMethodRow, passwordSubtitle } from './sign-in-rows';
 
 const SECURITY_ERROR_SCOPE = 'settings.account.security';
 const PASSWORD_SAVED = 'Password saved.';
@@ -85,40 +77,11 @@ export const SIGN_IN_ROW_DETAIL_CLASS = 'flex flex-col gap-3 pl-8';
 
 type Status = 'loading' | 'ready' | 'error';
 
-const noop = (): void => undefined;
-
 /** Human-friendly linked-on date; falls back to the raw value when unparseable. */
 export function formatLinkedDate(value: string): string {
   const ms = Date.parse(value);
   if (Number.isNaN(ms)) return value;
   return new Date(ms).toLocaleDateString();
-}
-
-/**
- * The mark of a sign-in method: the real logo for Google, GitHub and
- * Unstoppable Domains, the neutral key mark for single sign-on and the lock
- * for a password. Unrecognized providers take the globe. A `Map`, so a
- * provider id such as `constructor` finds no inherited member.
- */
-const AUTH_SOURCE_MARKS: ReadonlyMap<string, JSX.Element> = new Map([
-  // The G fills its whole box, where the other marks leave a margin in
-  // theirs: at 16px it is drawn as tall as they are at 18px (about 15px).
-  ['google', <GoogleIcon size={16} />],
-  ['github', <GitHubIcon size="md" className="shrink-0 fg-primary" />],
-  [UD_PROVIDER_ID, <UnstoppableDomainsIcon size={18} />],
-  // Explicit entry, not the `Globe` fallback: without it an SSO row renders
-  // the fallback globe and every test still passes.
-  [SSO_SERVER_PROVIDER_ID, <SingleSignOnIcon size={18} />],
-  [
-    CREDENTIAL_PROVIDER_ID,
-    <Lock size="md" className="shrink-0" data-testid="auth-source-lock-icon" />,
-  ],
-]);
-
-const FALLBACK_AUTH_SOURCE_MARK = <Globe size="md" className="shrink-0" />;
-
-function authSourceMark(providerId: string): JSX.Element {
-  return AUTH_SOURCE_MARKS.get(providerId) ?? FALLBACK_AUTH_SOURCE_MARK;
 }
 
 /**
@@ -128,17 +91,6 @@ function authSourceMark(providerId: string): JSX.Element {
 function authSourceKey(source: AuthSource): string {
   return `${source.providerId}:${source.accountId}`;
 }
-
-/** Sample methods for the loading state; `Skeleton` measures them into bars. */
-const SAMPLE_SOURCES: readonly AuthSource[] = [
-  {
-    providerId: 'google',
-    accountId: 'sample-google',
-    label: 'Google',
-    linkedAt: '2026-01-01T00:00:00.000Z',
-    canUnlink: true,
-  },
-];
 
 export interface SecurityPanelProps {
   brandDisplayName: string;
@@ -166,11 +118,22 @@ export interface SecurityPanelProps {
  * and two-factor state. A failed read leaves API keys, which load on their
  * own, in place.
  */
-export function SecurityPanel({
-  brandDisplayName,
-  emailPasswordAuthEnabled,
-  linkableProviders = SOCIAL_PROVIDER_IDS,
-}: SecurityPanelProps): JSX.Element {
+export function SecurityPanel(props: SecurityPanelProps): JSX.Element {
+  return <SignInPanel settings={props} />;
+}
+
+/**
+ * {@link SecurityPanel}, also while the route's sign-in settings are still
+ * being read (`settings` is `null`): the auth-sources read starts at once,
+ * and one skeleton stays until both have answered.
+ */
+function SignInPanel({
+  settings,
+}: {
+  readonly settings: SecurityPanelProps | null;
+}): JSX.Element {
+  const emailPasswordAuthEnabled = settings?.emailPasswordAuthEnabled ?? false;
+  const linkableProviders = settings?.linkableProviders ?? SOCIAL_PROVIDER_IDS;
   const client = useSettingsClient();
   const errorCopy = useSettingsErrorCopy(SECURITY_ERROR_SCOPE);
   const [status, setStatus] = useState<Status>('loading');
@@ -260,110 +223,68 @@ export function SecurityPanel({
     otherSources.length === 0;
 
   return (
-    <>
-      <SignInSectionFrame>
-        {status === 'loading' ? (
-          <DelayedLoadingPlaceholder>
-            <Skeleton
-              loading
-              label="Loading login methods"
-              testId="settings-skeleton-form"
-            >
-              <SettingsRowsGroup>
-                {SAMPLE_SOURCES.map((source) => (
-                  <AuthSourceRow
-                    key={source.accountId}
-                    source={source}
-                    onRemoved={noop}
-                  />
-                ))}
-                <SocialProviderRow provider="github" />
-              </SettingsRowsGroup>
-            </Skeleton>
-          </DelayedLoadingPlaceholder>
-        ) : null}
+    <SignInSectionFrame>
+      {status === 'loading' || (status === 'ready' && settings === null) ? (
+        <DelayedLoadingPlaceholder>
+          <SignInRowsSkeleton
+            emailPasswordAuthEnabled={settings?.emailPasswordAuthEnabled}
+            linkableProviders={settings?.linkableProviders}
+          />
+        </DelayedLoadingPlaceholder>
+      ) : null}
 
-        <ErrorBanner
-          errorSource="security-panel"
-          className=""
-          error={status === 'error' ? error?.copy : null}
-          details={error?.details}
-          onRetry={retry}
-        />
+      <ErrorBanner
+        errorSource="security-panel"
+        className=""
+        error={status === 'error' ? error?.copy : null}
+        details={error?.details}
+        onRetry={retry}
+      />
 
-        {status === 'ready' && data ? (
-          <SettingsRowsGroup dataTestId="account-sign-in-rows">
-            <>
-              {emailPasswordAuthEnabled ? (
-                <PasswordSection source={credential} onChanged={onChanged} />
-              ) : null}
-              {socialRows}
-              {otherSources.map((source) => (
-                <AuthSourceRow
-                  key={authSourceKey(source)}
-                  source={source}
-                  onRemoved={onChanged}
-                />
-              ))}
-              {noSignInMethods ? (
-                <EmptyStateRow
-                  title="No login methods found."
-                  testId="account-sign-in-empty"
-                />
-              ) : null}
-              <TwoFactorSetupPanel
-                twoFactorEnabled={data.user.twoFactorEnabled}
-                hasCredential={credential !== null}
-                brandDisplayName={brandDisplayName}
-                onChanged={onChanged}
-              />
-            </>
-          </SettingsRowsGroup>
-        ) : null}
-      </SignInSectionFrame>
-    </>
-  );
-}
-
-function SignInSectionFrame({
-  children,
-}: {
-  readonly children: ReactNode;
-}): JSX.Element {
-  return (
-    <SettingsRowsSection
-      // "Sign-in" alone is a bare noun label (docs/ux-writing/sign-in.md);
-      // the section also holds two-factor and API keys.
-      title="Login and security"
-      dataTestId="account-sign-in-section"
-    >
-      {children}
-    </SettingsRowsSection>
+      {status === 'ready' && data && settings !== null ? (
+        <SettingsRowsGroup dataTestId="account-sign-in-rows">
+          {emailPasswordAuthEnabled ? (
+            <PasswordSection source={credential} onChanged={onChanged} />
+          ) : null}
+          {socialRows}
+          {otherSources.map((source) => (
+            <AuthSourceRow
+              key={authSourceKey(source)}
+              source={source}
+              onRemoved={onChanged}
+            />
+          ))}
+          {noSignInMethods ? (
+            <EmptyStateRow
+              title="No login methods found."
+              testId="account-sign-in-empty"
+            />
+          ) : null}
+          <TwoFactorSetupPanel
+            twoFactorEnabled={data.user.twoFactorEnabled}
+            hasCredential={credential !== null}
+            brandDisplayName={settings.brandDisplayName}
+            onChanged={onChanged}
+          />
+        </SettingsRowsGroup>
+      ) : null}
+    </SignInSectionFrame>
   );
 }
 
 /**
  * The Sign-in section for a route that reads its data itself (`/account`):
- * nothing but the frame while it loads (the section's own skeleton follows),
- * the load failure with Try again, then the section.
+ * one skeleton while that read and the section's own read of the login
+ * methods run, the load failure with Try again, then the section.
  */
 export function AccountSignInSection({
   signIn,
 }: {
   readonly signIn: AccountPageDataLoad<AccountSignInData>;
 }): JSX.Element {
-  if (signIn.status === 'ready') {
+  if (signIn.status === 'error') {
     return (
-      <SecurityPanel
-        brandDisplayName={signIn.data.brandDisplayName}
-        emailPasswordAuthEnabled={signIn.data.emailPasswordAuthEnabled}
-        linkableProviders={signIn.data.linkableProviders}
-      />
-    );
-  }
-  return (
-    <SignInSectionFrame>
-      {signIn.status === 'error' ? (
+      <SignInSectionFrame>
         <ErrorBanner
           errorSource="account-sign-in-section"
           className=""
@@ -371,17 +292,21 @@ export function AccountSignInSection({
           details={signIn.error.details}
           onRetry={signIn.retry}
         />
-      ) : (
-        <DelayedLoadingPlaceholder>
-          <Skeleton loading label="Loading login methods">
-            <SettingsRowsGroup>
-              <SocialProviderRow provider="google" />
-              <SocialProviderRow provider="github" />
-            </SettingsRowsGroup>
-          </Skeleton>
-        </DelayedLoadingPlaceholder>
-      )}
-    </SignInSectionFrame>
+      </SignInSectionFrame>
+    );
+  }
+  return (
+    <SignInPanel
+      settings={
+        signIn.status === 'ready'
+          ? {
+              brandDisplayName: signIn.data.brandDisplayName,
+              emailPasswordAuthEnabled: signIn.data.emailPasswordAuthEnabled,
+              linkableProviders: signIn.data.linkableProviders,
+            }
+          : null
+      }
+    />
   );
 }
 
@@ -517,14 +442,10 @@ export function AuthSourceRow({
 }: AuthSourceRowProps): JSX.Element {
   const unlink = useUnlink(source, onRemoved);
   return (
-    <SettingsRowsRow
-      label={
-        <SettingsMarkLabel
-          mark={authSourceMark(source.providerId)}
-          title={source.label}
-          subtitle={linkedSubtitle(source, unlink)}
-        />
-      }
+    <SignInMethodRow
+      providerId={source.providerId}
+      title={source.label}
+      subtitle={linkedSubtitle(source, unlink)}
       dataTestId={`account-sign-in-${source.providerId}`}
       control={
         !source.canUnlink ? undefined : unlink.confirming ? (
@@ -542,7 +463,7 @@ export function AuthSourceRow({
       }
     >
       <UnlinkError unlink={unlink} />
-    </SettingsRowsRow>
+    </SignInMethodRow>
   );
 }
 
@@ -558,10 +479,9 @@ function SocialProviderRow({
   const navigation = useSettingsNavigation();
   const label = authSourceLabel(provider);
   return (
-    <SettingsRowsRow
-      label={
-        <SettingsMarkLabel mark={authSourceMark(provider)} title={label} />
-      }
+    <SignInMethodRow
+      providerId={provider}
+      title={label}
       dataTestId={`account-sign-in-${provider}`}
       control={
         <Button
@@ -659,19 +579,13 @@ export function PasswordSection({
     ? 'Remove password login?'
     : saved
       ? PASSWORD_SAVED
-      : hasCredential
-        ? 'Log in with your email and a password.'
-        : 'Not set. Set one to log in with your email.';
+      : passwordSubtitle(hasCredential);
 
   return (
-    <SettingsRowsRow
-      label={
-        <SettingsMarkLabel
-          mark={authSourceMark(CREDENTIAL_PROVIDER_ID)}
-          title="Password"
-          subtitle={<span role="status">{subtitle}</span>}
-        />
-      }
+    <SignInMethodRow
+      providerId={CREDENTIAL_PROVIDER_ID}
+      title="Password"
+      subtitle={<span role="status">{subtitle}</span>}
       dataTestId="account-sign-in-password"
       control={
         unlink.confirming ? (
@@ -772,6 +686,6 @@ export function PasswordSection({
         </DialogModal>
       ) : null}
       <UnlinkError unlink={unlink} />
-    </SettingsRowsRow>
+    </SignInMethodRow>
   );
 }

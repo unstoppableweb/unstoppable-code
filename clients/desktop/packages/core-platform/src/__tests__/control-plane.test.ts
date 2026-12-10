@@ -1,14 +1,27 @@
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import crypto, { randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { connectCanopyClient } from '@canopy/core-client/node';
+import { join, resolve } from 'node:path';
+import { inspect } from 'node:util';
+import {
+  connectCanopyClient,
+  createCanopyDaemonHostLaunch,
+  createDaemonOwnerCredential,
+  type CanopyDaemonHostLaunchOptions,
+  type CanopyDaemonMigrationLaunch,
+  type CanopyOwnedDaemonChildren,
+} from '@canopy/core-client/node';
 import {
   createCanopyClientLease,
   type CanopyClient,
 } from '@canopy/core-client';
 import {
+  createCanopyDesktopPeerProof,
   createCanopyFramedConnection,
+  createCanopyOwnerProof,
   encodeCanopyJsonFrame,
   runCanopyChannelConformance,
   runCanopyLeaseConformance,
@@ -38,14 +51,21 @@ import {
 } from '@canopy/core-runtime';
 import {
   acceptCanopyFramedConnections,
+  createCanopyOwnerHandover,
+  createCanopyOwnerProofVerifier,
   serveCanopyControlStream,
   serveCanopyDaemonControlPlane,
+  type CanopyControlConnectionIdentity,
+  type CanopyOwnerHandover,
+  type CanopyOwnerProcessState,
   type CanopyControlStreamOptions,
   type CanopyControlStreamSession,
   type CanopyDaemonClock,
   type CanopyDaemonControlPlaneOptions,
 } from '@canopy/core-runtime/node';
 import {
+  CORE_RUNTIME_CLAIM_OWNER_CODES,
+  CORE_RUNTIME_OWNER_INSTRUCTIONS,
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
   CORE_TRANSPORT_STREAM_DEFINITIONS,
   CORE_VAULT_INSTRUCTION_DEFINITIONS,
@@ -75,7 +95,10 @@ import {
   type CoreClientLease,
   type CoreClientCapabilitiesRegisterResult,
 } from '@canopy/protocol/canopy-core';
-import { createPlatformEndpointServices } from '@canopy/core-platform';
+import {
+  createPlatformEndpointServices,
+  loadSocketPeer,
+} from '@canopy/core-platform';
 import { z } from 'zod';
 import {
   FixtureCleanup,
@@ -3940,5 +3963,656 @@ posix('failure references on refusals (CAN-8606)', () => {
     const older = (await refused([])).ended;
     expect(older).not.toHaveProperty('referenceId');
     expect(older).toMatchObject({ kind: LOWER.kind, message: LOWER.message });
+  });
+});
+
+// CAN-9488 lane G3: the owner handover rows the budget prune deleted with
+// control-plane-owner-handover.test.ts (CAN-6986, #11722), from ba690578057^1.
+// Their own fixtures live in the describe, so the rows run as the source did.
+posix('daemon owner handover over a socket (CAN-6986)', () => {
+  const OS = process.platform === 'darwin' ? 'darwin' : 'linux';
+  const ROOT = resolve(__dirname, '../../../..');
+  const DEFINITIONS = {
+    queries: CANOPY_RUNTIME_QUERY_DEFINITIONS,
+    instructions: CORE_RUNTIME_OWNER_INSTRUCTIONS,
+    streams: {},
+  };
+  const UID = process.getuid?.() ?? 0;
+  const DEAD_OWNER = { pid: 2 ** 22 + 17, startIdentity: 'gone' };
+
+  let directory = '';
+  let sockets = 0;
+  const teardown: (() => Promise<unknown>)[] = [];
+
+  beforeEach(async () => {
+    directory = await realpath(await mkdtemp(join(tmpdir(), 'handover-')));
+  });
+  afterEach(async () => {
+    for (const step of teardown.splice(0).reverse())
+      await step().catch(() => undefined);
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  /** The owned-child addon, built only when absent. */
+  function ownedChildAddon(): string {
+    const addon = join(
+      ROOT,
+      '.cache/native-owned-child',
+      `${OS}-${process.arch}`,
+      'core-owned-child.node',
+    );
+    if (!existsSync(addon))
+      execFileSync(
+        process.execPath,
+        [join(ROOT, 'scripts/build-owned-child.mjs')],
+        {
+          cwd: ROOT,
+        },
+      );
+    return addon;
+  }
+
+  async function bindListener(): Promise<
+    PlatformEndpointListener<PlatformUnixSocketAddress>
+  > {
+    const endpoints = createPlatformEndpointServices(OS);
+    if (endpoints.semantics !== 'filesystem-socket')
+      throw new Error('Unix sockets required.');
+    const bound = await endpoints.bind({
+      kind: 'unix-socket',
+      path: join(directory, `${(sockets += 1)}.sock`),
+    });
+    if (bound.kind !== 'bound') throw new Error('Socket in use.');
+    teardown.push(() => bound.listener.close());
+    return bound.listener;
+  }
+
+  type Kernel = CanopyRuntime<
+    CanopyDispatcher<
+      CanopyRuntimeQueries,
+      Record<never, never>,
+      CanopyRuntimeStreams
+    >
+  >;
+
+  async function startedKernel(): Promise<Kernel> {
+    const runtime = createCanopyRuntime({
+      profile: 'core',
+      identity: { runtimeId: 'runtime', hostId: 'host', authorityId: null },
+      definitions: { queries: {}, instructions: {}, streams: {} },
+      owners: [],
+      services: [],
+      principalFor: () => 'interface',
+      phaseDeadlineMs: 1_000,
+      createDispatcher: (input) =>
+        createCanopyDispatcher({
+          profile: input.profile,
+          definitions: input.definitions,
+          handlers: { ...input.runtimeHandlers, instructions: {} },
+        }),
+    });
+    await runtime.start();
+    teardown.push(() => runtime.shutdown('test'));
+    return runtime;
+  }
+
+  async function controlPlane(options: {
+    readonly handover?: CanopyOwnerHandover;
+    readonly socketPeer?: (fd: number) => { uid: number; pid: number } | null;
+  }): Promise<{ path: string; identities: CanopyControlConnectionIdentity[] }> {
+    const listener = await bindListener();
+    const runtime = await startedKernel();
+    const identities: CanopyControlConnectionIdentity[] = [];
+    const plane = serveCanopyDaemonControlPlane({
+      binding: { listener, auth: AUTH },
+      dispatcher: runtime.dispatcher,
+      operations: runtime.operations,
+      callerFor: (identity) => {
+        identities.push(identity);
+        return {
+          principalId: 'local-user',
+          clientInstanceId:
+            identity.lease?.clientInstanceId ?? identity.connectionId,
+          authorityId: 'local',
+          interfaceKind: 'test',
+          grants: ['core.runtime.read', 'core.client.manage'],
+        };
+      },
+      ...(options.handover && {
+        ownerProof: options.handover.verifier,
+        ownerHandover: options.handover,
+      }),
+      ...(options.socketPeer && { socketPeer: options.socketPeer }),
+      buildVersion: '0.0.0-test',
+      idleGrace: { graceMs: 30_000 },
+      onIdle: () => undefined,
+    });
+    teardown.push(() => plane.close());
+    return { path: listener.address.path, identities };
+  }
+
+  async function client(
+    path: string,
+    ownerProof?: (connectionId: string) => string,
+    desktopPeerProof?: (connectionId: string) => string,
+  ): Promise<
+    CanopyClient<
+      typeof CANOPY_RUNTIME_QUERY_DEFINITIONS,
+      typeof CORE_RUNTIME_OWNER_INSTRUCTIONS
+    >
+  > {
+    const connected = await connectCanopyClient({
+      endpoint: { kind: 'socket', path, auth: AUTH },
+      clientName: 'handover-test',
+      clientVersion: '0',
+      definitions: DEFINITIONS,
+      ...(ownerProof && { ownerProof }),
+      ...(desktopPeerProof && { desktopPeerProof }),
+    });
+    teardown.push(() => connected.close());
+    return connected;
+  }
+
+  function handover(
+    owner: { pid: number; startIdentity: string },
+    inspect: (pid: number) => CanopyOwnerProcessState,
+  ): { readonly subject: CanopyOwnerHandover; readonly secret: Buffer } {
+    const secret = randomBytes(32);
+    const subject = createCanopyOwnerHandover({
+      secret,
+      dataRootHash: AUTH.dataRootHash,
+      owner,
+      uid: UID,
+      inspectProcess: (pid) => Promise.resolve(inspect(pid)),
+    });
+    teardown.push(() => Promise.resolve(subject.dispose()));
+    return { subject, secret };
+  }
+
+  const running = (pid: number): CanopyOwnerProcessState =>
+    pid === process.pid
+      ? { state: 'running', startIdentity: 'this-test' }
+      : { state: 'absent' };
+
+  it('reads the kernel peer credentials of a real socket', async () => {
+    const read = loadSocketPeer(OS, ownedChildAddon());
+    const seen: ({ uid: number; pid: number } | null)[] = [];
+    const daemon = await controlPlane({
+      handover: handover(DEAD_OWNER, running).subject,
+      socketPeer: (fd) => {
+        const peer = read(fd);
+        seen.push(peer);
+        return peer;
+      },
+    });
+    const reopened = await client(daemon.path);
+    await reopened.instruction('core.runtime.claimOwner', {
+      secret: randomBytes(32).toString('hex'),
+    });
+
+    expect(seen).toContainEqual({ uid: UID, pid: process.pid });
+  });
+
+  it('a reopened app takes over a dead owner, then proves the new secret', async () => {
+    const { subject, secret } = handover(DEAD_OWNER, running);
+    const daemon = await controlPlane({
+      handover: subject,
+      socketPeer: () => ({ uid: UID, pid: process.pid }),
+    });
+    const next = randomBytes(32);
+    const reopened = await client(daemon.path);
+    expect(reopened.manifest.has('operations', 'core.runtime.claimOwner')).toBe(
+      true,
+    );
+
+    expect(
+      await reopened.instruction('core.runtime.claimOwner', {
+        secret: next.toString('hex'),
+      }),
+    ).toEqual({ ownerGeneration: 1 });
+    const owner = await client(daemon.path, (id) =>
+      createCanopyOwnerProof(next, id, AUTH.dataRootHash),
+    );
+    await owner.query('core.runtime.health.get', {});
+    expect(owner.manifest.has('operations', 'core.runtime.claimOwner')).toBe(
+      false,
+    );
+    expect(daemon.identities.some((identity) => identity.owner)).toBe(true);
+    await expect(
+      client(daemon.path, (id) =>
+        createCanopyOwnerProof(secret, id, AUTH.dataRootHash),
+      ),
+    ).rejects.toMatchObject({ payload: { kind: 'unauthenticated' } });
+  });
+
+  it("after a takeover, only the new owner's secret proves the launching desktop's peer (CAN-8885)", async () => {
+    const { subject, secret } = handover(DEAD_OWNER, running);
+    const daemon = await controlPlane({
+      handover: subject,
+      socketPeer: () => ({ uid: UID, pid: process.pid }),
+    });
+    const next = randomBytes(32);
+    const reopened = await client(daemon.path);
+    expect(
+      await reopened.instruction('core.runtime.claimOwner', {
+        secret: next.toString('hex'),
+      }),
+    ).toEqual({ ownerGeneration: 1 });
+    const peerOf = async (ownerSecret: Buffer): Promise<boolean> => {
+      const before = daemon.identities.length;
+      const connected = await client(daemon.path, undefined, (id) =>
+        createCanopyDesktopPeerProof(ownerSecret, id, AUTH.dataRootHash),
+      );
+      await connected.query('core.runtime.health.get', {});
+      return daemon.identities.slice(before).some((identity) => identity.peer);
+    };
+    // The daemon grants the worktree hook pause only to a proven peer, so the
+    // old desktop's sessions lose it and the new owner's gain it.
+    expect(await peerOf(next)).toBe(true);
+    expect(await peerOf(secret)).toBe(false);
+  });
+
+  it('a live owner keeps its session and its secret', async () => {
+    const live = { pid: process.pid, startIdentity: 'this-test' };
+    const { subject, secret } = handover(live, running);
+    const daemon = await controlPlane({
+      handover: subject,
+      socketPeer: () => ({ uid: UID, pid: process.pid }),
+    });
+    const owner = await client(daemon.path, (id) =>
+      createCanopyOwnerProof(secret, id, AUTH.dataRootHash),
+    );
+    const reopened = await client(daemon.path);
+
+    await expect(
+      reopened.instruction('core.runtime.claimOwner', {
+        secret: randomBytes(32).toString('hex'),
+      }),
+    ).rejects.toMatchObject({
+      payload: { code: CORE_RUNTIME_CLAIM_OWNER_CODES.ownerAlive },
+    });
+    await owner.query('core.runtime.health.get', {});
+    expect(owner.signal.aborted).toBe(false);
+  });
+
+  it('refuses another user, and a socket whose credentials could not be read', async () => {
+    const readers: (() => { uid: number; pid: number } | null)[] = [
+      (): { uid: number; pid: number } => ({ uid: UID + 1, pid: process.pid }),
+      (): null => null,
+    ];
+    for (const socketPeer of readers) {
+      const daemon = await controlPlane({
+        handover: handover(DEAD_OWNER, running).subject,
+        socketPeer,
+      });
+      const other = await client(daemon.path);
+      await expect(
+        other.instruction('core.runtime.claimOwner', {
+          secret: randomBytes(32).toString('hex'),
+        }),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'permission_denied',
+          code: CORE_RUNTIME_CLAIM_OWNER_CODES.peerRefused,
+        },
+      });
+    }
+  });
+
+  it('closes the earlier owner connections when ownership moves', async () => {
+    let ownerAlive = true;
+    const { subject, secret } = handover(
+      { pid: process.pid, startIdentity: 'this-test' },
+      (pid) =>
+        pid === process.pid && ownerAlive
+          ? { state: 'running', startIdentity: 'this-test' }
+          : pid === process.pid
+            ? { state: 'running', startIdentity: 'reused' }
+            : { state: 'absent' },
+    );
+    const daemon = await controlPlane({
+      handover: subject,
+      socketPeer: () => ({ uid: UID, pid: process.pid }),
+    });
+    const earlier = await client(daemon.path, (id) =>
+      createCanopyOwnerProof(secret, id, AUTH.dataRootHash),
+    );
+    ownerAlive = false;
+    const reopened = await client(daemon.path);
+    await reopened.instruction('core.runtime.claimOwner', {
+      secret: randomBytes(32).toString('hex'),
+    });
+
+    await expect(
+      earlier.query('core.runtime.health.get', {}),
+    ).rejects.toBeDefined();
+    expect(earlier.signal.aborted).toBe(true);
+  });
+
+  it('keeps live sessions working and never accepts the dead owner credential again', async () => {
+    const { subject, secret } = handover(DEAD_OWNER, running);
+    const daemon = await controlPlane({
+      handover: subject,
+      socketPeer: () => ({ uid: UID, pid: process.pid }),
+    });
+    const bystander = await client(daemon.path);
+    await bystander.query('core.runtime.health.get', {});
+    const next = randomBytes(32);
+    const reopened = await client(daemon.path);
+    await reopened.instruction('core.runtime.claimOwner', {
+      secret: next.toString('hex'),
+    });
+
+    await bystander.query('core.runtime.health.get', {});
+    await reopened.query('core.runtime.health.get', {});
+    expect(bystander.signal.aborted).toBe(false);
+    expect(reopened.signal.aborted).toBe(false);
+    const owner = await client(daemon.path, (id) =>
+      createCanopyOwnerProof(next, id, AUTH.dataRootHash),
+    );
+    await owner.query('core.runtime.health.get', {});
+    for (let replay = 0; replay < 2; replay += 1)
+      await expect(
+        client(daemon.path, (id) =>
+          createCanopyOwnerProof(secret, id, AUTH.dataRootHash),
+        ),
+      ).rejects.toMatchObject({ payload: { kind: 'unauthenticated' } });
+  });
+
+  it('a claim whose reply was lost is retried with the same candidate and still owns the daemon', async () => {
+    const { subject } = handover(DEAD_OWNER, running);
+    const daemon = await controlPlane({
+      handover: subject,
+      socketPeer: () => ({ uid: UID, pid: process.pid }),
+    });
+    const credential = createDaemonOwnerCredential();
+    const candidate = credential.candidate();
+    // The daemon accepts, but the reply never reaches the app.
+    await subject.claim({
+      peer: { uid: UID, pid: process.pid },
+      secret: candidate,
+    });
+
+    const reopened = await client(daemon.path);
+    expect(credential.candidate()).toBe(candidate);
+    await reopened.instruction('core.runtime.claimOwner', {
+      secret: credential.candidate(),
+    });
+    credential.adoptCandidate({ pid: process.pid });
+    const owner = await client(daemon.path, (id) =>
+      credential.prove(id, AUTH.dataRootHash),
+    );
+    await owner.query('core.runtime.health.get', {});
+  });
+
+  it('a refused claim keeps the credential the daemon already verifies', async () => {
+    const credential = createDaemonOwnerCredential();
+    const current = credential.rotate();
+    credential.recordSpawn({ pid: process.pid });
+    const subject = createCanopyOwnerHandover({
+      secret: Buffer.from(current, 'hex'),
+      dataRootHash: AUTH.dataRootHash,
+      owner: { pid: process.pid, startIdentity: 'this-test' },
+      uid: UID,
+      inspectProcess: (pid) => Promise.resolve(running(pid)),
+    });
+    teardown.push(() => Promise.resolve(subject.dispose()));
+    const daemon = await controlPlane({
+      handover: subject,
+      socketPeer: () => ({ uid: UID, pid: process.pid }),
+    });
+    const reopened = await client(daemon.path);
+    await expect(
+      reopened.instruction('core.runtime.claimOwner', {
+        secret: credential.candidate(),
+      }),
+    ).rejects.toMatchObject({
+      payload: { code: CORE_RUNTIME_CLAIM_OWNER_CODES.ownerAlive },
+    });
+    credential.discardCandidate();
+
+    expect(credential.spawnedPid()).toBe(process.pid);
+    const owner = await client(daemon.path, (id) =>
+      credential.prove(id, AUTH.dataRootHash),
+    );
+    await owner.query('core.runtime.health.get', {});
+  });
+
+  it('is not offered without a handover', async () => {
+    const daemon = await controlPlane({});
+    const plain = await client(daemon.path);
+    expect(plain.manifest.has('operations', 'core.runtime.claimOwner')).toBe(
+      false,
+    );
+  });
+});
+
+// Daemon owner credential and desktop peer proof rows (CAN-5771, CAN-7201),
+// restored from their deleted core-client file with their own fixtures.
+const DATA_ROOT_HASH = 'b'.repeat(64);
+const signal = new AbortController().signal;
+
+describe('daemon owner credential (CAN-5771)', () => {
+  let ownerRoot = '';
+  beforeEach(async () => {
+    ownerRoot = await realpath(await mkdtemp(join(tmpdir(), 'daemon-owner-')));
+  });
+  afterEach(() => rm(ownerRoot, { recursive: true, force: true }));
+
+  it('rotates a fresh secret per spawn and proves only with the current one', () => {
+    const credential = createDaemonOwnerCredential();
+    const first = credential.rotate();
+    const second = credential.rotate();
+    expect(first).toMatch(/^[0-9a-f]{64}$/);
+    expect(second).toMatch(/^[0-9a-f]{64}$/);
+    expect(first === second).toBe(false);
+    const proof = credential.prove('connection-1', DATA_ROOT_HASH);
+    const current = createCanopyOwnerProofVerifier({
+      secret: Buffer.from(second, 'hex'),
+      dataRootHash: DATA_ROOT_HASH,
+    });
+    const previous = createCanopyOwnerProofVerifier({
+      secret: Buffer.from(first, 'hex'),
+      dataRootHash: DATA_ROOT_HASH,
+    });
+    expect(current.verify('connection-1', proof)).toBe(true);
+    expect(previous.verify('connection-1', proof)).toBe(false);
+  });
+
+  it('never serializes', () => {
+    const credential = createDaemonOwnerCredential();
+    credential.rotate();
+    expect(() => JSON.stringify(credential)).toThrow(
+      'A daemon owner credential is not serializable.',
+    );
+    expect(inspect(credential)).toBe('[DaemonOwnerCredential]');
+  });
+
+  it('hands the secret to a spawn on stdin, never argv or env', async () => {
+    const child = {
+      pid: 4321,
+      exited: new Promise<{ code: number | null; signal: string | null }>(
+        () => undefined,
+      ),
+      commit: jest.fn(),
+      terminate: jest.fn(() => Promise.resolve()),
+    };
+    const spawn = jest.fn<
+      ReturnType<CanopyOwnedDaemonChildren['spawn']>,
+      Parameters<CanopyOwnedDaemonChildren['spawn']>
+    >(() => Promise.resolve(child));
+    const host = (
+      overrides: Partial<CanopyDaemonHostLaunchOptions>,
+    ): ReturnType<typeof createCanopyDaemonHostLaunch> =>
+      createCanopyDaemonHostLaunch({
+        dataRoot: ownerRoot,
+        runtimeMode: 'dev',
+        executable: process.execPath,
+        platform: 'darwin',
+        supervision: {
+          childEnvironment: () => ({ PATH: '/usr/bin' }),
+          inspectProcess: () => Promise.resolve({ state: 'absent' }),
+        },
+        ownedChildren: { spawn },
+        environmentSource: { PATH: '/usr/bin' },
+        prepareRuntime: async () => {
+          await mkdir(join(ownerRoot, 'runtime'), {
+            recursive: true,
+            mode: 0o700,
+          });
+        },
+        expectedEndpoint: {
+          kind: 'socket',
+          path: join(ownerRoot, 'runtime', 'core.sock'),
+        },
+        verifyPrivateFile: () => Promise.resolve(),
+        ...overrides,
+      });
+
+    const credential = createDaemonOwnerCredential();
+    const rotate = jest.spyOn(credential, 'rotate');
+    const launch = host({ ownerCredential: credential });
+    const daemon = await launch.ports.supervisor.spawnDaemon({
+      executable: process.execPath,
+      args: [],
+      signal,
+    });
+    expect(spawn).toHaveBeenCalledTimes(1);
+    const [request] = spawn.mock.calls[0];
+    expect(request.environment.CANOPY_DAEMON_CLAIM_HANDOFF).toBe(
+      'stdin-owner-v1',
+    );
+    const handoff: unknown = JSON.parse(request.stdin ?? '');
+    const anySecret: unknown = expect.stringMatching(/^[0-9a-f]{64}$/);
+    expect(handoff).toEqual({ claim: null, owner: { secret: anySecret } });
+    const rotated: unknown = rotate.mock.results[0]?.value;
+    const secret = String(rotated);
+    // Booleans only, so a failure never prints the secret.
+    expect(JSON.stringify(handoff).includes(secret)).toBe(true);
+    expect(request.args.some((arg) => arg.includes(secret))).toBe(false);
+    expect(
+      Object.values(request.environment).some((value) =>
+        value.includes(secret),
+      ),
+    ).toBe(false);
+    expect(credential.spawnedPid()).toBe(4321);
+    await launch.ports.supervisor.terminateDaemon(daemon, signal);
+
+    const migrationCredential = createDaemonOwnerCredential();
+    const migrationRotate = jest.spyOn(migrationCredential, 'rotate');
+    const migrationSpawn = jest.fn<
+      ReturnType<CanopyDaemonMigrationLaunch['spawn']>,
+      Parameters<CanopyDaemonMigrationLaunch['spawn']>
+    >(() => Promise.resolve(child));
+    const migrationLaunch = host({
+      ownerCredential: migrationCredential,
+      migration: { spawn: migrationSpawn },
+    });
+    const migrated = await migrationLaunch.ports.supervisor.spawnDaemon({
+      executable: process.execPath,
+      args: ['--migration-channel'],
+      signal,
+    });
+    const [migrationRequest] = migrationSpawn.mock.calls[0] ?? [];
+    expect(migrationRequest?.environment.CANOPY_DAEMON_CLAIM_HANDOFF).toBe(
+      'stdin-migration-v1',
+    );
+    expect(migrationRotate).not.toHaveBeenCalled();
+    await migrationLaunch.ports.supervisor.terminateDaemon(migrated, signal);
+  });
+});
+
+describe('desktop peer proof (CAN-7201)', () => {
+  const verifierFor = (
+    secretHex: string,
+    dataRootHash = DATA_ROOT_HASH,
+  ): ReturnType<typeof createCanopyOwnerProofVerifier> =>
+    createCanopyOwnerProofVerifier({
+      secret: Buffer.from(secretHex, 'hex'),
+      dataRootHash,
+    });
+
+  it('keeps peer proofs and owner proofs apart', () => {
+    const credential = createDaemonOwnerCredential();
+    const secret = credential.rotate();
+    const verifier = verifierFor(secret);
+    const peer = credential.provePeer('connection-1', DATA_ROOT_HASH);
+    const owner = credential.prove('connection-1', DATA_ROOT_HASH);
+    expect(peer === owner).toBe(false);
+    expect(verifier.verifyPeer('connection-1', peer)).toBe(true);
+    expect(verifier.verify('connection-1', peer)).toBe(false);
+    expect(verifier.verifyPeer('connection-1', owner)).toBe(false);
+  });
+
+  it('binds a peer proof to its connection and data root', () => {
+    const credential = createDaemonOwnerCredential();
+    const secret = credential.rotate();
+    const peer = credential.provePeer('connection-1', DATA_ROOT_HASH);
+    expect(verifierFor(secret).verifyPeer('connection-2', peer)).toBe(false);
+    expect(
+      verifierFor(secret, 'c'.repeat(64)).verifyPeer('connection-1', peer),
+    ).toBe(false);
+    expect(verifierFor(secret).verifyPeer('', peer)).toBe(false);
+  });
+
+  it('refuses near misses through a timing-safe comparison', () => {
+    const credential = createDaemonOwnerCredential();
+    const verifier = verifierFor(credential.rotate());
+    const peer = credential.provePeer('connection-1', DATA_ROOT_HASH);
+    const flipped = `${peer.slice(0, -1)}${peer.endsWith('A') ? 'B' : 'A'}`;
+    for (const proof of [flipped, peer.slice(1), `${peer}A`, '', 'x'])
+      expect(verifier.verifyPeer('connection-1', proof)).toBe(false);
+    const compare = jest.spyOn(crypto, 'timingSafeEqual');
+    try {
+      expect(verifier.verifyPeer('connection-1', flipped)).toBe(false);
+      expect(verifier.verifyPeer('connection-1', peer)).toBe(true);
+      expect(compare).toHaveBeenCalledTimes(2);
+    } finally {
+      compare.mockRestore();
+    }
+  });
+
+  it('never puts the secret in a proof, and a disposed verifier refuses', () => {
+    const credential = createDaemonOwnerCredential();
+    const secret = credential.rotate();
+    const peer = credential.provePeer('connection-1', DATA_ROOT_HASH);
+    const encoded = Buffer.from(secret, 'hex').toString('base64url');
+    // Booleans only, so a failure never prints the secret.
+    expect(peer.includes(secret) || peer.includes(encoded)).toBe(false);
+    expect(peer).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    const verifier = verifierFor(secret);
+    expect(() => JSON.stringify(verifier)).toThrow(
+      'An owner proof verifier is not serializable.',
+    );
+    verifier.dispose();
+    expect(verifier.verifyPeer('connection-1', peer)).toBe(false);
+  });
+
+  it('throws before any secret exists', () => {
+    expect(() =>
+      createDaemonOwnerCredential().provePeer('connection-1', DATA_ROOT_HASH),
+    ).toThrow('No daemon owner secret was created.');
+  });
+});
+
+describe('desktop peer proof wiring (CAN-7201)', () => {
+  it('offers a peer proof only once this launch recorded a spawn', () => {
+    const credential = createDaemonOwnerCredential();
+    expect(credential.peerProof(DATA_ROOT_HASH)).toBeUndefined();
+    const secret = credential.rotate();
+    // Rotated for a spawn that has not happened, or attached: none.
+    expect(credential.peerProof(DATA_ROOT_HASH)).toBeUndefined();
+    credential.recordSpawn({ pid: 4321 });
+    const prove = credential.peerProof(DATA_ROOT_HASH);
+    if (!prove) throw new Error('Expected a peer proof after a spawn.');
+    const proof = prove('connection-1');
+    const verifier = createCanopyOwnerProofVerifier({
+      secret: Buffer.from(secret, 'hex'),
+      dataRootHash: DATA_ROOT_HASH,
+    });
+    expect(verifier.verifyPeer('connection-1', proof)).toBe(true);
+    expect(verifier.verify('connection-1', proof)).toBe(false);
+    credential.rotate();
+    expect(credential.peerProof(DATA_ROOT_HASH)).toBeUndefined();
   });
 });

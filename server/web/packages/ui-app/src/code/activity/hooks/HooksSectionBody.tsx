@@ -1,7 +1,19 @@
 'use client';
 
 import { CodeBlock } from '@canopy/ui-shared/primitives/CodeBlock';
-import { ControlButton } from '@canopy/ui-shared/components';
+import {
+  ActivityCardGroup,
+  ActivityCardItem,
+  ActivityCardNote,
+  ActivityCardResumeAction,
+  ActivityCardRunAction,
+  ActivityCardState,
+  ActivityCardStopAction,
+  ConfirmDialog,
+  ControlButton,
+  StatusGlyph,
+  useInActivityCard,
+} from '@canopy/ui-shared/components';
 import { CompletedRunSurface } from '@canopy/ui-shared/components';
 import { useEffect, useRef, useState, type JSX, type ReactNode } from 'react';
 import {
@@ -21,12 +33,17 @@ import {
 import {
   ChatIcon,
   ExternalIcon,
+  HookIcon,
   PipelineIcon,
   TerminalBorderedIcon,
   TerminalIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { ChevronIcon } from '@canopy/ui-shared/icons';
-import { PAUSED_HOOK_LABEL_CLASSES } from '@canopy/ui-shared/lib';
+import {
+  formatDuration,
+  PAUSED_HOOK_LABEL_CLASSES,
+  type StatusGlyphState,
+} from '@canopy/ui-shared/lib';
 import { Notice } from '@canopy/ui-shared/primitives/Notice';
 import { Surface } from '@canopy/ui-shared/components';
 
@@ -342,6 +359,7 @@ export function HooksSectionBody({
   renderOutputModal,
 }: HooksSectionBodyProps): JSX.Element {
   const compact = useActivityItemDensity() === 'compact';
+  const inCard = useInActivityCard();
   const [confirmingKey, setConfirmingKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [enlargedKey, setEnlargedKey] = useState<string | null>(null);
@@ -379,6 +397,188 @@ export function HooksSectionBody({
     ([, run]) => run.status !== 'running',
   );
   const rows = buildRows(entries);
+
+  const outputModal =
+    enlargedKey !== null &&
+    runs[enlargedKey] !== undefined &&
+    renderOutputModal &&
+    renderOutputModal(
+      runs[enlargedKey],
+      (): void => setEnlargedKey(null),
+      runs[enlargedKey].status === 'running' && onStop
+        ? (): void => onStop(enlargedKey)
+        : undefined,
+    );
+
+  if (inCard) {
+    // The Activity card's form: one row per hook, its state on the left
+    // (the hook icon while idle) and Run, Stop or Resume on the right.
+    const cardRow = (entry: HooksSectionEntry, label: string): JSX.Element => {
+      const key = entry.hook.hookKey;
+      const run = runs[key];
+      if (run !== undefined && run.status === 'running') {
+        const interactive = isActiveActionInteractive(entry, run);
+        return (
+          <ActivityCardItem
+            key={key}
+            testId="activity-hooks-entry"
+            icon={<StatusGlyph state="running" />}
+            label={label}
+            title={label}
+            onClick={
+              renderOutputModal && !interactive
+                ? (): void => setEnlargedKey(key)
+                : undefined
+            }
+            actions={
+              onStop ? (
+                <ActivityCardStopAction
+                  label={`Stop ${label}`}
+                  onClick={(): void => onStop(key)}
+                />
+              ) : undefined
+            }
+          />
+        );
+      }
+      const confirmable = onRun !== undefined && !entry.runDisabled;
+      return (
+        <ActivityCardItem
+          key={key}
+          testId="activity-hooks-entry"
+          icon={entry.paused ? <StatusGlyph state="paused" /> : <HookIcon />}
+          label={label}
+          title={label}
+          actions={
+            entry.paused && onTogglePause ? (
+              <ActivityCardResumeAction
+                label={`Resume ${label}`}
+                testId="activity-hooks-pause-toggle"
+                onClick={(): void => onTogglePause(key)}
+              />
+            ) : onRun ? (
+              <ActivityCardRunAction
+                label={
+                  entry.runDisabled && entry.runDisabledTitle !== undefined
+                    ? entry.runDisabledTitle
+                    : hasInteractiveAction(entry)
+                      ? `Run ${label} in terminal`
+                      : `Run ${label}`
+                }
+                disabled={!confirmable}
+                testId="activity-hooks-run"
+                onClick={(): void => setConfirmingKey(key)}
+              />
+            ) : undefined
+          }
+        />
+      );
+    };
+    const items: JSX.Element[] = [];
+    for (const row of rows) {
+      if (row.kind === 'entry') {
+        items.push(cardRow(row.entry, row.entry.hook.label));
+        continue;
+      }
+      for (const entry of row.group.entries) {
+        items.push(
+          cardRow(entry, `${row.group.repoName} · ${entry.groupedLabel}`),
+        );
+      }
+    }
+    for (const watcher of unconfiguredWatchers) {
+      items.push(
+        <ActivityCardItem
+          key={`unconfigured-watch-${watcher.key}`}
+          icon={<HookIcon />}
+          label={watcher.label}
+          actions={renderWatcherButton?.(watcher.key)}
+        />,
+      );
+    }
+    const completedItems = completedRuns.map(([hookKey, run]) => {
+      const glyph: StatusGlyphState =
+        run.status === 'success'
+          ? 'done'
+          : run.status === 'stopped'
+            ? 'cancelled'
+            : 'failed';
+      const state =
+        run.status === 'success'
+          ? formatDuration(run.durationMs)
+          : run.status === 'stopped'
+            ? 'Stopped'
+            : run.timedOut
+              ? 'Timed out'
+              : run.exitCode === null
+                ? 'Failed'
+                : `Exit ${run.exitCode}`;
+      return (
+        <ActivityCardItem
+          key={`completed-${run.label}-${run.startedAt}`}
+          testId="activity-hooks-completed-run"
+          icon={<StatusGlyph state={glyph} />}
+          label={run.label}
+          title={run.label}
+          onClick={
+            renderOutputModal ? (): void => setEnlargedKey(hookKey) : undefined
+          }
+        >
+          <ActivityCardState>{state}</ActivityCardState>
+        </ActivityCardItem>
+      );
+    });
+    const confirming = entries.find(
+      (entry) => entry.hook.hookKey === confirmingKey,
+    );
+    return (
+      <div className="flex flex-col" data-testid="activity-hooks-body">
+        {items}
+        {error !== null && (
+          <ActivityCardNote tone="warning">{error}</ActivityCardNote>
+        )}
+        {completedItems.length > 0 && (
+          <div className="contents" data-testid="activity-hooks-completed">
+            <ActivityCardGroup>Completed</ActivityCardGroup>
+            {completedItems}
+          </div>
+        )}
+        {confirming !== undefined && (
+          <ConfirmDialog
+            title={`Run ${confirming.hook.label}?`}
+            message="It runs:"
+            confirmLabel="Run"
+            dataTestId="activity-hooks-run-confirm"
+            onConfirm={(): void => runEntry(confirming)}
+            onCancel={(): void => setConfirmingKey(null)}
+          >
+            <div className="flex flex-col gap-1">
+              {confirming.hook.actions.map((action, index) => (
+                <Surface
+                  key={`${action.type}-${index}`}
+                  variant="sunken"
+                  corner="8"
+                  className="overflow-hidden"
+                >
+                  <CodeBlock
+                    variant="command"
+                    inset="compact"
+                    size="2xs"
+                    replay={action.type === 'pipeline' ? 'inherit' : 'block'}
+                    className="max-h-20"
+                  >
+                    {action.label}
+                  </CodeBlock>
+                </Surface>
+              ))}
+            </div>
+          </ConfirmDialog>
+        )}
+        {outputModal}
+        {sourceInfoModal}
+      </div>
+    );
+  }
 
   const renderEntry = (
     entry: HooksSectionEntry,
@@ -597,16 +797,7 @@ export function HooksSectionBody({
           ))}
         </Disclosure>
       )}
-      {enlargedKey !== null &&
-        runs[enlargedKey] !== undefined &&
-        renderOutputModal &&
-        renderOutputModal(
-          runs[enlargedKey],
-          (): void => setEnlargedKey(null),
-          runs[enlargedKey].status === 'running' && onStop
-            ? (): void => onStop(enlargedKey)
-            : undefined,
-        )}
+      {outputModal}
       {sourceInfoModal}
     </div>
   );

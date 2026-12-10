@@ -15,7 +15,6 @@ import {
   Skeleton,
   SettingsMarkLabel,
   SettingsRowsRow,
-  SettingsRowsSection,
 } from '@canopy/ui-shared/components';
 import { RefreshIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { SettingsCardSwitch } from '@canopy/ui-shared/components/settings/SettingsCard';
@@ -27,9 +26,6 @@ import {
   type SettingsFailure,
   settingsRowFailureCopy,
 } from './errors';
-
-/** The default frame's heading, exported so a host frame can reuse it. */
-export const INSTALL_UPDATE_EMAILS_TITLE = 'Update emails';
 
 const TOGGLE_ID = 'install-update-emails-toggle';
 const LABEL = 'Updates to installed items';
@@ -79,7 +75,7 @@ function InstallUpdateEmailsRow({
   );
 }
 
-type SettingState =
+export type InstallUpdateEmailState =
   | { readonly kind: 'loading' }
   // The load failed, so there is no real value to show or write.
   | {
@@ -99,55 +95,31 @@ type SettingState =
       readonly failure: SettingsFailure | null;
     };
 
+/** What {@link useInstallUpdateEmailPreference} hands the row and its section. */
+export interface InstallUpdateEmailPreferenceController {
+  /** The host reports `installUpdateEmails`; nothing is read otherwise. */
+  readonly offered: boolean;
+  readonly state: InstallUpdateEmailState;
+  readonly toggle: (next: boolean) => void;
+  readonly retry: () => void;
+}
+
 /**
  * The account's "Updates to installed items" email preference (CAN-2334),
- * the last row of the Notifications page's Email box on desktop and web.
- *
- * Renders nothing unless the host reports `installUpdateEmails`. Updates are
- * pessimistic: the switch shows the value the server returned, stays
- * disabled while a save is in flight, and keeps the last server value when a
- * save fails. A failed load shows no switch at all, because a switch can only
- * say on or off and either would claim a value nobody read.
- *
- * The row and its error notice are the shared unit, one row of a settings
- * box. The section around them is host chrome: by default a text heading, or
- * the caller's own frame through `renderFrame` (the Notifications page
- * passes the row through into its Email box).
+ * a row of the Notifications page's Email box on desktop and web: read once
+ * the host reports `installUpdateEmails`, saved pessimistically. The switch
+ * shows the value the server returned, stays disabled while a save is in
+ * flight, and keeps the last server value when a save fails. A failed load
+ * shows no switch at all, because a switch can only say on or off and either
+ * would claim a value nobody read. Split from the row so the Email section
+ * can wait for it beside its other reads.
  */
-export function InstallUpdateEmailsSetting({
-  renderFrame = renderDefaultFrame,
-}: InstallUpdateEmailsSettingProps): JSX.Element | null {
+export function useInstallUpdateEmailPreference(): InstallUpdateEmailPreferenceController {
   const client = useCanopyClient();
-  if (client.capabilities.installUpdateEmails !== true) return null;
-  return <InstallUpdateEmailsContent renderFrame={renderFrame} />;
-}
-
-export interface InstallUpdateEmailsSettingProps {
-  /**
-   * Wraps the row and its error notice in the host's settings chrome.
-   * Defaults to a text heading over the row.
-   */
-  readonly renderFrame?: (content: ReactNode) => ReactNode;
-}
-
-function renderDefaultFrame(content: ReactNode): ReactNode {
-  return (
-    <SettingsRowsSection
-      title={INSTALL_UPDATE_EMAILS_TITLE}
-      headingId="install-update-emails-heading"
-    >
-      {content}
-    </SettingsRowsSection>
-  );
-}
-
-function InstallUpdateEmailsContent({
-  renderFrame,
-}: {
-  readonly renderFrame: (content: ReactNode) => ReactNode;
-}): JSX.Element {
-  const client = useCanopyClient();
-  const [state, setState] = useState<SettingState>({ kind: 'loading' });
+  const offered = client.capabilities.installUpdateEmails === true;
+  const [state, setState] = useState<InstallUpdateEmailState>({
+    kind: 'loading',
+  });
   const mounted = useRef(true);
   // Rendered state lags a burst of clicks; this does not.
   const saveInFlight = useRef(false);
@@ -160,6 +132,7 @@ function InstallUpdateEmailsContent({
   }, []);
 
   const load = useCallback((): void => {
+    if (!offered) return;
     // A retry keeps the failed row in place, with Try again busy, until the
     // read answers: the row never leaves for the moment the read takes.
     setState((current) =>
@@ -188,7 +161,7 @@ function InstallUpdateEmailsContent({
           });
         }
       });
-  }, [client]);
+  }, [client, offered]);
 
   useEffect(() => {
     load();
@@ -238,14 +211,14 @@ function InstallUpdateEmailsContent({
     [client],
   );
 
-  const handleToggle = (next: boolean): void => {
+  const toggle = (next: boolean): void => {
     // The switch is disabled while saving; `save` also drops a click that
     // lands before the disabled state renders.
     if (state.kind !== 'ready' || state.saving) return;
     save(next);
   };
 
-  const handleRetry = (): void => {
+  const retry = (): void => {
     if (state.kind === 'locked') {
       if (!state.retrying) load();
       return;
@@ -255,6 +228,21 @@ function InstallUpdateEmailsContent({
     }
   };
 
+  return { offered, state, toggle, retry };
+}
+
+/**
+ * The setting's row and its loading skeleton, from the preference
+ * {@link useInstallUpdateEmailPreference} read. Nothing unless the host
+ * offers the setting.
+ */
+export function InstallUpdateEmailsPreferenceRow({
+  preference,
+}: {
+  readonly preference: InstallUpdateEmailPreferenceController;
+}): JSX.Element | null {
+  const { offered, state, toggle, retry } = preference;
+  if (!offered) return null;
   const error =
     state.kind === 'locked'
       ? state.failure
@@ -262,7 +250,7 @@ function InstallUpdateEmailsContent({
         ? state.failure
         : null;
 
-  const content = (
+  return (
     <div
       className="flex flex-col gap-3"
       aria-busy={state.kind === 'loading' || undefined}
@@ -295,7 +283,7 @@ function InstallUpdateEmailsContent({
                 checked={state.enabled}
                 disabled={state.saving}
                 label={LABEL}
-                onChange={handleToggle}
+                onChange={toggle}
                 dataTestId="install-update-emails-toggle"
               />
             ) : undefined
@@ -307,7 +295,7 @@ function InstallUpdateEmailsContent({
                   message: settingsRowFailureCopy(error.copy),
                   errorSource: 'install-update-emails-error',
                   details: error.details,
-                  onRetry: handleRetry,
+                  onRetry: retry,
                   ...(state.kind === 'locked'
                     ? { retrying: state.retrying }
                     : {}),
@@ -318,5 +306,4 @@ function InstallUpdateEmailsContent({
       )}
     </div>
   );
-  return <>{renderFrame(content)}</>;
 }

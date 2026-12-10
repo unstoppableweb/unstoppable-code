@@ -45,6 +45,7 @@ export function McpRowAttention({
   checkedLabel,
   testId,
   instruction: instructionOverride,
+  blockedDetail,
   showLabel = false,
 }: {
   readonly name: string;
@@ -52,8 +53,14 @@ export function McpRowAttention({
   readonly action: McpRowHealthModel['action'];
   readonly checkedLabel?: string;
   readonly testId: string;
-  /** Replaces the sentence that says where to fix it. */
+  /** Replaces the sentence that says where to fix it. Fixed copy only. */
   readonly instruction?: string;
+  /**
+   * Raw diagnostic text (a harness stager's error with local paths). It shows
+   * only in the replay-blocked tooltip, never in `aria-label` or the visible
+   * label, which session replay records (CAN-9812).
+   */
+  readonly blockedDetail?: string;
   /** New Customize: the callout says its label in plain text. */
   readonly showLabel?: boolean;
 }): JSX.Element {
@@ -67,7 +74,16 @@ export function McpRowAttention({
   const message = `${label}. ${instruction}${checkedLabel ? ` ${checkedLabel}.` : ''}`;
   return (
     <Tooltip
-      label={message}
+      label={
+        blockedDetail === undefined ? (
+          message
+        ) : (
+          <>
+            <span>{message}</span>
+            <span>{blockedDetail}</span>
+          </>
+        )
+      }
       clamp={false}
       className="pointer-events-auto"
       showOnPress

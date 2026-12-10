@@ -196,6 +196,7 @@ import { pairedSessionOverForProject } from '../paired-computer/connection-store
 import { mintFenceTokenFor } from '../paired-computer/dispatch-fence';
 import { isWebCoreScope } from '@/lib/chat-authority';
 import { CoreCoworkRequestError } from '@canopy/app-state/core-cowork';
+import { steerIntentForLiveTurn } from '@canopy/app-state';
 import {
   WEB_CORE_SEND_UNKNOWN_NOTICE,
   WebCoreSendRefusedError,
@@ -2500,6 +2501,18 @@ export const createMessagingSlice: StateCreator<
         clearPendingQueuePresentation();
         return;
       }
+      // A steer request names the turn the person saw running. Sent only
+      // while this chat still runs that turn; otherwise the message queues.
+      const steerIntent = steerIntentForLiveTurn(
+        options?.steerIntent,
+        get().runtimeByChatId[chatId]?.activeTurn?.userMessageId,
+      );
+      const steerIntentForSend = steerIntent
+        ? {
+            sendWhileRunning: steerIntent.sendWhileRunning,
+            steerTurnId: steerIntent.steerTurnId,
+          }
+        : {};
       const hostQueueDispatch = sendToBackend({
         ...(options?.assistantMode
           ? { assistantMode: options.assistantMode }
@@ -2570,6 +2583,7 @@ export const createMessagingSlice: StateCreator<
         ...(tab.modelSelectionMode === 'auto'
           ? { modelSelectionMode: 'auto' as const }
           : {}),
+        ...steerIntentForSend,
       })
         .then((sendResult) => {
           // CAN-1814 PR 7. The host refused this follow-up outright rather

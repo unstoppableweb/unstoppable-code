@@ -23,12 +23,7 @@ import {
   DelayedLoadingPlaceholder,
   EmptyState,
   ErrorBanner,
-  SearchField,
-  SegmentedControl,
-  SettingsSelect,
-  type SettingsSelectOption,
   Sheet,
-  TextInput,
 } from '@canopy/ui-shared/components';
 import { SettingsLink, useSettingsClient } from '../host';
 import { fetchMemoryFact, fetchMemoryFacts } from './api';
@@ -42,6 +37,8 @@ import {
 } from './fact-corpus-filters';
 import { FactCard } from './FactCard';
 import { FactCardsSkeleton } from './FactCardsSkeleton';
+import { FactCorpusModeSwitch, FactCorpusSearchCard } from './memory-controls';
+import { FactCorpusSkeleton } from './memory-skeleton';
 import { FactDetailDrawer } from './FactDetailDrawer';
 import { useMemoryErrorCopy } from './memory-error-copy';
 import { RetrievalPreview } from './RetrievalPreview';
@@ -57,19 +54,6 @@ interface FactCorpusViewProps {
    */
   policiesHref: string | null;
 }
-
-const EVIDENCE_TYPE_OPTIONS: readonly SettingsSelectOption<EvidenceFilter>[] = [
-  { value: '', label: 'All evidence' },
-  { value: 'OBSERVED', label: 'Observed' },
-  { value: 'ASSERTED', label: 'Asserted' },
-  { value: 'INFERRED', label: 'Inferred' },
-];
-
-const LIVENESS_OPTIONS: readonly SettingsSelectOption<LivenessFilter>[] = [
-  { value: 'live', label: 'Live' },
-  { value: 'superseded', label: 'Superseded' },
-  { value: 'all', label: 'All' },
-];
 
 function isEvidenceFilter(value: string): value is EvidenceFilter {
   return value === '' || EXPLORER_EVIDENCE_TYPES.some((type) => type === value);
@@ -98,14 +82,6 @@ interface FactCorpusError {
   readonly details?: string;
   readonly retry: FailedRead;
 }
-
-const MODES: ReadonlyArray<{
-  key: FactCorpusMode;
-  label: string;
-}> = [
-  { key: 'search', label: 'Search corpus' },
-  { key: 'preview', label: 'Preview retrieval' },
-];
 
 export function FactCorpusView({
   orgId,
@@ -334,10 +310,12 @@ export function FactCorpusView({
       cancelled = true;
     };
   }, [client, emptyLiveCorpus, orgId, supersededFound]);
+  // Until the check settles the view may become the empty state or the
+  // controls, so it holds the controls' shape above the cards.
   if (emptyLiveCorpus && supersededFound === null) {
     return (
       <DelayedLoadingPlaceholder>
-        <FactCardsSkeleton layout="grid" />
+        <FactCorpusSkeleton />
       </DelayedLoadingPlaceholder>
     );
   }
@@ -372,68 +350,26 @@ export function FactCorpusView({
 
   return (
     <Stack gap="group">
-      <SegmentedControl
-        label="Facts tab mode"
-        semantics="toggle"
-        width="content"
-        value={mode}
-        onChange={setMode}
-        options={MODES.map((item) => ({ value: item.key, label: item.label }))}
-      />
+      <FactCorpusModeSwitch mode={mode} onChange={setMode} />
 
       {mode === 'preview' ? (
         <RetrievalPreview orgId={orgId} />
       ) : (
         <>
-          <Surface gap="item" variant="base" corner="16" padding="default">
-            <form onSubmit={submitSearch} className="flex gap-2">
-              <SearchField
-                value={query}
-                onValueChange={onQueryChange}
-                placeholder="Search organization memory"
-                aria-label="Search organization memory"
-                className="min-w-0 flex-1"
-              />
-              <Button
-                type="submit"
-                size="compact"
-                disabled={loading || query.trim().length === 0}
-                className="self-center"
-              >
-                Search
-              </Button>
-            </form>
-            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
-              <SettingsSelect
-                value={evidenceType}
-                onValueChange={onEvidenceTypeChange}
-                width="fill"
-                aria-label="Evidence type"
-                options={EVIDENCE_TYPE_OPTIONS}
-              />
-              <SettingsSelect
-                value={liveness}
-                onValueChange={onLivenessChange}
-                width="fill"
-                aria-label="Fact liveness"
-                options={LIVENESS_OPTIONS}
-              />
-              <TextInput
-                density="settings"
-                type="date"
-                value={from}
-                onChange={(event) => setFrom(event.target.value)}
-                aria-label="Created from"
-              />
-              <TextInput
-                density="settings"
-                type="date"
-                value={to}
-                onChange={(event) => setTo(event.target.value)}
-                aria-label="Created to"
-              />
-            </div>
-          </Surface>
+          <FactCorpusSearchCard
+            query={query}
+            evidenceType={evidenceType}
+            liveness={liveness}
+            from={from}
+            to={to}
+            searchDisabled={loading || query.trim().length === 0}
+            onQueryChange={onQueryChange}
+            onSubmit={submitSearch}
+            onEvidenceTypeChange={onEvidenceTypeChange}
+            onLivenessChange={onLivenessChange}
+            onFromChange={setFrom}
+            onToChange={setTo}
+          />
 
           {error !== null && (
             <ErrorBanner

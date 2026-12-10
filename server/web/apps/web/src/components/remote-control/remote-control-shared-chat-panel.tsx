@@ -2551,6 +2551,9 @@ export function RemoteControlSharedChatPanel({
                                   firstMessageHeld ||
                                   firstTurnHeldForSetup
                                 }
+                                runningTurnSendMode={
+                                  controls.runningTurnSendMode
+                                }
                                 settingApplication={settingApplication}
                                 turnSettings={turnSettings}
                                 visibleStatus={visibleStatus}

@@ -1,4 +1,3 @@
-import { SettingsChartLoading } from '@canopy/ui-app/settings/pages';
 import {
   DisplayAvatar,
   AskUserQuestionPreparingRow,
@@ -109,9 +108,6 @@ export function LoadingSpecimen(): JSX.Element {
             </Skeleton>
           </SpecimenCell>
         </SpecimenGrid>
-        <SpecimenCell label="SettingsChartLoading" wide>
-          <SettingsChartLoading />
-        </SpecimenCell>
       </SpecimenPanel>
       <SpecimenPanel
         title="Busy controls"

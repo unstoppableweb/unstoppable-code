@@ -138,7 +138,6 @@ import {
 } from './plugin-members';
 import { parseFrontmatter, parseFrontmatterAndBody } from '../lib/frontmatter';
 import { harnessInstallItemKey } from '@canopy/protocol/plugins';
-import { isCustomizeDiscoveryEnabledInMain } from '../lib/customize-discovery-enabled';
 import {
   createItemHarnessInstallStore,
   itemInstalledFor,
@@ -2076,10 +2075,6 @@ async function convertedCodexPluginSkillsForClaude(
   warnings: string[],
 ): Promise<PluginResolvedSkill[]> {
   if (codexPlugins.length === 0) return [];
-  // New Customize only (CAN-6817): with it off, Claude Code loads what it
-  // did before one Add for every harness, whatever a record says, so a
-  // record left behind by an earlier install has no effect.
-  if (!(await isCustomizeDiscoveryEnabledInMain())) return [];
   const records = await itemHarnessInstallRecords
     .read()
     .catch((): Record<string, never> => ({}));

@@ -147,6 +147,12 @@ async function accountConnections(): Promise<
 async function records(
   pluginMutationTarget?: InstalledItemRef,
   context?: WorkspaceContext | null,
+  /**
+   * Collects the keys of plugin rows a provider or Canopy actually installed.
+   * The other plugin rows are inline marketplace listings, listed only
+   * because they resolve locally.
+   */
+  ownedPluginKeys?: Set<string>,
 ): Promise<InstalledItemRecord[]> {
   const cache = await catalog();
   canonicalMarketplaces = cache.marketplaces;
@@ -238,6 +244,7 @@ async function records(
         plugin.facets.claude?.cachePath ||
         recovery,
       );
+      if (ownedInstall) ownedPluginKeys?.add(key);
       // Inline marketplace sources can already be invoked without a provider
       // installation. Resolve without installing; absence stays Browse-only.
       if (
@@ -294,12 +301,14 @@ async function records(
   }
   for (const recovery of recoveries) {
     const ref = parseInstalledItemKey(recovery.key);
-    if (ref?.kind === 'plugin' && !result.has(recovery.key))
+    if (ref?.kind === 'plugin' && !result.has(recovery.key)) {
+      ownedPluginKeys?.add(recovery.key);
       result.set(recovery.key, {
         ref,
         enabled: false,
         removable: !isBuiltInPluginMarketplaceId(ref.marketplaceId),
       });
+    }
   }
   const skills = loadSkills();
   if (!skills.success || !skills.data)
@@ -424,15 +433,25 @@ async function restoreCodex(
     throw new Error('Codex has not restored the saved plugin.');
 }
 
-/** Companion installs only need identity, including a pending plugin removal. */
+/**
+ * Companion installs only need identity, including a pending plugin removal.
+ * Only plugins a provider or Canopy installed count (CAN-9832): an inline
+ * marketplace listing that merely resolves locally is not installed, as its
+ * Works with row reads, so an Add installs it as a copy instead of keeping
+ * it as the user's own. Such a copy is then installed through its harness
+ * record alone.
+ */
 export async function listInstalledPluginRefs(): Promise<
   Extract<InstalledItemRef, { kind: 'plugin' }>[]
 > {
-  const installed = await records();
+  const owned = new Set<string>();
+  const installed = await records(undefined, undefined, owned);
   const pending =
     (await readPreferencesFile()).pendingInstalledItemUninstalls ?? [];
   return [
-    ...installed.flatMap(({ ref }) => (ref.kind === 'plugin' ? [ref] : [])),
+    ...installed.flatMap(({ ref }) =>
+      ref.kind === 'plugin' && owned.has(installedItemKey(ref)) ? [ref] : [],
+    ),
     ...pending.flatMap(({ target }) =>
       target.kind === 'plugin' ? [target] : [],
     ),

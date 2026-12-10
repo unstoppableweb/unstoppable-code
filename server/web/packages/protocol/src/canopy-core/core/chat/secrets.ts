@@ -14,6 +14,7 @@ import {
   CanopyErrorPayloadSchema,
   CanopyQueryRetryDirectiveSchema,
 } from '../../errors';
+import { boundedRecord } from '../../bounded-record';
 
 /*
  * Agent secret requests in cloud chats (plan agent-secret-requests, unit U5).
@@ -57,14 +58,11 @@ export const CoreChatSecretRequestSubmitParamsSchema = z.strictObject({
   submissionId: z.uuid(),
   action: z.enum(['provide', 'decline']),
   /** By name, only for fields the person filled in; provide only. */
-  values: z
-    .record(CoreChatSecretNameSchema, SecretValueSchema)
-    .refine(
-      (values) =>
-        Object.keys(values).length <= CORE_CHAT_SECRET_REQUEST_MAX_SECRETS,
-      `At most ${CORE_CHAT_SECRET_REQUEST_MAX_SECRETS} values.`,
-    )
-    .optional(),
+  values: boundedRecord(
+    z.record(CoreChatSecretNameSchema, SecretValueSchema),
+    CORE_CHAT_SECRET_REQUEST_MAX_SECRETS,
+    `At most ${CORE_CHAT_SECRET_REQUEST_MAX_SECRETS} values.`,
+  ).optional(),
 });
 export type CoreChatSecretRequestSubmitParams = z.output<
   typeof CoreChatSecretRequestSubmitParamsSchema

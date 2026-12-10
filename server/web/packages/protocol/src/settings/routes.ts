@@ -21,6 +21,7 @@ export const ACCOUNT_SETTINGS_PAGES = [
   'delegation',
   'security',
   'model-providers',
+  'cloud-chats',
   'ai-gateway',
   'billing',
   'labs',
@@ -189,7 +190,11 @@ export function parseSettingsRoute(value: unknown): SettingsRoute | null {
   return parsed.success ? parsed.data : null;
 }
 
-export { settingsRouteToPath } from './route-paths';
+export {
+  isReadingSettingsPath,
+  isReadingSettingsRoute,
+  settingsRouteToPath,
+} from './route-paths';
 
 function decodeSegments(pathname: string): string[] | null {
   const path = pathname.split(/[?#]/, 1)[0] ?? '';
@@ -218,6 +223,7 @@ function parseAccountSegments(rest: string[]): SettingsRoute | null {
     case 'delegation':
     case 'security':
     case 'model-providers':
+    case 'cloud-chats':
     case 'ai-gateway':
     case 'labs':
     case 'appearance':
@@ -389,3 +395,20 @@ export function organizationSettingsNavTabForRoute(
     ? route.page
     : null;
 }
+
+/**
+ * The page an old account route now shows (CAN-8439 follow-up): Model
+ * providers and Delegation are sections of Cloud chats, so their links open
+ * Cloud chats at that section. `null` for every other route.
+ */
+export function cloudChatsSectionForRoute(
+  route: SettingsRoute,
+): CloudChatsSection | null {
+  if (route.scope !== 'account') return null;
+  if (route.page === 'model-providers') return 'api-keys';
+  if (route.page === 'delegation') return 'delegation';
+  return null;
+}
+
+/** The sections of the Cloud chats page, as their anchor ids. */
+export type CloudChatsSection = 'api-keys' | 'delegation';

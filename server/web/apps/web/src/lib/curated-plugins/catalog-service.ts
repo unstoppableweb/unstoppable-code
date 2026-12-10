@@ -1,3 +1,4 @@
+import { cache } from 'react';
 import {
   PLUGIN_CATALOG_API_VERSION,
   type CuratedPluginContentResponse,
@@ -251,16 +252,25 @@ function refreshCompatibility(
   );
 }
 
+/**
+ * The active catalog rows, read once per server render: the plugins layout's
+ * Related catalog and the Marketplace list both list them (CAN-9812).
+ * Outside a React server render `cache` does not memoize.
+ */
+const activeCuratedPluginRows = cache((brandExternalId: string) =>
+  prisma.curatedPlugin.findMany({
+    where: curatedPluginCatalogWhere(brandExternalId),
+    orderBy: [{ popular: 'desc' }, { sortOrder: 'asc' }, { name: 'asc' }],
+    select: PLUGIN_CATALOG_SELECT,
+  }),
+);
+
 /** List active curated plugins (manifests, not file bodies) for one resolved brand. */
 export async function listActiveCuratedPlugins(
   brandExternalId: string,
   profileRoles: readonly ProfileRole[] = [],
 ): Promise<CuratedPluginEntry[]> {
-  const rows = await prisma.curatedPlugin.findMany({
-    where: curatedPluginCatalogWhere(brandExternalId),
-    orderBy: [{ popular: 'desc' }, { sortOrder: 'asc' }, { name: 'asc' }],
-    select: PLUGIN_CATALOG_SELECT,
-  });
+  const rows = await activeCuratedPluginRows(brandExternalId);
   const compatibility = new Map(
     rows.map((row) => [row.key, refreshCompatibility(row, brandExternalId)]),
   );

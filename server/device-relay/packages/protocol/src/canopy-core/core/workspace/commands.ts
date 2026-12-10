@@ -13,7 +13,9 @@ import {
   CanopyKeyedRetryDirectiveSchema,
   CanopyQueryRetryDirectiveSchema,
 } from '../../errors';
+import { boundedRecord } from '../../bounded-record';
 import { OperationStatusSchema } from '../operation/schemas';
+import { CORE_WORKSPACE_REPOSITORY_LIST_MAX_ITEMS } from './guarded-commands';
 import {
   CoreCloudRecordSchema,
   CoreWorkspaceEgressAllowedHostsSchema,
@@ -187,13 +189,17 @@ export const CoreWorkspaceCreateParamsSchema = z.strictObject({
             defaultBranch: nullableText(512),
           }),
         )
-        .min(1),
+        .min(1)
+        .max(CORE_WORKSPACE_REPOSITORY_LIST_MAX_ITEMS),
       workspaceKind: repositoryWorkspaceKind,
     }),
     z.strictObject({
       kind: z.literal('integration_resources'),
       integrationId: id,
-      resourceIds: z.array(id).min(1),
+      resourceIds: z
+        .array(id)
+        .min(1)
+        .max(CORE_WORKSPACE_REPOSITORY_LIST_MAX_ITEMS),
       workspaceKind: repositoryWorkspaceKind,
     }),
   ]),
@@ -471,16 +477,17 @@ export const CoreWorktreeUpdateParamsSchema = z.strictObject({
         .nullable()
         .optional(),
       trackedBaseBranch: branch.nullable().optional(),
-      trackedRepoBaseBranches: z
-        .record(
+      trackedRepoBaseBranches: boundedRecord(
+        z.record(
           // The catalog's propertyNames carries a pattern and no type.
           z
             .string()
             .regex(/^[A-Za-z0-9_-]{1,512}$/)
             .meta({ type: undefined }),
           branch.nullable(),
-        )
-        .optional(),
+        ),
+        CORE_WORKSPACE_REPOSITORY_LIST_MAX_ITEMS,
+      ).optional(),
       targetId: z.string().nullable().optional(),
     })
     .refine((patch) => Object.keys(patch).length > 0, 'Patch is empty.')

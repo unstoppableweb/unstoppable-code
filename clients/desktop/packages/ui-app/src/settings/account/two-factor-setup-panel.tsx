@@ -9,15 +9,14 @@ import {
   Disclosure,
   ErrorBanner,
   FormField,
-  SettingsMarkLabel,
-  SettingsRowsRow,
   Surface,
   TextInput,
 } from '@canopy/ui-shared/components';
-import { RefreshIcon, Smartphone } from '@canopy/ui-shared/icons/AppIcons';
+import { RefreshIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { isOkResponse } from '@canopy/protocol/settings/account';
 import { SettingsImage, useSettingsClient, useSettingsPrivacy } from '../host';
 import { withPrivacyClass } from './privacy-class';
+import { TwoFactorRow } from './sign-in-rows';
 
 const INVALID_CODE_ERROR = 'Invalid verification code.';
 const ENABLE_FAILED_ERROR = "Couldn't enable two-factor authentication.";
@@ -271,19 +270,8 @@ export function TwoFactorSetupPanel({
   // step of a flow opens in a dialog over the page.
   const idle = view === 'idle';
   return (
-    <SettingsRowsRow
-      label={
-        <SettingsMarkLabel
-          mark={<Smartphone size="md" className="shrink-0" />}
-          title="Two-factor authentication"
-          subtitle={
-            twoFactorEnabled
-              ? 'On. Logging in asks for a code from your authenticator app.'
-              : 'Ask for a code from an authenticator app when you log in.'
-          }
-        />
-      }
-      dataTestId="account-two-factor-row"
+    <TwoFactorRow
+      enabled={twoFactorEnabled}
       control={
         !idle ? undefined : twoFactorEnabled ? (
           // One button and the row's More menu (Daniil, 2026-11-26): the row
@@ -582,6 +570,6 @@ export function TwoFactorSetupPanel({
           </div>
         </DialogModal>
       )}
-    </SettingsRowsRow>
+    </TwoFactorRow>
   );
 }

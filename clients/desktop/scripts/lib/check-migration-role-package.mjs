@@ -3,8 +3,9 @@
  * Migration-role package check (CAN-4504 VA-5; plan C-10, C-11, W6, W10, W14).
  * Reports whether a packaged macOS app may host the vault migration role and
  * fails only on contradictory or unreadable evidence: a staged daemon carrying
- * the main app's library-validation-off or dyld entitlement, or a daemon whose
- * recorded flavor or build ID differs from the bundle's. Anything merely
+ * the main app's library-validation-off or dyld entitlement, a team-signed app
+ * carrying either (CAN-9055 B0), or a daemon whose recorded flavor or build ID
+ * differs from the bundle's. Anything merely
  * missing (no staged daemon, no bundle build ID, an unclosed fuse) disables
  * the role and is reported. macOS packages stage a development-build daemon
  * (CAN-4950), so the role stays disabled until CAN-4507 adds the build ID.
@@ -12,7 +13,7 @@
  * signing. Usage: node scripts/lib/check-migration-role-package.mjs <App.app>
  */
 import { isMigrationRolePackageEligible } from '../../packages/core-platform/src/migration-package-eligibility.ts';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -220,6 +221,18 @@ export function readCodeSignEntitlements(path, arch) {
   return xml.length === 0 ? {} : plistJson(xml, '-');
 }
 
+/** The Apple team that signed `path`; `null` when it is unsigned or has none. */
+export function readCodeSignTeamId(path) {
+  const result = spawnSync('codesign', ['-d', '--verbose=2', path], {
+    encoding: 'utf8',
+  });
+  if (result.status !== 0) return null;
+  const team = /^TeamIdentifier=(.+)$/m.exec(
+    `${result.stdout}${result.stderr}`,
+  )?.[1];
+  return team === undefined || team === 'not set' ? null : team;
+}
+
 /** Every (brand, flavor) whose launcher identifier is `identifier`. */
 export function bundleFlavors(identifier, brands) {
   return brands.flatMap((brand) =>
@@ -271,7 +284,13 @@ function readDaemonIdentity(path, violations) {
   return undefined;
 }
 
-function inspectDaemon(path, bundle, readEntitlements, disabled, violations) {
+function inspectDaemon(
+  path,
+  bundle,
+  { readEntitlements, appTeamId },
+  disabled,
+  violations,
+) {
   let entitlements;
   try {
     entitlements = readEntitlements(path);
@@ -300,6 +319,15 @@ function inspectDaemon(path, bundle, readEntitlements, disabled, violations) {
       violations.push(
         `daemon build ${identity.buildId} differs from bundle build ${bundle.buildId}`,
       );
+    // CAN-9055: a daemon compiled for one signing team must ship in its app.
+    if (
+      typeof identity.teamId === 'string' &&
+      identity.teamId !== '' &&
+      appTeamId() !== identity.teamId
+    )
+      violations.push(
+        "daemon's compiled signing team is not the team that signed the app",
+      );
   }
   return {
     path,
@@ -315,6 +343,7 @@ export function inspectMigrationRolePackage({
   brands = loadBrands(),
   readInfoPlist = readPlist,
   readEntitlements = readCodeSignEntitlements,
+  readTeamId = readCodeSignTeamId,
 }) {
   const info = readInfoPlist(join(appPath, 'Contents', 'Info.plist'));
   const identifier = String(info.CFBundleIdentifier ?? '');
@@ -332,6 +361,19 @@ export function inspectMigrationRolePackage({
   for (const [name, required] of Object.entries(MIGRATION_FUSE_REQUIREMENTS))
     if (fuses.states[name] !== required) disabled.push(`fuse:${name}`);
 
+  // CAN-9055 B0: a team-signed app never carries LV-off or dyld; ad-hoc may.
+  if (readTeamId(appPath) !== null) {
+    let main = {};
+    try {
+      main = readEntitlements(appPath);
+    } catch (error) {
+      violations.push(`app entitlements are unreadable: ${error.message}`);
+    }
+    for (const key of FORBIDDEN_DAEMON_ENTITLEMENTS)
+      if (Object.hasOwn(main, key))
+        violations.push(`team-signed app carries ${key}`);
+  }
+
   const staged = findStagedDaemons(appPath, brands);
   if (staged.length > 1)
     violations.push(`more than one staged daemon: ${staged.join(', ')}`);
@@ -341,7 +383,7 @@ export function inspectMigrationRolePackage({
       : inspectDaemon(
           staged[0],
           bundle,
-          readEntitlements,
+          { readEntitlements, appTeamId: () => readTeamId(appPath) },
           disabled,
           violations,
         );

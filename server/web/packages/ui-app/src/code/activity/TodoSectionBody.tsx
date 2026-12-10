@@ -1,7 +1,13 @@
 'use client';
 
 import { useEffect, useState, type JSX } from 'react';
-import { Stack, Disclosure, StatusGlyph } from '@canopy/ui-shared/components';
+import {
+  ActivityCardItem,
+  Disclosure,
+  Stack,
+  StatusGlyph,
+  useInActivityCard,
+} from '@canopy/ui-shared/components';
 import type { StatusGlyphState } from '@canopy/ui-shared/lib';
 import { Surface } from '@canopy/ui-shared/components';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
@@ -22,6 +28,7 @@ export function TodoSectionBody({
   resetKey,
 }: TodoSectionBodyProps): JSX.Element | null {
   const [showCompleted, setShowCompleted] = useState(false);
+  const inCard = useInActivityCard();
 
   useEffect(() => {
     setShowCompleted(false);
@@ -38,6 +45,14 @@ export function TodoSectionBody({
   const active = items.filter((t) => t.status === 'in_progress');
   const pending = items.filter((t) => t.status === 'pending');
   const completedCount = completed.length;
+  if (inCard) {
+    return (
+      <TodoCardList
+        key={resetKey}
+        items={[...active, ...pending, ...completed]}
+      />
+    );
+  }
   return (
     <Stack gap="inline" data-testid="activity-todo-body">
       {/* Active tasks */}
@@ -69,6 +84,28 @@ export function TodoSectionBody({
         </div>
       )}
     </Stack>
+  );
+}
+
+/** The Activity card's form: one status row per task, capped. */
+function TodoCardList({
+  items,
+}: {
+  readonly items: readonly TodoSectionBodyItem[];
+}): JSX.Element {
+  const visible = items;
+  return (
+    <div className="flex flex-col" data-testid="activity-todo-body">
+      {visible.map((item) => (
+        <ActivityCardItem
+          key={item.id}
+          icon={<StatusGlyph state={TODO_STATES[item.status]} />}
+          label={<span className={REPLAY_BLOCK_CLASS}>{item.content}</span>}
+          title={item.content}
+          testId="activity-todo-item"
+        />
+      ))}
+    </div>
   );
 }
 

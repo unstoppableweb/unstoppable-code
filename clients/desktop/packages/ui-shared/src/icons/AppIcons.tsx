@@ -182,6 +182,7 @@ import {
   IconMergedSimple,
   IconMergeQueue,
   IconMicrophone,
+  IconMicrophoneOff,
   IconMinimax,
   IconMinimize45,
   IconMinusSmall,
@@ -656,6 +657,7 @@ export const McpIcon = /* @__PURE__ */ createAppIcon(IconServer2);
 export const McpServerIcon = McpIcon;
 export const MessageIcon = /* @__PURE__ */ createAppIcon(IconBubbleText);
 export const MicIcon = /* @__PURE__ */ createAppIcon(IconMicrophone);
+export const MicOffIcon = /* @__PURE__ */ createAppIcon(IconMicrophoneOff);
 export const MinusIcon = /* @__PURE__ */ createAppIcon(IconMinusSmall);
 export const LaptopIcon = /* @__PURE__ */ createAppIcon(IconMacbook);
 export const MonitorIcon = /* @__PURE__ */ createAppIcon(IconDevices);

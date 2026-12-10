@@ -55,6 +55,7 @@ import {
   RemoteArgumentsRefusedError,
   RemoteChannelUnavailableError,
   type BrowserRemoteIpcTransport,
+  type CoreCallResult,
 } from '@canopy/protocol/remote-control';
 import { SCRIPT_ACTIONS_CHANNELS } from '@canopy/protocol/script-actions';
 import {
@@ -594,6 +595,55 @@ function harness(
   });
   return { fake, client, forks, logged, uploads, secretAnswers };
 }
+
+/**
+ * A paired computer's core calls (CAN-8398 4b-1): whether its hello listed
+ * the operation, and the answer each call gets, recording every call.
+ */
+function fakeCore(
+  answer: CoreCallResult,
+  listed = true,
+): {
+  port: NonNullable<IpcCanopyClientPorts['core']>;
+  calls: unknown[][];
+} {
+  const calls: unknown[][] = [];
+  return {
+    calls,
+    port: {
+      lists: () => Promise.resolve(listed),
+      call: (...args) => {
+        calls.push(args);
+        return Promise.resolve(answer);
+      },
+    },
+  };
+}
+
+const CORE_DIRECTORY = {
+  entries: [
+    {
+      name: 'src',
+      relativePath: 'src',
+      kind: 'directory',
+      isIgnored: false,
+      isIndexExcluded: false,
+      isSymlink: false,
+      hasChildren: true,
+    },
+  ],
+};
+const coreListed = fakeCore({ ok: true, result: CORE_DIRECTORY });
+const coreRefused = fakeCore({
+  ok: false,
+  error: {
+    kind: 'failed_precondition',
+    code: 'stale_clock',
+    message: "The call's expiry was set on an earlier session clock.",
+    retry: { kind: 'never' },
+  },
+});
+const coreUnlisted = fakeCore({ ok: true, result: CORE_DIRECTORY }, false);
 
 /** An opaque argument the adapter must pass through unchanged. */
 function opaque<T>(label: string): T {
@@ -3685,6 +3735,51 @@ const QUERY_SCENARIOS: QueryScenarios = {
         expect(value.entries).toEqual([
           { name: 'src', path: 'src', type: 'directory' },
         ]),
+    },
+    // CAN-8398 4b-1: a computer whose hello listed directory.list serves it
+    // over core.call; its channel is never used, even after a refusal.
+    {
+      name: 'lists a directory over core.call when the computer lists it',
+      args: { ...WORKTREE, repoId: 'repo-1', relativeDir: 'src' },
+      ports: { core: coreListed.port },
+      calls: [],
+      result: (value) => {
+        expect(value.entries).toEqual([
+          { name: 'src', path: 'src', type: 'directory' },
+        ]);
+        expect(coreListed.calls).toEqual([
+          [
+            'worker.filesystem.directory.list',
+            1,
+            {
+              scope: { workspaceId: 'project-1', worktreeId: 'worktree-1' },
+              fileRootId: 'repo-1',
+              relativePath: 'src',
+            },
+            { deadlineMs: 30_000 },
+          ],
+        ]);
+      },
+    },
+    {
+      name: "rejects the computer's core refusal without using the channel",
+      args: { ...WORKTREE, repoId: 'repo-1', relativeDir: '' },
+      ports: { core: coreRefused.port },
+      calls: [],
+      rejects: /earlier session clock/,
+    },
+    {
+      name: 'keeps the channel for a computer whose hello did not list it',
+      args: { ...WORKTREE, repoId: 'repo-1', relativeDir: '' },
+      ports: { core: coreUnlisted.port },
+      calls: [
+        call(C.fileTreeDirectory, {
+          ...WORKTREE,
+          repoId: 'repo-1',
+          relativeDir: '',
+        }),
+      ],
+      result: () => expect(coreUnlisted.calls).toEqual([]),
     },
   ],
   'chat.history': [
@@ -7861,6 +7956,105 @@ describe('portable CanopyClient adapter (golden)', () => {
     });
     // A host without the announcement port has no member.
     expect(harness().client.workflowRuns).toBeUndefined();
+  });
+
+  // CAN-9847: an agent's Slack interest terms and the removal of one, only
+  // from a computer that serves them, replies validated, and a refusal read
+  // as unsupported.
+  test("slackInterestTerms lists an agent's terms and removes one by its text only", async () => {
+    const term = { text: '#12544', kind: 'id', origin: 'pullRequest' };
+    let announced = false;
+    const capabilities = { ...CAPABILITIES, slackInterestTerms: true };
+    const context = harness(
+      {
+        [C.slackInterestListTerms]: () => ({
+          state: 'terms',
+          terms: [{ ...term, extra: 'dropped' }],
+        }),
+        [C.slackInterestRemoveTerm]: () => ({ outcome: 'removed' }),
+      },
+      { capabilities, slackInterestTermsSupported: () => announced },
+    );
+    const terms = context.client.slackInterestTerms;
+    if (terms === undefined) throw new Error('missing slackInterestTerms');
+    const bot = {
+      kind: 'bot',
+      botId: 'bot_01jabcdefghjkmnpqrstvwxyz0',
+    } as const;
+    // Read at call time: nothing is sent before the computer serves it.
+    expect(terms.supports()).toBe(false);
+    await expect(terms.list(bot)).resolves.toEqual({ kind: 'unsupported' });
+    await expect(terms.remove(bot, 'Design bot')).resolves.toBe('unsupported');
+    expect(context.fake.calls).toEqual([]);
+    announced = true;
+    await expect(terms.list({ kind: 'orchestrator' })).resolves.toEqual({
+      kind: 'terms',
+      terms: [term],
+    });
+    await expect(terms.remove(bot, 'Design bot')).resolves.toBe('removed');
+    expect(context.fake.calls).toEqual([
+      call(C.slackInterestListTerms, { agent: { kind: 'orchestrator' } }),
+      call(C.slackInterestRemoveTerm, { agent: bot, text: 'Design bot' }),
+    ]);
+    expectWithinManifest(
+      REMOTE_MEMBER_CHANNELS.slackInterestTerms,
+      context.fake.calls.map((entry) => entry.channel),
+      [],
+    );
+    observe(
+      observedInvokes,
+      'member:slackInterestTerms',
+      context.fake.calls.map((entry) => entry.channel),
+    );
+    // Slack off on the computer reads as off; a reply outside the schema
+    // fails; a refused channel reads as unsupported.
+    const off = harness(
+      { [C.slackInterestListTerms]: () => ({ state: 'off' }) },
+      { capabilities, slackInterestTermsSupported: () => true },
+    );
+    await expect(
+      off.client.slackInterestTerms?.list({ kind: 'orchestrator' }),
+    ).resolves.toEqual({ kind: 'off' });
+    const malformed = harness(
+      {
+        [C.slackInterestListTerms]: () => ({
+          state: 'terms',
+          terms: [{ ...term, origin: 'chat' }],
+        }),
+        [C.slackInterestRemoveTerm]: () => ({ outcome: 'added' }),
+      },
+      { capabilities, slackInterestTermsSupported: () => true },
+    );
+    await expect(
+      malformed.client.slackInterestTerms?.list({ kind: 'orchestrator' }),
+    ).resolves.toEqual({ kind: 'failed' });
+    await expect(
+      malformed.client.slackInterestTerms?.remove(
+        { kind: 'orchestrator' },
+        '#12544',
+      ),
+    ).resolves.toBe('failed');
+    const older = harness(
+      {
+        [C.slackInterestListTerms]: () => {
+          throw Object.assign(new Error('unavailable'), {
+            code: CHANNEL_UNAVAILABLE_CODE,
+          });
+        },
+      },
+      { capabilities, slackInterestTermsSupported: () => true },
+    );
+    await expect(
+      older.client.slackInterestTerms?.list({ kind: 'orchestrator' }),
+    ).resolves.toEqual({ kind: 'unsupported' });
+    // Without the capability or the port, no member.
+    expect(
+      harness({}, { slackInterestTermsSupported: () => true }).client
+        .slackInterestTerms,
+    ).toBeUndefined();
+    expect(
+      harness({}, { capabilities }).client.slackInterestTerms,
+    ).toBeUndefined();
   });
 
   // CAN-9494 design rows 1-5: one call per identical read until that call

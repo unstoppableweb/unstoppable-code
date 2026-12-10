@@ -441,7 +441,7 @@ function agentModelItems(
       ? [{ value: unavailable.id, label: `${unavailable.label} (unavailable)` }]
       : []),
     // The same name Settings gives the model this follows.
-    { value: DEFAULT_CHOICE, label: 'Small tasks model' },
+    { value: DEFAULT_CHOICE, label: 'Small tasks' },
     ...(choices?.groups ?? []).map((group) => ({
       label: group.label,
       options: group.options.map(({ id, label }) => ({ value: id, label })),

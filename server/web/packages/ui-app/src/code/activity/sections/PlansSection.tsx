@@ -1,12 +1,19 @@
 'use client';
 
 import { Badge } from '@canopy/ui-shared/primitives/Badge';
-import type { JSX } from 'react';
-import type { RemoteControlPlan } from '@canopy/protocol/remote-control/shell';
+import { useState, type JSX } from 'react';
+import type {
+  RemoteControlPlan,
+  RemoteControlPlanDetail,
+} from '@canopy/protocol/remote-control/shell';
 import { isCursorPlanExecutionUnavailable } from '@canopy/app-core/client';
 import {
+  ActivityCardNote,
+  useInActivityCard,
+  type ActionMenuItem,
   Stack,
   Button,
+  Notice,
   PlanActionButtonRow,
   PlanCopyAction,
   PlanReviewStatusBadge,
@@ -16,15 +23,19 @@ import {
   type PlanActionButtonRowItem,
 } from '@canopy/ui-shared/components';
 import { ChatIcon, DocumentIcon, PipelineIcon } from '@canopy/ui-shared/icons';
-import { resolvePlanDisplayStatus } from '@canopy/ui-shared/lib';
+import {
+  implementPlanActionLabel,
+  resolvePlanDisplayStatus,
+} from '@canopy/ui-shared/lib';
 import { PlansEmptyMessage } from '../plans/PlansEmptyMessage';
 import { SkippedPlansNotice } from '../plans/SkippedPlansNotice';
 import { PlanCardPreview } from '../plans/PlanCardPreview';
 import { Surface } from '@canopy/ui-shared/components';
+import { PlanCardRow, PlansCardList } from '../plans/PlansCardList';
 
 export interface PlansSectionProps {
   readonly plans: readonly RemoteControlPlan[];
-  readonly onGetPlan?: (plan: RemoteControlPlan) => void;
+  readonly onGetPlan?: (planId: string) => Promise<RemoteControlPlanDetail>;
   readonly onImplementPlan?: (plan: RemoteControlPlan) => void;
   /**
    * Hand the finished plan to a `plan_ready` pipeline (CAN-3019). Desktop
@@ -44,27 +55,183 @@ export interface PlansSectionProps {
   readonly skippedPlans?: number;
 }
 
-function PlanCard({
-  plan,
-  onGetPlan,
-  onImplementPlan,
-  onRunPlanPipeline,
-}: PlansSectionProps & { readonly plan: RemoteControlPlan }): JSX.Element {
-  const revision = plan.revisionNumber ?? plan.latestRevisionNumber;
-  // List summaries carry the stored review in `status`; loaded details also
-  // supply `reviewStatus`. Both are projections of the same review enum.
-  const reviewStatus =
+/** A list summary's stored review, or the loaded detail's. */
+function planReviewStatus(plan: RemoteControlPlan): string | undefined {
+  return (
     plan.reviewStatus ??
     (plan.status === 'pending' ||
     plan.status === 'approved' ||
     plan.status === 'dismissed'
       ? plan.status
-      : undefined);
+      : undefined)
+  );
+}
+
+type PlanLoadState =
+  | { status: 'idle' | 'loading' | 'failed' }
+  | { status: 'loaded'; detail: RemoteControlPlanDetail };
+
+/**
+ * A listed plan with its body loaded on request: the plan to show (the
+ * listed summary merged with the loaded detail), the load action when the
+ * body is missing and the host can load it, and the load state.
+ */
+function usePlanDetail(
+  listedPlan: RemoteControlPlan,
+  onGetPlan: PlansSectionProps['onGetPlan'],
+): {
+  readonly plan: RemoteControlPlan;
+  readonly load: (() => void) | undefined;
+  readonly loadState: PlanLoadState;
+} {
+  const [loadState, setLoadState] = useState<PlanLoadState>({ status: 'idle' });
+  const planId = listedPlan.localId;
+  const plan: RemoteControlPlan =
+    !listedPlan.content && loadState.status === 'loaded'
+      ? {
+          ...listedPlan,
+          content: loadState.detail.content,
+          source: loadState.detail.source ?? listedPlan.source,
+          sourceFilePath:
+            loadState.detail.sourceFilePath ?? listedPlan.sourceFilePath,
+          latestRevisionNumber: loadState.detail.latestRevisionNumber,
+          revisionNumber: loadState.detail.revisionNumber,
+        }
+      : listedPlan;
+  const load =
+    !plan.content &&
+    onGetPlan !== undefined &&
+    planId !== undefined &&
+    loadState.status !== 'loading'
+      ? (): void => {
+          setLoadState({ status: 'loading' });
+          void onGetPlan(planId).then(
+            (detail): void => {
+              setLoadState(
+                detail.content
+                  ? { status: 'loaded', detail }
+                  : { status: 'failed' },
+              );
+            },
+            (): void => setLoadState({ status: 'failed' }),
+          );
+        }
+      : undefined;
+  return { plan, load, loadState };
+}
+
+/** The key that remounts a plan's row or card when a new revision lists. */
+function planRenderKey(plan: RemoteControlPlan): string {
+  return JSON.stringify([
+    plan.localId ?? plan.title,
+    plan.latestRevisionNumber,
+    plan.revisionNumber,
+  ]);
+}
+
+/**
+ * One plan in the Activity card. A click loads a plan not yet loaded;
+ * Implement and Workflow are on the row's right-click menu once it is.
+ */
+function PlansCardPlanRow({
+  plan: listedPlan,
+  onGetPlan,
+  onImplementPlan,
+  onRunPlanPipeline,
+}: PlansSectionProps & { readonly plan: RemoteControlPlan }): JSX.Element {
+  const { plan, load } = usePlanDetail(listedPlan, onGetPlan);
+  const id = plan.localId ?? plan.title;
+  const revision = plan.revisionNumber ?? plan.latestRevisionNumber;
+  const executable =
+    plan.content !== undefined &&
+    plan.content !== '' &&
+    !isCursorPlanExecutionUnavailable(plan);
+  const items: ActionMenuItem[] = [
+    ...(executable && onImplementPlan !== undefined
+      ? [
+          {
+            key: 'implement',
+            label: implementPlanActionLabel(revision),
+            icon: <ChatIcon size="sm" aria-hidden="true" />,
+            testId: `activity-plan-send-${id}`,
+            onSelect: (): void => onImplementPlan(plan),
+          },
+        ]
+      : []),
+    ...(executable && onRunPlanPipeline !== undefined
+      ? [
+          {
+            key: 'workflow',
+            label: 'Run workflow',
+            icon: <PipelineIcon size="sm" aria-hidden="true" />,
+            testId: `activity-plan-pipeline-${id}`,
+            onSelect: (): void => onRunPlanPipeline(plan),
+          },
+        ]
+      : []),
+  ];
+  return (
+    <PlanCardRow
+      title={plan.title}
+      // The Portal projection carries no execution evidence, so web shows
+      // the stored review only (never running or done).
+      status={
+        resolvePlanDisplayStatus({ reviewStatus: planReviewStatus(plan) }).kind
+      }
+      menuItems={items}
+      testId={`activity-plan-row-${id}`}
+      {...(load === undefined ? {} : { onOpen: load })}
+    />
+  );
+}
+
+/**
+ * The section inside the Activity card: one row per plan, its review status
+ * as the glyph.
+ */
+function PlansCardRows(props: PlansSectionProps): JSX.Element {
+  const { plans } = props;
+  if (plans.length === 0) {
+    return (
+      <div data-testid="activity-plans-empty">
+        <SkippedPlansNotice count={props.skippedPlans} />
+        <ActivityCardNote>No tracked plans yet.</ActivityCardNote>
+      </div>
+    );
+  }
+  return (
+    <>
+      <SkippedPlansNotice count={props.skippedPlans} />
+      <PlansCardList
+        shownPlans={plans}
+        hiddenPlans={[]}
+        renderRow={(plan): JSX.Element => (
+          <PlansCardPlanRow key={planRenderKey(plan)} {...props} plan={plan} />
+        )}
+        testId="activity-plans"
+      />
+    </>
+  );
+}
+
+function PlanCard({
+  plan: listedPlan,
+  onGetPlan,
+  onImplementPlan,
+  onRunPlanPipeline,
+}: PlansSectionProps & { readonly plan: RemoteControlPlan }): JSX.Element {
+  const { plan, load, loadState } = usePlanDetail(listedPlan, onGetPlan);
+  // The revision the badge shows and Implement sends (see
+  // `buildSendPlanCommand`), so the label names the body the agent receives.
+  const revision = plan.revisionNumber ?? plan.latestRevisionNumber;
+  // List summaries carry the stored review in `status`; loaded details also
+  // supply `reviewStatus`. Both are projections of the same review enum.
+  const reviewStatus = planReviewStatus(plan);
   const executionUnavailable = isCursorPlanExecutionUnavailable(plan);
   const actions: PlanActionButtonRowItem[] = [];
   if (plan.content && onImplementPlan && !executionUnavailable) {
     actions.push({
-      label: 'Implement',
+      label: implementPlanActionLabel(revision),
       icon: <ChatIcon size="sm" aria-hidden="true" />,
       onClick: (): void => onImplementPlan(plan),
       dataTestId: `activity-plan-send-${plan.localId ?? plan.title}`,
@@ -90,11 +257,13 @@ function PlanCard({
       dataTestId={`activity-plan-copy-${plan.localId ?? plan.title}`}
     />
   );
-  if (!plan.content && onGetPlan) {
+  // Load stays visible while the body loads, disabled until it answers.
+  if (load !== undefined || loadState.status === 'loading') {
     actions.push({
       label: 'Load',
       icon: <DocumentIcon size="sm" aria-hidden="true" />,
-      onClick: (): void => onGetPlan(plan),
+      disabled: load === undefined,
+      onClick: (): void => load?.(),
     });
   }
   return (
@@ -143,12 +312,17 @@ function PlanCard({
         {(actions.length > 0 || copyAction) && (
           <PlanActionButtonRow items={actions} trailing={copyAction} />
         )}
+        {!plan.content && loadState.status === 'failed' && (
+          <Notice intent="neutral">Couldn’t load the plan. Try again.</Notice>
+        )}
       </div>
     </Surface>
   );
 }
 
 export function PlansSection(props: PlansSectionProps): JSX.Element {
+  const inCard = useInActivityCard();
+  if (inCard) return <PlansCardRows {...props} />;
   if (props.plans.length === 0) {
     const { onImportPlan } = props;
     return (
@@ -176,7 +350,7 @@ export function PlansSection(props: PlansSectionProps): JSX.Element {
     >
       <SkippedPlansNotice count={props.skippedPlans} />
       {props.plans.map((plan) => (
-        <PlanCard key={plan.localId ?? plan.title} {...props} plan={plan} />
+        <PlanCard key={planRenderKey(plan)} {...props} plan={plan} />
       ))}
     </div>
   );

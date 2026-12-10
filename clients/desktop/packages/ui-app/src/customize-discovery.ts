@@ -1,4 +1,4 @@
-// A narrow entry so app shells can mount the New Customize switch (CAN-6809)
+// A narrow entry so app shells can mount Customize's filter state (CAN-6809)
 // without loading the whole capability barrel at startup.
 export {
   CustomizeDiscoveryProvider,

@@ -640,6 +640,9 @@ export function createDirectOwnerHost(
       chatWorkflowAgentTranscripts:
         account.computers.get(deviceId)?.connection?.hostInfo?.features
           ?.chatWorkflowAgentTranscripts === true,
+      slackInterestTerms:
+        account.computers.get(deviceId)?.connection?.hostInfo?.features
+          ?.slackInterestTerms === true,
       planApprovalRevision:
         account.computers.get(deviceId)?.connection?.hostInfo?.features
           ?.planApprovalRevision === true,
@@ -1127,7 +1130,12 @@ export function createDirectOwnerHost(
       account.presence.add(port.id, visible);
     }
     port.attachment = { accountKey, authGeneration };
-    post(port, { v: DIRECT_PROTOCOL_VERSION, type: 'attached', accountKey });
+    post(port, {
+      v: DIRECT_PROTOCOL_VERSION,
+      type: 'attached',
+      accountKey,
+      coreCalls: true,
+    });
     post(port, {
       v: DIRECT_PROTOCOL_VERSION,
       type: 'state',
@@ -1449,6 +1457,35 @@ export function createDirectOwnerHost(
                   `"${REMOTE_METHODS.uploadPut}" was not sent: not connected.`,
                 ),
               ),
+        );
+        return;
+      }
+      case 'core-lists':
+      case 'core-call': {
+        // CAN-8398 4b-1: the tab decides by the hello's listing, then calls;
+        // the connection refuses an operation the hello didn't list.
+        const computer = account.computers.get(message.deviceId);
+        settle(
+          port,
+          message.id,
+          !computer || account.phase !== 'running'
+            ? Promise.reject(
+                new RemoteSessionError(
+                  'not_connected',
+                  `"${REMOTE_METHODS.coreCall}" was not sent: not connected.`,
+                ),
+              )
+            : message.type === 'core-lists'
+              ? computer.connection.listsCore(
+                  message.operation,
+                  message.version,
+                )
+              : computer.connection.coreCall(
+                  message.operation,
+                  message.version,
+                  message.params,
+                  { deadlineMs: message.deadlineMs },
+                ),
         );
         return;
       }

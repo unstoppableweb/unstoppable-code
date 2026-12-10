@@ -1,6 +1,14 @@
 'use client';
 
-import { CompositeListRow } from '@canopy/ui-shared/components';
+import {
+  ActivityCardGroup,
+  ActivityCardItem,
+  ActivityCardShowMore,
+  ActivityCardStopAction,
+  CompositeListRow,
+  StatusGlyph,
+  useInActivityCard,
+} from '@canopy/ui-shared/components';
 import { Badge } from '@canopy/ui-shared/primitives/Badge';
 import { useRef, useState, type FocusEvent, type JSX } from 'react';
 import type { BackgroundTaskStopRequest } from '@canopy/app-core';
@@ -10,7 +18,9 @@ import { Button } from '@canopy/ui-shared/components';
 import {
   backgroundProcessStatusBadgeTone,
   isTerminalBackgroundProcessStatus as isTerminalStatus,
+  runStatusGlyphState,
 } from '@canopy/ui-shared/lib';
+import { useBackgroundTaskStop, useCapabilities } from '@canopy/app-state';
 import { WorkflowIcon } from '@canopy/ui-shared/icons';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { TaskStopAction } from './TaskStopAction';
@@ -123,7 +133,121 @@ function ShowMoreRows({
   );
 }
 
-export function BackgroundProcessesSectionBody({
+export function BackgroundProcessesSectionBody(
+  props: BackgroundProcessesSectionBodyProps,
+): JSX.Element | null {
+  return useInActivityCard() ? (
+    <BackgroundProcessesCardBody {...props} />
+  ) : (
+    <BackgroundProcessesStackBody {...props} />
+  );
+}
+
+/** The Activity card's Stop: the same stop request as the panel's chip. */
+function CardTaskStop({
+  task,
+  target,
+  onStopError,
+}: {
+  readonly task: BackgroundTask;
+  readonly target: BackgroundTaskStopRequest;
+  readonly onStopError?: (error: unknown) => void;
+}): JSX.Element | null {
+  const capabilities = useCapabilities();
+  const live = !isTerminalStatus(task.status);
+  const { stopping, stop } = useBackgroundTaskStop(target, live);
+  if (capabilities.backgroundTaskStop !== true || !live) return null;
+  return (
+    <ActivityCardStopAction
+      label={backgroundTaskStopAccessibleLabel(task.kind)}
+      disabled={stopping}
+      testId="activity-bg-stop"
+      onClick={(): void => {
+        if (stopping) return;
+        void stop().catch((error: unknown) => onStopError?.(error));
+      }}
+    />
+  );
+}
+
+function CardShowMore({
+  remaining,
+  onReveal,
+}: {
+  readonly remaining: number;
+  readonly onReveal: () => void;
+}): JSX.Element | null {
+  if (remaining <= 0) return null;
+  return (
+    <ActivityCardShowMore testId="activity-bg-show-more" onClick={onReveal}>
+      Show more
+    </ActivityCardShowMore>
+  );
+}
+
+/**
+ * The Activity card's form: one row per process, its status glyph on the
+ * left and Stop on the right, stopped ones under a `Stopped` label. A row
+ * opens the process's detail. Lists page like the panel's, 50 at a time.
+ */
+function BackgroundProcessesCardBody({
+  tasks,
+  stopTarget,
+  onStopError,
+  onOpenDetail,
+}: BackgroundProcessesSectionBodyProps): JSX.Element | null {
+  const [activeLimit, setActiveLimit] = useState(INITIAL_ROWS);
+  const [stoppedLimit, setStoppedLimit] = useState(INITIAL_ROWS);
+  const sorted = [...tasks].sort(
+    (left, right) => right.updatedAt - left.updatedAt,
+  );
+  const active = sorted.filter((task) => !isTerminalStatus(task.status));
+  const stopped = sorted.filter((task) => isTerminalStatus(task.status));
+  if (active.length + stopped.length === 0) return null;
+  const row = (task: BackgroundTask): JSX.Element => {
+    const glyph = runStatusGlyphState(
+      task.status === 'stopped' ? 'cancelled' : task.status,
+    );
+    const target =
+      stopTarget !== undefined && task.canStop ? stopTarget(task) : null;
+    return (
+      <ActivityCardItem
+        key={task.id}
+        testId="activity-bg-item"
+        icon={glyph === null ? undefined : <StatusGlyph state={glyph} />}
+        // Titles fall back to the command or prompt, so replay blocks them.
+        label={<span className={REPLAY_BLOCK_CLASS}>{task.title}</span>}
+        onClick={(): void => onOpenDetail(task)}
+        actions={
+          target === null ? undefined : (
+            <CardTaskStop
+              task={task}
+              target={target}
+              onStopError={onStopError}
+            />
+          )
+        }
+      />
+    );
+  };
+  return (
+    <div className="flex flex-col" data-testid="activity-bg-body">
+      {active.slice(0, activeLimit).map(row)}
+      <CardShowMore
+        remaining={active.length - activeLimit}
+        onReveal={(): void => setActiveLimit((limit) => limit + REVEAL_STEP)}
+      />
+      {stopped.length > 0 && <ActivityCardGroup>Stopped</ActivityCardGroup>}
+      {stopped.slice(0, stoppedLimit).map(row)}
+      <CardShowMore
+        remaining={stopped.length - stoppedLimit}
+        onReveal={(): void => setStoppedLimit((limit) => limit + REVEAL_STEP)}
+      />
+    </div>
+  );
+}
+
+function BackgroundProcessesStackBody({
   tasks,
   stopTarget,
   onStopError,

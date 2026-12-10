@@ -9,8 +9,12 @@ import {
   CanopyJsonValueSchema,
   CanopyKeyedRetryDirectiveSchema,
 } from '../../errors';
+import { boundedRecord } from '../../bounded-record';
 import { CoreWorkspaceScriptValueSchema } from './metadata-commands';
 import {
+  CORE_WORKSPACE_DESTRUCTIVE_APPROVALS_MAX_ITEMS,
+  CORE_WORKSPACE_REPOSITORY_LIST_MAX_ITEMS,
+  CORE_WORKSPACE_SCRIPT_MAP_MAX_ENTRIES,
   CoreWorkspaceCoworkUpdateParamsSchema,
   CoreWorkspaceHooksUpdateParamsSchema,
 } from './guarded-commands';
@@ -143,10 +147,15 @@ export const CoreWorkspaceTypeConvertErrorSchema = workspaceLifecycleError;
 
 // --- core.workspace.sourceChanges.apply (#17) -------------------------------
 
-const scriptMap = z.record(
-  z.string().min(1).max(512).meta({ type: undefined }),
-  CoreWorkspaceScriptValueSchema,
+const scriptMap = boundedRecord(
+  z.record(
+    z.string().min(1).max(512).meta({ type: undefined }),
+    CoreWorkspaceScriptValueSchema,
+  ),
+  CORE_WORKSPACE_SCRIPT_MAP_MAX_ENTRIES,
 );
+/** The most keys one portable plugin ref may hold (CAN-9223). */
+export const CORE_WORKSPACE_PLUGIN_REF_MAX_ENTRIES = 256;
 const hookMap =
   CoreWorkspaceHooksUpdateParamsSchema.shape.change.options[0].shape.hooks.unwrap();
 const startPage =
@@ -173,7 +182,12 @@ export const CoreWorkspaceSourceChangesApplyParamsSchema = z.strictObject({
   hooks: hookMap.optional(),
   /** Portable plugin refs, as `canopy.json` stores them. */
   plugins: z
-    .array(z.record(z.string(), CanopyJsonValueSchema))
+    .array(
+      boundedRecord(
+        z.record(z.string(), CanopyJsonValueSchema),
+        CORE_WORKSPACE_PLUGIN_REF_MAX_ENTRIES,
+      ),
+    )
     .max(500)
     .optional(),
   startPage: startPage.optional(),
@@ -181,9 +195,11 @@ export const CoreWorkspaceSourceChangesApplyParamsSchema = z.strictObject({
   claudeMd: z.string().max(1_000_000).optional(),
   repoScriptChanges: z
     .array(z.strictObject({ repoId: slug, scripts: scriptMap }))
+    .max(CORE_WORKSPACE_REPOSITORY_LIST_MAX_ITEMS)
     .optional(),
   repoHookChanges: z
     .array(z.strictObject({ repoId: slug, hooks: hookMap }))
+    .max(CORE_WORKSPACE_REPOSITORY_LIST_MAX_ITEMS)
     .optional(),
   repoAdds: z
     .array(
@@ -195,8 +211,12 @@ export const CoreWorkspaceSourceChangesApplyParamsSchema = z.strictObject({
         hooks: hookMap.optional(),
       }),
     )
+    .max(CORE_WORKSPACE_REPOSITORY_LIST_MAX_ITEMS)
     .optional(),
-  repoRemovals: z.array(slug).optional(),
+  repoRemovals: z
+    .array(slug)
+    .max(CORE_WORKSPACE_REPOSITORY_LIST_MAX_ITEMS)
+    .optional(),
   _meta: keyedMeta,
 });
 export type CoreWorkspaceSourceChangesApplyParams = z.output<
@@ -324,7 +344,9 @@ export type CoreWorkspaceCompositionRetryParams = z.output<
 export const CoreWorkspaceCompositionSplitParamsSchema = z.strictObject({
   previewId: opaqueId,
   expectedWorkspaceRevision: revision,
-  approvedDestructiveItems: z.array(warning),
+  approvedDestructiveItems: z
+    .array(warning)
+    .max(CORE_WORKSPACE_DESTRUCTIVE_APPROVALS_MAX_ITEMS),
   _meta: keyedMeta,
 });
 export type CoreWorkspaceCompositionSplitParams = z.output<

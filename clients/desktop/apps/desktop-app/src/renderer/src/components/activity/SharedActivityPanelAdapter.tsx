@@ -225,17 +225,11 @@ export interface SharedActivityPanelAdapterProps {
   readonly worktreeSelection?: WorktreeSelection | null;
   /** `card` renders the Activity card's overview instead of the rail. */
   readonly layout?: 'stack' | 'card';
-  /** Opens a card row's section in its own panel (`card` layout only). */
-  readonly onOpenCardSection?: (sectionId: string) => boolean;
-  /** Moves Activity from the card to the Side Panel (`card` layout only). */
-  readonly onMoveCardToSidePanel?: () => void;
 }
 
 export function SharedActivityPanelAdapter({
   worktreeSelection,
   layout = 'stack',
-  onOpenCardSection,
-  onMoveCardToSidePanel,
 }: SharedActivityPanelAdapterProps = {}): JSX.Element {
   useActivityEventSubscriptions();
   const storedSelection = useChatStore((state) => state.selectedWorktree);
@@ -282,8 +276,6 @@ export function SharedActivityPanelAdapter({
         <SharedActivityPanelAdapterWithLocalMcp
           worktreeSelection={worktreeSelection}
           layout={layout}
-          onOpenCardSection={onOpenCardSection}
-          onMoveCardToSidePanel={onMoveCardToSidePanel}
           mcpScope={{
             projectId: selectedWorktree?.projectId ?? '',
             worktreeId: selectedWorktree?.worktreeId ?? '',
@@ -293,8 +285,6 @@ export function SharedActivityPanelAdapter({
         <SharedActivityPanelAdapterContents
           worktreeSelection={worktreeSelection}
           layout={layout}
-          onOpenCardSection={onOpenCardSection}
-          onMoveCardToSidePanel={onMoveCardToSidePanel}
           detectedMcp={null}
         />
       )}
@@ -327,8 +317,6 @@ function SharedActivityPanelAdapterWithLocalMcp({
 function SharedActivityPanelAdapterContents({
   worktreeSelection,
   layout = 'stack',
-  onOpenCardSection,
-  onMoveCardToSidePanel,
   detectedMcp,
 }: SharedActivityPanelAdapterProps & {
   readonly detectedMcp: LocalMcpModel | null;
@@ -748,7 +736,16 @@ function SharedActivityPanelAdapterContents({
       plans: headerChrome.plans.collapsedIconColor !== 'muted',
     },
   });
-  const sectionOrder = useProjectsStore(
+  // A Work workspace has no project row that keeps an order, so its order
+  // is kept on this device instead.
+  const isWorkWorkspace = projectId !== null && isCoworkChatTarget(projectId);
+  const workSectionOrder = useActivityCardStore(
+    (state) => state.workSectionOrder,
+  );
+  const setWorkSectionOrder = useActivityCardStore(
+    (state) => state.setWorkSectionOrder,
+  );
+  const projectSectionOrder = useProjectsStore(
     useShallow((state): ActivitySectionId[] => {
       if (!projectId) return DEFAULT_ACTIVITY_SECTION_ORDER;
       const project = state.projects.find((item) => item.id === projectId);
@@ -759,6 +756,12 @@ function SharedActivityPanelAdapterContents({
       );
     }),
   );
+  const savedWorkOrder = useMemo(
+    () =>
+      resolveActivitySectionOrder(workSectionOrder.filter(isActivitySectionId)),
+    [workSectionOrder],
+  );
+  const sectionOrder = isWorkWorkspace ? savedWorkOrder : projectSectionOrder;
   const reorderActivitySections = useProjectsStore(
     (state) => state.reorderActivitySections,
   );
@@ -804,7 +807,6 @@ function SharedActivityPanelAdapterContents({
                         <LazyCostActivityPreviewSection
                           scope={costActivity.scope}
                           store={costActivity.store}
-                          maxRows={layout === 'card' ? 5 : undefined}
                           expandedCard={layout === 'card'}
                         />
                       </Suspense>
@@ -931,14 +933,11 @@ function SharedActivityPanelAdapterContents({
           ),
           scripts: String(scriptsSection.entries.length),
           hooks: String(hooksSection.entries.length),
-          ...(costActivity?.hasContent === true
-            ? {
-                cost: (
-                  <Suspense fallback={null}>
-                    <LazyCostActivityTotalLabel store={costActivity.store} />
-                  </Suspense>
-                ),
-              }
+          // Plain text, not the lazy label: the card remembers it per chat
+          // and shows it again while the next chat's total loads.
+          ...(costActivity?.hasContent === true &&
+          costActivity.totalText !== null
+            ? { cost: costActivity.totalText }
             : {}),
         }
       : {};
@@ -1160,17 +1159,11 @@ function SharedActivityPanelAdapterContents({
       body: rendered.body,
     }));
 
-  // Hiding applies to the card only; the stacked panel lists every section.
-  const hiddenCardSections = useActivityCardStore(
-    (state) => state.hiddenSections,
-  );
-  const cardHiddenSections = layout === 'card' ? hiddenCardSections : undefined;
-  const setCardSectionHidden = useActivityCardStore(
-    (state) => state.setSectionHidden,
-  );
   const { order: shownSectionOrder, onChange: handleSectionOrderChange } =
     useActivitySectionOrder(projectId, sectionOrder, (id, nextOrder) => {
-      void reorderActivitySections(id, nextOrder.filter(isActivitySectionId));
+      const ids = nextOrder.filter(isActivitySectionId);
+      if (isCoworkChatTarget(id)) setWorkSectionOrder(ids);
+      else void reorderActivitySections(id, ids);
     });
 
   if (!selectedWorktree) {
@@ -1193,18 +1186,11 @@ function SharedActivityPanelAdapterContents({
       hostActions={hostActions}
       hideTabs
       layout={layout}
-      onOpenCardSection={onOpenCardSection}
-      {...(onMoveCardToSidePanel === undefined
-        ? {}
-        : { onMoveCardToSidePanel })}
-      cardHiddenSections={cardHiddenSections}
-      onCardSectionHiddenChange={
-        layout === 'card' ? setCardSectionHidden : undefined
-      }
       {...(cardEmptyTitle === undefined ? {} : { cardEmptyTitle })}
       sectionOverrides={sectionOverrides}
       extraSections={extraSections}
       sectionOrder={shownSectionOrder}
+      cardLayoutKind={surface}
       onSectionOrderChange={handleSectionOrderChange}
     />
   );

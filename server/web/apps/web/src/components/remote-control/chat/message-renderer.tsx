@@ -1,7 +1,6 @@
 'use client';
 
 import { autoResumeIsMarkerOnly } from '@canopy/ui-shared/components/chat';
-import { CodeBlock } from '@canopy/ui-shared/primitives/CodeBlock';
 import { isAgentDelegationCardData } from '@canopy/protocol/delegation';
 import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import { isRemoteControlChatOriginMarkerKind } from '@canopy/protocol/remote-control/shell';
@@ -38,7 +37,6 @@ import {
   CopyButton,
   DeferredAccountProxySwitchPart,
   ToolCallCard,
-  ToolCallResultSection,
   TurnTimer as SharedTurnTimer,
   Markdown,
   extractExitPlanModePlan,
@@ -53,10 +51,8 @@ import {
   splitSubagentReference,
   SubagentReferenceAttachment,
   withSoftLineBreaks,
-  askUserQuestionCount,
   AskUserQuestionPreparingRow,
   askUserQuestionResultEvidence,
-  askUserQuestionRowLabel,
   getToolDisplayInfo,
   getToolDisplayFamily,
   isAppActionToolName,
@@ -980,27 +976,9 @@ function PartRenderer({
         case 'preparing':
           return <AskUserQuestionPreparingRow />;
         case 'answered':
-          return (
-            <>
-              <ToolCallCard
-                toolFamily={family}
-                toolName={toolName}
-                icon={icon}
-                appIcon={appIcon}
-                label={askUserQuestionRowLabel({
-                  count: askUserQuestionCount(input),
-                  answers: presentation.answers,
-                })}
-                input={input}
-                result={result}
-                // Set when `result` is null; without it the card would infer
-                // `pending` and spin next to an answered question.
-                status={presentation.status}
-                dataTestId="remote-control-chat-tool-call"
-              />
-              <AnsweredQuestionsBlock answers={presentation.answers} />
-            </>
-          );
+          // Answered questions show only the shared answers card, as on the
+          // desktop (CAN-5787); a row above it would repeat the answers.
+          return <AnsweredQuestionsBlock answers={presentation.answers} />;
         case 'settled':
           return (
             <ToolCallCard
@@ -1019,42 +997,6 @@ function PartRenderer({
           // Errors and other results use the generic tool row below.
           break;
       }
-    }
-    // WebFetch carries its prompt inside the JSON-serialized input. Mirror
-    // the desktop ToolCallBlock so the expanded panel shows a labeled
-    // "Prompt" section instead of the raw JSON. Falls back to the default
-    // input/result rendering for every other tool.
-    if (toolName === 'WebFetch') {
-      const prompt = extractWebFetchPrompt(input);
-      return (
-        <ToolCallCard
-          toolFamily={family}
-          toolName={toolName}
-          icon={icon}
-          appIcon={appIcon}
-          label={label}
-          result={result}
-          dataTestId="remote-control-chat-tool-call"
-          expandedSlot={
-            <>
-              <div className="px-2.5 py-1 text-3xs font-medium fg-secondary">
-                Prompt
-              </div>
-              <CodeBlock
-                variant="row"
-                size="xs"
-                wrap="all"
-                tone="secondary"
-                replay="inherit"
-                className="max-h-50"
-              >
-                {prompt}
-              </CodeBlock>
-              {result && <ToolCallResultSection result={result} />}
-            </>
-          }
-        />
-      );
     }
     if (toolName === 'ClaudeModelChange') {
       return (
@@ -1249,28 +1191,6 @@ function stringifyStructuredToolInput(
   } catch {
     return '';
   }
-}
-
-/**
- * Pull the human-readable `prompt` field out of a `WebFetch` tool's
- * JSON-serialized input string. Returns the raw input unchanged when the
- * payload is not parseable JSON or does not carry a string `prompt`.
- * Mirrors the desktop `ToolCallBlock` parser so both surfaces show the
- * same "Prompt" panel rather than the raw stringified arguments.
- */
-function extractWebFetchPrompt(input: string): string {
-  try {
-    const parsed: unknown = JSON.parse(input);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const obj = parsed as Record<string, unknown>;
-      if (typeof obj.prompt === 'string') {
-        return obj.prompt;
-      }
-    }
-  } catch {
-    // ignore parse failure; fall back to raw input
-  }
-  return input;
 }
 
 /** A tool part's `toolUseId`, on the part or in its data. */

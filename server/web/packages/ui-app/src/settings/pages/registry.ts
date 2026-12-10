@@ -91,6 +91,11 @@ export const HOSTED_SETTINGS_PAGES: HostedSettingsPageRegistry = {
       default: m.AccountModelProvidersPage,
     })),
   ),
+  'account.cloud-chats': lazy(() =>
+    import('../cloud-chats/CloudChatsPage').then((m) => ({
+      default: m.CloudChatsPage,
+    })),
+  ),
   'account.ai-gateway': lazy(() =>
     import('../ai-gateway/AccountAiGatewayPage').then((m) => ({
       default: m.AccountAiGatewayPage,

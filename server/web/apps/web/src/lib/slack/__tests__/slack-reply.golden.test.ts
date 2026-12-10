@@ -14,7 +14,11 @@
  * line carries text, tokens, or Slack user or channel IDs. A thread
  * follow-up answered with exactly the no-reply marker posts nothing (or its
  * task handoff note alone), removes 👀 and never confirms the final slot; a
- * mention never honors the marker. A reply whose turn armed a completion
+ * mention never honors the marker. CAN-9846: a follow-up gets 👀 only once its
+ * running turn's status says it decided to reply, at most once across
+ * redeliveries, never when the reply came first, and loses it when the reply
+ * posts or the row completes any other way; a mention or ambient row never
+ * gets it from the status. A reply whose turn armed a completion
  * watcher is an acknowledgment: 👀 stays, and the first watcher-fired turn
  * after it that no other row claimed posts its answer once in the result
  * slot, replay-safe like the final post, under the same consent check and
@@ -34,6 +38,17 @@
  * without the waker keeps the one-result path, and no path posts a raw
  * status marker.
  *
+ * Ambient rows (CAN-9801): only a useful answer posts, through the ambient
+ * reservation (its stop, one-post-in-a-row and limit answers keep the reply
+ * silent), with the owner-mention token turned into a mention of the row's
+ * owner; the marker, a turn with nothing to show, a failed, cancelled or
+ * waiting turn and a row past its deadline post nothing at all; the row's
+ * owner is resolved, never its sender; and no mark or status is touched.
+ * CAN-9835: the memory reservation reads the thread's human messages through
+ * the shared rule (`slackHumanAnsweredAfter` over `noteSlackThreadHuman`), so
+ * the row's own sender's later messages never silence it, anyone else's do
+ * (the owner's too), and several follow-ups still get one reply.
+ *
  * Attribution (CAN-9800): every post and card edit starts with the owner's
  * "<display name>'s agent" context line, with their profile picture only
  * when it is an absolute https URL and the full Slack name when the display
@@ -49,11 +64,25 @@
 
 import { inspect } from 'node:util';
 import type { HostedSlackTurnStatus } from '@canopy/protocol/remote-control/channels';
-import { SLACK_NO_REPLY_MARKER } from '@canopy/protocol/remote-control/channels';
+import {
+  SLACK_NO_REPLY_MARKER,
+  SLACK_OWNER_MENTION_TOKEN,
+} from '@canopy/protocol/remote-control/channels';
+import type {
+  ChannelAmbientLimits,
+  ChannelAmbientReservation,
+} from '@/lib/messaging-channels/core/ports';
+import type { SlackMentionInput } from '@/lib/slack/link/resolve';
 import type { RemoteControlChatMessage } from '@canopy/protocol/remote-control/shell';
 import { slackDispatchSourceOf } from '@/lib/slack/dispatch-store';
 import type { SlackSessionOpenResult } from '@/lib/mcp-server/remotes/direct/slack-orchestrator';
 import type { SlackEventKey } from '@/lib/slack/event-store';
+import {
+  noteSlackThreadHuman,
+  slackHumanAnsweredAfter,
+  SLACK_NO_THREAD_HUMANS,
+  type SlackThreadHumans,
+} from '@/lib/slack/follow-up-store';
 import type { SlackMentionTarget } from '@/lib/slack/link/resolve';
 import {
   handleSlackReplyJob,
@@ -197,6 +226,12 @@ let statusAnswers: SlackApiResult[];
 /** Other rows of the same thread, for the status holder check. */
 let otherRows: Array<Mutable<SlackReplyRow>>;
 let holderFails: boolean;
+/** CAN-9801: the ambient gate's answer, and the limits each call passed. */
+let ambientGate: ChannelAmbientReservation;
+let ambientCalls: ChannelAmbientLimits[];
+/** CAN-9835: the thread's human messages, as the ingress notes them. */
+let threadHumans: SlackThreadHumans;
+let resolveInputs: SlackMentionInput[];
 const logs: Array<{
   level: string;
   message: string;
@@ -225,6 +260,7 @@ function rowFixture(): Mutable<SlackReplyRow> {
     finalMessageTs: null,
     approvalReservedAt: null,
     approvalPostedAt: null,
+    pendingMarkedAt: null,
     resultExpectedAt: null,
     resultMessageId: null,
     resultKind: null,
@@ -236,6 +272,8 @@ function rowFixture(): Mutable<SlackReplyRow> {
     replyCompletedAt: null,
     senderTeamId: 'T0SENDER',
     enterpriseId: null,
+    owner: null,
+    eventTime: new Date(START),
     id: BigInt(1),
     trackingState: null,
     trackingStartedAt: null,
@@ -321,6 +359,16 @@ const store: SlackReplyStore = {
     row.finalReservedAt = now;
     return { result: 'reserved' };
   },
+  reserveAmbientFinal: async (_key, token, limits, now) => {
+    ambientCalls.push(limits);
+    if (row === null || !held(token)) return 'claim_lost';
+    if (row.finalKind !== null) return 'already';
+    if (slackHumanAnsweredAfter(threadHumans, row)) return 'superseded';
+    if (ambientGate !== 'reserved') return ambientGate;
+    row.finalKind = 'reply';
+    row.finalReservedAt = now;
+    return 'reserved';
+  },
   restampFinal: async (_key, token, now) => {
     if (row === null || !held(token) || row.finalKind === null)
       return 'claim_lost';
@@ -352,6 +400,12 @@ const store: SlackReplyStore = {
     if (row === null || !held(token)) return 'claim_lost';
     row.approvalPostedAt = now;
     return 'ok';
+  },
+  reservePendingMark: async (_key, token, now) => {
+    if (row === null || !held(token)) return 'claim_lost';
+    if (row.pendingMarkedAt !== null) return 'already';
+    row.pendingMarkedAt = now;
+    return 'reserved';
   },
   clearApproval: async (_key, token) => {
     if (row === null || !held(token)) return 'claim_lost';
@@ -564,8 +618,9 @@ function metadataKey(args: Record<string, unknown>): string {
 
 const deps = (): SlackReplyDeps => ({
   store,
-  resolve: async () => {
+  resolve: async (input) => {
     resolves += 1;
+    resolveInputs.push(input);
     return resolveAnswer();
   },
   openSession: async (input) => {
@@ -631,6 +686,10 @@ const deps = (): SlackReplyDeps => ({
       statusCalls.push({ ...target });
       return statusAnswers.shift() ?? { ok: true, body: {} };
     },
+    addReaction: async (_token, target) => {
+      posts.push({ method: 'addReaction', args: { ...target } });
+      return { ok: true, body: {} };
+    },
     removeReaction: async (_token, target) => {
       posts.push({ method: 'removeReaction', args: { ...target } });
       return { ok: true, body: {} };
@@ -692,6 +751,7 @@ function sessionResult(): SlackSessionOpenResult {
         followingReads += 1;
         return following;
       },
+      scoreRelevance: () => Promise.reject(new Error('unused')),
     },
     release: () => {
       releases += 1;
@@ -788,6 +848,10 @@ beforeEach(() => {
   statusAnswers = [];
   otherRows = [];
   holderFails = false;
+  ambientGate = 'reserved';
+  ambientCalls = [];
+  threadHumans = SLACK_NO_THREAD_HUMANS;
+  resolveInputs = [];
   updates = [];
   trackedBoundary = null;
   updateTurns = new Map();
@@ -871,6 +935,12 @@ describe('the reply', () => {
     expect(await deliver()).toBe('ack');
     expect(posts).toEqual([]);
     expect(statusCalls).toEqual([]);
+  });
+
+  it("turns an owner token a later turn copied from an ambient turn into the sender's mention, never posting it literally (CAN-9801)", async () => {
+    completed(assistant(`Done, as ${SLACK_OWNER_MENTION_TOKEN} asked.`));
+    expect(await deliver()).toBe('ack');
+    expect(textOf(finalPosts()[0])).toBe(`Done, as <@${SENDER}> asked.`);
   });
 
   it('reads the answer from a tab the desktop auto-closed', async () => {
@@ -1073,6 +1143,94 @@ describe('thread follow-ups', () => {
     }
   });
 
+  it("adds 👀 once when a follow-up's running turn decides to reply, never again on redelivery, and removes it when the reply posts (CAN-9846)", async () => {
+    if (row !== null) row.source = 'follow_up';
+    // Undecided at first: no 👀 while the turn may still stay silent.
+    statuses = [{ state: 'running' }, { state: 'running', replying: true }];
+    expect(await deliver()).toBe('nack');
+    expect(reactionCalls()).toEqual([['addReaction', 'eyes']]);
+    expect(row?.pendingMarkedAt).not.toBeNull();
+    // A redelivery still reading `replying` adds nothing.
+    statuses = [{ state: 'running', replying: true }];
+    expect(await deliver({ attempt: 2 })).toBe('nack');
+    expect(reactionCalls()).toEqual([['addReaction', 'eyes']]);
+    completed(assistant('Here is the dark variant.'));
+    expect(await deliver({ attempt: 3 })).toBe('ack');
+    expect(finalPosts()).toHaveLength(1);
+    expect(reactionCalls()).toEqual([
+      ['addReaction', 'eyes'],
+      ['removeReaction', 'eyes'],
+    ]);
+    // A follow-up row never touches the status.
+    expect(statusCalls).toEqual([]);
+    expect(outcome()).toBe('replied');
+  });
+
+  it('never adds 👀 when the reply comes before the status says so, or once a reply is reserved (CAN-9846)', async () => {
+    if (row !== null) row.source = 'follow_up';
+    statuses = [
+      {
+        state: 'completed',
+        worktreeId: 'slack-entry',
+        closed: true,
+        replying: true,
+      },
+    ];
+    replyMessages = [assistant('Quick answer.')];
+    expect(await deliver()).toBe('ack');
+    expect(finalPosts()).toHaveLength(1);
+    expect(reactionCalls()).toEqual([['removeReaction', 'eyes']]);
+    expect(row?.pendingMarkedAt).toBeNull();
+
+    // A reply reserved by an earlier copy: the reply is already the signal.
+    row = rowFixture();
+    row.source = 'follow_up';
+    posts = [];
+    reserveAs('reply', clock - SLACK_REPLY_READBACK_FLOOR_MS);
+    readAnswers = [{ found: false }];
+    statuses = [{ state: 'running', replying: true }];
+    expect(await deliver()).toBe('nack');
+    expect(reactionCalls()).toEqual([]);
+    expect(row?.pendingMarkedAt).toBeNull();
+  });
+
+  it("removes a decided follow-up's 👀 when its turn fails or runs out of time (CAN-9846)", async () => {
+    for (const end of ['failed', 'deadline'] as const) {
+      row = rowFixture();
+      row.source = 'follow_up';
+      posts = [];
+      statuses = [{ state: 'running', replying: true }];
+      expect(await deliver()).toBe('nack');
+      expect(reactionCalls()).toEqual([['addReaction', 'eyes']]);
+      if (end === 'failed') {
+        statuses = [{ state: 'failed', worktreeId: 'slack-entry' }];
+        expect(await deliver({ attempt: 2 })).toBe('ack');
+        expect(outcome()).toBe('turn_stopped');
+      } else {
+        expect(await deliver({ attempt: SLACK_REPLY_ATTEMPT_CUTOFF })).toBe(
+          'ack',
+        );
+        expect(outcome()).toBe('deadline');
+      }
+      expect(reactionCalls()).toEqual([
+        ['addReaction', 'eyes'],
+        ['removeReaction', 'eyes'],
+      ]);
+    }
+  });
+
+  it('never adds 👀 from the status for a mention or an ambient row (CAN-9846)', async () => {
+    for (const source of ['mention', 'ambient'] as const) {
+      row = rowFixture();
+      row.source = source;
+      posts = [];
+      statuses = [{ state: 'running', replying: true }];
+      expect(await deliver()).toBe('nack');
+      expect(reactionCalls()).toEqual([]);
+      expect(row?.pendingMarkedAt).toBeNull();
+    }
+  });
+
   it('matches only the whole marker, and reads an unknown source as a mention', () => {
     expect(isSlackNoReplyAnswer(SLACK_NO_REPLY_MARKER)).toBe(true);
     expect(isSlackNoReplyAnswer(` \`${SLACK_NO_REPLY_MARKER}\` `)).toBe(true);
@@ -1083,6 +1241,187 @@ describe('thread follow-ups', () => {
     expect(slackDispatchSourceOf('follow_up')).toBe('follow_up');
     expect(slackDispatchSourceOf('mention')).toBe('mention');
     expect(slackDispatchSourceOf('reaction')).toBe('mention');
+  });
+});
+
+describe('ambient replies (CAN-9801)', () => {
+  const OWNER = 'U0OWNER01';
+  const ambientRow = (): Mutable<SlackReplyRow> => ({
+    ...rowFixture(),
+    source: 'ambient',
+    owner: { userId: OWNER, teamId: null },
+  });
+  const nothingTouched = (): void => {
+    expect(posts.filter((post) => post.method === 'postMessage')).toEqual([]);
+    expect(posts.filter((post) => post.method.endsWith('Reaction'))).toEqual(
+      [],
+    );
+    expect(statusCalls).toEqual([]);
+  };
+
+  beforeEach(() => {
+    row = ambientRow();
+  });
+
+  afterEach(() => {
+    expect(inspect(logs, { depth: 8 })).not.toContain(OWNER);
+  });
+
+  it('posts a useful answer through the ambient reservation, mentioning the owner once where it names them, resolving the owner and touching no mark or status', async () => {
+    completed(
+      assistant(
+        `It is deployed. I can pick up the rollback if ${SLACK_OWNER_MENTION_TOKEN} gives the go-ahead. ${SLACK_OWNER_MENTION_TOKEN}`,
+      ),
+    );
+    expect(await deliver()).toBe('ack');
+    expect(userInfoCalls.map((call) => call.user)).toEqual([OWNER]);
+    expect(ambientCalls).toEqual([
+      { perConversation: 6, perOwner: 3, windowMs: 60 * 60_000 },
+    ]);
+    expect(finalPosts()).toHaveLength(1);
+    const text = textOf(finalPosts()[0]);
+    expect(text).toContain(`if <@${OWNER}> gives the go-ahead`);
+    // A token the answer echoes again never pings the owner twice.
+    expect(text.split(`<@${OWNER}>`)).toHaveLength(2);
+    expect(resolveInputs.map((input) => input.slackUserId)).toEqual([OWNER]);
+    expect(posts.filter((post) => post.method.endsWith('Reaction'))).toEqual(
+      [],
+    );
+    expect(statusCalls).toEqual([]);
+    expect(outcome()).toBe('replied');
+    expect(row?.finalPostedAt).not.toBeNull();
+  });
+
+  it('stays silent, never queued, when the thread moved on, its replies were stopped or a limit is reached', async () => {
+    for (const gate of ['superseded', 'stopped', 'limited'] as const) {
+      row = ambientRow();
+      posts = [];
+      claimToken = null;
+      claimedAt = null;
+      ambientGate = gate;
+      completed(assistant('A useful answer.'));
+      expect(await deliver()).toBe('ack');
+      nothingTouched();
+      expect(outcome()).toBe(`ambient_${gate}`);
+      expect(row?.finalKind).toBeNull();
+    }
+  });
+
+  it("never lets the poster's own follow-ups silence it, while anyone else's reply, the owner's too, does; several follow-ups still get one reply (CAN-9835)", async () => {
+    const OTHER = 'U0OTHER01';
+    const ROOT = rowFixture().messageTs;
+    const after = (n: number): string => `1700000000.00030${n}`;
+    // "@owner is staging down?" (the row's message, noted when its thread
+    // opened), then the thread's replies in arrival order.
+    const cases: [string, [string, string][], string][] = [
+      ['no reply', [], 'replied'],
+      ['one follow-up from the poster', [[after(1), SENDER]], 'replied'],
+      [
+        'several follow-ups from the poster',
+        [
+          [after(1), SENDER],
+          [after(2), SENDER],
+          [after(3), SENDER],
+        ],
+        'replied',
+      ],
+      [
+        "someone else's earlier message, then the poster's",
+        [
+          ['1700000000.000150', OTHER],
+          [after(1), SENDER],
+        ],
+        'replied',
+      ],
+      ['a reply from someone else', [[after(1), OTHER]], 'ambient_superseded'],
+      ['a reply from the owner', [[after(1), OWNER]], 'ambient_superseded'],
+      [
+        "someone else's reply, then the poster's",
+        [
+          [after(1), OTHER],
+          [after(2), SENDER],
+        ],
+        'ambient_superseded',
+      ],
+      [
+        "the poster's, then someone else's arriving late",
+        [
+          [after(2), SENDER],
+          [after(1), OTHER],
+        ],
+        'ambient_superseded',
+      ],
+    ];
+    for (const [name, replies, expected] of cases) {
+      row = ambientRow();
+      posts = [];
+      claimToken = null;
+      claimedAt = null;
+      threadHumans = noteSlackThreadHuman(SLACK_NO_THREAD_HUMANS, ROOT, SENDER);
+      for (const [ts, sender] of replies) {
+        threadHumans = noteSlackThreadHuman(threadHumans, ts, sender);
+      }
+      completed(
+        assistant('Staging is up; the 502s are the old load balancer.'),
+      );
+      expect(await deliver()).toBe('ack');
+      const replied = expected === 'replied';
+      expect({ name, outcome: outcome() }).toEqual({ name, outcome: expected });
+      expect({ name, posts: finalPosts().length }).toEqual({
+        name,
+        posts: replied ? 1 : 0,
+      });
+      // A redelivery, or the poster writing again, never adds a second post.
+      threadHumans = noteSlackThreadHuman(threadHumans, after(9), SENDER);
+      claimToken = null;
+      claimedAt = null;
+      expect(await deliver()).toBe('ack');
+      expect({ name, posts: finalPosts().length }).toEqual({
+        name,
+        posts: replied ? 1 : 0,
+      });
+    }
+  });
+
+  it('posts nothing for the marker, an empty turn, or a turn that failed, stopped or waits on the owner', async () => {
+    const cases: [() => void, string][] = [
+      [() => completed(assistant(SLACK_NO_REPLY_MARKER)), 'no_reply_needed'],
+      [() => completed(), 'no_reply_needed'],
+      [
+        () => (statuses = [{ state: 'failed', worktreeId: 'slack-entry' }]),
+        'ambient_quiet',
+      ],
+      [
+        () => (statuses = [{ state: 'cancelled', worktreeId: 'slack-entry' }]),
+        'ambient_quiet',
+      ],
+      [
+        () =>
+          (statuses = [
+            { state: 'waiting_on_user', worktreeId: 'slack-entry' },
+          ]),
+        'ambient_quiet',
+      ],
+    ];
+    for (const [arrange, expected] of cases) {
+      row = ambientRow();
+      posts = [];
+      claimToken = null;
+      claimedAt = null;
+      arrange();
+      expect(await deliver()).toBe('ack');
+      nothingTouched();
+      expect(approvalPosts()).toEqual([]);
+      expect(outcome()).toBe(expected);
+    }
+    expect(ambientCalls).toEqual([]);
+  });
+
+  it('a row past its deadline ends without a deadline status', async () => {
+    clock = START + SLACK_REPLY_DEADLINE_MS + 1;
+    expect(await deliver()).toBe('ack');
+    nothingTouched();
+    expect(outcome()).toBe('expired');
   });
 });
 
@@ -1958,6 +2297,7 @@ describe('replay safety', () => {
         },
         readReply: async () => null,
         readFollowing: async () => null,
+        scoreRelevance: () => Promise.reject(new Error('unused')),
       },
       release: () => {
         releases += 1;
@@ -2501,6 +2841,52 @@ describe('attribution (CAN-9800)', () => {
     expect(userInfoCalls).toEqual([{ token: BOT_TOKEN, user: SENDER }]);
     // The owner's own picture, read by their account id.
     expect(ownerImageReads).toEqual([OWNER_USER_ID]);
+  });
+
+  it("a reply from the Bot the owner's computer routed to names that Bot, from its turn status, with no lookup of its own (CAN-9804)", async () => {
+    completed(assistant('Dark variant mocked.'));
+    statuses = [
+      {
+        state: 'completed',
+        worktreeId: 'design-slack-entry',
+        closed: true,
+        agent: { kind: 'bot', name: 'Design' },
+      },
+    ];
+    expect(await deliver()).toBe('ack');
+    const [post] = finalPosts();
+    const line = "Aaron's Design bot";
+    expect(rawTextOf(post)).toBe(`${line}\n\nDark variant mocked.`);
+    expect(blocksOf(post)).toEqual([
+      contextOf(line),
+      sectionOf('Dark variant mocked.'),
+    ]);
+    // The owner's name came from the lookup made before the post was
+    // reserved; the Bot's name from the status, so nothing else was asked.
+    expect(userInfoCalls).toEqual([{ token: BOT_TOKEN, user: SENDER }]);
+
+    // A Bot whose name already ends in "bots" isn't called "bots bot".
+    row = rowFixture();
+    posts = [];
+    completed(assistant('Done.'));
+    statuses = [
+      {
+        state: 'completed',
+        worktreeId: 'design-slack-entry',
+        closed: true,
+        agent: { kind: 'bot', name: 'Design bots' },
+      },
+    ];
+    expect(await deliver()).toBe('ack');
+    expect(rawTextOf(finalPosts()[0])).toBe("Aaron's Design bots\n\nDone.");
+
+    // A status without an agent (the Orchestrator, or an older computer)
+    // keeps the Orchestrator's line.
+    row = rowFixture();
+    posts = [];
+    completed(assistant('Answer.'));
+    expect(await deliver()).toBe('ack');
+    expect(rawTextOf(finalPosts()[0])).toBe(`${LINE}\n\nAnswer.`);
   });
 
   it('a follow-up reply and a DM reply carry the line; the DM reply mentions nobody', async () => {

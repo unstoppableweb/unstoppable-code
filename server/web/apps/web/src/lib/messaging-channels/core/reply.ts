@@ -24,13 +24,18 @@
 // extended. A mention or DM row never honors the marker.
 //
 // Pending signals: after a reply the bot only clears the pending mark (the
-// reply is the signal). A mention or DM row also ends the conversation's
-// "working" status, best effort, at its first release point: completion, a
-// confirmed approval, or a confirmed acknowledgment that promised a result.
-// The status belongs to the thread, so it ends only when no other row of
-// the thread still holds it. Each row's own release is written before that
-// check runs, so two rows finishing at once never both skip. A failed status
-// call never changes the outcome or the ack.
+// reply is the signal). A follow-up gets the mark only here (CAN-9846), once
+// the computer's turn status says its turn decided to reply (`replying`) and
+// before anything reserved its final post: a turn that stays silent, or
+// answers before the status says so, never shows it. The row records it
+// before the one add, so a redelivery never adds it twice, and completion
+// clears it, whatever the outcome. A mention or DM row also ends the
+// conversation's "working" status, best effort, at its first release point:
+// completion, a confirmed approval, or a confirmed acknowledgment that
+// promised a result. The status belongs to the thread, so it ends only when
+// no other row of the thread still holds it. Each row's own release is
+// written before that check runs, so two rows finishing at once never both
+// skip. A failed status call never changes the outcome or the ack.
 //
 // Results after an acknowledgment: when the turn armed a completion watcher
 // on work it started, its final reply is an acknowledgment and the row stays
@@ -58,12 +63,14 @@
 // ---------------------------------------------------------------------------
 
 import 'server-only';
+import { CHANNEL_AMBIENT_LIMITS } from './ambient-limits';
 import type { RemoteControlChatMessage } from '@canopy/protocol/remote-control/shell';
 import {
   CHANNEL_RATE_LIMITED,
   type ChannelCallResult,
   type ChannelFindResult,
   type ChannelId,
+  type ChannelPostAgent,
   type ChannelPostAuthor,
   type ChannelRenderedText,
   type ChannelReplyEgress,
@@ -87,6 +94,7 @@ import type {
   ChannelReplyFinalKind,
   ChannelReplyResultKind,
   ChannelReplyRow,
+  ChannelReplySlotReservation,
   ChannelReplyStore,
   ChannelTarget,
   ChannelTrackingState,
@@ -186,6 +194,12 @@ export interface ChannelReplyCopy<N> {
    * blocked) starts with; '' where none.
    */
   attentionPrefix(row: ChannelReplyRow<N>): string;
+  /**
+   * A reply's text with its first owner-mention token turned into a mention
+   * of the row's owner, the sender on a row that isn't ambient (CAN-9801); a
+   * channel without it posts the text as written.
+   */
+  addressOwner?(row: ChannelReplyRow<N>, text: string): string;
   approval(row: ChannelReplyRow<N>): string;
   status(
     row: ChannelReplyRow<N>,
@@ -279,6 +293,10 @@ export function channelReplyOutcomes(): readonly string[] {
     'install_disabled',
     'expired',
     'no_reply_needed',
+    'ambient_quiet',
+    'ambient_superseded',
+    'ambient_stopped',
+    'ambient_limited',
     'result_not_needed',
     ...['tracking_done', 'tracking_expired'].flatMap((outcome) => [
       outcome,
@@ -390,7 +408,15 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
   /** Fires when the handler stopped waiting: late work must not post. */
   private readonly controller = new AbortController();
   private credentialValue: C | null = null;
+  /**
+   * The agent the latest turn status this run read names (CAN-9804): the
+   * Orchestrator until a status says a named Bot answered. Read before any
+   * post is reserved, so a post never looks it up.
+   */
+  private agentValue: ChannelPostAgent = { kind: 'orchestrator' };
   private markCleared = false;
+  /** A follow-up's pending mark was added, by this run or an earlier one. */
+  private markAdded: boolean;
   /** The final reply promised a result: confirming it doesn't finish. */
   private resultExpected: boolean;
   /** The row tracks its work: confirming the card parks it. */
@@ -413,6 +439,7 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
     readonly binding: ChannelReplyBinding<K, N, C, T>,
   ) {
     this.resultExpected = row.resultExpectedAt !== null;
+    this.markAdded = row.pendingMarkedAt !== null;
     this.trackingValue = row.trackingState !== null;
     this.cardEditedAt = row.trackingCardEditedAt;
     this.postCount = row.trackingPostCount;
@@ -532,10 +559,111 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
 
   /**
    * Whose agent every post and card edit speaks for (CAN-9800): the row's
-   * linked owner's Orchestrator.
+   * linked owner's Orchestrator, or the named Bot the computer routed the
+   * message to, as its turn status said (CAN-9804).
    */
   get author(): ChannelPostAuthor {
-    return { userId: this.row.userId, agent: { kind: 'orchestrator' } };
+    return { userId: this.row.userId, agent: this.agentValue };
+  }
+
+  /** Remembers the agent a located turn status names; see `agentValue`. */
+  private noteAgent(status: ChannelTurnStatus): void {
+    if (status.state === 'not_found') return;
+    this.agentValue =
+      status.agent === undefined
+        ? { kind: 'orchestrator' }
+        : { kind: 'bot', name: status.agent.name };
+  }
+
+  /**
+   * The session, with every turn status read noting its agent and, for a
+   * follow-up, whether its turn decided to reply.
+   */
+  private observed(
+    session: ChannelOrchestratorSession,
+  ): ChannelOrchestratorSession {
+    return {
+      ...session,
+      turnStatus: async (target) => {
+        const status = await session.turnStatus(target);
+        this.noteAgent(status);
+        if (target.userMessageId === this.row.userMessageId)
+          await this.notePendingMark(status);
+        return status;
+      },
+    };
+  }
+
+  /**
+   * Adds a follow-up's pending mark once its unsettled turn decided to reply
+   * (CAN-9846): one try, recorded first, never fatal. Skipped once a final
+   * post is reserved, since the reply itself is the signal then.
+   */
+  private async notePendingMark(status: ChannelTurnStatus): Promise<void> {
+    if (
+      this.row.source !== 'follow_up' ||
+      this.markAdded ||
+      this.markCleared ||
+      this.row.finalKind !== null ||
+      status.replying !== true ||
+      (status.state !== 'running' && status.state !== 'waiting_on_user')
+    ) {
+      return;
+    }
+    const { binding } = this;
+    const markPending = binding.egress.markPending;
+    if (markPending === undefined) return;
+    let reserved: ChannelReplySlotReservation;
+    try {
+      reserved = await binding.store.reservePendingMark(
+        this.key,
+        this.token,
+        binding.now(),
+      );
+    } catch {
+      // Whether it was written is unknown: no mark, never a second one.
+      binding.logger.warn(this.event('reaction_failed'), {
+        ...this.logIds(),
+        [binding.errorField]: 'reserve_failed',
+      });
+      return;
+    }
+    if (reserved === 'claim_lost') throw new RunEndedError();
+    this.markAdded = true;
+    if (reserved === 'already') return;
+    this.guard();
+    let error: string;
+    try {
+      const marked = await markPending(this.credential, this.row.target);
+      if (marked.ok) return;
+      error = marked.error;
+    } catch {
+      error = 'reaction_threw';
+    }
+    binding.logger.warn(this.event('reaction_failed'), {
+      ...this.logIds(),
+      [binding.errorField]: error,
+    });
+  }
+
+  /**
+   * Clears a follow-up's pending mark this row added (CAN-9846), on
+   * completion, whatever the outcome: a turn that failed, stopped or ran out
+   * of time never leaves it behind. A run that stopped meanwhile skips it.
+   */
+  async releasePendingMark(): Promise<void> {
+    if (
+      this.row.source !== 'follow_up' ||
+      !this.markAdded ||
+      this.credentialValue === null
+    ) {
+      return;
+    }
+    try {
+      await this.clearPendingMark();
+    } catch (error) {
+      if (!(error instanceof RunEndedError)) throw error;
+    }
   }
 
   post(text: string, slot: ChannelPostSlot): Promise<ChannelCallResult> {
@@ -605,7 +733,8 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
    * the row's own release.
    */
   async releaseStatus(): Promise<void> {
-    if (this.row.source === 'follow_up') return;
+    if (this.row.source === 'follow_up' || this.row.source === 'ambient')
+      return;
     const credential = this.credentialValue;
     if (credential === null) return;
     const { binding } = this;
@@ -657,7 +786,10 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
       await this.releaseStatus();
       return retry('awaiting_result');
     }
-    if (kind === 'reply') await this.clearPendingMark();
+    // An ambient message never had a mark (CAN-9801).
+    if (kind === 'reply' && this.row.source !== 'ambient') {
+      await this.clearPendingMark();
+    }
     return complete(OUTCOME_OF_KIND[kind]);
   }
 
@@ -785,6 +917,48 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
       if (reserved.result === 'claim_lost') throw new RunEndedError();
       if (reserved.result === 'already') return retry('final_reserved');
     }
+    return this.sendReservedFinal(kind, text, now);
+  }
+
+  /**
+   * Posts an ambient reply (CAN-9801): first the ambient reservation, which
+   * holds the thread's stop, the one-post-in-a-row rule and the limits, then
+   * the send. Every refusal is silent. A re-send under an existing
+   * reservation passed those gates already.
+   */
+  async postAmbientFinal(text: string, existing: boolean): Promise<WorkEnd> {
+    if (existing) return this.postFinal('reply', text, true);
+    const { binding } = this;
+    const reserve = binding.store.reserveAmbientFinal;
+    if (reserve === undefined) return complete('ambient_quiet');
+    const now = binding.now();
+    const reserved = await reserve(
+      this.key,
+      this.token,
+      CHANNEL_AMBIENT_LIMITS,
+      now,
+    );
+    switch (reserved) {
+      case 'reserved':
+        return this.sendReservedFinal('reply', text, now);
+      case 'claim_lost':
+        throw new RunEndedError();
+      case 'already':
+        return retry('final_reserved');
+      case 'superseded':
+      case 'stopped':
+      case 'limited':
+        return complete(`ambient_${reserved}`);
+    }
+  }
+
+  /** Sends the final post under the reservation stamped `now`. */
+  private async sendReservedFinal(
+    kind: ChannelReplyFinalKind,
+    text: string,
+    now: Date,
+  ): Promise<WorkEnd> {
+    const { binding } = this;
     // A slow write leaves too little of the floor for the send: keep the
     // reservation and let the next copy read back, then send.
     if (
@@ -953,7 +1127,7 @@ class ReplyRun<K, N, C, T extends ChannelTarget> {
           ? this.trackingDeadline()
           : this.row.sentAt.getTime() + CHANNEL_REPLY_DEADLINE_MS,
       );
-      const result = await work(opened.session, deadline);
+      const result = await work(this.observed(opened.session), deadline);
       return { kind: 'result', result };
     } catch (error) {
       if (error instanceof RunEndedError) throw error;
@@ -985,7 +1159,10 @@ function replyText<K, N, C, T extends ChannelTarget>(
     if (truncated) pieces.push(copy.truncationNote());
   }
   if (handoff !== null) pieces.push(copy.handoffNote(handoff.title));
-  return `${copy.prefix(run.row)}${pieces.join('\n\n')}`;
+  const text = `${copy.prefix(run.row)}${pieces.join('\n\n')}`;
+  // Every reply, not only an ambient one: an ambient turn leaves the token
+  // in the owner's tab, where a later turn can copy it (CAN-9801).
+  return copy.addressOwner?.(run.row, text) ?? text;
 }
 
 /** Everything that runs under the claim and the timeout. */
@@ -1095,6 +1272,10 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
   if (carried !== null && carried !== 'reply') {
     return run.postFinal(carried, binding.copy.status(row, carried), true);
   }
+  // An ambient message's sender never hears about the owner's computer.
+  if (run.pastDeadline && carried === null && row.source === 'ambient') {
+    return complete('expired');
+  }
   if (run.pastDeadline && carried === null) {
     return run.postFinal(
       'deadline',
@@ -1133,6 +1314,7 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
     state: result.state,
     openMs: run.openMs,
   });
+  if (row.source === 'ambient') return actOnAmbientTurn(run, result, existing);
   switch (result.state) {
     case 'completed': {
       const answer = replyAnswer(finalAnswerText(result.reply));
@@ -1208,6 +1390,49 @@ async function runClaimed<K, N, C, T extends ChannelTarget>(
         binding.copy.status(row, 'not_found'),
         false,
       );
+  }
+}
+
+/**
+ * An ambient turn's end (CAN-9801): only a useful answer is posted, through
+ * the ambient reservation. Silence (the no-reply marker or no answer), a
+ * turn that failed, stopped or waits on the owner, and a turn that can't be
+ * read all end quietly: the sender didn't ask this agent, and never hears
+ * about the owner's computer. A task handoff can't happen (an ambient turn
+ * starts no work) and is never posted.
+ */
+async function actOnAmbientTurn<K, N, C, T extends ChannelTarget>(
+  run: AnyRun<K, N, C, T>,
+  result: ChannelOrchestratorWaitResult,
+  existing: boolean,
+): Promise<WorkEnd> {
+  const { binding, row } = run;
+  switch (result.state) {
+    case 'completed': {
+      const answer = replyAnswer(finalAnswerText(result.reply));
+      if (answer === null || isNoReplyAnswer(answer)) {
+        if (existing) return retry('reply_unreadable');
+        return complete('no_reply_needed');
+      }
+      return run.postAmbientFinal(replyText(run, answer, null), existing);
+    }
+    case 'timed_out':
+      return retry('turn_running');
+    case 'not_found':
+    case 'unavailable':
+      if (
+        existing ||
+        binding.now().getTime() <
+          row.sentAt.getTime() + CHANNEL_REPLY_NOT_FOUND_GRACE_MS
+      ) {
+        return retry(`turn_${result.state}`);
+      }
+      return complete('ambient_quiet');
+    case 'failed':
+    case 'cancelled':
+    case 'waiting_on_user':
+      if (existing) return retry('reply_unreadable');
+      return complete('ambient_quiet');
   }
 }
 
@@ -1534,7 +1759,10 @@ async function completeRun<K, N, C, T extends ChannelTarget>(
     return 'nack';
   }
   // Every outcome but `install_disabled`, which has no credential to call with.
-  if (outcome !== 'install_disabled') await run.releaseStatus();
+  if (outcome !== 'install_disabled') {
+    await run.releaseStatus();
+    await run.releasePendingMark();
+  }
   const now = binding.now().getTime();
   binding.logger.info(run.event('completed'), {
     ...run.logIds(),

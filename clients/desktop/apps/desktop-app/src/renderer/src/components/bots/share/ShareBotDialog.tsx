@@ -19,7 +19,11 @@ import {
   type ShareResourceScope,
   type ShareResourceShareInput,
 } from '@canopy/ui-app/sharing';
-import { BOT_SHARE_COPY, BotShareIncludedList } from '@canopy/ui-app/bots';
+import {
+  BOT_SHARE_COPY,
+  BotShareIncludedList,
+  SharedBotPreview,
+} from '@canopy/ui-app/bots';
 import { Button, Notice } from '@canopy/ui-shared/components';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
@@ -346,10 +350,9 @@ export function ShareBotDialog({
     [botId, load],
   );
 
-  // Plugins on or off changes what Share sends: check it again.
-  const onIncludePluginsChange = useCallback(
-    (plugins: boolean): void => {
-      const next = { plugins, routines: false };
+  // Plugins or routines on or off changes what Share sends: check it again.
+  const onIncludeChange = useCallback(
+    (next: BotShareInclude): void => {
       setInclude(next);
       latestInclude.current = next;
       // A failed check keeps the last preview; Share builds and screens the
@@ -621,15 +624,31 @@ export function ShareBotDialog({
       }
       extraOptions={
         state === null || include === null ? null : (
-          <BotShareIncludedList
-            instructions={state.instructions}
-            pluginCount={state.pluginCount}
-            includePlugins={include.plugins}
-            onIncludePluginsChange={onIncludePluginsChange}
-            excluded={state.excluded}
-            blocked={blocked}
-            warnings={state.screening.warnings}
-          />
+          <div className="flex flex-col gap-4">
+            {/* What people you share with see (CAN-9526): the same preview
+                as the Bot's web page and the install modal. */}
+            <SharedBotPreview
+              document={state.document}
+              authorUsername={null}
+              variant="share-dialog"
+            />
+            <BotShareIncludedList
+              instructions={state.document.instructions}
+              pluginCount={state.document.plugins.length}
+              includePlugins={include.plugins}
+              onIncludePluginsChange={(plugins): void =>
+                onIncludeChange({ ...include, plugins })
+              }
+              routineCount={state.document.routines.length}
+              includeRoutines={include.routines}
+              onIncludeRoutinesChange={(routines): void =>
+                onIncludeChange({ ...include, routines })
+              }
+              excluded={state.excluded}
+              blocked={blocked}
+              warnings={state.screening.warnings}
+            />
+          </div>
         )
       }
       preflight={preflight}

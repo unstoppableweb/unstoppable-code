@@ -30,6 +30,7 @@ import {
 } from '@canopy/ui-shared/lib';
 import { InsertOrchestrationGuidance } from './InsertOrchestrationGuidance';
 import { OrchestratorSettingsModal } from './OrchestratorSettingsModal';
+import { ORCHESTRATOR_SLACK_AGENT } from './SlackInterestTermsPanel';
 
 export interface OrchestratorRemoteSettingsModalProps extends OrchestratorRemoteSettingsSource {
   readonly onClose: () => void;
@@ -78,6 +79,7 @@ export function OrchestratorRemoteSettingsModal({
       }
       onClose={onClose}
       testIdPrefix="remote-control-app-advisor"
+      slackAgent={ORCHESTRATOR_SLACK_AGENT}
       formLayout="flow"
       contentReady={settings !== null}
       loading={

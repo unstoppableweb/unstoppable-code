@@ -1,4 +1,6 @@
 import {
+  companionLinkKeys,
+  harnessInstallItemKey,
   officialMarketplaceRelativePackageUrl,
   parseHarnessCompatibility,
   type ItemHarnessInstalls,
@@ -462,20 +464,39 @@ function toPluginRow(
   plugin: PluginInfo,
   marketplace?: MarketplaceInfo,
   shareResolver?: MarketplaceShareResolver,
-  /** New Customize is on in main: send the harness rows its tiles read. */
+  /** Send the harness rows Customize's tiles read. */
   withHarnessRows = false,
+  /**
+   * The record keys of every plugin in the list being sent: the companion
+   * links that name one of them go with the harness rows.
+   */
+  listedPluginKeys?: ReadonlySet<string>,
 ): RemoteControlMarketplacePluginRow {
   const installed = isPluginInstalled(plugin);
   const logoUrl = sanitizeRemoteControlArtworkUrl(plugin.logoUrl);
+  // The one serializer of saved companion links (CAN-9832): record keys
+  // only, the list the desktop's own Works with reads (`companionLinkKeys`),
+  // and only keys naming a plugin this list sends, so a removed
+  // marketplace's id never leaves the device through a link.
+  const companionKeys =
+    withHarnessRows && listedPluginKeys !== undefined
+      ? companionLinkKeys(plugin.harnessInstalls?.companions).filter((key) =>
+          listedPluginKeys.has(key),
+        )
+      : [];
   return {
     harnessCompatibility: parseHarnessCompatibility(
       plugin.harnessCompatibility,
     ),
-    // New Customize's tile chips and Works with table read these one way.
+    // Customize's tile chips and Works with table read these one way.
     // A listing not fetched yet isn't installed for any harness.
     ...(withHarnessRows
       ? {
           ...(plugin.parked === true ? { parked: true } : {}),
+          // Each row's fixed install state only. A note or failure detail
+          // can carry a harness's raw diagnostic (local paths, the account
+          // name), and this projection leaves the device for the Portal and
+          // inventory sync; CAN-9832 adds a fixed failure label.
           harnessRows: pluginInfoHarnessRows(
             plugin,
             offeredHarnesses(),
@@ -485,7 +506,8 @@ function toPluginRow(
             false,
             pluginNeedsInstall(plugin),
             parseHarnessCompatibility(plugin.harnessCompatibility),
-          ),
+          ).map(({ id, name, installation }) => ({ id, name, installation })),
+          ...(companionKeys.length > 0 ? { companionKeys } : {}),
         }
       : {}),
     name: plugin.name,
@@ -596,6 +618,7 @@ function toMarketplaceRow(
     marketplace,
   ]),
   withHarnessRows = false,
+  listedPluginKeys?: ReadonlySet<string>,
 ): RemoteControlMarketplaceRow {
   return {
     id: marketplace.id,
@@ -610,7 +633,13 @@ function toMarketplaceRow(
       codex: toProviderStatusRow(marketplace.providerStatus.codex),
     },
     plugins: marketplace.plugins.map((plugin) =>
-      toPluginRow(plugin, marketplace, shareResolver, withHarnessRows),
+      toPluginRow(
+        plugin,
+        marketplace,
+        shareResolver,
+        withHarnessRows,
+        listedPluginKeys,
+      ),
     ),
     ...(marketplace.description !== undefined
       ? { description: marketplace.description }
@@ -649,15 +678,13 @@ async function readCachedMarketplaces(): Promise<{
 }
 
 /**
- * New Customize: the marketplaces with each plugin's one-Add record served
- * on it (outside changes and stand-ins flagged, CAN-6817), so the harness
- * rows sent to the Portal read the record as the desktop's own rows do.
- * Unchanged with New Customize off in main.
+ * The marketplaces with each plugin's one-Add record served on it (outside
+ * changes and stand-ins flagged, CAN-6817), so the harness rows sent to the
+ * Portal read the record as the desktop's own rows do.
  */
 async function withServedHarnessInstalls(
   marketplaces: MarketplaceInfo[],
 ): Promise<MarketplaceInfo[]> {
-  if (!(await isCustomizeDiscoveryEnabledForRows())) return marketplaces;
   const { itemHarnessInstallStore, servedPluginHarnessInstalls } =
     await import('../plugins/harness-install-runtime');
   const { withPluginHarnessInstalls } =
@@ -676,13 +703,23 @@ async function withServedHarnessInstalls(
 export async function listRemoteControlMarketplaces(): Promise<RemoteControlPluginsListMarketplacesResult> {
   const cached = await readCachedMarketplaces();
   const { lastRefreshed } = cached;
-  const withHarnessRows = await isCustomizeDiscoveryEnabledForRows();
-  const marketplaces = withHarnessRows
-    ? await withServedHarnessInstalls(cached.marketplaces)
-    : cached.marketplaces;
+  const marketplaces = await withServedHarnessInstalls(cached.marketplaces);
   const resolver = createMarketplaceShareResolver(marketplaces);
+  // The harness rows carry each harness's install state, which Portal
+  // reconciliation reads to retire an uninstall receipt (CAN-9812).
+  const listedPluginKeys = new Set(
+    marketplaces.flatMap((marketplace) =>
+      marketplace.plugins.map((plugin) =>
+        harnessInstallItemKey({
+          kind: 'plugin',
+          marketplaceId: marketplace.id,
+          pluginName: plugin.name,
+        }),
+      ),
+    ),
+  );
   const rows = marketplaces.map((marketplace) =>
-    toMarketplaceRow(marketplace, resolver, withHarnessRows),
+    toMarketplaceRow(marketplace, resolver, true, listedPluginKeys),
   );
   const build = (
     items: RemoteControlMarketplaceRow[],
@@ -692,13 +729,16 @@ export async function listRemoteControlMarketplaces(): Promise<RemoteControlPlug
     lastRefreshed,
     ...(truncated ? { truncated: true } : {}),
   });
-  // The harness rows are the first thing to go, before any marketplace.
+  // The harness rows and companion links are the first thing to go, before
+  // any marketplace, and they go together: a list that keeps some plugins'
+  // links but drops others' would mark copies the desktop doesn't.
   const withoutRows = rows.map(
     (row): RemoteControlMarketplaceRow => ({
       ...row,
       plugins: row.plugins.map((plugin) => ({
         ...plugin,
         harnessRows: undefined,
+        companionKeys: undefined,
       })),
     }),
   );
@@ -746,17 +786,6 @@ async function findCachedPlugin(
     ...found.match,
     shareResolver: resolver,
   };
-}
-
-/** Build the `portal.plugins.get_plugin_detail` result (cache-only + README read). */
-/**
- * One plugin's CAN-6816 record, with copies changed outside the app flagged
- * as the window serves it (CAN-6817); a read failure leaves it out.
- */
-async function isCustomizeDiscoveryEnabledForRows(): Promise<boolean> {
-  const { isCustomizeDiscoveryEnabledInMain } =
-    await import('../lib/customize-discovery-enabled');
-  return isCustomizeDiscoveryEnabledInMain();
 }
 
 /**

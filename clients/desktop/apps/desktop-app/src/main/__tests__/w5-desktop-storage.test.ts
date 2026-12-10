@@ -25,6 +25,8 @@ import type * as Fs from 'node:fs';
 import {
   constants,
   existsSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -45,7 +47,7 @@ import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
 var mockOwnership: readonly CoreStorage.StorageOwnershipRow[] | undefined;
 // The host platform a case overrides; unset, the real one.
 // eslint-disable-next-line no-var
-var mockPlatform: 'darwin' | 'win32' | undefined;
+var mockPlatform: 'darwin' | 'linux' | 'win32' | undefined;
 jest.mock('@canopy/core-platform', () => {
   const actual = jest.requireActual<typeof CorePlatform>(
     '@canopy/core-platform',
@@ -99,13 +101,25 @@ jest.mock('../canopy-runtime/electron-daemon-access', () => {
 const mockFs = {
   /** Every path a call reads, stats, opens, creates or removes. */
   touched: [] as string[],
-  /** Exclusive creates, file syncs, renames and folder flushes, in order. */
+  /** Exclusive creates, finished writes and syncs, renames and folder flushes, in order. */
   order: [] as Array<{
-    op: 'create' | 'sync' | 'rename' | 'flush';
+    op: 'create' | 'write' | 'sync' | 'rename' | 'flush';
     path: string;
   }>,
   /** Every explicit open: its path and flags, in order. */
   opens: [] as Array<{ path: string; flags: unknown }>,
+  /** Every finished rename: its source and target, in order. */
+  renames: [] as Array<{ from: string; to: string }>,
+  /** A file sync in this folder fails. */
+  failFileSyncIn: undefined as string | undefined,
+  /** Runs once, just before a rename onto `path`, and is awaited. */
+  beforeRenameTo: undefined as
+    | { path: string; run: () => Promise<void> }
+    | undefined,
+  /** Runs once, just before a handle opened on `path` writes it, and is awaited. */
+  beforeWriteTo: undefined as
+    | { path: string; run: () => Promise<void> }
+    | undefined,
 };
 // Jest runs tests in a separate realm, so built-in fs errors fail production
 // `instanceof Error` checks; they are rethrown as same-realm errors with the
@@ -121,6 +135,18 @@ jest.mock('node:fs/promises', () => {
     for (const arg of args.slice(0, 2))
       if (typeof arg === 'string') mockFs.touched.push(arg);
   };
+  const injected = (code: string): Error =>
+    Object.assign(new Error(`${code}: injected`), { code });
+  // The path each opened handle names, so a write through it is recorded.
+  const handlePaths = new WeakMap<object, string>();
+  const before: Record<string, (args: unknown[]) => Promise<void>> = {
+    rename: async ([, target]) => {
+      const hook = mockFs.beforeRenameTo;
+      if (hook === undefined || hook.path !== target) return;
+      mockFs.beforeRenameTo = undefined;
+      await hook.run();
+    },
+  };
   const after: Record<string, (args: unknown[]) => void> = {
     writeFile: ([path, , options]) => {
       if (
@@ -130,10 +156,18 @@ jest.mock('node:fs/promises', () => {
         Reflect.get(options, 'flag') === 'wx'
       )
         mockFs.order.push({ op: 'create', path });
+      const written =
+        typeof path === 'object' && path !== null
+          ? handlePaths.get(path)
+          : undefined;
+      if (written !== undefined)
+        mockFs.order.push({ op: 'write', path: written });
     },
-    rename: ([, target]) => {
+    rename: ([source, target]) => {
       if (typeof target === 'string')
         mockFs.order.push({ op: 'rename', path: target });
+      if (typeof source === 'string' && typeof target === 'string')
+        mockFs.renames.push({ from: source, to: target });
     },
   };
   const wrapped = Object.fromEntries(
@@ -161,6 +195,7 @@ jest.mock('node:fs/promises', () => {
         async (...args: unknown[]): Promise<unknown> => {
           touch(args);
           try {
+            await before[name]?.(args);
             const result: unknown = await Reflect.apply(original, actual, args);
             after[name]?.(args);
             return result;
@@ -188,11 +223,26 @@ jest.mock('node:fs/promises', () => {
       if (typeof path !== 'string') return handle;
       mockFs.opens.push({ path, flags });
       if (flags === 'wx') mockFs.order.push({ op: 'create', path });
+      handlePaths.set(handle, path);
       const folder = statSync(path).isDirectory();
       const sync = handle.sync.bind(handle);
       handle.sync = async (): Promise<void> => {
+        if (!folder && mockFs.failFileSyncIn === dirname(path))
+          throw injected('EIO');
         await sync();
         mockFs.order.push({ op: folder ? 'flush' : 'sync', path });
+      };
+      const writeFile = handle.writeFile.bind(handle);
+      handle.writeFile = async (
+        ...args: Parameters<typeof writeFile>
+      ): Promise<void> => {
+        const hook = mockFs.beforeWriteTo;
+        if (hook?.path === path) {
+          mockFs.beforeWriteTo = undefined;
+          await hook.run();
+        }
+        await writeFile(...args);
+        mockFs.order.push({ op: 'write', path });
       };
       return handle;
     },
@@ -299,6 +349,10 @@ beforeEach(async () => {
   mockFs.touched.length = 0;
   mockFs.order.length = 0;
   mockFs.opens.length = 0;
+  mockFs.renames.length = 0;
+  mockFs.failFileSyncIn = undefined;
+  mockFs.beforeRenameTo = undefined;
+  mockFs.beforeWriteTo = undefined;
   closeW5Store = await installRoutedW5GoldenStore();
 });
 afterEach(async () => {
@@ -568,6 +622,19 @@ describe('workspace CLAUDE.md write admission (CAN-4735)', () => {
       { caller: writer },
     );
 
+  /** A temporary workspace: the workspace-path save target, with its alias. */
+  async function temporaryWorkspace(key: string): Promise<string> {
+    const create = CREATES[0][1];
+    const { id } = await create(key);
+    return getWorkspaceClaudeMdPath(id);
+  }
+
+  const strays = (path: string): string[] =>
+    readdirSync(path).filter((name) => name.endsWith('.write-tmp'));
+
+  const later = (): Promise<void> =>
+    new Promise((resolve) => setTimeout(resolve, 200));
+
   const rejection = (write: Promise<unknown>): Promise<unknown> =>
     write.then(
       () => undefined,
@@ -700,6 +767,178 @@ describe('workspace CLAUDE.md write admission (CAN-4735)', () => {
       );
     },
     60_000,
+  );
+
+  // CAN-9488: restored from workspace-claude-md-admission-golden (#12066).
+  it('off Windows a save syncs a sibling, renames it over CLAUDE.md, then flushes the folder', async () => {
+    const file = await temporaryWorkspace('durable-save');
+    const workspaceFolder = dirname(file);
+    mockPlatform = 'linux';
+    mockFs.order.length = 0;
+    await save(file, '# Durable');
+    const temp = mockFs.order.find(
+      ({ op, path }) => op === 'create' && dirname(path) === workspaceFolder,
+    )?.path;
+    expect(temp).toBeDefined();
+    expect(
+      mockFs.order.filter(
+        ({ path }) =>
+          path === temp || path === file || path === workspaceFolder,
+      ),
+    ).toEqual([
+      { op: 'create', path: temp },
+      { op: 'write', path: temp },
+      { op: 'sync', path: temp },
+      { op: 'rename', path: file },
+      { op: 'flush', path: workspaceFolder },
+    ]);
+    // The rename installs the synced sibling itself, not a copy of it.
+    expect(mockFs.renames.filter(({ to }) => to === file)).toEqual([
+      { from: temp, to: file },
+    ]);
+    expect(readFileSync(file, 'utf8')).toBe('# Durable');
+    expect(strays(workspaceFolder)).toEqual([]);
+  });
+
+  it('off Windows a save whose sibling cannot be synced fails and leaves the old CLAUDE.md, with no sibling left', async () => {
+    const file = await temporaryWorkspace('save-sync-fails');
+    const before = readFileSync(file, 'utf8');
+    mockPlatform = 'linux';
+    mockFs.failFileSyncIn = dirname(file);
+    const error = cause(await rejection(save(file, '# Lost')));
+    expect(Reflect.get(Object(error), 'code')).toBe('EIO');
+    expect(String(error)).toContain('EIO: injected');
+    expect(readFileSync(file, 'utf8')).toBe(before);
+    expect(strays(dirname(file))).toEqual([]);
+  });
+
+  it('on Windows a save writes CLAUDE.md in place, so its hard-linked AGENTS.md alias has the saved text', async () => {
+    const file = await temporaryWorkspace('windows-save');
+    const alias = join(dirname(file), 'AGENTS.md');
+    // The alias a Windows create makes: a hard link to CLAUDE.md.
+    rmSync(alias);
+    linkSync(file, alias);
+    mockPlatform = 'win32';
+    await save(file, '# Saved on Windows');
+    expect(readFileSync(alias, 'utf8')).toBe('# Saved on Windows');
+    expect(lstatSync(alias).ino).toBe(lstatSync(file).ino);
+  });
+
+  it('on Windows a save leaves an AGENTS.md that is not a regular file as it is', async () => {
+    const file = await temporaryWorkspace('windows-alias-folder');
+    const alias = join(dirname(file), 'AGENTS.md');
+    rmSync(alias);
+    mkdirSync(alias);
+    writeFileSync(join(alias, 'kept.md'), '# Kept');
+    mockPlatform = 'win32';
+    await save(file, '# Saved');
+    expect(readFileSync(file, 'utf8')).toBe('# Saved');
+    expect(lstatSync(alias).isDirectory()).toBe(true);
+    expect(readFileSync(join(alias, 'kept.md'), 'utf8')).toBe('# Kept');
+  });
+
+  it('on Windows a save keeps the same CLAUDE.md, and so its ACL, writing it in place with no sibling or rename', async () => {
+    const file = await temporaryWorkspace('windows-in-place');
+    const workspaceFolder = dirname(file);
+    const inode = lstatSync(file).ino;
+    mockPlatform = 'win32';
+    mockFs.order.length = 0;
+    await save(file, '# In place');
+    expect(lstatSync(file).ino).toBe(inode);
+    expect(readFileSync(file, 'utf8')).toBe('# In place');
+    expect(
+      mockFs.order.filter(
+        ({ path }) =>
+          path === workspaceFolder || dirname(path) === workspaceFolder,
+      ),
+    ).toEqual([
+      { op: 'write', path: file },
+      { op: 'sync', path: file },
+    ]);
+    expect(strays(workspaceFolder)).toEqual([]);
+  });
+
+  it.each([
+    [
+      'off Windows, each syncing a sibling and renaming it',
+      'linux',
+      [
+        'create',
+        'write',
+        'sync',
+        'rename',
+        'flush',
+        'create',
+        'write',
+        'sync',
+        'rename',
+        'flush',
+      ],
+      ['create', 'write', 'sync'],
+    ],
+    [
+      'on Windows, each writing in place',
+      'win32',
+      ['write', 'sync', 'write', 'sync'],
+      [],
+    ],
+  ] as const)(
+    'runs two concurrent saves of one workspace one at a time %s',
+    async (_how, platform, steps, heldSteps) => {
+      const file = await temporaryWorkspace(`serialized-save-${platform}`);
+      const workspaceFolder = dirname(file);
+      const alias = join(workspaceFolder, 'AGENTS.md');
+      // The alias a Windows create makes: a hard link to CLAUDE.md.
+      if (platform === 'win32') {
+        rmSync(alias);
+        linkSync(file, alias);
+      }
+      mockPlatform = platform;
+      mockFs.order.length = 0;
+      // The first save is held at its last step until the test releases it,
+      // so a second save that did not wait for it would make its sibling, or
+      // write, meanwhile.
+      let reached = (): void => undefined;
+      const held = new Promise<void>((resolve) => {
+        reached = resolve;
+      });
+      let release = (): void => undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const hold = {
+        path: file,
+        run: (): Promise<void> => {
+          reached();
+          return gate;
+        },
+      };
+      if (platform === 'win32') mockFs.beforeWriteTo = hold;
+      else mockFs.beforeRenameTo = hold;
+      const folderSteps = (): string[] =>
+        mockFs.order
+          .filter(
+            ({ path }) =>
+              path === workspaceFolder || dirname(path) === workspaceFolder,
+          )
+          .map(({ op }) => op);
+      const first = save(file, '# First');
+      await held;
+      const second = save(file, '# Second');
+      try {
+        // This only bounds the wait: a second save that does not wait for the
+        // first has finished well before it.
+        await Promise.race([rejection(second), later()]);
+        expect(folderSteps()).toEqual(heldSteps);
+      } finally {
+        release();
+      }
+      await Promise.all([first, second]);
+      expect(folderSteps()).toEqual(steps);
+      expect(readFileSync(file, 'utf8')).toBe('# Second');
+      if (platform === 'win32')
+        expect(readFileSync(alias, 'utf8')).toBe('# Second');
+    },
   );
 });
 

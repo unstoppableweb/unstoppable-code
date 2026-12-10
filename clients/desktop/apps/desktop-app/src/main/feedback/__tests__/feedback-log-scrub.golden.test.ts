@@ -17,7 +17,9 @@
  * budget on for its readable siblings, a symlinked folder the archive refuses
  * costs nothing, and a rewrite temporary never pushes out a real day.
  * Unbounded collection (direct downloads) is not trimmed. Those files are
- * sparse fixtures.
+ * sparse fixtures. Saved pipeline executions from the Pipelines page fill
+ * their own byte and file budgets the same way: whole executions, newest
+ * first, with every older one listed as too large.
  */
 import { createHash } from 'node:crypto';
 import {
@@ -3533,4 +3535,118 @@ describe('diagnostics for a heavy observability history (CAN-9083)', () => {
       message: 'Diagnostics contents exceed the size limit',
     });
   });
+});
+
+const PIPELINES_OWNER = 'heavy-pipelines-golden';
+
+/** One saved execution: its state file and one output log. */
+async function seedSavedExecution(
+  name: string,
+  day: string,
+  logBytes: number,
+  extraFiles = 0,
+): Promise<void> {
+  const executions = join(getDataDir(), 'pipeline-executions');
+  await put(
+    join(executions, `${name}.json`),
+    JSON.stringify({
+      id: name,
+      pipeline_id: 'deploy',
+      status: 'completed',
+      started_at: `${day}T00:00:00.000Z`,
+    }),
+  );
+  await sized(join(executions, name, 'logs', 'output.log'), logBytes);
+  for (let index = 0; index < extraFiles; index += 1)
+    await put(join(executions, name, 'steps', `${index}.log`), 'ok\n');
+}
+
+function executionZipPaths(name: string): string[] {
+  return [
+    `pipeline-executions/${name}.json`,
+    `pipeline-executions/${name}/logs/output.log`,
+  ];
+}
+
+describe('diagnostics from the Pipelines page with many saved executions', () => {
+  it(
+    'attaches the newest executions and lists every older one as too large',
+    async () => {
+      // Seven 15 MiB executions: 105 MiB, past the 100 MiB expanded limit.
+      for (const [index, day] of DAYS.entries())
+        await seedSavedExecution(`exec-${index}`, day, 15 * MiB);
+
+      const snapshot = await prepareFeedbackDiagnostics(PIPELINES_OWNER, {
+        context: { activePage: 'pipelines' },
+      });
+      try {
+        const included = new Set(snapshot.entries.map((entry) => entry.path));
+        const tooLarge = new Set(
+          snapshot.skippedEntries
+            .filter((entry) => entry.reason === 'too-large')
+            .map((entry) => entry.path),
+        );
+        // Only the newest fits the 16 MiB budget whole.
+        for (const path of executionZipPaths('exec-6'))
+          expect(included.has(path)).toBe(true);
+        for (let index = 0; index < 6; index += 1) {
+          for (const path of executionZipPaths(`exec-${index}`))
+            expect(included.has(path)).toBe(false);
+          expect(tooLarge.has(`pipeline-executions/exec-${index}.json`)).toBe(
+            true,
+          );
+          expect(tooLarge.has(`pipeline-executions/exec-${index}`)).toBe(true);
+        }
+      } finally {
+        await releaseFeedbackDiagnostics(PIPELINES_OWNER, snapshot.id);
+      }
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'leaves out older executions past the file budget',
+    async () => {
+      // 601 files and a folder each: the newest fits 1,000, the next would not.
+      await seedSavedExecution('exec-new', DAYS[6], 1, 599);
+      await seedSavedExecution('exec-old', DAYS[5], 1, 599);
+
+      const builder = new FeedbackBundleBuilder(true);
+      await feedbackLogsForTests.includePipelineDiagnostics(builder);
+      const included = new Set(builder.includedFiles());
+      expect(included.size).toBe(601);
+      for (const path of executionZipPaths('exec-new'))
+        expect(included.has(path)).toBe(true);
+      expect(
+        builder
+          .skippedFiles()
+          .filter((entry) => entry.reason === 'too-large')
+          .map((entry) => entry.path)
+          .sort(),
+      ).toEqual([
+        'pipeline-executions/exec-old',
+        'pipeline-executions/exec-old.json',
+      ]);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'keeps every execution in an unbounded collection',
+    async () => {
+      for (const [index, day] of DAYS.entries())
+        await seedSavedExecution(`exec-${index}`, day, 15 * MiB);
+
+      const builder = new FeedbackBundleBuilder();
+      await feedbackLogsForTests.includePipelineDiagnostics(builder);
+      const included = new Set(builder.includedFiles());
+      for (let index = 0; index < DAYS.length; index += 1)
+        for (const path of executionZipPaths(`exec-${index}`))
+          expect(included.has(path)).toBe(true);
+      expect(
+        builder.skippedFiles().filter((entry) => entry.reason === 'too-large'),
+      ).toEqual([]);
+    },
+    TEST_TIMEOUT_MS,
+  );
 });

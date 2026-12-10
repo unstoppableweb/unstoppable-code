@@ -23,6 +23,7 @@ import {
   ClaudeFallbackSheet,
   MessageContextMenuSheet,
   OverflowMenuSheet,
+  SendWhileRunningSheet,
 } from './componentsLabSharedB';
 import {
   CodexAccountModelNoticeSheet,
@@ -97,6 +98,7 @@ function ChatPresentationSpecimen(): JSX.Element {
   return (
     <Panels>
       <ChatDetailSheet />
+      <SendWhileRunningSheet />
       <SmoothStreamingSection />
       <StandardPresentationSection />
     </Panels>
@@ -255,8 +257,8 @@ export const REGROUPED_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     id: 'chat-presentation',
     name: 'Chat detail and presentation',
     group: 'Unified',
-    note: 'The chat detail control, smooth streaming, and the standard presentation desktop and web chats share.',
-    source: `${SRC}/{ChatDetailControl,streaming-text,StandardPresentationProvider}.tsx`,
+    note: 'The chat detail control, the When a turn is running control, smooth streaming, and the standard presentation desktop and web chats share.',
+    source: `${SRC}/{ChatDetailControl,SendWhileRunningControl,streaming-text,StandardPresentationProvider}.tsx`,
     prs: [],
     View: ChatPresentationSpecimen,
   },

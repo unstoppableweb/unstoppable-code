@@ -24,6 +24,18 @@ export const BOT_PROPOSAL_REFUSAL_REASONS = [
   'chat_archived',
   'instructions_changed',
   'instructions_too_long',
+  // CAN-9816: a wake check's routine was deleted, is no longer the Bot's,
+  // or changed (its definition or its wake check) since the proposal.
+  'unknown_routine',
+  'not_own_routine',
+  'routine_changed',
+  // Rule R: the command fails the screen at Apply (a record saved before
+  // the screen tightened, or edited on disk).
+  'wake_check_secret',
+  'wake_check_invisible',
+  // Rule V′ and the If Command limit, decided by the same write rule.
+  'wake_check_blank',
+  'wake_check_too_long',
 ] as const;
 export type BotProposalRefusalReason =
   (typeof BOT_PROPOSAL_REFUSAL_REASONS)[number];
@@ -51,7 +63,7 @@ export type BotProposalInstructionsEdit =
 /** A proposal as its card shows it; built by main from the record. */
 export interface BotProposalView {
   proposalId: string;
-  kind: 'create' | 'update' | 'instructions';
+  kind: 'create' | 'update' | 'instructions' | 'wake_check';
   state: 'open' | 'accepted' | 'declined' | 'expired';
   /** The changed Bot's current name; null for a create or a deleted Bot. */
   botName: string | null;
@@ -171,7 +183,9 @@ export type BotCreateResponse =
  * a draft (CAN-9556). Each call names what the caller saw (Rule M): `start`
  * asserts main holds no journal for the task and carries the fields;
  * `resume` names the journal by its key. Main refuses a mismatch with no
- * effect (`journal_exists`, `journal_changed`).
+ * effect (`journal_exists`, `journal_changed`). Main keeps the journal after
+ * `done` until `delivered` names its Bot, sent once the Bot renderer's inbox
+ * holds the handoff (Rule A).
  */
 export type LegacyTaskMigrationRequest =
   | {
@@ -180,7 +194,8 @@ export type LegacyTaskMigrationRequest =
       handoffText: string;
       bot: Omit<BotCreateRequest, 'idempotencyKey'>;
     }
-  | { taskId: string; mode: 'resume'; key: string };
+  | { taskId: string; mode: 'resume'; key: string }
+  | { taskId: string; mode: 'delivered'; botId: BotRecord['botId'] };
 
 /** The step a migration reached; `accept` admits the archive. */
 export type LegacyTaskMigrationStepName =
@@ -201,6 +216,8 @@ export type LegacyTaskMigrationResponse =
       chatId: string;
       handoffText: string;
     }
+  /** Main no longer holds the journal: the handoff needs nothing more. */
+  | { status: 'delivered' }
   /**
    * At `admission`, `experiment_off` (Bots are off), `invalid_request` (the
    * request cannot be journaled), `journal_exists` or `journal_changed`
@@ -273,6 +290,19 @@ export type LegacyTaskMigrationState =
       /** Rule 2: the Bot this task migrates into, once created. */
       botId?: BotRecord['botId'];
     };
+
+/**
+ * A task main holds a readable migration journal for, and the name of the
+ * Bot it migrates into (CAN-9556 Rule P): a window lists these so a
+ * migration stays resumable after its task row is gone.
+ */
+export interface LegacyTaskMigrationListing {
+  readonly taskId: string;
+  /** The name the migration asked for; a window shows the Bot's current one once it exists. */
+  readonly botName: string;
+  /** The Bot core made for it, once the journal records one (Rule N). */
+  readonly botId?: string;
+}
 
 /**
  * The person's Bot settings Save for a custom Bot (CAN-7405, BOTS-26): only
@@ -403,6 +433,11 @@ export interface BotsApi extends BotsEventsApi, BotShareApi {
   migrationState(request: {
     taskId: string;
   }): Promise<LegacyTaskMigrationState>;
+  /**
+   * The tasks main holds a migration journal for, so each can be finished
+   * after its row is gone; no effects. Never remote.
+   */
+  pendingMigrations(): Promise<readonly LegacyTaskMigrationListing[]>;
   /** Edits a custom Bot as this computer's person; never reachable remotely. */
   edit(request: BotEditRequest): Promise<BotEditResponse>;
   /** Stops a custom Bot's activity, then deletes it; never reachable remotely. */

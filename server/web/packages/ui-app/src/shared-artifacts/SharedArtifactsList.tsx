@@ -7,16 +7,18 @@ import {
   type SharedArtifactListQuery,
 } from '@canopy/app-state/shared-artifacts';
 import type { SharedArtifact } from '@canopy/protocol/canopy-core';
-import { Button, ErrorBanner, Stack } from '@canopy/ui-shared/components';
 import {
-  Badge,
-  CenteredLoadingSpinner,
-  ListRow,
-} from '@canopy/ui-shared/primitives';
+  Button,
+  ErrorBanner,
+  Skeleton,
+  Stack,
+} from '@canopy/ui-shared/components';
+import { Badge, ListRow } from '@canopy/ui-shared/primitives';
 import {
   SHARED_ARTIFACT_COPY,
   SHARED_ARTIFACT_KIND_LABELS,
 } from './shared-artifact-copy';
+import { SharedArtifactListEmpty } from './shared-artifact-list-empty';
 import {
   formatSharedArtifactTime,
   isSharedArtifactEffectivelyPublic,
@@ -87,9 +89,14 @@ export function SharedArtifactListBody({
   if (state.status === 'unavailable') return null;
   if (state.status === 'loading')
     return (
-      <div className="flex min-h-24" data-testid="shared-artifact-list-loading">
-        <CenteredLoadingSpinner spacing="section" />
-      </div>
+      <Skeleton
+        loading
+        label="Loading artifacts"
+        testId="shared-artifact-list-loading"
+        className="w-full"
+      >
+        <SharedArtifactListEmpty label={emptyLabel} />
+      </Skeleton>
     );
   if (state.status === 'failed')
     return (
@@ -103,14 +110,7 @@ export function SharedArtifactListBody({
       />
     );
   if (state.artifacts.length === 0)
-    return (
-      <p
-        className="text-s fg-secondary"
-        data-testid="shared-artifact-list-empty"
-      >
-        {emptyLabel}
-      </p>
-    );
+    return <SharedArtifactListEmpty label={emptyLabel} />;
   return (
     <Stack gap="item">
       <Stack gap="tight" data-testid="shared-artifact-list-rows">

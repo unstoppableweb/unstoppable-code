@@ -1,18 +1,10 @@
 'use client';
 
-import { useMemo, type JSX, type ReactNode } from 'react';
+import type { JSX, ReactNode } from 'react';
 import { PageHeader } from '@canopy/ui-shared/primitives/PageHeader';
-import {
-  selectSettingsBootstrap,
-  useOptionalSettingsStore,
-} from '@canopy/app-state/settings';
-import {
-  organizationPageDataKindForRoute,
-  type OrganizationDetail,
-  type OrganizationRole,
-  type OrganizationSettingsRoute,
-  type SettingsOrganizationMembership,
-  type SettingsRoute,
+import type {
+  OrganizationSettingsRoute,
+  SettingsRoute,
 } from '@canopy/protocol/settings';
 import { OrganizationInviteButton } from '../../sharing/OrganizationInviteButton';
 import { SettingsPageColumn } from '../layout/SettingsPageColumn';
@@ -21,13 +13,13 @@ import { settingsPageSkeleton } from '../pages/loading-skeletons';
 import {
   organizationReadingPageDescription,
   organizationSettingsSubtabItem,
-  resolveOrganizationSettingsSubtab,
   teamNavItem,
   type OrganizationSettingsSubtabItem,
   type TeamNavItem,
   type TeamTab,
 } from '../navigation/organization-nav-items';
-import { organizationSettingsSubtabsFromBootstrap } from '../navigation/settings-nav-bootstrap';
+import { useOrganizationSettingsViewer } from './settings/organization-settings-viewer';
+import { useOrganizationHeaderModel } from './organization-header-model';
 import { Heading } from '@canopy/ui-shared/components';
 
 /**
@@ -37,46 +29,6 @@ import { Heading } from '@canopy/ui-shared/components';
  * {@link OrganizationSettingsPlaceholder} renders the same markup read-only
  * while a tab loads, so nothing moves when the page replaces it.
  */
-
-/** What the header shows for an organization, from the best source known. */
-export interface OrganizationHeaderModel {
-  readonly id: string;
-  readonly name: string;
-  readonly logoUrl: string | null;
-  readonly viewerRole: OrganizationRole;
-  readonly isPersonal: boolean;
-}
-
-/**
- * What is known about an organization: from its detail when known (a tab
- * loaded it, or a change updated it), otherwise from the bootstrap
- * membership, otherwise `null`.
- */
-export function organizationHeaderModel(
-  organizationId: string,
-  detail: OrganizationDetail | null,
-  memberships: readonly SettingsOrganizationMembership[],
-): OrganizationHeaderModel | null {
-  if (detail !== null && detail.id === organizationId)
-    return {
-      id: detail.id,
-      name: detail.name,
-      logoUrl: detail.logoUrl,
-      viewerRole: detail.viewerRole,
-      isPersonal: detail.isPersonal === true,
-    };
-  const membership = memberships.find(
-    (candidate) => candidate.id === organizationId,
-  );
-  if (membership === undefined) return null;
-  return {
-    id: membership.id,
-    name: membership.name,
-    logoUrl: membership.logoUrl ?? null,
-    viewerRole: membership.role,
-    isPersonal: membership.isPersonal,
-  };
-}
 
 /**
  * The organization tab a route draws under the organization header, or
@@ -117,37 +69,6 @@ export function organizationTabColumnWidth(tab: TeamTab): 'settings' | 'wide' {
     tab === 'transcripts'
     ? 'wide'
     : 'settings';
-}
-
-const NO_MEMBERSHIPS: readonly SettingsOrganizationMembership[] = [];
-
-function useOrganizationMemberships(
-  organizationId: string,
-): readonly SettingsOrganizationMembership[] {
-  const own = useOptionalSettingsStore(
-    (state) => selectSettingsBootstrap(state, organizationId).data,
-  );
-  const account = useOptionalSettingsStore(
-    (state) => selectSettingsBootstrap(state, null).data,
-  );
-  return (own ?? account)?.organizations ?? NO_MEMBERSHIPS;
-}
-
-/**
- * The header model from the settings store's caches: the last detail any tab
- * loaded, else the bootstrap membership. Without a store (web), `null`.
- */
-export function useOrganizationHeaderModel(
-  organizationId: string,
-): OrganizationHeaderModel | null {
-  const detail = useOptionalSettingsStore(
-    (state) => state.organizationDetails[organizationId],
-  );
-  const memberships = useOrganizationMemberships(organizationId);
-  return useMemo(
-    () => organizationHeaderModel(organizationId, detail ?? null, memberships),
-    [organizationId, detail, memberships],
-  );
 }
 
 /**
@@ -196,31 +117,19 @@ const noop = (): void => undefined;
 
 /**
  * The page a placeholder names, as the loaded page will: a bare or hidden
- * `?tab=` opens the viewer's first Settings page. Without the organization's bootstrap
- * yet, the route's own page.
+ * `?tab=` opens the viewer's first Settings page.
  */
 function usePlaceholderPageItem(
   route: OrganizationSettingsRoute,
   tab: TeamTab,
 ): TeamNavItem | OrganizationSettingsSubtabItem {
-  const bootstrap = useOptionalSettingsStore(
-    (state) => selectSettingsBootstrap(state, route.organizationId).data,
+  const { subtab } = useOrganizationSettingsViewer(
+    route.organizationId,
+    route.page === 'settings' ? (route.subtab ?? null) : null,
   );
-  if (route.page !== 'settings') return teamNavItem(tab);
-  const organization =
-    bootstrap?.organization?.id === route.organizationId
-      ? bootstrap.organization
-      : null;
-  if (organization === null)
-    return organizationSettingsSubtabItem(route.subtab ?? 'general');
-  const subtab =
-    resolveOrganizationSettingsSubtab(
-      route.subtab ?? null,
-      organizationSettingsSubtabsFromBootstrap(organization),
-    ) ??
-    route.subtab ??
-    'general';
-  return organizationSettingsSubtabItem(subtab);
+  return route.page === 'settings'
+    ? organizationSettingsSubtabItem(subtab)
+    : teamNavItem(tab);
 }
 
 export interface OrganizationSettingsPlaceholderProps {
@@ -249,8 +158,7 @@ export function OrganizationSettingsPlaceholder({
   const item = usePlaceholderPageItem(route, tab);
   const header = useOrganizationHeaderModel(route.organizationId);
   const personal = header?.isPersonal === true;
-  // A page to read names its organization, as the loaded page will; until
-  // the name is known, the generic line holds its place.
+  // A page to read names its organization, as the loaded page will.
   const readingDescription =
     header === null || personal
       ? null
@@ -270,15 +178,10 @@ export function OrganizationSettingsPlaceholder({
           headingLevel={personal ? 'h2' : 'h1'}
           reserveActions
           title={item.label}
-          description={readingDescription ?? item.description}
+          description={readingDescription ?? undefined}
         />
         <SettingsPageNotice />
-        {body ??
-          settingsPageSkeleton(
-            organizationPageDataKindForRoute(route),
-            undefined,
-            skeletonDelayMs,
-          )}
+        {body ?? settingsPageSkeleton(route, skeletonDelayMs)}
       </SettingsPageColumn>
     </div>
   );

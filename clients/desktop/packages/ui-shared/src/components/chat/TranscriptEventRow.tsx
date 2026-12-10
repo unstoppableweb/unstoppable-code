@@ -1,5 +1,4 @@
 import { useState, type JSX, type ReactNode } from 'react';
-import { Surface } from '../../primitives/Surface';
 import { StepRow } from './StepRow';
 import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 
@@ -76,11 +75,9 @@ export function TranscriptEventRow({
         )}
       </div>
       {expanded && expandable ? (
-        <div className="pl-9 text-s fg-secondary">
-          <Surface variant="subtle" padding="tight" className="min-w-0">
-            {children}
-          </Surface>
-        </div>
+        // The plain step body, starting on the row's words: its 8px inset,
+        // the 16px icon and the 8px gap.
+        <div className="min-w-0 pb-1 pl-8 text-s fg-secondary">{children}</div>
       ) : null}
     </div>
   );

@@ -204,6 +204,14 @@ export const AGENTS_SEARCH_ENTRIES: readonly DesktopSettingsSearchEntry[] = [
     scrollTo: 'settings-models-small-tasks-select',
   },
   {
+    id: 'models-send-while-running',
+    label: 'When a turn is running',
+    tabId: 'models',
+    keywords: 'Composer steer queue send message while agent works busy',
+    scrollTo: 'settings-send-while-running-row',
+    shown: (facts) => facts.steerByDefault,
+  },
+  {
     id: 'models-code-review',
     label: 'Code review',
     tabId: 'models',

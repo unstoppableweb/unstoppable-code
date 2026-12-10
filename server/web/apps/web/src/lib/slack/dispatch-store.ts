@@ -17,16 +17,29 @@
 import 'server-only';
 import type { SlackEventKey } from './event-store';
 
-/** Which kind of Slack message a mapping row sent (CAN-7832, CAN-8124). */
-export type SlackDispatchSource = 'mention' | 'follow_up' | 'direct_message';
+/**
+ * Which kind of Slack message a mapping row sent (CAN-7832, CAN-8124), or
+ * `ambient` for another person's message an owner's agent handled
+ * (CAN-9801).
+ */
+export type SlackDispatchSource =
+  | 'mention'
+  | 'follow_up'
+  | 'ambient'
+  | 'direct_message';
 
 /**
- * Reads a stored `source`. `follow_up` and `direct_message` read as
- * themselves; anything else is a mention, which keeps rows written before a
- * source existed correct.
+ * Reads a stored `source`. `follow_up`, `ambient` and `direct_message` read
+ * as themselves; anything else is a mention, which keeps rows written before
+ * a source existed correct.
  */
 export function slackDispatchSourceOf(value: string): SlackDispatchSource {
-  if (value === 'follow_up' || value === 'direct_message') return value;
+  if (
+    value === 'follow_up' ||
+    value === 'ambient' ||
+    value === 'direct_message'
+  )
+    return value;
   return 'mention';
 }
 
@@ -44,8 +57,10 @@ export interface SlackMentionDispatchInsert {
   readonly delivery: 'accepted' | 'queued' | null;
   readonly sentAt: Date;
   /**
-   * `follow_up` for a thread follow-up (CAN-7832), `direct_message` for a
-   * direct message to the bot (CAN-8124), else `mention`.
+   * `follow_up` for a thread follow-up (CAN-7832), `ambient` for another
+   * person's message (CAN-9801), `direct_message` for a direct message to
+   * the bot (CAN-8124), else `mention`. An ambient row's owner comes from
+   * its event row.
    */
   readonly source: SlackDispatchSource;
 }

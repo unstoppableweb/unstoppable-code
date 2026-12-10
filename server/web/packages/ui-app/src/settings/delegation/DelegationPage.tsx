@@ -1,57 +1,21 @@
 'use client';
 
-import {
-  useCallback,
-  useEffect,
-  useId,
-  useRef,
-  useState,
-  type JSX,
-} from 'react';
+import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
 import {
   accountDelegationSettingsSchema,
-  CLOUD_DELEGATION_MAX_CONCURRENT,
-  CLOUD_DELEGATION_MAX_DEPTH,
-  DEFAULT_CLOUD_DELEGATION_MAX_CONCURRENT,
-  DEFAULT_CLOUD_DELEGATION_MAX_DEPTH,
   type AccountDelegationSettings,
 } from '@canopy/protocol/settings/account-delegation';
 import {
   DelayedLoadingPlaceholder,
   ErrorBanner,
-  SettingsSelect,
-  Skeleton,
-  type SettingsSelectOption,
 } from '@canopy/ui-shared/components';
-import {
-  SETTINGS_CARD_ROW_CLASS,
-  SettingsCard,
-} from '@canopy/ui-shared/components/settings/SettingsCard';
 import { useSettingsClient } from '../host';
 import { useSettingsErrorCopy } from '../errors';
 import type { SettingsFailure } from '../errors';
+import { DelegationCard, type DelegationField } from './cloud-chats-card';
+import { DelegationSettingsSkeleton } from './delegation-page-skeleton';
 
 const ACCOUNT_DELEGATION_ERROR_SCOPE = 'settings.account.delegation';
-const ROW_LABEL_CLASS = 'text-s font-medium fg-primary';
-const ROW_DESCRIPTION_CLASS = 'text-s text-pretty fg-secondary';
-
-const DEFAULT_SETTINGS: AccountDelegationSettings = {
-  maxDepth: DEFAULT_CLOUD_DELEGATION_MAX_DEPTH,
-  maxConcurrent: DEFAULT_CLOUD_DELEGATION_MAX_CONCURRENT,
-};
-
-const CONCURRENCY_OPTIONS: readonly SettingsSelectOption[] = Array.from(
-  { length: CLOUD_DELEGATION_MAX_CONCURRENT },
-  (_, index) => ({ value: String(index + 1), label: String(index + 1) }),
-);
-
-const DEPTH_OPTIONS: readonly SettingsSelectOption[] = Array.from(
-  { length: CLOUD_DELEGATION_MAX_DEPTH },
-  (_, index) => ({
-    value: String(index + 1),
-    label: index === 0 ? '1 (no nesting)' : String(index + 1),
-  }),
-);
 
 function parseSettings(value: unknown): AccountDelegationSettings {
   const parsed = accountDelegationSettingsSchema.safeParse(value);
@@ -61,10 +25,6 @@ function parseSettings(value: unknown): AccountDelegationSettings {
     maxConcurrent: parsed.data.maxConcurrent,
   };
 }
-
-const noop = (): void => undefined;
-
-type DelegationField = 'maxDepth' | 'maxConcurrent';
 
 /** `record` without `field`'s entry. */
 function withoutField<T>(
@@ -79,98 +39,14 @@ function withoutField<T>(
   return next;
 }
 
-/** The "Cloud chats" card: the two limits and their pickers. */
-function CloudChatsCard({
-  value,
-  onChange,
-  error,
-  saving,
-}: {
-  readonly value: AccountDelegationSettings;
-  readonly onChange: (field: DelegationField, value: number) => void;
-  readonly error: SettingsFailure | null;
-  /** The field whose save is running; both pickers wait for it. */
-  readonly saving: DelegationField | null;
-}): JSX.Element {
-  const concurrencyLabelId = useId();
-  const depthLabelId = useId();
-  return (
-    <SettingsCard
-      title="Cloud chats"
-      subtitle="A change applies to the next delegate a chat starts. Chats on a computer use the delegation settings in the desktop app."
-      testId="account-delegation-cloud-chats"
-    >
-      {error !== null && (
-        <ErrorBanner
-          errorSource="delegation-card"
-          className=""
-          error={error.copy}
-          details={error.details}
-        />
-      )}
-      <div
-        className={SETTINGS_CARD_ROW_CLASS}
-        data-testid="settings-delegation-concurrency-row"
-      >
-        <div className="min-w-0">
-          <p id={concurrencyLabelId} className={ROW_LABEL_CLASS}>
-            Delegates at once
-          </p>
-          <p className={ROW_DESCRIPTION_CLASS}>
-            The most delegates a chat and its delegates run at the same time.
-            Others wait for a free place.
-          </p>
-        </div>
-        <SettingsSelect
-          options={CONCURRENCY_OPTIONS}
-          value={String(value.maxConcurrent)}
-          onValueChange={(next) =>
-            onChange('maxConcurrent', Number.parseInt(next, 10))
-          }
-          aria-labelledby={concurrencyLabelId}
-          disabled={saving !== null}
-          busy={saving === 'maxConcurrent'}
-          data-testid="settings-delegation-concurrency"
-        />
-      </div>
-      <div
-        className={SETTINGS_CARD_ROW_CLASS}
-        data-testid="settings-delegation-depth-row"
-      >
-        <div className="min-w-0">
-          <p id={depthLabelId} className={ROW_LABEL_CLASS}>
-            Delegation levels
-          </p>
-          <p className={ROW_DESCRIPTION_CLASS}>
-            How many levels of delegates can start below a chat. With 1, only
-            the chat starts delegates.
-          </p>
-        </div>
-        <SettingsSelect
-          options={DEPTH_OPTIONS}
-          value={String(value.maxDepth)}
-          onValueChange={(next) =>
-            onChange('maxDepth', Number.parseInt(next, 10))
-          }
-          aria-labelledby={depthLabelId}
-          disabled={saving !== null}
-          busy={saving === 'maxDepth'}
-          data-testid="settings-delegation-depth"
-        />
-      </div>
-    </SettingsCard>
-  );
-}
-
 /**
- * `/account/delegation`: the owner's limits for delegates in their cloud
- * chats (CAN-7571), saved on the account for every workspace they own and
- * sent to Core with each new delegate. A pick shows while its save runs and
- * goes back if the save fails; the pickers wait while a save runs.
+ * The owner's limits for delegates in their cloud chats (CAN-7571), saved on
+ * the account for every workspace they own and sent to Core with each new
+ * delegate: the Delegation section of Cloud chats. A pick shows while its
+ * save runs and goes back if the save fails; the pickers wait while a save
+ * runs.
  */
-// `account.delegation` page data is empty, so the page takes no props (it
-// still satisfies the registry's `SettingsPageProps` component type).
-export function DelegationPage(): JSX.Element {
+export function DelegationSection(): JSX.Element {
   const client = useSettingsClient();
   const errorCopy = useSettingsErrorCopy(ACCOUNT_DELEGATION_ERROR_SCOPE);
   const [saved, setSaved] = useState<AccountDelegationSettings | null>(null);
@@ -287,21 +163,10 @@ export function DelegationPage(): JSX.Element {
         />
       ) : shown === null ? (
         <DelayedLoadingPlaceholder>
-          <Skeleton
-            loading
-            label="Loading delegation settings"
-            testId="settings-skeleton-form"
-          >
-            <CloudChatsCard
-              value={DEFAULT_SETTINGS}
-              onChange={noop}
-              error={null}
-              saving={null}
-            />
-          </Skeleton>
+          <DelegationSettingsSkeleton />
         </DelayedLoadingPlaceholder>
       ) : (
-        <CloudChatsCard
+        <DelegationCard
           value={shown}
           onChange={onChange}
           error={failure}
@@ -310,4 +175,15 @@ export function DelegationPage(): JSX.Element {
       )}
     </div>
   );
+}
+
+/**
+ * `/account/delegation`, from before Delegation became a section of Cloud
+ * chats. Both hosts now open Cloud chats for it; a server still answers its
+ * page data for older desktops, so the registry keeps a page for the kind.
+ */
+// `account.delegation` page data is empty, so the page takes no props (it
+// still satisfies the registry's `SettingsPageProps` component type).
+export function DelegationPage(): JSX.Element {
+  return <DelegationSection />;
 }

@@ -26,6 +26,21 @@ export interface BrowserRemoteIpcTransport extends RemoteIpcTransport {
     args: readonly unknown[],
     installRefreshToken: string,
   ): Promise<unknown>;
+  /**
+   * An invoke that rejects at `expiresAt`; `onSettled` runs once the call
+   * itself ends (CAN-9494). Absent where calls don't queue.
+   */
+  invokeWithDeadline?(
+    channel: string,
+    args: readonly unknown[],
+    deadline: InvokeDeadline,
+  ): Promise<unknown>;
+}
+
+/** When a call gives up, on the caller's clock, and who hears it end. */
+export interface InvokeDeadline {
+  readonly expiresAt: number;
+  readonly onSettled?: () => void;
 }
 
 export const REMOTE_TRANSPORT_DISCONNECTED_CODE =

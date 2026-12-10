@@ -28,13 +28,13 @@ Have the agent write a plan first, so you can agree on the approach before it ch
 
 If you type a long, multi-step request first, the composer may show **Plan first?** Select **Plan first** to turn on Plan mode and keep your draft.
 
-The agent works out the approach and writes a plan. When the plan is ready, the composer asks **Implement this plan?**
+The agent works out the approach and writes a plan. When a tracked plan is ready, the composer names the revision, for example **Implement Revision 1?** Without a known number, it asks **Implement this plan?**
 
 ## Review the plan
 
 1. Select **Open** to read the plan in a panel beside the chat. **Copy**, beside it, copies the plan's Markdown.
 2. Decide what to do:
-   - To ask for changes, type what to change in the row that reads "No, explain what to do differently", then send. The agent revises the plan and asks **Implement the revised plan?**
+   - To ask for changes, type what to change in the row that reads "No, explain what to do differently", then send. The agent revises the plan and the prompt names the new revision when it's known.
    - When the plan is right, choose **Yes, implement this plan** or **Run it as a workflow**. See [Implement a plan](/support/planning-and-review/implement-a-plan).
 
 If you close the prompt, the plan keeps waiting. Select the **Plan ready** chip beside **+** to bring the prompt back.
@@ -48,7 +48,7 @@ If you close the prompt, the plan keeps waiting. Select the **Plan ready** chip 
 - **Split** opens the diagram in its own panel, so you can read the document and the diagram side by side.
 - Press ⌘F (Ctrl+F on Windows) to find text in the plan or in the diagram.
 
-Each change to the plan is saved as a new revision. To look back, choose a revision in the picker that shows **Latest**. Older revisions are read-only.
+Each change to the plan is saved as a new revision. To look back, choose a numbered revision in the desktop plan panel. You can't implement or run a workflow from any numbered selection, even if its number matches **Latest**. Switch back to **Latest** to implement a plan that's ready. If **Open** is available, it still takes you to an existing chat or run.
 
 Every plan in the worktree is listed in the **Plans** card in the **Activity** panel, with its revision number and status. Select a plan to open it again.
 

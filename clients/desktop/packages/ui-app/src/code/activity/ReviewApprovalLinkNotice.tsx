@@ -2,6 +2,8 @@
 
 import { useId, type JSX } from 'react';
 import {
+  ActivityCardNote,
+  useInActivityCard,
   FieldError,
   Notice,
   NoticeButton,
@@ -88,8 +90,39 @@ export function ReviewApprovalLinkNotice({
   onLink,
 }: ReviewApprovalLinkNoticeProps): JSX.Element {
   const errorId = useId();
+  const inCard = useInActivityCard();
   const copy = noticeCopy(state, organizationName, brandName, variant);
   const label = state === 'reconnect_github' ? 'Link again' : 'Link GitHub';
+  if (variant === 'full' && inCard) {
+    // The Activity card's form: the title as one quiet line, its first words
+    // the link; the explanation stays on hover.
+    const rest =
+      state === 'reconnect_github'
+        ? ' again to get review approvals'
+        : ' to get review approvals';
+    return (
+      <>
+        <ActivityCardNote testId="review-approval-link-notice-full">
+          <span title={copy.body}>
+            <Button
+              variant="link"
+              onClick={() => {
+                if (!busy) onLink();
+              }}
+              disabled={busy}
+              data-testid="review-approval-link-action"
+            >
+              Link GitHub
+            </Button>
+            {rest}
+          </span>
+        </ActivityCardNote>
+        {error === null ? null : (
+          <ActivityCardNote tone="warning">{error}</ActivityCardNote>
+        )}
+      </>
+    );
+  }
   if (variant === 'compact') {
     // A dialog footer hint, like the run-blocked line beside it: one quiet
     // line with the action inline, not a boxed notice competing with Run.

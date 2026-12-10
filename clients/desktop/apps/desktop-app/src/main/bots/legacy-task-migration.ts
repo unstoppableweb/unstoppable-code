@@ -15,10 +15,16 @@
  * - Rule 2 (CAN-9556): one destination per task. The journal is the task's
  *   durable destination record, written before `createBot`. It is removed
  *   only on proof that there is no Bot (a definite create refusal), that the
- *   person retired it (`bot_inactive` with the Bot `retired`), or that the
- *   task is gone (`source_removed`, `done`). Every other exit keeps it, a
- *   `start` over it answers `journal_exists`, and a `resume` goes on into the
- *   same Bot.
+ *   person retired it (`bot_inactive` with the Bot `retired`), that the
+ *   task is gone (`source_removed`), or that the handoff was delivered
+ *   (`delivered`). Every other exit keeps it, a `start` over it answers
+ *   `journal_exists`, and a `resume` goes on into the same Bot.
+ * - Rule A (CAN-9556 custody): the handoff always has a durable holder that
+ *   can still deliver it. `done` keeps the journal, at `archiving` with the
+ *   task's row gone, so a lost `done` reply or a draft the renderer could
+ *   not store resumes into another `done` carrying the same text. Only the
+ *   renderer's `delivered`, sent once the Bot renderer's inbox holds the
+ *   handoff, removes it.
  * - Rule A: a step advances only on main's record of that exact operation
  *   (the journaled create key's receipt, the registry's Primary, the
  *   archive's own result). An unknown outcome answers `pending`, and the
@@ -91,15 +97,15 @@
  *    Bot, and create answers `pending('create')` while the receipt lives. No
  *    second Bot is made and the key is kept; unarchiving the Bot lets the
  *    replay finish the migration.
- * 9. A stale published capture, as on develop for every Work Entry archive
- *    (`archived-containers.ts` skips the reset once a manifest exists, and
- *    `ChatStorageV2.copyTo` refuses different contents): a run that published
- *    its capture but did not remove the row, followed by a new chat or a
- *    transcript edit in the still-listed task, makes each retry answer
- *    `failed('archive', 'archive_failed')`. The task stays listed, the archive keeps the
- *    original chats, and the journal keeps its Bot (Rule G), so it resumes
- *    once the capture can proceed. CAN-9637 owns the fix: a durable
- *    cleanup-started marker and a merge-or-append capture.
+ * 9. A run that published its capture but did not remove the row, followed
+ *    by a new chat or a transcript edit in the still-listed task: the retry
+ *    appends to the committed capture (CAN-9637,
+ *    `ChatStateV2Repository.captureScope`). The archive keeps the original
+ *    chats, adds new ones, keeps a changed chat beside its captured version,
+ *    and the migration ends done with its one Bot (Rule X). A live chat with
+ *    child streams appended into a format 2 capture still answers
+ *    `failed('archive', 'archive_failed')`, keeps everything and stays
+ *    resumable.
  * 10. The archive's session teardown (`destroyWorktreeSessions`) runs before
  *    its second `admit` and its capture, as on develop for every Work Entry
  *    archive (lines below are develop `87bf62a9ea1`'s:
@@ -114,12 +120,13 @@
  *    CAN-9653 owns a flush-suppression switch in session teardown.
  */
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rm } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import type {
   BotCreateFailureReason,
   BotCreateResponse,
+  LegacyTaskMigrationListing,
 } from '@canopy/desktop-shared/lib/bot-proposals';
 import type { ArchivedContainerManifest } from '@canopy/desktop-shared/types';
 import type { BotRecord } from '@canopy/protocol/canopy-core';
@@ -169,10 +176,15 @@ export type LegacyTaskMigrationResult =
    * exactly this text.
    */
   | { status: 'done'; botId: BotId; chatId: string; handoffText: string }
+  /** Rule A: main no longer holds the journal; nothing is left to deliver. */
+  | { status: 'delivered' }
   | { status: 'failed'; step: LegacyTaskMigrationStep; reason: string }
   | { status: 'pending'; step: LegacyTaskMigrationStep };
 
-/** Rule M: `start` with the fields, or `resume` by the journal's key. */
+/**
+ * Rule M: `start` with the fields, or `resume` by the journal's key. Rule A:
+ * `delivered` names the Bot whose `done` handoff the inbox now holds.
+ */
 export type LegacyTaskMigrationRequest =
   | {
       taskId: string;
@@ -180,7 +192,8 @@ export type LegacyTaskMigrationRequest =
       handoffText: string;
       bot: Omit<BotCreateFields, 'idempotencyKey'>;
     }
-  | { taskId: string; mode: 'resume'; key: string };
+  | { taskId: string; mode: 'resume'; key: string }
+  | { taskId: string; mode: 'delivered'; botId: BotId };
 
 /** A task's journal as a caller sees it; `key` is what `resume` names. */
 export type LegacyTaskMigrationJournalState =
@@ -356,6 +369,45 @@ export async function readLegacyTaskMigrationJournal(
   };
 }
 
+/**
+ * Every task main holds a readable migration journal for (CAN-9556 Rule P),
+ * so a window can offer to finish one after its task row is gone, for
+ * example archived before the last read. Reads only, through the same
+ * per-task read the dialog makes, and takes no lock. A file whose name is
+ * not a task's journal, or an unreadable journal, is left out: main refuses
+ * every call on an unreadable one, so nothing could finish it.
+ */
+export async function listLegacyTaskMigrationJournals(
+  dir = getLegacyTaskMigrationsDir(),
+): Promise<LegacyTaskMigrationListing[]> {
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch (error) {
+    if (isErrnoException(error) && error.code === 'ENOENT') return [];
+    throw error;
+  }
+  const listed: LegacyTaskMigrationListing[] = [];
+  for (const name of names.sort()) {
+    if (!name.endsWith('.json')) continue;
+    let taskId: string;
+    try {
+      taskId = decodeURIComponent(name.slice(0, -'.json'.length));
+    } catch {
+      continue;
+    }
+    if (journalPath(dir, taskId) !== join(dir, name)) continue;
+    const read = await readLegacyTaskMigrationJournal(taskId, dir);
+    if (read.state === 'journal')
+      listed.push({
+        taskId,
+        botName: read.bot.name,
+        ...(read.botId === undefined ? {} : { botId: read.botId }),
+      });
+  }
+  return listed;
+}
+
 export function createLegacyTaskMigration(
   deps: LegacyTaskMigrationDependencies,
 ): (request: LegacyTaskMigrationRequest) => Promise<LegacyTaskMigrationResult> {
@@ -450,8 +502,7 @@ export function createLegacyTaskMigration(
    * reads cannot pass the gate and then name an `archiving` Bot: `active`
    * finishes with that record's Primary (the journaled chat when it names
    * none), and any other state gets `requireActive`'s answer from the same
-   * record. Only then is the journal cleared; no registry read runs between
-   * that decision and the removal.
+   * record. The journal stays (Rule A): only `delivered` removes it.
    */
   async function done(
     journal: Journal,
@@ -463,7 +514,6 @@ export function createLegacyTaskMigration(
     const blocked = await answerFor(journal.taskId, read.state, step);
     if (blocked !== null) return blocked;
     const draft = read.primaryChatId ?? chatId;
-    await rm(path(journal.taskId), { force: true });
     return {
       status: 'done',
       botId,
@@ -531,6 +581,18 @@ export function createLegacyTaskMigration(
       if (!isBotTaskId(taskId)) return fail('not_a_task');
       let journal = await readJournal(taskId);
       if (journal === 'unreadable') return fail('journal_unreadable');
+      if (request.mode === 'delivered') {
+        // Rule A: a journal already gone was delivered before (a lost ack).
+        // Only the finished migration into this Bot, its row gone, clears.
+        if (journal === null) return { status: 'delivered' };
+        if (journal.botId !== request.botId || journal.phase !== 'archiving')
+          return fail('journal_changed');
+        const row = await taskRow(taskId);
+        if (row === 'unreadable') return { status: 'pending', step };
+        if (row !== 'absent') return fail('journal_changed');
+        await rm(path(taskId), { force: true });
+        return { status: 'delivered' };
+      }
       // Rule M: the caller's view must still be main's, checked under this
       // task's queue, so a read made outside it never starts or resumes the
       // wrong migration. A mismatch has no effect.

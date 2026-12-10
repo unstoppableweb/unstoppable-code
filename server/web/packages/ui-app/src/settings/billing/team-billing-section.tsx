@@ -12,6 +12,7 @@ import {
   BusyLabel,
   Button,
   CreditLedgerTable as SharedCreditLedgerTable,
+  DelayedLoadingPlaceholder,
   EMPTY_CREDIT_POOL_COPY,
   EmptyState,
   ErrorBanner,
@@ -29,6 +30,8 @@ import type { OrganizationDetail } from '@canopy/protocol/settings/organization'
 import { formatPlanDate } from '@canopy/protocol/settings/plan-display';
 import { SettingsCard } from '@canopy/ui-shared/components/settings/SettingsCard';
 import {
+  AI_CREDIT_POOL_SUBTITLE,
+  AI_CREDIT_POOL_TITLE,
   BillingCardBodySkeleton,
   BillingTransactionsSkeleton,
 } from './billing-card-body-skeleton';
@@ -521,13 +524,6 @@ function BillingHistoryCard({
 /* -------------------------------------------------------------------------- */
 
 /**
- * The pool's subtitle. A turn spends the member's own wallet first and then
- * the pool of the organization that owns the work (CAN-3463).
- */
-const POOL_SUBTITLE =
-  "Shared AI Credits for this organization's work, used after a member's own run out.";
-
-/**
  * The org "AI Credits pool" card. Self-loads the org {@link CreditsSummary} plus
  * the first ledger page, then renders the pool balance, the credit ledger, and (for OWNER) a manual "Buy AI Credits" button. Both OWNER
  * and ADMIN see the shared {@link AutoTopUpControls}: OWNER can manage it, ADMIN
@@ -640,8 +636,8 @@ function AiCreditPoolCard({
   // pool.
   const renderCard = (purchase: ReactNode): JSX.Element => (
     <SettingsCard
-      title="AI Credits pool"
-      subtitle={POOL_SUBTITLE}
+      title={AI_CREDIT_POOL_TITLE}
+      subtitle={AI_CREDIT_POOL_SUBTITLE}
       testId="team-billing-ai-credits"
     >
       <>
@@ -656,7 +652,12 @@ function AiCreditPoolCard({
         />
 
         {loading ? (
-          <BillingCardBodySkeleton />
+          <DelayedLoadingPlaceholder>
+            <BillingCardBodySkeleton
+              // `WalletAutoTopUp` shows the panel under these conditions.
+              autoTopUp={slots !== null || paymentMode.kind === 'handoff'}
+            />
+          </DelayedLoadingPlaceholder>
         ) : summary === null ? (
           <p className="text-s fg-secondary">
             No AI Credits details available.

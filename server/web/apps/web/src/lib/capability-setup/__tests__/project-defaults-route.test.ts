@@ -165,7 +165,10 @@ function memoryStore(): CapabilitySetupStore &
       externalId === ORG.externalId ? ORG : null,
     role: async (_organizationId, userId) =>
       userId === 10 ? 'ADMIN' : userId === 11 ? 'MEMBER' : null,
+    lockRole: async (_organizationId, userId) =>
+      userId === 10 ? 'ADMIN' : userId === 11 ? 'MEMBER' : null,
     projectAccess: async () => null,
+    organizationBots: async () => [],
     readDefaults: async () => defaults,
     writeDefaults: async (_organizationId, written, expected) => {
       if (expected !== defaults.revision) return { ok: false };

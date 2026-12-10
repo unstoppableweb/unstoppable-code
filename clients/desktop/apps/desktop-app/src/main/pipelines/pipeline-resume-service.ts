@@ -59,6 +59,13 @@ export interface ResumePipelineExecutionFromMainRequest {
   cwd?: string;
   env?: Record<string, string>;
   allowStaleNoop?: boolean;
+  /**
+   * False skips replaying the resumed native usage-limit reasons into the
+   * quota latch. The Bot run resume after a lock release passes false: the
+   * release just cleared the latch, and replaying its old reasons would set
+   * the lock again on stale evidence (CAN-9815). Every other caller replays.
+   */
+  replayQuotaLatch?: boolean;
   transientRetryOwnToken?: number;
   initiationSource: 'user' | 'automation' | 'portal';
   /**
@@ -210,10 +217,11 @@ export async function resumePipelineExecutionFromMain(
   // An app restart clears the in-memory quota latch, so replay the stored
   // native usage-limit reasons this Resume answers before routing resolves
   // for the resumed step (CAN-7256). An empty or absent id list means all.
-  latchNativeQuotaFromResumedReasons(
-    state?.status_reasons,
-    request.statusReasonIds,
-  );
+  if (request.replayQuotaLatch !== false)
+    latchNativeQuotaFromResumedReasons(
+      state?.status_reasons,
+      request.statusReasonIds,
+    );
   const secretBindings = await buildPipelineSecretBindings({
     workspaceId: state?.project_id,
   });

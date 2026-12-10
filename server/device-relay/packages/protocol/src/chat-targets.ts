@@ -215,3 +215,39 @@ export function isLegacyWorkflowArchiveScopeId(worktreeId: string): boolean {
     isReadableLegacyWorkflowArchiveScopeId(worktreeId)
   );
 }
+
+/**
+ * Sentinel project id used by the Code Review chat scope. A code-review chat
+ * reuses the existing worktree-chat machinery with
+ * `projectId = CODE_REVIEW_CHAT_PROJECT_ID` and `worktreeId = <real
+ * worktreeId>`. The main process resolves the sentinel's real working
+ * directory and chat-tabs file via a persisted worktreeId → project registry,
+ * mirroring {@link PLAN_EXPLORE_CHAT_PROJECT_ID}.
+ */
+export const CODE_REVIEW_CHAT_PROJECT_ID = 'code-review-chat';
+
+/**
+ * Reserved app-managed workspace id used to key view state (panel layout and
+ * other worktree-scoped renderer state) for the shared-container recipient
+ * surface, with the containerId in the `worktreeId` slot — the same shape App
+ * Advisor uses. It is NOT a user workspace and must never appear in
+ * `workspaces/index.json`; `paths.ts` routes it to
+ * `app-workspaces/shared-container-viewer/` so nothing is written under the
+ * user workspace root. Sealed replica content stays at
+ * `shared-containers/{containerId}/revisions/{revisionId}/`, so purging a
+ * revision never rewrites view state.
+ */
+// A literal, so the storage ownership census can resolve the paths keyed by
+// it; `satisfies` keeps it equal to the reserved ID.
+export const SHARED_CONTAINER_VIEWER_PROJECT_ID =
+  'shared-container-viewer' satisfies typeof APP_SCOPE_PROJECT_IDS.sharedContainerViewer;
+
+/**
+ * Synthetic project id used by the embedded Pipeline-Editor chat drawer (the
+ * AI assistant that edits the mounted pipeline YAML live and auto-saves). Lives
+ * alongside the other chat-scope sentinels so storage keyed by
+ * `(projectId, worktreeId)` keeps pipeline-editor sessions isolated from real
+ * projects and from the App Advisor. Co-located chat tabs are keyed on this
+ * projectId by `resolveChatTabsFilePath`.
+ */
+export const PIPELINE_EDITOR_PROJECT_ID = 'pipeline-editor';

@@ -1,0 +1,48 @@
+import { z } from 'zod';
+import {
+  isSendWhileRunning,
+  SEND_WHILE_RUNNING_CHOICES,
+  type SendWhileRunning,
+} from '../remote-control/shell/input-delivery';
+
+/**
+ * Web Account → Appearance → "When a turn is running" (CAN-7352): the
+ * account's saved Steer or Queue choice, on its own route so the chat detail
+ * contract stays as it is. Desktop keeps its own choice per computer
+ * (`PreferencesData.sendWhileRunning`); the two are not synced.
+ */
+export const ACCOUNT_SEND_WHILE_RUNNING_PATH =
+  '/api/account/appearance/send-while-running';
+
+const sendWhileRunningSchema = z.enum(SEND_WHILE_RUNNING_CHOICES);
+
+/**
+ * The load: the saved choice (`null` while none is saved, or when the stored
+ * value is not a known choice) and whether Labs "Steer by default" is on for
+ * the account. The row shows only while it is on, and the choice that applies
+ * while none is saved follows it (`resolveSendWhileRunningPreference`).
+ */
+export const accountSendWhileRunningSchema = z.strictObject({
+  sendWhileRunning: sendWhileRunningSchema.nullable(),
+  steerByDefault: z.boolean(),
+});
+
+export type AccountSendWhileRunning = z.infer<
+  typeof accountSendWhileRunningSchema
+>;
+
+/** A save, and its answer: the choice the account now holds. */
+export const accountSendWhileRunningUpdateSchema = z.strictObject({
+  sendWhileRunning: sendWhileRunningSchema,
+});
+
+export type AccountSendWhileRunningUpdate = z.infer<
+  typeof accountSendWhileRunningUpdateSchema
+>;
+
+/** A stored value as a choice: anything but `steer` or `queue` is unset. */
+export function readStoredSendWhileRunning(
+  stored: unknown,
+): SendWhileRunning | null {
+  return isSendWhileRunning(stored) ? stored : null;
+}

@@ -534,10 +534,16 @@ export const WORKER_FILESYSTEM_WATCH_SUBJECTS = ['tree', 'gitHead'] as const;
 export type WorkerFilesystemWatchSubject =
   (typeof WORKER_FILESYSTEM_WATCH_SUBJECTS)[number];
 
+/** The most paths one filesystem watch may name (CAN-9223). */
+export const WORKER_FILESYSTEM_WATCH_MAX_PATHS = 10_000;
+
 export const WorkerFilesystemWatchParamsSchema = z.strictObject({
   scope: CanopyWorkspaceScopeSchema,
   fileRootId: BOUNDED_FILE_ROOT_ID_SCHEMA,
-  relativePaths: z.array(z.string()).optional(),
+  relativePaths: z
+    .array(z.string())
+    .max(WORKER_FILESYSTEM_WATCH_MAX_PATHS)
+    .optional(),
   subject: z.enum(WORKER_FILESYSTEM_WATCH_SUBJECTS).optional(),
   cursor: CanopyStreamCursorSchema.nullable().optional(),
 });

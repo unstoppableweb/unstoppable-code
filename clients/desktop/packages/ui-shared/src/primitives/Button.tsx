@@ -59,7 +59,7 @@ export type ButtonVariant =
  */
 export type ButtonLinkVariant = 'link';
 
-export type ButtonSize = 'sm' | 'md' | 'lg' | 'compact' | 'field';
+export type ButtonSize = 'xs' | 'sm' | 'md' | 'lg' | 'compact' | 'field';
 
 interface BusyButtonAppearanceProps {
   /**
@@ -373,6 +373,7 @@ const LINK_CLASS_NAME =
 // Shape and label size belong to the size, so the pill and the field
 // rectangle never carry each other's radius or type.
 const SIZE_CLASS_NAMES: Record<ButtonSize, string> = {
+  xs: 'h-6 text-xs',
   sm: 'h-7 text-s',
   md: 'h-8 text-s',
   lg: 'h-9 text-s',
@@ -386,6 +387,7 @@ const SIZE_CLASS_NAMES: Record<ButtonSize, string> = {
  * a `TextInput` of the same height beside it (Daniil, 2026-11-26).
  */
 const SIZE_WEIGHT_CLASS_NAMES: Record<ButtonSize, string> = {
+  xs: 'font-medium',
   sm: 'font-medium',
   md: 'font-medium',
   lg: 'font-medium',
@@ -394,6 +396,7 @@ const SIZE_WEIGHT_CLASS_NAMES: Record<ButtonSize, string> = {
 };
 
 const SIZE_RADIUS_CLASS_NAMES: Record<ButtonSize, string> = {
+  xs: 'rounded-full',
   sm: 'rounded-full',
   md: 'rounded-full',
   lg: 'rounded-full',
@@ -411,6 +414,7 @@ const SIZE_RADIUS_CLASS_NAMES: Record<ButtonSize, string> = {
 // every button, and sideways too for an icon-only one. `touchArea="contained"`
 // leaves both out.
 const COARSE_HIT_Y_CLASS_NAMES: Record<ButtonSize, string> = {
+  xs: 'pointer-coarse:before:-inset-y-2.5',
   sm: 'pointer-coarse:before:-inset-y-2',
   md: 'pointer-coarse:before:-inset-y-1.5',
   lg: 'pointer-coarse:before:-inset-y-1',
@@ -419,6 +423,7 @@ const COARSE_HIT_Y_CLASS_NAMES: Record<ButtonSize, string> = {
 };
 
 const COARSE_HIT_X_CLASS_NAMES: Record<ButtonSize, string> = {
+  xs: 'pointer-coarse:before:-inset-x-2.5',
   sm: 'pointer-coarse:before:-inset-x-2',
   md: 'pointer-coarse:before:-inset-x-1.5',
   lg: 'pointer-coarse:before:-inset-x-1',
@@ -432,6 +437,7 @@ const COARSE_LINK_HIT_CLASS_NAME =
 // A pill's round ends eat into its side padding, so the small pill gets the
 // same 12px as `md` (Daniil, 2026-12-01: 10px read as about 6).
 const LABEL_SIZE_CLASS_NAMES: Record<ButtonSize, string> = {
+  xs: 'px-2',
   sm: 'px-3',
   md: 'px-3',
   lg: 'px-4',
@@ -450,6 +456,7 @@ const LEADING_ICON_SIZE_CLASS_NAMES: Record<ButtonSize, string> = {
 // from the top and bottom ((height - 18px chip) / 2), so the chip's capsule
 // stays concentric with the button's end cap.
 const SHORTCUT_END_PADDING_CLASS_NAMES: Record<ButtonSize, string> = {
+  xs: 'pr-0.75',
   sm: 'pr-1.25',
   md: 'pr-1.75',
   lg: 'pr-2.25',
@@ -458,6 +465,8 @@ const SHORTCUT_END_PADDING_CLASS_NAMES: Record<ButtonSize, string> = {
 };
 
 const ICON_ONLY_SIZE_CLASS_NAMES: Record<ButtonSize, string> = {
+  // The 24px button holds a 14px glyph, whatever size its caller drew.
+  xs: 'w-6 px-0 [&_svg]:size-3.5',
   sm: 'w-7 px-0',
   md: 'w-8 px-0',
   lg: 'w-9 px-0',

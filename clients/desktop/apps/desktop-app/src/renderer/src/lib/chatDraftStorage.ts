@@ -192,6 +192,26 @@ function makeRoom(key: string, needed: number): void {
   }
 }
 
+function storedChatDraftValue(sanitized: readonly Descendant[]): string {
+  return JSON.stringify({
+    v: VERSION,
+    savedAt: Date.now(),
+    content: sanitized,
+  });
+}
+
+/**
+ * Whether `content` is within one stored draft's size limit (CAN-9556
+ * Rule A): a handoff an empty draft cannot hold is refused before a
+ * migration starts.
+ */
+export function chatDraftFits(content: readonly Descendant[]): boolean {
+  return (
+    storedChatDraftValue(sanitizeChatDraft(content)).length <=
+    CHAT_DRAFT_MAX_CHARS
+  );
+}
+
 let writeFailureRecorded = false;
 
 /**
@@ -216,11 +236,7 @@ export function writeChatDraft(
     removeKeyQuietly(key);
     return 'removed';
   }
-  const value = JSON.stringify({
-    v: VERSION,
-    savedAt: Date.now(),
-    content: sanitized,
-  });
+  const value = storedChatDraftValue(sanitized);
   if (value.length > CHAT_DRAFT_MAX_CHARS) {
     removeKeyQuietly(key);
     return 'failed';
@@ -238,6 +254,33 @@ export function writeChatDraft(
     }
     removeKeyQuietly(key);
     return 'failed';
+  }
+}
+
+/**
+ * Stores `content` as the chat's draft whole, or changes nothing (CAN-9556
+ * Rule B): true once storage holds it. Unlike `writeChatDraft`, a draft that
+ * is empty, too long or refused by storage leaves the stored one as it was.
+ */
+export function commitChatDraft(
+  chatId: string,
+  content: readonly Descendant[],
+): boolean {
+  // A paired computer's draft stays in memory only (CAN-8042).
+  if (namesPairedComputer(chatId))
+    return writeChatDraft(chatId, content) === 'saved';
+  const sanitized = sanitizeChatDraft(content);
+  if (!richDraftHasContent(sanitized)) return false;
+  const value = storedChatDraftValue(sanitized);
+  if (value.length > CHAT_DRAFT_MAX_CHARS) return false;
+  const key = storageKey(chatId);
+  try {
+    makeRoom(key, key.length + value.length);
+    localStorage.setItem(key, value);
+    return true;
+  } catch (error) {
+    reportClientAppError(error);
+    return false;
   }
 }
 

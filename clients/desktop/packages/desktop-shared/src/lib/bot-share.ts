@@ -5,22 +5,38 @@
  */
 import type {
   BotContentFinding,
+  SharedBotDocument,
   SharedBotScreeningResult,
   SharedBotSummary,
 } from '@canopy/protocol/bots';
+import type { BotId } from '@canopy/protocol/chat-targets';
 
 export type BotShareAudience = 'team' | 'organization' | 'public';
 
 export interface BotShareInclude {
   readonly plugins: boolean;
-  /** Always false until routines can be shared (CAN-9528). */
+  /** The Bot's chat routines (CAN-9528). */
   readonly routines: boolean;
 }
 
 export interface BotShareExclusionView {
   readonly kind: 'plugin' | 'routine';
+  /** For a routine: its schedule's id, which tells same-name rows apart. */
+  readonly id?: string;
   readonly label: string;
-  readonly reason: 'local-only' | 'project-target' | 'if-command' | 'one-time';
+  readonly reason:
+    | 'local-only'
+    | 'project-target'
+    | 'if-command'
+    | 'one-time'
+    | 'workflow'
+    | 'needs-plugin'
+    | 'plan-only'
+    | 'approval-mode'
+    | 'too-many'
+    | 'not-installable';
+  /** For `not-installable`: why a copy's app would refuse it. */
+  readonly detail?: string;
 }
 
 /**
@@ -33,6 +49,7 @@ export interface BotShareView {
   /** The shared copy's revision (`updatedAt`). */
   readonly publishedAt: string;
   readonly includePlugins: boolean;
+  readonly includeRoutines: boolean;
   /** The share's web page, or null when the cloud address is unknown. */
   readonly link: string | null;
 }
@@ -81,9 +98,8 @@ export interface BotShareState {
    */
   readonly currentContentHash: string;
   readonly changedSinceShared: boolean;
-  /** The instructions Share would send, for the preview. */
-  readonly instructions: string;
-  readonly pluginCount: number;
+  /** The copy Share would send now, for the preview (CAN-9526). */
+  readonly document: SharedBotDocument;
   readonly excluded: readonly BotShareExclusionView[];
   /** The same check the cloud runs: secrets block, the rest warn. */
   readonly screening: SharedBotScreeningResult;
@@ -259,6 +275,147 @@ export type BotShareStopResponse =
       readonly message: string;
     };
 
+/**
+ * Where a shared Bot is added from (CAN-9527): an Anyone-with-the-link
+ * share's public id, or a Team or Organization share's shared Bot id.
+ */
+export type SharedBotSource =
+  | { readonly kind: 'public'; readonly externalId: string }
+  | { readonly kind: 'shared'; readonly sharedBotId: string };
+
+/** What Add Bot would add, as the install modal shows it. */
+export interface BotShareImportInspection {
+  readonly document: SharedBotDocument;
+  readonly authorUsername: string | null;
+  /**
+   * sha256 of the document's canonical bytes; Add sends it back. The
+   * document's plugins are listed as shared: this computer's plugins are not
+   * read, and Add sets none of them up (matching and install: CAN-9774).
+   */
+  readonly contentHash: string;
+  /** This computer's active Bots already added from the same share. */
+  readonly existingBotIds: readonly BotId[];
+  /**
+   * Its archived Bots added from the same share. They count as a copy the
+   * person already has: Add offers only "Add another copy" (CAN-9527).
+   */
+  readonly archivedBotIds: readonly BotId[];
+  /**
+   * Rule S (CAN-9527): an earlier Add of this version, by the signed-in
+   * account, left a Bot unfinished. Every Add finishes that Bot and makes
+   * no new one, so the review offers only Finish adding.
+   */
+  readonly pendingImport: boolean;
+  readonly botsEnabled: boolean;
+  /**
+   * A signed-in person's Canopy Cloud account is on this computer. A guest
+   * or signed-out person sees the preview and the log-in gate; Add is
+   * refused with `login_required`.
+   */
+  readonly signedIn: boolean;
+}
+
+export type BotShareImportFailureReason =
+  | 'experiment_off'
+  | 'login_required'
+  /**
+   * The account that read a Team or Organization share is no longer the one
+   * signed in: nothing was written, and the share is read again.
+   */
+  | 'account_changed'
+  | 'not_found'
+  | 'not_installable'
+  | 'name_conflict'
+  /**
+   * The only copy from this share is archived, and the Add was not "Add
+   * another copy": nothing was written, and the share is read again.
+   */
+  | 'archived_copy'
+  | 'failed';
+
+interface BotShareImportRefusal {
+  readonly status: 'refused';
+  readonly reason: BotShareImportFailureReason;
+  readonly message: string;
+}
+
+/**
+ * What the install modal offers for a review (CAN-9527), with Bots on and
+ * a signed-in person. Rule S: an unfinished earlier Add offers only
+ * finishing it. Rule A: archived copies only offer another copy.
+ */
+export type SharedBotAddChoice =
+  | { readonly kind: 'finish' }
+  | { readonly kind: 'open_or_copy'; readonly botId: BotId }
+  | { readonly kind: 'copy_only' }
+  | { readonly kind: 'add' };
+
+export function sharedBotAddChoice(
+  inspection: Pick<
+    BotShareImportInspection,
+    'pendingImport' | 'existingBotIds' | 'archivedBotIds'
+  >,
+): SharedBotAddChoice {
+  if (inspection.pendingImport) return { kind: 'finish' };
+  const existing = inspection.existingBotIds[0];
+  if (existing !== undefined) return { kind: 'open_or_copy', botId: existing };
+  if (inspection.archivedBotIds.length > 0) return { kind: 'copy_only' };
+  return { kind: 'add' };
+}
+
+export type BotShareInspectImportResponse =
+  | ({ readonly status: 'ready' } & BotShareImportInspection)
+  | BotShareImportRefusal;
+
+export interface BotShareImportRequest {
+  readonly source: SharedBotSource;
+  /** The `contentHash` the modal showed; any other version is refused. */
+  readonly expectedContentHash: string;
+  /**
+   * Add another copy. Otherwise a copy already added from this share is
+   * returned instead, so a second click or window adds nothing. Rule S:
+   * ignored while an earlier Add's Bot is unfinished; that Bot is finished
+   * instead, and no new copy is made.
+   */
+  readonly addAnotherCopy: boolean;
+  /** One per click; an unfinished Bot is finished under its own key. */
+  readonly idempotencyKey: string;
+  /**
+   * The share link's audience, when this Add came from a share link. Only
+   * then does the Add that created the copy count as an install (Rule O).
+   */
+  readonly linkAudience?: 'PUBLIC' | 'TEAM' | 'ORGANIZATION';
+}
+
+export type BotShareImportResponse =
+  | {
+      readonly status: 'imported';
+      /**
+       * `created`: this Add made the Bot, and counts as an install.
+       * `existing`: a copy already added from this share was returned.
+       */
+      readonly outcome: 'created' | 'existing';
+      readonly botId: BotId;
+      /**
+       * Rule S: the Bot is an earlier Add's, finished or found by this one,
+       * and no new copy was made, even for "Add another copy".
+       */
+      readonly finishedEarlierAdd: boolean;
+      /**
+       * The share as the cloud resolved it: a public share's Bot id, even
+       * when the link used its publication id. The install count uses it.
+       */
+      readonly source: SharedBotSource;
+      /**
+       * Always 0: Add ignores a shared Bot's routines until it can add them
+       * paused (CAN-9833).
+       */
+      readonly routinesCreated: number;
+    }
+  /** The share changed since the modal showed it: nothing was written. */
+  | ({ readonly status: 'changed' } & BotShareImportInspection)
+  | BotShareImportRefusal;
+
 export interface BotShareApi {
   /** What Share would send now, and the current share. Rejects on failure. */
   shareGetState(request: BotShareStateRequest): Promise<BotShareState>;
@@ -273,4 +430,10 @@ export interface BotShareApi {
   ): Promise<BotSharePublishResponse>;
   /** Stops sharing the Bot; never reachable remotely. */
   shareStop(request: BotShareStopRequest): Promise<BotShareStopResponse>;
+  /** Reads a share for the install modal; never reachable remotely. */
+  shareInspectImport(request: {
+    source: SharedBotSource;
+  }): Promise<BotShareInspectImportResponse>;
+  /** Adds a copy of a shared Bot; never reachable remotely. */
+  shareImport(request: BotShareImportRequest): Promise<BotShareImportResponse>;
 }

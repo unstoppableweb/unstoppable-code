@@ -187,6 +187,7 @@ export {
   isSendWhileRunning,
   isSteerTurnId,
   resolveSendWhileRunning,
+  resolveSendWhileRunningPreference,
   parseInputDeliveryViews,
   parseChatWatcherFiredInfo,
   parseChatAgentSentInfo,
@@ -3529,6 +3530,8 @@ export interface RemoteControlPluginHarnessRow {
     | 'Not supported'
     | 'Unknown until added';
   readonly note?: string;
+  /** A failed install's raw diagnostic, shown only replay-blocked. */
+  readonly failureDetail?: string;
 }
 
 /**
@@ -3560,6 +3563,15 @@ export interface RemoteControlMarketplacePluginRow extends Pick<
    * desktop.
    */
   harnessRows?: readonly RemoteControlPluginHarnessRow[];
+  /**
+   * The record keys (`harnessInstallItemKey`) of the copies this plugin's
+   * one Add linked to it, sorted, at most four, naming only plugins in the
+   * same list (CAN-9832). Keys only: no harness, note or failure text. Sent
+   * with `harnessRows` and dropped with them when the list is over budget;
+   * the browser reads none from a truncated list. Absent from an older
+   * desktop, which reads as no links.
+   */
+  companionKeys?: readonly string[];
   /** True when the plugin has a populated local cache (or is bundled). */
   installed: boolean;
   /** Desktop retains a recoverable Codex install even without an active harness. */

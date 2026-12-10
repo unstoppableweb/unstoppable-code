@@ -12,7 +12,10 @@
 
 import type { PipelineStatusReason } from '@canopy/execution-engine/types/pipeline';
 import type { NativeAccountProvider } from '@canopy/desktop-shared/types';
-import { markProviderQuotaReached } from '../agents/ai-credits-quota-state';
+import {
+  markProviderQuotaReached,
+  startQuotaObservation,
+} from '../agents/ai-credits-quota-state';
 import {
   getNativeAccountChangedAt,
   getNativeSubscriptionRestoredAt,
@@ -24,6 +27,21 @@ function nativeProvider(
   if (provider === 'claude') return 'claude';
   if (provider === 'codex') return 'codex';
   return null;
+}
+
+/**
+ * The native Claude/Codex account a usage-limit reason belongs to, or null
+ * for any other reason: not a `provider_usage_limit`, not native scope, a
+ * pooled account-proxy connection, or another provider. The one rule for
+ * "a native usage limit" (CAN-7256 latch, CAN-9815 Bot run resume).
+ */
+export function nativeUsageLimitProvider(
+  reason: PipelineStatusReason,
+): NativeAccountProvider | null {
+  if (reason.kind !== 'provider_usage_limit') return null;
+  if (reason.account_scope !== 'native') return null;
+  if (reason.account_proxy_connection_id !== undefined) return null;
+  return nativeProvider(reason.provider);
 }
 
 function isAfterWatermark(
@@ -50,10 +68,7 @@ export function latchNativeQuotaFromPipelineReasons(
 ): void {
   if (!reasons || reasons.length === 0) return;
   for (const reason of reasons) {
-    if (reason.kind !== 'provider_usage_limit') continue;
-    if (reason.account_scope !== 'native') continue;
-    if (reason.account_proxy_connection_id !== undefined) continue;
-    const provider = nativeProvider(reason.provider);
+    const provider = nativeUsageLimitProvider(reason);
     if (provider === null) continue;
     if (reason.code === 'http_429' && reason.resets_at === undefined) continue;
     const detectedAt = Date.parse(reason.detected_at);
@@ -69,7 +84,11 @@ export function latchNativeQuotaFromPipelineReasons(
       resetsAt = Date.parse(reason.resets_at);
       if (!Number.isFinite(resetsAt) || resetsAt <= now) continue;
     }
-    markProviderQuotaReached(provider, resetsAt, detectedAt);
+    markProviderQuotaReached(
+      provider,
+      resetsAt,
+      startQuotaObservation(detectedAt),
+    );
   }
 }
 

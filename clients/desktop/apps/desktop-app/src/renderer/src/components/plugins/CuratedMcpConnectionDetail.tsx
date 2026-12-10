@@ -64,6 +64,7 @@ import {
   type McpServerConfigurationSummary,
 } from '@canopy/ui-app/capability';
 import { formatDateOrEmpty } from '@canopy/ui-shared/lib/format-date';
+import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { useCloudAccountAvailable } from '@/lib/cloud-account';
 import { AccountMcpDetails } from '../mcp/AccountMcpControls';
 import {
@@ -526,6 +527,11 @@ function AppMcpConnectionDetail({
   const [error, setError] = useState('');
   const [refreshError, setRefreshError] = useState('');
   const [guidance, setGuidance] = useState<string>();
+  // Add's partial harness install: fixed copy, with the caught reason, which
+  // can quote paths, shown only under replay's block.
+  const [harnessInstallFailure, setHarnessInstallFailure] = useState<{
+    readonly reason: string;
+  }>();
   const [moveNotice, setMoveNotice] = useState<string>();
   const [moveFailure, setMoveFailure] = useState<AppError>();
   const statusGeneration = useRef(0);
@@ -671,6 +677,7 @@ function AppMcpConnectionDetail({
     setError('');
     setRefreshError('');
     setGuidance(undefined);
+    setHarnessInstallFailure(undefined);
     setMoveNotice(undefined);
     setMoveFailure(undefined);
     accountActions.clearError();
@@ -721,13 +728,12 @@ function AppMcpConnectionDetail({
         });
         if (uiSignal && !uiSignal.aborted) await onServersChanged();
       } catch (cause) {
-        // The server is saved and every harness can still select it; only
-        // the per-harness record is missing, so Add carries on.
-        const reason = toAppError(cause)?.detail.message.trim();
+        // The server is saved and every set-up harness still loads it; only
+        // the per-harness record is missing, so Add carries on and the
+        // Installation by harness table reads the set-up harnesses.
+        const reason = toAppError(cause)?.detail.message.trim() ?? '';
         if (uiSignal && !uiSignal.aborted && mounted.current)
-          setGuidance(
-            `Added. Couldn't install it for every harness${reason ? `: ${reason}` : '.'}`,
-          );
+          setHarnessInstallFailure({ reason });
       }
     },
     [discoveryEnabled, onServersChanged, settledHarnesses],
@@ -1799,6 +1805,22 @@ function AppMcpConnectionDetail({
                 )}
                 {!connectionError && guidance && (
                   <Notice intent="neutral">{guidance}</Notice>
+                )}
+                {!connectionError && harnessInstallFailure && (
+                  <Notice
+                    intent="neutral"
+                    {...(harnessInstallFailure.reason
+                      ? {
+                          detail: (
+                            <span className={REPLAY_BLOCK_CLASS}>
+                              {harnessInstallFailure.reason}
+                            </span>
+                          ),
+                        }
+                      : {})}
+                  >
+                    Added. Couldn’t install it for every harness.
+                  </Notice>
                 )}
                 {showAccountActionError && discoveryEnabled ? (
                   // New Customize: the failure on the Connection row.

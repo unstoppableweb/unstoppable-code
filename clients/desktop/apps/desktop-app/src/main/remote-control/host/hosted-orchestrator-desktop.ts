@@ -52,6 +52,7 @@ import { getFeatureFlagService } from '../../feature-flags';
 import { messagingChannelEnabled } from '../messaging-channel-enabled';
 import { readPreferencesFile } from '../../lib/preferences-store';
 import { allowsAutomaticCall } from '../../local-only/policy';
+import { slackTurnReplying } from './slack-turn-replying';
 import type {
   HostedChatAttribution,
   HostedOrchestratorDeps,
@@ -1706,6 +1707,30 @@ async function slackTurnWatchers(
   }
 }
 
+/**
+ * The `replying` field of a running Slack turn (CAN-9846), or nothing when
+ * the turn hasn't decided, isn't a follow-up, or its transcript is
+ * unreadable: the web then shows no mark, never a wrong one.
+ */
+async function followUpReplying(
+  port: HostedOrchestratorChatReads,
+  target: { projectId: string; worktreeId: string; chatId: string },
+  userMessageId: string,
+): Promise<{ readonly replying?: true }> {
+  try {
+    return await slackTurnReplying(
+      () => port.transcriptPage(target),
+      target.chatId,
+      userMessageId,
+    );
+  } catch (error) {
+    logMainProcessWarn('Slack turn reply decision unreadable', {
+      error: error instanceof Error ? error.name : 'unknown',
+    });
+    return {};
+  }
+}
+
 /** Where one thread's turn stands in one entry's chat state. */
 async function turnStatusIn(
   port: HostedOrchestratorChatReads,
@@ -1714,7 +1739,11 @@ async function turnStatusIn(
   chatId: string,
   userMessageId: string,
   projectId: string = APP_ADVISOR_PROJECT_ID,
-  options: { readonly withWatchers?: boolean } = {},
+  options: {
+    readonly withWatchers?: boolean;
+    /** Report a running follow-up's decision to reply (CAN-9846). */
+    readonly withReplying?: boolean;
+  } = {},
 ): Promise<HostedSlackTurnStatus | null> {
   const open = state.tabsFile.tabs.some((tab) => tab.id === chatId);
   const closed =
@@ -1727,6 +1756,21 @@ async function turnStatusIn(
   const runtime = open ? state.runtimeByChatId[chatId] : undefined;
   if (runtimeQueues(runtime, userMessageId))
     return { state: 'queued', ...located };
+  const target = {
+    projectId,
+    worktreeId: entryId,
+    chatId,
+  };
+  // A running or waiting turn, with its decision to reply when asked for.
+  const unsettled = async (
+    unsettledState: 'running' | 'waiting_on_user',
+  ): Promise<HostedSlackTurnStatus> => ({
+    state: unsettledState,
+    ...located,
+    ...(options.withReplying === true
+      ? await followUpReplying(port, target, userMessageId)
+      : {}),
+  });
   if (runtime?.activeTurn?.userMessageId === userMessageId) {
     const waiting =
       runtime.status === 'awaiting_input' ||
@@ -1736,13 +1780,8 @@ async function turnStatusIn(
       (state.tabsFile.pendingApprovals ?? []).some(
         (approval) => approval.chatId === chatId,
       );
-    return { state: waiting ? 'waiting_on_user' : 'running', ...located };
+    return unsettled(waiting ? 'waiting_on_user' : 'running');
   }
-  const target = {
-    projectId,
-    worktreeId: entryId,
-    chatId,
-  };
   // An accepted send is durably queued (queuedMessages, any state) or its
   // prompt is committed before the send is acknowledged, so there is no
   // window in which it is neither. The prompt commits together with its
@@ -1772,9 +1811,8 @@ async function turnStatusIn(
   // activeTurn shows) or ended unfinished.
   if (runtime !== undefined && latest) {
     if (runtime.status === 'awaiting_input')
-      return { state: 'waiting_on_user', ...located };
-    if (IN_FLIGHT_STATES.has(runtime.status))
-      return { state: 'running', ...located };
+      return unsettled('waiting_on_user');
+    if (IN_FLIGHT_STATES.has(runtime.status)) return unsettled('running');
     const unfinished = UNFINISHED_STATES[runtime.status];
     if (unfinished !== undefined) return settled(unfinished);
   }
@@ -1857,7 +1895,7 @@ async function readHomeTurnStatus(
       request.chatId,
       request.userMessageId,
       home.projectId,
-      { withWatchers },
+      { withWatchers, withReplying: channel === 'slack' },
     );
     if (status === null) continue;
     if (status.state !== 'not_found') return status;

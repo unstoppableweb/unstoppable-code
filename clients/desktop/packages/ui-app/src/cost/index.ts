@@ -24,6 +24,7 @@ export {
 export {
   CostScopeRefreshAction,
   CostScopeTotalLabel,
+  useCostScopeTotalText,
 } from './CostScopeHeaderParts';
 export {
   costScopeHasContent,

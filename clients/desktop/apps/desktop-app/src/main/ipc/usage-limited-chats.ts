@@ -22,7 +22,11 @@ import {
   proxyQueueInterruption,
 } from '../account-proxy/quota-recovery';
 import { codexLoginManager } from '../auth/codex-login';
-import { getChatQueueService } from '../services/chat-queue-service';
+import {
+  ChatTurnBusyError,
+  getChatQueueService,
+} from '../services/chat-queue-service';
+import { claudeTerminalTurnStates } from '../lib/terminal-driven-chat';
 import { isInputLedger } from '@canopy/desktop-shared/chat-input-delivery';
 import {
   matchesUsageResumeBinding,
@@ -462,12 +466,16 @@ function withoutSavedOwnResume(
 async function dispatchBotUsageResume(
   request: ChatSendMessageRequest,
   sender: UsageResumeSender | undefined,
+  /** A scheduled resume starts now or reports busy (CAN-8505). */
+  startNowOnly?: true,
 ): Promise<void> {
   if (sender) noteChatDriver(request.chatId, null);
-  await dispatchLocalWorktreeChatMessage({
-    ...request,
-    initiationSource: 'automation',
-  });
+  await dispatchLocalWorktreeChatMessage(
+    { ...request, initiationSource: 'automation' },
+    undefined,
+    false,
+    startNowOnly,
+  );
   // Stop during its preparation, or a send the queue let go, keeps the record
   // and notice.
   if (!(await botResumeAdmitted(request, request.userMessageId)))
@@ -511,6 +519,10 @@ function botResumeAdmitted(
  * queue read, the comparison and the send handoff follow with no await. A
  * send written while the Resume's prepares is ordered with it as any two
  * sends are.
+ *
+ * A scheduled resume (CAN-8505) is busy instead, so it tries again later,
+ * where a click is refused for input admitted or accepted since it started,
+ * and also where the chat's managed terminal runs a turn now.
  */
 async function botResumeAdmission(
   target: UsageLimitedChatTarget,
@@ -518,8 +530,10 @@ async function botResumeAdmission(
   interruption: UsageLimitResumeInterruption,
   userMessageId: string,
   atClick: BotResumeClickSnapshot,
+  scheduled: boolean,
 ): Promise<'admitted' | 'fresh'> {
   if (await botResumeAdmitted(dispatchTarget, userMessageId)) return 'admitted';
+  const terminalTurnState = await claudeTerminalTurnStates();
   const readBindingAndMode = (): Promise<
     [
       UsageLimitedChatEntry[],
@@ -556,6 +570,16 @@ async function botResumeAdmission(
   const admittedSinceClick = [
     ...getChatQueueService().admittedUserMessageIds(dispatchTarget),
   ].some((id) => !atClick.admittedUserMessageIds.has(id));
+  const terminalTurn = terminalTurnState(dispatchTarget);
+  if (
+    scheduled &&
+    (admittedSinceClick ||
+      tab?.lastAcceptedUserMessageId !== atClick.lastAcceptedUserMessageId ||
+      terminalTurn === 'starting' ||
+      terminalTurn === 'running' ||
+      terminalTurn === 'cleaning_up')
+  )
+    throw new ChatTurnBusyError();
   if (
     admittedSinceClick ||
     !matchesUsageResumeBinding(interruption, binding) ||
@@ -1026,6 +1050,16 @@ export interface ResumeDeps {
     target: UsageLimitedChatTarget,
     resumeStartedAt: number,
   ) => Promise<void>;
+  /** Another resume of the chat in flight makes it busy, not failed (CAN-8505). */
+  contentionIsBusy?: boolean;
+}
+
+/** Main-only additions to a resume's result (CAN-8505). */
+export interface ResumeUsageLimitedChatsResult extends ResumeUsageLimitedChatsResponse {
+  /** Chats a start-now-only resume found busy: nothing was sent or queued. */
+  busyTargets?: UsageLimitedChatTarget[];
+  /** The resume prompt a scheduled Bot resume sent or found admitted. */
+  resumeMessageId?: string;
 }
 
 /**
@@ -1037,13 +1071,14 @@ export interface ResumeDeps {
 export async function resumeUsageLimitedChatsWith(
   req: ResumeUsageLimitedChatsRequest,
   deps: ResumeDeps,
-): Promise<ResumeUsageLimitedChatsResponse> {
+): Promise<ResumeUsageLimitedChatsResult> {
   const failedTargets: UsageLimitedChatTarget[] = [];
+  const busyTargets: UsageLimitedChatTarget[] = [];
   let resumedCount = 0;
   for (const target of req.targets) {
     const release = claimTrustedChatResume(target);
     if (!release) {
-      failedTargets.push(target);
+      (deps.contentionIsBusy ? busyTargets : failedTargets).push(target);
       continue;
     }
     try {
@@ -1054,13 +1089,19 @@ export async function resumeUsageLimitedChatsWith(
       await deps.dispatchContinue(target);
       await deps.clearRegistryAndBanner(target, resumeStartedAt);
       resumedCount += 1;
-    } catch {
-      failedTargets.push(target);
+    } catch (error) {
+      (error instanceof ChatTurnBusyError ? busyTargets : failedTargets).push(
+        target,
+      );
     } finally {
       release();
     }
   }
-  return { resumedCount, failedTargets };
+  return {
+    resumedCount,
+    failedTargets,
+    ...(busyTargets.length > 0 ? { busyTargets } : {}),
+  };
 }
 
 /**
@@ -1093,7 +1134,7 @@ export async function handleResumeUsageLimitedChats(
       },
   /** The notice click's sender; set only by the Resume IPC handler. */
   sender?: UsageResumeSender,
-): Promise<ResumeUsageLimitedChatsResponse> {
+): Promise<ResumeUsageLimitedChatsResult> {
   const scheduled =
     typeof resumeContext === 'object' && 'scheduledInputId' in resumeContext
       ? resumeContext
@@ -1122,20 +1163,34 @@ export async function handleResumeUsageLimitedChats(
   const dispatchTargets = new Map<string, UsageLimitedChatTarget>();
   const targetKey = (target: UsageLimitedChatTarget): string =>
     `${target.projectId}\0${target.worktreeId}\0${target.chatId}`;
+  let resumeMessageId: string | undefined;
+  // Returned directly so its delay keeps its census row.
   return resumeUsageLimitedChatsWith(req, {
+    // Only an Orchestrator or Bot chat's usage check retries; a worktree
+    // chat's scheduled resume keeps failing on contention.
+    contentionIsBusy:
+      scheduled?.gate !== undefined &&
+      req.targets.every((target) => isBotProjectId(target.projectId)),
     dispatchContinue: async (target) => {
       validateUsageLimitedChatTarget(target);
       const dispatchTarget = await requireResumeChatTarget(target);
       dispatchTargets.set(targetKey(target), dispatchTarget);
-      // An Orchestrator or Bot chat resumes only from its notice's own
-      // Resume on this computer, bound to the interruption it shows
-      // (CAN-8555); a scheduled (CAN-8505), account-change, sign-in or Remote
-      // Control resume is refused before any read, and the notice keeps
-      // asking for a message.
+      // An Orchestrator or Bot chat resumes from its notice's own Resume on
+      // this computer, bound to the interruption it shows (CAN-8555), or
+      // from the usage check bound to it (CAN-8505), which starts now or
+      // reports busy. An unbound account-change, sign-in or Remote Control
+      // resume is refused before any read, and the notice keeps asking for
+      // a message.
       const botResume = isBotProjectId(dispatchTarget.projectId);
+      const scheduledBotResume = botResume && scheduled?.gate !== undefined;
+      // One resume prompt per interruption, never one per run (CAN-8505).
+      const ownUserMessageId = botResume ? undefined : userMessageId;
       let admittedAtClick: ReadonlySet<string> | undefined;
       if (botResume) {
-        if (requestedInterruption === undefined || sender?.remote)
+        if (
+          (requestedInterruption === undefined && !scheduledBotResume) ||
+          sender?.remote
+        )
           throw new Error(USAGE_RESUME_INELIGIBLE);
         await assertResumeBotScope(dispatchTarget);
         // The chat's saved queue rows are restored after a restart before
@@ -1152,8 +1207,13 @@ export async function handleResumeUsageLimitedChats(
         target.chatId,
       );
       // A terminal-backed one takes its prompt in the terminal, so its notice
-      // keeps asking the person to send a message there.
-      if (botResume && isTerminalBackedInterfaceMode(tabOptions.interfaceMode))
+      // keeps asking the person to send a message there. A scheduled one
+      // finds out at its admission, after the terminal's busy check.
+      if (
+        botResume &&
+        !scheduledBotResume &&
+        isTerminalBackedInterfaceMode(tabOptions.interfaceMode)
+      )
         throw new Error(USAGE_RESUME_INELIGIBLE);
       const tabsFile = await readChatTabsFile(
         dispatchTarget.projectId,
@@ -1225,8 +1285,10 @@ export async function handleResumeUsageLimitedChats(
               interrupted.interruptedUserMessageId &&
             message.timestamp >= interrupted.detectedAt,
         )
-      )
+      ) {
+        if (botResume) resumeMessageId = tab.lastAcceptedUserMessageId;
         return;
+      }
       const resumeIdFor = (
         resumesUserMessageId: string | undefined,
       ): string | undefined =>
@@ -1245,15 +1307,17 @@ export async function handleResumeUsageLimitedChats(
       // interruption's id is known before its prompt is built.
       const boundResumeId =
         authentication?.userMessageId ??
-        userMessageId ??
+        ownUserMessageId ??
         resumeIdFor(interrupted?.interruptedUserMessageId);
       if (
         botResume &&
         interrupted?.interruptedUserMessageId !== undefined &&
         boundResumeId !== undefined &&
         (await botResumeAdmitted(dispatchTarget, boundResumeId))
-      )
+      ) {
+        resumeMessageId = boundResumeId;
         return;
+      }
       const resumeTab =
         botResume && interrupted
           ? withoutSavedOwnResume(tab, resumeIdFor)
@@ -1270,7 +1334,7 @@ export async function handleResumeUsageLimitedChats(
       );
       const durableResumeMessageId =
         authentication?.userMessageId ??
-        userMessageId ??
+        ownUserMessageId ??
         resumeIdFor(resumePrompt.autoResume.resumesUserMessageId);
       try {
         if (botResume) {
@@ -1286,7 +1350,9 @@ export async function handleResumeUsageLimitedChats(
               admittedUserMessageIds: admittedAtClick,
               interfaceMode: tabOptions.interfaceMode,
             },
+            scheduledBotResume,
           );
+          resumeMessageId = durableResumeMessageId;
           if (admission === 'admitted') return;
           await dispatchBotUsageResume(
             {
@@ -1308,6 +1374,10 @@ export async function handleResumeUsageLimitedChats(
                 : {}),
               // One identity per interruption: a repeat adds no prompt.
               userMessageId: durableResumeMessageId,
+              // The usage check's turn is its automation run's (CAN-8505).
+              ...(scheduledBotResume
+                ? { nativeAutomationRunInputId: durableResumeMessageId }
+                : {}),
               resumesInterruptedTurn: true,
               autoResume: resumePrompt.autoResume,
               ...(resumePrompt.resendsUserMessage && resumePrompt.inputMode
@@ -1316,6 +1386,7 @@ export async function handleResumeUsageLimitedChats(
               ...tabOptions,
             },
             sender,
+            scheduledBotResume ? true : undefined,
           );
           return;
         }
@@ -1446,7 +1517,11 @@ export async function handleResumeUsageLimitedChats(
         );
       }
     },
-  });
+  }).then((result) =>
+    scheduled && resumeMessageId !== undefined && result.resumedCount === 1
+      ? { ...result, resumeMessageId }
+      : result,
+  );
 }
 
 const authenticationResumeClaims = new Map<

@@ -195,6 +195,7 @@ import {
   isInputLedger,
   isSteerRestoreIntent,
   queueCopiesTakenByClaims,
+  withSteerBlockedReason,
 } from './chat-input-delivery-state';
 import type { InputRow } from './chat-input-delivery-state';
 import { reopenAsyncQuestionMutations } from './async-question-reopen';
@@ -5812,6 +5813,38 @@ export class ChatStateService implements ChatStateCommandPort {
         runtime.status,
       ) &&
       runtime.activeTurn?.userMessageId === turnUserMessageId
+    );
+  }
+
+  /**
+   * The chat's live session reported a new steer block reason (CAN-7356), so
+   * the composer can say a send will wait for the next turn. It patches only
+   * the reason, read at the write; a failed read rejects so the caller writes
+   * again later.
+   */
+  public async refreshSteerBlockedReason(
+    target: ChatScopeKey & { chatId: string },
+  ): Promise<void> {
+    const steerBlockedReason = (await this.inputDelivery.capabilities(target))
+      ?.steerBlockedReason;
+    await this.repository.transactWith(
+      target,
+      (current): ChatCoreMutation[] => {
+        const runtime = current.runtimeByChatId[target.chatId];
+        const steeringCapabilities = withSteerBlockedReason(
+          runtime?.steeringCapabilities,
+          steerBlockedReason,
+        );
+        if (!runtime || !steeringCapabilities) return [];
+        return [
+          {
+            type: 'runtime.patched',
+            chatId: target.chatId,
+            runtime: { ...runtime, steeringCapabilities },
+          },
+        ];
+      },
+      { source: 'provider', chatIds: [target.chatId] },
     );
   }
 
@@ -13891,12 +13924,14 @@ export class ChatStateService implements ChatStateCommandPort {
       source: ChatStorageV2,
       destination: ChatStorageV2,
     ) => Promise<void>,
+    appendToPublishedCapture = false,
   ): Promise<void> {
     await this.repository.captureScope(
       scope,
       destination,
       allowDuringScopeDeletion,
       captureExecutor,
+      appendToPublishedCapture,
     );
   }
 

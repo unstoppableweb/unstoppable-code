@@ -287,11 +287,15 @@ describe('steer by default for typed Cowork sends (CAN-8967)', () => {
 
   // R1: each admission condition false leaves the row queued, with its
   // reason when the flag is on; all true makes exactly one steer() call.
+  // CAN-7356: a send that changes settings, or one made after the session's
+  // settings changed, waits for the next turn with `settings_change`.
   it.each<{
     name: string;
     flag?: boolean;
     request?: ChatSendMessageRequest;
     queuedFirst?: boolean;
+    sessionBlocked?: boolean;
+    unknownSnapshot?: boolean;
     expected: unknown[][];
     steers: number;
   }>([
@@ -333,15 +337,50 @@ describe('steer by default for typed Cowork sends (CAN-8967)', () => {
       ],
       steers: 0,
     },
+    {
+      name: 'the send turns tools off',
+      request: typed('typed', { deferredToolsAllowed: false }),
+      expected: [['typed', 'settings_change']],
+      steers: 0,
+    },
+    {
+      name: 'the session changed settings',
+      sessionBlocked: true,
+      expected: [['typed', 'settings_change']],
+      steers: 0,
+    },
+    {
+      // An unknown snapshot proves no change, so it stays steer_unavailable.
+      name: "the turn's settings are unknown",
+      unknownSnapshot: true,
+      expected: [['typed', 'steer_unavailable']],
+      steers: 0,
+    },
+    {
+      name: 'the session changed settings and the flag is off',
+      flag: false,
+      sessionBlocked: true,
+      expected: [['typed', undefined]],
+      steers: 0,
+    },
   ])('R1 admission: $name', async (row) => {
     const harness = createQueueHarness({
       typedSteeringEnabled: () => row.flag ?? true,
+      readSteerBlockedReason: () =>
+        row.sessionBlocked ? 'settings_change' : undefined,
     });
     const steer = jest
       .spyOn(harness.service, 'steer')
       .mockResolvedValue('applied');
     await harness.service.submit(queuedRequest(cowork, 'turn-1'), 'desktop');
     await harness.flush();
+    if (row.unknownSnapshot)
+      harness.service.notePluginSelectionsSent(
+        cowork,
+        'turn-1',
+        null,
+        undefined,
+      );
     if (row.queuedFirst)
       await harness.service.submit(queuedRequest(cowork, 'earlier'), 'desktop');
     await harness.service.submit(row.request ?? typed('typed'), 'desktop');
@@ -351,6 +390,89 @@ describe('steer by default for typed Cowork sends (CAN-8967)', () => {
       expect(steer.mock.calls[0]?.[5]?.steerTurnId).toBe('turn-1');
     // The mocked steer leaves the row; a real one takes it at the claim.
     expect(rowsOf(harness, STANDALONE_CHAT_PROJECT_ID)).toEqual(row.expected);
+  });
+
+  it('R1 reason: a settings change after the send shows on the queued row', async () => {
+    let blocked = false;
+    const composer: string[] = [];
+    const harness = createQueueHarness({
+      typedSteeringEnabled: () => true,
+      readSteerBlockedReason: () => (blocked ? 'settings_change' : undefined),
+      publishSteerBlockedReason: (shown) => {
+        composer.push(shown.chatId);
+      },
+    });
+    jest.spyOn(harness.service, 'steer').mockResolvedValue('applied');
+    await harness.service.submit(queuedRequest(cowork, 'turn-1'), 'desktop');
+    await harness.flush();
+    await harness.service.submit(typed('typed'), 'desktop');
+    await harness.flush();
+    expect(rowsOf(harness, STANDALONE_CHAT_PROJECT_ID)).toEqual([
+      ['typed', 'steer_unavailable'],
+    ]);
+    const published = harness.broadcasts.length;
+    blocked = true;
+    const session = `${cowork.projectId}/${cowork.worktreeId}/${cowork.chatId}`;
+    // The re-read runs as one job on the queue's this.dependencies.schedule
+    // per burst of notifications; flush() runs it.
+    harness.service.notifySteeringEligibility(session);
+    harness.service.notifySteeringEligibility(session);
+    await harness.flush();
+    expect(harness.broadcasts.length).toBeGreaterThan(published);
+    expect(
+      harness.broadcasts.at(-1)?.queue.map((row) => row.waitingReason),
+    ).toEqual(['settings_change']);
+    // The composer hears each change once, and nothing when nothing changed.
+    expect(composer).toEqual([cowork.chatId]);
+    harness.service.notifySteeringEligibility(session);
+    await harness.flush();
+    expect(composer).toEqual([cowork.chatId]);
+  });
+
+  it('R1 reason: the composer gets a reason the runtime has not acknowledged', async () => {
+    let labs = false;
+    let failures = 1;
+    let reason: 'settings_change' | undefined = 'settings_change';
+    const composer: string[] = [];
+    const harness = createQueueHarness({
+      typedSteeringEnabled: () => labs,
+      readSteerBlockedReason: () => reason,
+      publishSteerBlockedReason: (shown) => {
+        composer.push(shown.chatId);
+        if (failures-- > 0) throw new Error('runtime write failed');
+      },
+    });
+    await harness.service.submit(queuedRequest(cowork, 'turn-1'), 'desktop');
+    await harness.flush();
+    const session = `${cowork.projectId}/${cowork.worktreeId}/${cowork.chatId}`;
+    // Labs off: nothing new reaches the runtime.
+    harness.service.notifySteeringEligibility(session);
+    await harness.flush();
+    expect(composer).toEqual([]);
+    // Labs on mid-reply: the next notification publishes. The write fails,
+    // so the one after it writes again.
+    labs = true;
+    harness.service.notifySteeringEligibility(session);
+    await harness.flush();
+    expect(composer).toEqual([cowork.chatId]);
+    harness.service.notifySteeringEligibility(session);
+    await harness.flush();
+    expect(composer).toEqual([cowork.chatId, cowork.chatId]);
+    // Acknowledged: no write until the reason changes.
+    harness.service.notifySteeringEligibility(session);
+    await harness.flush();
+    expect(composer).toEqual([cowork.chatId, cowork.chatId]);
+    // Labs off, then a turn boundary replaces the runtime's capabilities
+    // without the queue. Back on, the same reason is written again.
+    labs = false;
+    reason = undefined;
+    harness.service.notifySteeringEligibility(session);
+    await harness.flush();
+    labs = true;
+    reason = 'settings_change';
+    harness.service.notifySteeringEligibility(session);
+    await harness.flush();
+    expect(composer).toEqual([cowork.chatId, cowork.chatId, cowork.chatId]);
   });
 
   it('R1 admission: a Worktree chat stays queued', async () => {

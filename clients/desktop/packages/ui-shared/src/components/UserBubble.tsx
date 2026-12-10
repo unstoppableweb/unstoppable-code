@@ -211,7 +211,7 @@ export function UserBubble({
   // 360px and 639px it DOES get this treatment. That is intended rather than
   // incidental: a 400px popout has exactly the problem described above — a
   // full-width tinted shell directly above the composer reads as a second
-  // composer, and the `-right-2` badge overhang clips against the panel edge —
+  // composer, and the `-right-4` badge overhang clips against the panel edge —
   // so the same geometry is the right answer there for the same reason.
   //
   // PULL-OUT PANEL WINDOWS are the one realm this does NOT follow into, and it
@@ -231,10 +231,10 @@ export function UserBubble({
   // ACTION BADGES. Two independent axes meet on this one element, and it is
   // worth being explicit about which is which.
   //
-  // POSITION is width-dependent. The corner overhang (`-right-2 -top-2`) is
+  // POSITION is width-dependent. The corner overhang (`-right-4 -top-2`) is
   // only safe while the bubble spans the column and has the transcript's own
   // horizontal padding to spill into. Once the phone bubble is flush right,
-  // that same -8px puts the cluster past the transcript's edge, where it
+  // that same -16px puts the cluster past the transcript's edge, where it
   // clips. On the phone tier it therefore sits inside the bubble's own bounds.
   //
   // VISIBILITY is pointer-dependent, not width-dependent, so it is not tier
@@ -254,10 +254,18 @@ export function UserBubble({
   // The clean chat look keeps the same corner badges: a row under the bubble
   // sat beside the turn's "Worked for" line and read as a stray control.
   // Keyboard focus reveals them too, so a tabbed-to badge is never invisible.
+  //
+  // The corner cluster sits 16px out sideways and 8px up. With the bubble's
+  // 12px side padding, a 28px Copy badge 16px out ends 12px in, where the
+  // text stops, so it never covers the end of a short message (8px out it
+  // covered the last character). 16px is the transcript's side padding on
+  // the desktop and the web, so it still fits. It stays 8px up: the
+  // transcript's top padding is 8px, so more would clip the badge on a
+  // chat's first message.
   const badgeClusterClass =
     isPhone && !actionsOnCorner
       ? 'absolute right-1 top-1 z-10 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:gap-4 pointer-coarse:opacity-100'
-      : 'absolute -right-2 -top-2 z-10 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:gap-4 pointer-coarse:opacity-100';
+      : 'absolute -right-4 -top-2 z-10 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:gap-4 pointer-coarse:opacity-100';
 
   // CLEARANCE FOR THE IN-BUBBLE CLUSTER. Once the cluster moves inside the
   // bubble's bounds on the phone tier, it overlaps the text: the bubble shrinks

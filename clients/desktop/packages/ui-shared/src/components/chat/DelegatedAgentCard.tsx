@@ -16,6 +16,8 @@ import type {
 } from '@canopy/protocol/delegation';
 import { visibleDelegationPrompt } from '../../lib/delegation-display';
 import { AgentBlockCard } from './AgentBlockCard';
+import { CHAT_META_TEXT_CLASS } from './StepRow';
+import { TOOL_APPROVAL_WAITING_LABEL } from './tool-approval-wait';
 import { DelegatedAgentCapabilities } from './DelegatedAgentCapabilities';
 import { AgentCardOpenChatAction } from './AgentCardOpenChatAction';
 import {
@@ -44,8 +46,7 @@ import { Fact, FactList } from '../../primitives/FactList';
 /** Header status while the delegate's request waits in its parent's queue. */
 export const DELEGATED_AGENT_WAITING_ON_PARENT_LABEL = 'Waiting for the parent';
 
-const DELEGATION_METADATA_CLASSNAME =
-  'flex flex-col gap-2 border-b px-2.5 py-2 text-3xs';
+const DELEGATION_METADATA_CLASSNAME = `flex flex-col gap-2 ${CHAT_META_TEXT_CLASS}`;
 
 export interface DelegatedAgentCardProps {
   snapshot: AgentDelegationSnapshot;
@@ -152,7 +153,7 @@ function DelegatedAgentChanges({
               wrap="words"
               tone="inherit"
               replay="block"
-              className="max-h-48"
+              className="max-h-75"
             >
               {file.diff}
             </CodeBlock>
@@ -350,35 +351,18 @@ export const DelegatedAgentCard = memo(function DelegatedAgentCard({
         }
         headerTrailing={
           snapshot.approvalPending ? (
-            <span role="status" className="ml-auto shrink-0 fg-secondary">
-              Awaiting approval
-            </span>
+            <span role="status">{TOOL_APPROVAL_WAITING_LABEL}</span>
           ) : waitingOnParent && live ? (
-            <span
-              data-testid="delegated-agent-waiting-on-parent"
-              role="status"
-              className="ml-auto shrink-0 fg-secondary"
-            >
+            <span data-testid="delegated-agent-waiting-on-parent" role="status">
               {DELEGATED_AGENT_WAITING_ON_PARENT_LABEL}
             </span>
           ) : queued ? (
-            <span
-              data-testid="delegated-agent-queue-status"
-              role="status"
-              className="ml-auto shrink-0 fg-secondary"
-            >
+            <span data-testid="delegated-agent-queue-status" role="status">
               {DELEGATED_AGENT_QUEUED_LABEL}
-              {queueDetail ? (
-                <span className="fg-tertiary"> · {queueDetail}</span>
-              ) : null}
+              {queueDetail ? <> · {queueDetail}</> : null}
             </span>
           ) : !live && statusLabel ? (
-            <span
-              data-testid="delegated-agent-status"
-              className="ml-auto shrink-0 fg-secondary"
-            >
-              {statusLabel}
-            </span>
+            <span data-testid="delegated-agent-status">{statusLabel}</span>
           ) : undefined
         }
         headerAction={

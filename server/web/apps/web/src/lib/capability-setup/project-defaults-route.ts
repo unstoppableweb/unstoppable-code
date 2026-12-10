@@ -15,10 +15,10 @@ import { requireBrandForRequest } from '@/lib/brand';
 import { z } from 'zod';
 import {
   CAPABILITY_SETUP_ITEM_LIMIT,
-  CORE_CATALOG_CAPABILITY_SETUP_INSTRUCTION_DEFINITIONS,
   CapabilitySetupConnectorRefSchema,
   CapabilitySetupItemRefSchema,
   StoredOrganizationRecommendedConnectorsSchema,
+  StoredOrganizationSuggestedBotsSchema,
 } from '@canopy/protocol/canopy-core';
 import { getCurrentSessionUser, jsonError } from '@/lib/session-user';
 import { parseJsonBody } from '@/lib/teams/route-support';
@@ -30,7 +30,9 @@ import {
   keyedCapabilitySetupWrite,
 } from './route-support';
 import {
+  OrganizationDefaultsUpdateReceiptSchema,
   getOrganizationCapabilityDefaults,
+  organizationDefaultsUpdateResult,
   updateOrganizationCapabilityDefaults,
   capabilitySetupDigestInput,
 } from './service';
@@ -38,8 +40,6 @@ import {
 const MAX_BODY_BYTES = 128 * 1024;
 
 const UPDATE = 'core.catalog.organizationDefaults.update';
-const updateResult =
-  CORE_CATALOG_CAPABILITY_SETUP_INSTRUCTION_DEFINITIONS[UPDATE].result;
 
 const updateSchema = z.strictObject({
   expectedRevision: z.number().int().min(0),
@@ -51,6 +51,8 @@ const updateSchema = z.strictObject({
     .optional(),
   recommendedConnectors:
     StoredOrganizationRecommendedConnectorsSchema.optional(),
+  /** The Bots suggested to every member (CAN-9817); absent keeps them. */
+  suggestedBots: StoredOrganizationSuggestedBotsSchema.optional(),
   idempotencyKey: z.string().min(1).max(512),
 });
 
@@ -84,9 +86,11 @@ export async function handleProjectDefaults(
     if (!parsed.success) return jsonError(400, 'Invalid project defaults');
     const { idempotencyKey, ...input } = parsed.data;
     const params = { organizationId, ...input };
-    const result = await keyedCapabilitySetupWrite(
+    // The key stores a receipt without Bot details (CAN-9817); the answer
+    // describes the suggested Bots from a live read.
+    const receipt = await keyedCapabilitySetupWrite(
       principalId,
-      { name: UPDATE, result: updateResult },
+      { name: UPDATE, result: OrganizationDefaultsUpdateReceiptSchema },
       idempotencyKey,
       capabilitySetupDigestInput(params, brand.id),
       (store) =>
@@ -97,7 +101,14 @@ export async function handleProjectDefaults(
           brand.id,
         ),
     );
-    return Response.json(result, { headers: NO_STORE });
+    return Response.json(
+      await organizationDefaultsUpdateResult(
+        prismaCapabilitySetupStore,
+        auth.user.id,
+        receipt,
+      ),
+      { headers: NO_STORE },
+    );
   } catch (error) {
     return capabilitySetupRefusal(error, 'Project defaults');
   }

@@ -12,6 +12,11 @@
  * turn and says that current pins, name and role win over these saved lines.
  */
 
+import {
+  BOT_DESCRIPTION_MAX_LENGTH,
+  BOT_NAME_MAX_LENGTH,
+} from '@canopy/protocol/canopy-core/core';
+
 export interface BotDefaultInstructionsInput {
   name: string;
   description: string | null;
@@ -51,19 +56,38 @@ export function withOrchestrationGuidance(instructions: string): string {
   return `${base === '' ? '' : `${base}\n\n`}${added}\n`;
 }
 
-/** One line of person-authored text: line breaks would start new paragraphs. */
-function oneLine(value: string): string {
-  return value.replace(/\s+/g, ' ').trim();
+/** Control and bidirectional formatting characters. */
+const UNSAFE_CHARACTERS =
+  /[\p{Cc}\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu;
+
+/**
+ * Text a person or an agent set (a task title, a proposal), as one quoted
+ * line of data that cannot read as an instruction (CAN-9556): whitespace and
+ * line breaks collapsed, control and bidi characters dropped, capped at the
+ * field's own limit, then JSON-quoted as the identity block quotes it.
+ */
+function quoted(value: string, maxLength: number): string {
+  const line = value
+    .replace(/\s+/g, ' ')
+    .replace(UNSAFE_CHARACTERS, '')
+    .trim()
+    .slice(0, maxLength)
+    .trim();
+  return JSON.stringify(line);
 }
 
 /** The instructions a new custom Bot starts with, as Markdown. */
 export function renderBotDefaultInstructions(
   input: BotDefaultInstructionsInput,
 ): string {
-  const name = oneLine(input.name);
-  const description =
-    input.description === null ? '' : oneLine(input.description);
-  const intro = [`You are ${name}.`];
-  if (description.length > 0) intro.push(`Role description: ${description}`);
+  // No period after the quote: a title ending in one would read "..".
+  const intro = [
+    `You are the Bot named ${quoted(input.name, BOT_NAME_MAX_LENGTH)}`,
+  ];
+  const description = input.description?.trim() ?? '';
+  if (description.length > 0)
+    intro.push(
+      `Role description: ${quoted(description, BOT_DESCRIPTION_MAX_LENGTH)}`,
+    );
   return `${[intro.join('\n'), ...ORCHESTRATION_PARAGRAPHS].join('\n\n')}\n`;
 }

@@ -18,8 +18,11 @@ import {
   createPacmanBackend,
   watchInstalledPackage,
   watchPacmanRegistration,
+  appVersionFromPacmanVersion,
   type InstalledPackageWatch,
 } from './updater/linux-installed-package';
+import { pacmanKeyringFiles } from './updater/linux-pacman-keyring';
+import type { PacmanRepositoryResult } from './updater/linux-pacman-repository';
 import type { InstalledUpdateNotifier } from './updater/installed-update-notification';
 import { notePacmanInstallConfirmed } from './updater/linux-package-status';
 import { pacmanUpdateInfo } from './updater/pacman-update-info';
@@ -40,6 +43,7 @@ import {
 } from './updater/windows-update';
 import {
   logMainProcessError,
+  logMainProcessInfo,
   logMainProcessWarn,
 } from './lib/main-process-logging';
 import type { CustomPublishOptions } from 'builder-util-runtime';
@@ -169,11 +173,24 @@ let startupTimer: ReturnType<typeof setTimeout> | null = null;
 let periodicTimer: ReturnType<typeof setInterval> | null = null;
 let deferredInstallIdleTimer: ReturnType<typeof setTimeout> | null = null;
 let checkInFlight: Promise<void> | null = null;
+// The check behind checkInFlight: whether a manual request started or joined
+// it, whether it replaces a result a package rollback invalidates (targeted
+// version checks do not), and the package epoch its current Linux attempt
+// captured after the preflight.
+type UpdateCheckRun = {
+  manual: boolean;
+  replacesInvalidated: boolean;
+  packageEpoch: number | null;
+};
+let activeCheck: UpdateCheckRun | null = null;
 let downloadInFlight: Promise<void> | null = null;
 let installInFlight: Promise<void> | null = null;
 let unsubscribeChatSessionActivity: (() => void) | null = null;
 let activeTargetUpdate: TargetUpdateInfo | null = null;
 let updaterGeneration = 0;
+let linuxInstalledPackageEpoch = 0;
+let repositoryAbortController = new AbortController();
+const warnedArchRepositoryReasons = new Set<string>();
 let updaterActive = false;
 let isWorkflowDirty: () => boolean = () => false;
 let isPackageTransactionRunning: () => boolean = () => false;
@@ -851,6 +868,7 @@ async function startLinuxInstalledPackageWatch(): Promise<void> {
     runningVersion: app.getVersion(),
     onInstalledChange(rawVersion): void {
       if (generation !== updaterGeneration) return;
+      linuxInstalledPackageEpoch += 1;
       installedUpdateNotifier?.onObserved(rawVersion);
       const wasSuspended =
         hasLinuxInstalledUpdate() && updateState.phase === 'idle';
@@ -876,13 +894,29 @@ async function startLinuxInstalledPackageWatch(): Promise<void> {
     onBaselineRestored(): void {
       if (generation !== updaterGeneration || !hasLinuxInstalledUpdate())
         return;
+      linuxInstalledPackageEpoch += 1;
       setInstallPending(false);
       setState({ phase: 'idle' });
       installedUpdateNotifier?.onBaselineRestored();
       // Existing cancellation event also invalidates the renderer's installed
       // prompt. Send after idle (even if never queued) so getState sees reset.
       sendToRenderer({ type: 'install-pending', pending: false });
-      void runAutomaticCheck().catch((error: unknown) => {
+      // An update check in flight handles this itself: one still in its
+      // preflight publishes a fresh result, and one past it discards its
+      // pre-restoration result and runs the replacement inside the same
+      // check, so its callers settle with that outcome (startUpdateCheck).
+      if (activeCheck?.replacesInvalidated) return;
+      // Otherwise let any targeted check retire, then start a fresh check
+      // instead of coalescing onto checkInFlight.
+      const pendingCheck = checkInFlight;
+      void (async (): Promise<void> => {
+        try {
+          await pendingCheck;
+        } catch {
+          // The old check owns its own error report.
+        }
+        if (generation === updaterGeneration) await runAutomaticCheck();
+      })().catch((error: unknown) => {
         reportUpdaterFailure('check_periodic', error);
       });
     },
@@ -945,6 +979,111 @@ async function readLinuxInstalledPackage(): Promise<void> {
   await linuxInstalledPackageWatch?.readNow();
 }
 
+function warnArchRepositoryOnce(reason: string, detail?: string): void {
+  if (warnedArchRepositoryReasons.has(reason)) return;
+  warnedArchRepositoryReasons.add(reason);
+  logMainProcessWarn(
+    reason === 'no-entry'
+      ? 'Arch repository has no desktop entry'
+      : 'Arch repository unusable; using the release feed',
+    {
+      reason,
+      detail,
+      channel: RELEASE_FLAVOR,
+      url: `${UPDATE_BASE_URL}/arch/${BRAND.id}/${RELEASE_FLAVOR}/x86_64/${BRAND.cliName}.db`,
+    },
+  );
+}
+
+function pacmanDisplayVersion(version: string): string {
+  return RELEASE_FLAVOR === 'internal'
+    ? (toInternalReleaseIndicator(version) ?? version)
+    : version;
+}
+
+async function checkPacmanRepository(
+  packageName: string,
+  stale: () => boolean,
+): Promise<'handled' | 'fallback' | 'stale'> {
+  const started = performance.now();
+  let result: PacmanRepositoryResult;
+  let available: boolean | undefined;
+  try {
+    // Neither the repository reader nor OpenPGP is loaded on other platforms
+    // or install sources. The version helpers are pure but share this lazy path.
+    const reader = await import('./updater/linux-pacman-repository');
+    if (stale()) return 'stale';
+    const version = await import('./updater/pacman-version');
+    if (stale()) return 'stale';
+    result = await reader.readPacmanRepository({
+      baseUrl: UPDATE_BASE_URL,
+      brandId: BRAND.id,
+      repoName: BRAND.cliName,
+      packageName,
+      channel: RELEASE_FLAVOR,
+      keyringFiles: pacmanKeyringFiles(BRAND.cliName),
+      signal: repositoryAbortController.signal,
+    });
+    if (stale()) return 'stale';
+    if (result.kind === 'entry') {
+      const currentPkgver = version.pkgverFromAppVersion(
+        app.getVersion(),
+        RELEASE_FLAVOR,
+      );
+      if (
+        currentPkgver === null ||
+        version.channelOfPkgver(currentPkgver) !== RELEASE_FLAVOR
+      ) {
+        result = { kind: 'unusable', reason: 'channel-mismatch' };
+      } else {
+        available = version.pacmanVercmp(result.pkgver, currentPkgver) > 0;
+      }
+    }
+  } catch (error) {
+    if (stale()) return 'stale';
+    result = {
+      kind: 'unusable',
+      reason: 'unexpected',
+      detail: error instanceof Error ? error.name : undefined,
+    };
+  }
+
+  if (result.kind === 'unusable' && result.reason === 'aborted') return 'stale';
+  logMainProcessInfo('Arch repository check', {
+    kind: result.kind,
+    ...(result.kind === 'unusable' && {
+      reason: result.reason,
+      detail: result.detail,
+    }),
+    ...(result.kind === 'entry' && {
+      version: result.version,
+      available,
+    }),
+    durationMs: Math.round(performance.now() - started),
+  });
+  if (result.kind === 'unusable') {
+    warnArchRepositoryOnce(result.reason, result.detail);
+    return 'fallback';
+  }
+  if (result.kind === 'no-entry') warnArchRepositoryOnce('no-entry');
+  const displayVersion =
+    result.kind === 'entry'
+      ? pacmanDisplayVersion(appVersionFromPacmanVersion(result.version))
+      : pacmanDisplayVersion(app.getVersion());
+  const info = await pacmanUpdateInfo(displayVersion);
+  if (stale()) return 'stale';
+  const isAvailable = result.kind === 'entry' && available === true;
+  setState(
+    {
+      phase: isAvailable ? 'available' : 'not-available',
+      info,
+      checkedAt: new Date().toISOString(),
+    },
+    isAvailable ? { type: 'available', info } : { type: 'not-available' },
+  );
+  return 'handled';
+}
+
 function refuseLinuxInstall(allowInstalledRelaunch = false): void {
   if (
     hostPlatformOperatingSystem() === 'linux' &&
@@ -961,24 +1100,48 @@ async function checkLinuxUpdates(
   // Keep this outside the feed-error catch so a relaunch refusal stays ready.
   await readLinuxInstalledPackage();
   if (generation !== updaterGeneration || hasLinuxInstalledUpdate()) return;
+  // Capture the epoch only after the preflight. A rollback it observed has
+  // already reset the state, and this request must still run; later package
+  // changes invalidate the discovery below.
+  const packageEpoch = linuxInstalledPackageEpoch;
+  if (activeCheck) activeCheck.packageEpoch = packageEpoch;
+  const stale = (): boolean =>
+    generation !== updaterGeneration ||
+    packageEpoch !== linuxInstalledPackageEpoch ||
+    hasLinuxInstalledUpdate();
   try {
     const install = await ensureLinuxPackage();
     if (request) refusePackageManagerTarget(install);
     const { architecture } = install;
-    if (generation !== updaterGeneration || hasLinuxInstalledUpdate()) return;
+    if (stale()) return;
     setState({ phase: 'checking' }, { type: 'checking' });
+    if (
+      install.source.kind === 'pacman' &&
+      !request &&
+      architecture === 'x64'
+    ) {
+      const repository = await checkPacmanRepository(
+        install.source.packageName,
+        stale,
+      );
+      if (stale() || repository === 'stale') return;
+      if (repository === 'handled') return;
+    }
     const target = request
       ? await getTargetReleaseInfo(request.tag, architecture)
       : undefined;
+    if (stale()) return;
     let release: VerifiedLinuxRelease | null;
     if (isTargetedUpdateFlavor()) {
       const selected =
         target ?? (await findLatestLinuxTargetRelease(architecture));
+      if (stale()) return;
       if (!selected)
         throw new Error(linuxUpdateCopy(BRAND, RELEASE_FLAVOR).unavailable);
       const response = await fetchGitHubReleaseApi(
         `/repos/unstoppabledomains/canopy/releases/tags/${encodeURIComponent(selected.tag)}`,
       );
+      if (stale()) return;
       release = verifiedLinuxRelease(
         response.body,
         RELEASE_FLAVOR,
@@ -995,13 +1158,16 @@ async function checkLinuxUpdates(
           redirect: 'error',
         },
       );
+      if (stale()) return;
+      const metadata = await readLinuxReleaseText(response);
+      if (stale()) return;
       release = verifiedLinuxMetadata(
-        load(await readLinuxReleaseText(response)),
+        load(metadata),
         UPDATE_BASE_URL,
         architecture,
       );
     }
-    if (generation !== updaterGeneration || hasLinuxInstalledUpdate()) return;
+    if (stale()) return;
     if (!release)
       throw new Error(linuxUpdateCopy(BRAND, RELEASE_FLAVOR).unavailable);
     if (
@@ -1024,7 +1190,7 @@ async function checkLinuxUpdates(
         : relation === 'upgrade' ||
           (target !== undefined && relation === 'downgrade');
     const info = await linuxUpdateInfo(release, install.source);
-    if (generation !== updaterGeneration || hasLinuxInstalledUpdate()) return;
+    if (stale()) return;
     setState(
       {
         phase: available ? 'available' : 'not-available',
@@ -1035,7 +1201,7 @@ async function checkLinuxUpdates(
       available ? { type: 'available', info } : { type: 'not-available' },
     );
   } catch (error) {
-    if (generation !== updaterGeneration || hasLinuxInstalledUpdate()) return;
+    if (stale()) return;
     invalidateGitHubAuthCache();
     const message = linuxFailureMessage(error);
     setState(
@@ -1382,7 +1548,7 @@ async function runAutomaticCheck(): Promise<void> {
   const generation = updaterGeneration;
   if (!(await shouldCheckAutomatically()) || generation !== updaterGeneration)
     return;
-  await checkForUpdates();
+  await startUpdateCheck(false);
 }
 
 async function maybeStartBackgroundDownload(): Promise<void> {
@@ -1570,6 +1736,9 @@ export function startUpdater(
 
 export function stopUpdater(): void {
   updaterActive = false;
+  repositoryAbortController.abort();
+  repositoryAbortController = new AbortController();
+  warnedArchRepositoryReasons.clear();
   updaterGeneration += 1;
   installedUpdateNotifier?.dispose();
   installedUpdateNotifier = undefined;
@@ -1604,6 +1773,7 @@ export function stopUpdater(): void {
     unsubscribeChatSessionActivity = null;
   }
   checkInFlight = null;
+  activeCheck = null;
   downloadInFlight = null;
   activeTargetUpdate = null;
   rendererBusy = true;
@@ -1615,18 +1785,57 @@ export function stopUpdater(): void {
 }
 
 export async function checkForUpdates(): Promise<void> {
+  return startUpdateCheck(true);
+}
+
+/**
+ * Whether a package change after the attempt's preflight discarded its result
+ * and nothing replaced it: the package is back to the running version.
+ */
+function invalidatedByRollback(
+  check: UpdateCheckRun,
+  generation: number,
+): boolean {
+  return (
+    generation === updaterGeneration &&
+    check.packageEpoch !== null &&
+    check.packageEpoch !== linuxInstalledPackageEpoch &&
+    !hasLinuxInstalledUpdate()
+  );
+}
+
+async function startUpdateCheck(manual: boolean): Promise<void> {
   ensureDistributionAllowsUpdates();
   if (checkInFlight) {
+    if (manual && activeCheck) activeCheck.manual = true;
     return checkInFlight;
   }
 
   const generation = updaterGeneration;
   activeTargetUpdate = null;
+  const check: UpdateCheckRun = {
+    manual,
+    replacesInvalidated: true,
+    packageEpoch: null,
+  };
+  activeCheck = check;
   checkInFlight = (async (): Promise<void> => {
     try {
       if (hostPlatformOperatingSystem() === 'linux') {
-        await checkLinuxUpdates(undefined, generation);
-        return;
+        // A package rollback after the preflight invalidates the attempt's
+        // result. Run the replacement inside this check, so every caller,
+        // including a manual request that joined after the rollback, settles
+        // with its outcome. Without a manual request, the replacement follows
+        // the automatic-check preference. Read the manual flag only after
+        // that await, so a request that joins during it is not missed.
+        for (;;) {
+          check.packageEpoch = null;
+          await checkLinuxUpdates(undefined, generation);
+          if (!invalidatedByRollback(check, generation)) return;
+          const automatic = await shouldCheckAutomatically();
+          if (generation !== updaterGeneration) return;
+          if (!automatic && !check.manual) return;
+        }
       }
       try {
         ensurePackaged();
@@ -1641,7 +1850,10 @@ export async function checkForUpdates(): Promise<void> {
         throw handleUpdaterError(error, { maskStableBackendError: true });
       }
     } finally {
-      if (generation === updaterGeneration) checkInFlight = null;
+      if (generation === updaterGeneration) {
+        checkInFlight = null;
+        activeCheck = null;
+      }
     }
   })();
 
@@ -1668,6 +1880,11 @@ export async function checkForVersion(
     throw new Error('An update check is already in progress.');
   }
 
+  activeCheck = {
+    manual: false,
+    replacesInvalidated: false,
+    packageEpoch: null,
+  };
   checkInFlight = (async (): Promise<void> => {
     try {
       if (hostPlatformOperatingSystem() === 'linux') {
@@ -1689,7 +1906,10 @@ export async function checkForVersion(
         throw handleUpdaterError(error, { maskStableBackendError: true });
       }
     } finally {
-      if (generation === updaterGeneration) checkInFlight = null;
+      if (generation === updaterGeneration) {
+        checkInFlight = null;
+        activeCheck = null;
+      }
     }
   })();
 

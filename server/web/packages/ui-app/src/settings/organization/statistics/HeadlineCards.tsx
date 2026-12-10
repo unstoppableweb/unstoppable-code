@@ -3,7 +3,7 @@
 import type { JSX, ReactNode } from 'react';
 import { Info } from '@canopy/ui-shared/icons/AppIcons';
 import { Tooltip } from '@canopy/ui-shared';
-import { Button } from '@canopy/ui-shared/components';
+import { Button, Skeleton } from '@canopy/ui-shared/components';
 import type { TelemetryHeadlineCard } from '@canopy/protocol/telemetry';
 import { formatCardValue } from './format';
 import { TrendIndicator, type TrendColorScheme } from './TrendIndicator';
@@ -136,5 +136,77 @@ export function HeadlineCards({
         );
       })}
     </div>
+  );
+}
+
+/**
+ * Plain sample cards: the six every usage summary shows, each with a prior
+ * value so its trend line holds the loaded card's height. A range with
+ * attributed subscription accounts adds three billing cards (nine in all),
+ * but only the usage response says so, and nothing cached knows it first.
+ */
+const SAMPLE_HEADLINE_CARDS: readonly TelemetryHeadlineCard[] = [
+  {
+    key: 'totalCostUsd',
+    label: 'Observed usage',
+    value: 126,
+    previousValue: 100,
+    unit: 'currency',
+  },
+  {
+    key: 'totalTokens',
+    label: 'Total tokens',
+    value: 48_200,
+    previousValue: 40_000,
+    unit: 'tokens',
+  },
+  {
+    key: 'turns',
+    label: 'Agent turns',
+    value: 1280,
+    previousValue: 1100,
+    unit: 'count',
+  },
+  {
+    key: 'worktrees',
+    label: 'Worktrees',
+    value: 36,
+    previousValue: 30,
+    unit: 'count',
+  },
+  {
+    key: 'plans',
+    label: 'Plans',
+    value: 12,
+    previousValue: 10,
+    unit: 'count',
+  },
+  {
+    key: 'pullRequests',
+    label: 'Pull requests',
+    value: 8,
+    previousValue: 6,
+    unit: 'count',
+  },
+];
+
+/**
+ * The headline cards while usage loads: the real cards with sample values
+ * inside `Skeleton`, so the loaded grid replaces them in place.
+ */
+export function HeadlineCardsSkeleton({
+  label = 'Loading statistics',
+}: {
+  readonly label?: string;
+}): JSX.Element {
+  return (
+    <Skeleton
+      loading
+      label={label}
+      testId="settings-skeleton-chart-bars"
+      className="w-full"
+    >
+      <HeadlineCards cards={SAMPLE_HEADLINE_CARDS} />
+    </Skeleton>
   );
 }

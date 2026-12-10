@@ -148,6 +148,8 @@ function memoryStore(): CapabilitySetupStore &
     organization: async () => ORG,
     role: async (_organizationId, userId) =>
       userId === ADMIN ? 'ADMIN' : userId === MEMBER ? 'MEMBER' : null,
+    lockRole: async (_organizationId, userId) =>
+      userId === ADMIN ? 'ADMIN' : userId === MEMBER ? 'MEMBER' : null,
     projectAccess: async (userId, projectId) =>
       userId === STRANGER || projectId !== PROJECT
         ? null
@@ -164,6 +166,7 @@ function memoryStore(): CapabilitySetupStore &
       recommendedConnectorItems: [],
       revision: 3,
     }),
+    organizationBots: async () => [],
     writeDefaults: async () => ({ ok: false }),
     readProjectSetup: async () => setup,
     writeProjectSetup: async (

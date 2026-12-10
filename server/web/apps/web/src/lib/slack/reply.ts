@@ -23,6 +23,12 @@
 // removes 👀 and never confirms the final slot, so the follow-up window is
 // not extended. A mention or DM row never honors the marker.
 //
+// Ambient messages (CAN-9801): an `ambient` row resolves its owner and posts
+// only a useful answer, through the ambient reservation (the thread's stop,
+// one agent post per human message, and the channel's hourly limits), with
+// the owner-mention token turned into a mention of the owner. Everything
+// else it could post (statuses, the approval note, the marker) stays silent.
+//
 // Direct messages (CAN-8124): a `direct_message` row is answered like a
 // mention, and nothing it posts carries the sender's mention.
 //
@@ -220,6 +226,15 @@ export interface SlackReplySlackApi {
   setAgentSessionStatus(
     token: string,
     target: SlackAgentSessionStatusTarget,
+  ): Promise<SlackApiResult>;
+  /** Adds a follow-up's 👀 once its turn decided to reply (CAN-9846). */
+  addReaction(
+    token: string,
+    target: {
+      readonly channel: string;
+      readonly timestamp: string;
+      readonly name: string;
+    },
   ): Promise<SlackApiResult>;
   removeReaction(
     token: string,

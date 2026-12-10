@@ -10,6 +10,7 @@
 // ---------------------------------------------------------------------------
 
 import 'server-only';
+import { SLACK_OWNER_MENTION_TOKEN } from '@canopy/protocol/remote-control/channels';
 import type { ChannelReplyRow } from '@/lib/messaging-channels/core/ports';
 import type { ChannelReplyBinding } from '@/lib/messaging-channels/core/reply';
 import type { SlackBotToken } from '@/lib/slack/bot-token';
@@ -55,7 +56,7 @@ export function slackReplyRowOf(
       conversationId: row.channelId,
       threadId: row.threadTs,
       messageId: row.messageTs,
-      senderId: row.senderUserId,
+      senderId: row.owner?.userId ?? row.senderUserId,
     },
     userId: row.userId,
     linkId: row.slackAccountLinkId,
@@ -70,6 +71,7 @@ export function slackReplyRowOf(
     finalPostedAt: row.finalPostedAt,
     finalMessageRef: row.finalMessageTs,
     approvalReservedAt: row.approvalReservedAt,
+    pendingMarkedAt: row.pendingMarkedAt,
     resultExpectedAt: row.resultExpectedAt,
     resultMessageId: row.resultMessageId,
     resultKind: row.resultKind,
@@ -127,6 +129,8 @@ export function slackReplyBinding(
       release: (key, token) => store.release(key, token),
       reserveFinal: (key, token, kind, now) =>
         store.reserveFinal(key, token, kind, now),
+      reserveAmbientFinal: (key, token, limits, now) =>
+        store.reserveAmbientFinal(key, token, limits, now),
       restampFinal: (key, token, now) => store.restampFinal(key, token, now),
       confirmFinal: (key, token, ref, now) =>
         store.confirmFinal(key, token, ref, now),
@@ -138,6 +142,8 @@ export function slackReplyBinding(
         store.confirmApproval(key, token, now),
       clearApproval: (key, token, reservedAt) =>
         store.clearApproval(key, token, reservedAt),
+      reservePendingMark: (key, token, now) =>
+        store.reservePendingMark(key, token, now),
       expectResult: (key, token, now) => store.expectResult(key, token, now),
       claimResultMessage: (key, token, messageId) =>
         store.claimResultMessage(key, token, messageId),
@@ -183,12 +189,16 @@ export function slackReplyBinding(
         store.nextTrackedBoundary(chatId, sentAt),
     },
     trackingEnabled: deps.trackingEnabled === true,
+    // An ambient row's owner (CAN-9801), else the sender.
     resolve: (row) =>
       deps.resolve({
         appId: row.native.appId,
         installTeamId: row.native.teamId,
-        userTeamId: row.native.senderTeamId ?? row.native.teamId,
-        slackUserId: row.native.senderUserId,
+        userTeamId:
+          row.native.owner === null
+            ? (row.native.senderTeamId ?? row.native.teamId)
+            : (row.native.owner.teamId ?? row.native.teamId),
+        slackUserId: row.native.owner?.userId ?? row.native.senderUserId,
         enterpriseId: row.native.enterpriseId,
       }),
     // The gate reads off or unavailable: retry, never read the computer.
@@ -201,11 +211,10 @@ export function slackReplyBinding(
       const token = await deps.botToken(row.native.teamId, row.native.appId);
       if (token !== null) {
         await deps.attribution.resolve(
-          slackAttributionOwner(
-            token,
-            { senderId: row.native.senderUserId },
-            { userId: row.userId, agent: { kind: 'orchestrator' } },
-          ),
+          slackAttributionOwner(token, row.target, {
+            userId: row.userId,
+            agent: { kind: 'orchestrator' },
+          }),
         );
       }
       return token;
@@ -226,6 +235,15 @@ export function slackReplyBinding(
       prefix: () => '',
       attentionPrefix: (row) =>
         attentionPrefix(row.native.senderUserId, surfaceOf(row.native)),
+      // The owner's id comes from the row, never from the answer: only the
+      // token is replaced, so the answer can't mention anyone else. Only its
+      // first use pings the owner; a token echoed again stays plain text. On
+      // a row that isn't ambient the sender is the owner.
+      addressOwner: (row, text) =>
+        text.replace(
+          SLACK_OWNER_MENTION_TOKEN,
+          `<@${row.native.owner?.userId ?? row.native.senderUserId}>`,
+        ),
       approval: (row) =>
         approvalStatusText(
           deps.copy,

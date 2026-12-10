@@ -702,6 +702,16 @@ class WorkspacesCanopyClientImpl implements WorkspacesCanopyClient {
       : undefined;
   }
 
+  /**
+   * An agent's Slack interest terms on the controlled computer (CAN-9847),
+   * only while its leg is live and may take commands. Cloud chats have none.
+   */
+  get slackInterestTerms(): CanopyClient['slackInterestTerms'] {
+    return this.remoteLive('slackInterestTerms')
+      ? this.remote?.slackInterestTerms
+      : undefined;
+  }
+
   get sharedMultiRepo(): CanopyClient['sharedMultiRepo'] {
     return this.isRemoteCommandEligible() &&
       this.remote?.capabilities.sharedMultiRepo === true
@@ -773,6 +783,10 @@ class WorkspacesCanopyClientImpl implements WorkspacesCanopyClient {
     // (a read modeled as a command) otherwise, which would read as a failed
     // check. Cloud reports none; cloud workspaces are not recovery workspaces.
     const worktreeRecoveryReads = this.remoteRecoveryReadsAvailable();
+    // The controlled computer's agents' Slack interest terms (CAN-9847), only
+    // while the leg is live and may take commands: a removal is a write.
+    // Cloud chats keep none, so their settings show no Slack tab.
+    const slackInterestTerms = this.slackInterestTerms !== undefined;
     // Its recovery actions (CAN-7444): Resolve, Finish and pending-recovery
     // discard, and the recovery-aware discard and Try again. They mean
     // nothing without the list, so both follow it and are never reported on
@@ -821,6 +835,7 @@ class WorkspacesCanopyClientImpl implements WorkspacesCanopyClient {
       !installedItemUninstall &&
       !marketplacePluginInstall &&
       !worktreeRecoveryReads &&
+      !slackInterestTerms &&
       this.feedback === undefined &&
       this.marketplaceSources === undefined &&
       this.billing === undefined &&
@@ -939,6 +954,7 @@ class WorkspacesCanopyClientImpl implements WorkspacesCanopyClient {
       ...(installedItemUninstall ? { installedItemUninstall: true } : {}),
       ...(marketplacePluginInstall ? { marketplacePluginInstall: true } : {}),
       ...(worktreeRecoveryReads ? { worktreeRecoveryReads: true } : {}),
+      ...(slackInterestTerms ? { slackInterestTerms: true } : {}),
     };
   }
 
@@ -957,6 +973,7 @@ class WorkspacesCanopyClientImpl implements WorkspacesCanopyClient {
       | 'installedItemStatus'
       | 'installedItemUninstall'
       | 'marketplacePluginInstall'
+      | 'slackInterestTerms'
       | 'worktreeRecovery',
   ): boolean {
     return (

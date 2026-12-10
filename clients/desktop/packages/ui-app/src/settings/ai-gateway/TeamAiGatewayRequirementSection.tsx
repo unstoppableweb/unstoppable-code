@@ -1,21 +1,15 @@
 'use client';
 
 import { useEffect, useState, type JSX } from 'react';
-import {
-  SETTINGS_CARD_CLASS,
-  SETTINGS_CARD_GROUP_CLASS,
-  SETTINGS_CARD_ROW_CLASS,
-} from '@canopy/ui-shared/components/settings/SettingsCard';
-import { ErrorBanner, ToggleSwitch } from '@canopy/ui-shared/components';
+import { ErrorBanner } from '@canopy/ui-shared/components';
 import type { OrganizationDetail } from '@canopy/protocol/settings/organization';
 import { canEditOrgEnforcedSettings } from '@canopy/protocol/settings/organization-permissions';
-import { SettingsLink, useSettingsClient } from '../host';
+import { useSettingsClient } from '../host';
 import {
   useSettingsErrorCopy,
   useSettingsLoadFailure,
   type SettingsFailure,
 } from '../errors';
-import { organizationSettingsSubtabHref } from '../navigation/organization-nav-items';
 import {
   getOrganizationConfig,
   updateAiGatewayConfig,
@@ -28,6 +22,7 @@ import {
   AI_GATEWAY_ERROR_SCOPE,
   AI_GATEWAY_KNOWN_ERRORS,
 } from './ai-gateway-copy';
+import { AiGatewayRequirementCard } from './ai-gateway-skeleton';
 
 /**
  * Policies' one gateway row while AI gateway setup has its own page: whether
@@ -95,47 +90,31 @@ export function TeamAiGatewayRequirementSection({
   };
 
   return (
-    <section
-      className={SETTINGS_CARD_CLASS}
-      data-testid="team-ai-gateway-requirement"
-    >
-      <ErrorBanner
-        errorSource="team-ai-gateway-requirement-section"
-        error={error?.copy}
-        details={error?.details}
-        onRetry={
-          config === null
-            ? () => {
-                setError(null);
-                setAttempt((value) => value + 1);
-              }
-            : undefined
-        }
-      />
-      <div className={SETTINGS_CARD_GROUP_CLASS}>
-        <div className={SETTINGS_CARD_ROW_CLASS}>
-          <div className="flex min-w-0 flex-col gap-0.5">
-            <span className="text-s font-medium fg-primary">
-              Require members to use only the AI gateway
-            </span>
-            <SettingsLink
-              href={organizationSettingsSubtabHref(detail.id, 'ai-gateway')}
-              className="w-fit text-xs fg-accent underline"
-              data-testid="team-ai-gateway-manage-link"
-            >
-              Manage AI gateway
-            </SettingsLink>
-          </div>
-          <ToggleSwitch
-            label="Require members to use only the AI gateway"
-            checked={config?.onlyThisGateway ?? false}
-            busy={config === null && error === null}
-            disabled={saving || config === null || !config.enabled}
-            dataTestId="team-ai-gateway-required-toggle"
-            onChange={(next) => void save(next)}
-          />
-        </div>
-      </div>
-    </section>
+    <AiGatewayRequirementCard
+      organizationId={detail.id}
+      testId="team-ai-gateway-requirement"
+      banner={
+        <ErrorBanner
+          errorSource="team-ai-gateway-requirement-section"
+          error={error?.copy}
+          details={error?.details}
+          onRetry={
+            config === null
+              ? () => {
+                  setError(null);
+                  setAttempt((value) => value + 1);
+                }
+              : undefined
+          }
+        />
+      }
+      toggle={{
+        checked: config?.onlyThisGateway ?? false,
+        busy: config === null && error === null,
+        disabled: saving || config === null || !config.enabled,
+        dataTestId: 'team-ai-gateway-required-toggle',
+        onChange: (next) => void save(next),
+      }}
+    />
   );
 }

@@ -15,7 +15,9 @@
 // 3. clears the text of rows older than 24 hours and deletes rows older than
 //    7 days, one batch each;
 // 4. deletes setup notice rows (`channel_setup_notices`, CAN-7607) last sent
-//    more than 2 days ago, one batch.
+//    more than 2 days ago, one batch;
+// 5. deletes expired interest profiles (`channel_interest_profiles`,
+//    CAN-9803), one batch.
 //
 // A deleted event takes its dispatch mapping with it (cascade).
 // ---------------------------------------------------------------------------
@@ -30,6 +32,7 @@ import {
 import type { SlackSetupNoticeStore } from './dispatch-store';
 import { publishAndStamp, type PublishSlackDispatchJob } from './event-publish';
 import type { ClaimedSlackEvent, SlackEventStore } from './event-store';
+import { deleteExpiredSlackInterestProfiles } from './interest-profiles';
 
 export const SLACK_EVENT_SWEEP_GRACE_MS = 30_000;
 export const SLACK_EVENT_SWEEP_LEASE_MS = 60_000;
@@ -49,6 +52,8 @@ export interface SlackEventSweepResult {
   deleted: number;
   /** Setup notice rows pruned. */
   noticesPruned: number;
+  /** Expired interest profiles deleted (CAN-9803). */
+  profilesDeleted: number;
   hasMore: boolean;
 }
 
@@ -57,6 +62,8 @@ export interface SlackEventSweepDeps {
   readonly publish: PublishSlackDispatchJob;
   readonly isPublishingEnabled: () => Promise<boolean>;
   readonly notices: Pick<SlackSetupNoticeStore, 'prune'>;
+  /** Deletes up to `batch` expired interest profiles (CAN-9803). */
+  readonly deleteExpiredProfiles: (batch: number) => Promise<number>;
 }
 
 const log = loggerFor('slack/event-sweep');
@@ -65,6 +72,7 @@ function defaultDeps(): SlackEventSweepDeps {
   return {
     store: CHANNEL_SLACK_EVENT_STORE,
     notices: CHANNEL_SLACK_SETUP_NOTICE_STORE,
+    deleteExpiredProfiles: deleteExpiredSlackInterestProfiles,
     publish: async (job) => {
       const { publishSlackDispatchJob } =
         await import('./dispatch-publisher-composition');
@@ -157,6 +165,7 @@ export async function sweepSlackEvents(
     new Date(at - SLACK_SETUP_NOTICE_RETENTION_MS),
     limit,
   );
+  const profilesDeleted = await deps.deleteExpiredProfiles(limit);
 
   return {
     abandoned,
@@ -164,12 +173,14 @@ export async function sweepSlackEvents(
     cleared,
     deleted,
     noticesPruned,
+    profilesDeleted,
     hasMore:
       claimedFull ||
       abandoned >= limit ||
       cleared >= limit ||
       deleted >= limit ||
-      noticesPruned >= limit,
+      noticesPruned >= limit ||
+      profilesDeleted >= limit,
   };
 }
 
@@ -188,6 +199,7 @@ export async function runSlackEventSweepPasses(): Promise<SlackEventSweepResult>
     cleared: 0,
     deleted: 0,
     noticesPruned: 0,
+    profilesDeleted: 0,
     hasMore: false,
   };
   const deadline = Date.now() + SWEEP_RUN_BUDGET_MS;
@@ -200,6 +212,7 @@ export async function runSlackEventSweepPasses(): Promise<SlackEventSweepResult>
     totals.cleared += result.cleared;
     totals.deleted += result.deleted;
     totals.noticesPruned += result.noticesPruned;
+    totals.profilesDeleted += result.profilesDeleted;
     totals.hasMore = result.hasMore;
     if (!result.hasMore || Date.now() >= deadline) break;
   }

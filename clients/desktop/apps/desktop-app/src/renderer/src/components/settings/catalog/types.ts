@@ -59,6 +59,8 @@ export interface SettingsSearchFacts {
   readonly creditsModel: boolean;
   /** Memory sync is offered and signed in, so its switch shows. */
   readonly memorySync: boolean;
+  /** Labs › Steer by default is on, so Models shows its Composer section. */
+  readonly steerByDefault: boolean;
   /** Labs experiments main has confirmed as listed, by id. */
   readonly labs: ReadonlySet<string>;
   /** Apps found on this computer for "Open in", by id. */

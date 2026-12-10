@@ -29,10 +29,6 @@ import {
   Heading,
   Notice,
   SearchEmptyState,
-  SearchField,
-  SettingsSelect,
-  type SettingsSelectOption,
-  TextInput,
 } from '@canopy/ui-shared/components';
 import { RefreshCw } from '@canopy/ui-shared/icons/AppIcons';
 import type {
@@ -57,6 +53,11 @@ import {
 } from './entity-graph-palette';
 import { FactCard } from './FactCard';
 import { FactCardsSkeleton } from './FactCardsSkeleton';
+import {
+  EntityGraphFilterCard,
+  GRAPH_AREA_HEIGHT,
+  GraphAreaLoading,
+} from './memory-controls';
 import { GraphRetrievalPanel } from './GraphRetrievalPanel';
 import { useMemoryErrorCopy } from './memory-error-copy';
 import {
@@ -77,12 +78,6 @@ import { Surface } from '@canopy/ui-shared/components';
 // Matches MAX_FACT_DETAIL_BATCH on the facts/batch route.
 const MAX_SELECTED_FACTS = 25;
 
-const LIVENESS_OPTIONS: readonly SettingsSelectOption<EntityGraphLiveness>[] = [
-  { value: 'live', label: 'Live' },
-  { value: 'superseded', label: 'Superseded' },
-  { value: 'all', label: 'All' },
-];
-
 /** The legend over the graph: a swatch of each kind's node color. */
 const ENTITY_GRAPH_LEGEND: readonly {
   readonly kind: EntityGraphKind;
@@ -92,20 +87,6 @@ const ENTITY_GRAPH_LEGEND: readonly {
   { kind: 'code', label: 'Code' },
   { kind: 'tool', label: 'Tool' },
 ];
-
-// The graph area fills the space below the page header instead of a fixed
-// 650px band; the floor keeps it usable in short windows. Shared by the graph
-// section, the facts sidebar, and the loading/empty placeholders so the layout
-// doesn't jump between states.
-//
-// `AppSidebarShell` makes its right-hand scrollport a size query container, so
-// `cqh` measures the ACTUAL content region after the optional trial banner and
-// mobile fallback header have taken their space. Viewport units are wrong here:
-// the graph no longer lives directly in the viewport, and using `dvh` can make
-// it overflow the inner scrollport or reserve space for chrome that is not in
-// that region. The offset accounts for this page's own heading, tabs, gaps, and
-// vertical gutters; the floor keeps the canvas usable in a short window.
-const GRAPH_AREA_HEIGHT = 'h-[max(560px,calc(100cqh-9rem))]';
 
 // The canvas force graph needs `window`: it loads in its own chunk and mounts
 // only on the client (the server render and hydration show the loading state).
@@ -377,52 +358,18 @@ export function EntityGraphView({ orgId }: EntityGraphViewProps): JSX.Element {
 
   return (
     <Stack gap="group">
-      <Surface gap="item" variant="base" corner="16" padding="default">
-        <form onSubmit={submitQuery} className="flex gap-2">
-          <SearchField
-            value={queryInput}
-            onValueChange={onQueryChange}
-            placeholder="Filter entities by name"
-            aria-label="Filter entities by name"
-            className="min-w-0 flex-1"
-          />
-          <Button
-            type="submit"
-            size="compact"
-            disabled={graphLoading || queryInput.trim() === filters.q}
-            className="self-center"
-          >
-            Filter
-          </Button>
-        </form>
-        <div className="grid gap-2 sm:grid-cols-3">
-          <SettingsSelect
-            value={filters.liveness}
-            onValueChange={onLivenessChange}
-            width="fill"
-            aria-label="Fact liveness"
-            options={LIVENESS_OPTIONS}
-          />
-          <TextInput
-            density="settings"
-            type="date"
-            value={filters.from}
-            onChange={(event) =>
-              applyFilters({ ...filters, from: event.target.value })
-            }
-            aria-label="Facts created from"
-          />
-          <TextInput
-            density="settings"
-            type="date"
-            value={filters.to}
-            onChange={(event) =>
-              applyFilters({ ...filters, to: event.target.value })
-            }
-            aria-label="Facts created to"
-          />
-        </div>
-      </Surface>
+      <EntityGraphFilterCard
+        query={queryInput}
+        liveness={filters.liveness}
+        from={filters.from}
+        to={filters.to}
+        filterDisabled={graphLoading || queryInput.trim() === filters.q}
+        onQueryChange={onQueryChange}
+        onSubmit={submitQuery}
+        onLivenessChange={onLivenessChange}
+        onFromChange={(from): void => applyFilters({ ...filters, from })}
+        onToChange={(to): void => applyFilters({ ...filters, to })}
+      />
 
       <GraphRetrievalPanel
         orgId={orgId}
@@ -444,11 +391,7 @@ export function EntityGraphView({ orgId }: EntityGraphViewProps): JSX.Element {
       )}
 
       {graph === null && graphLoading && retriedGraphError === null ? (
-        <div className={`flex ${GRAPH_AREA_HEIGHT}`}>
-          <DelayedLoadingPlaceholder>
-            <CenteredLoadingSpinner />
-          </DelayedLoadingPlaceholder>
-        </div>
+        <GraphAreaLoading />
       ) : graph === null ? (
         <div
           className={`flex ${GRAPH_AREA_HEIGHT} items-center justify-center`}

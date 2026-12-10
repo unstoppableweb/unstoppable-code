@@ -151,6 +151,7 @@ export default async function ProtectedLayout({
     sharedArtifactsEnabled,
     botsLabsEnabled,
     organizationDigestsEnabled,
+    personalDigestsEnabled,
   ] =
     user.status === 'ACTIVE' && !user.isAnonymous
       ? await Promise.all([
@@ -216,6 +217,9 @@ export default async function ProtectedLayout({
           // The switcher's Digests row; the organization's digests page
           // checks the same key. A failed evaluation hides the row.
           isDigestsEnabled('org-digest-list').catch(() => false),
+          // Personal's Digests row, your own digests; `/account/digests`
+          // checks the same key.
+          isDigestsEnabled('digest-list').catch(() => false),
         ])
       : [
           user.status === 'ACTIVE'
@@ -229,6 +233,7 @@ export default async function ProtectedLayout({
           false,
           false,
           null,
+          false,
           false,
           false,
           false,
@@ -273,6 +278,7 @@ export default async function ProtectedLayout({
           enabled={workspaceContextOrganizations.enabled}
           switcherEnabled={await contextSwitcherEnabled}
           organizationDigestsEnabled={organizationDigestsEnabled}
+          personalDigestsEnabled={personalDigestsEnabled}
           organizations={workspaceContextOrganizations.organizations}
           personalOrganizationId={
             user.isAnonymous ? null : user.personalOrganizationExternalId

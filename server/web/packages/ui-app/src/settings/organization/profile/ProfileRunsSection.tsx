@@ -4,47 +4,15 @@ import { type JSX } from 'react';
 import {
   DelayedLoadingPlaceholder,
   ErrorBanner,
-  Heading,
-  Skeleton,
+  Surface,
 } from '@canopy/ui-shared/components';
-import type { TelemetryExpensiveRun } from '@canopy/protocol/telemetry';
 import { MostExpensiveRuns } from '../statistics/MostExpensiveRuns';
+import {
+  ExpensiveRunsSkeleton,
+  ProfileRunsHeading,
+  ProfileRunsRestricted,
+} from './profile-lists';
 import { useMemberUsage } from './useMemberUsage';
-import { UsageRangeSelect } from './UsageRangeSelect';
-import { useSettingsPrivacy } from '../../host';
-import { joinClassNames } from '../join-class-names';
-import { Surface } from '@canopy/ui-shared/components';
-
-/** A plain sample run: a short label, no tokens and no pull request. */
-function sampleExpensiveRun(
-  sessionId: string,
-  label: string,
-): TelemetryExpensiveRun {
-  return {
-    sessionId,
-    turnCount: 3,
-    label,
-    provider: 'claude',
-    model: null,
-    totalCostUsd: 1,
-    startedAtIso: '2026-01-01T12:00:00.000Z',
-    worktreeId: sessionId,
-    branchName: 'main',
-    prUrl: null,
-    authorName: 'Sample',
-    status: 'SUCCESS',
-    eventType: 'WORKTREE_CHAT',
-    durationMs: null,
-    inputTokens: 0,
-    outputTokens: 0,
-  };
-}
-
-/** Plain sample rows the loading skeleton measures. */
-const SAMPLE_EXPENSIVE_RUNS: readonly TelemetryExpensiveRun[] = [
-  sampleExpensiveRun('sample-run-1', 'Fix the checkout test'),
-  sampleExpensiveRun('sample-run-2', 'Clean up billing'),
-];
 
 interface ProfileRunsSectionProps {
   orgId: string;
@@ -72,7 +40,6 @@ export function ProfileRunsSection({
   viewerCanViewTranscripts = false,
   memberName,
 }: ProfileRunsSectionProps): JSX.Element {
-  const { blockClassName } = useSettingsPrivacy();
   const { usage, loading, error, rangeMs, setRangeMs, retry } = useMemberUsage(
     orgId,
     userId,
@@ -80,34 +47,12 @@ export function ProfileRunsSection({
   );
 
   if (!viewerCanViewStats) {
-    return (
-      <Surface variant="dashed">
-        <p
-          className={joinClassNames(
-            'px-4 py-12 text-center text-s fg-secondary',
-            blockClassName,
-          )}
-          data-testid="profile-runs-stats-hidden"
-        >
-          Usage statistics for {memberName} are restricted by this team&apos;s
-          settings.
-        </p>
-      </Surface>
-    );
+    return <ProfileRunsRestricted memberName={memberName} />;
   }
 
   return (
     <section className="flex flex-col gap-5" data-testid="profile-runs">
-      <div className="flex items-end justify-between gap-3">
-        <Heading level={2} variant="title">
-          Most expensive sessions
-        </Heading>
-        <UsageRangeSelect
-          rangeMs={rangeMs}
-          onChange={setRangeMs}
-          testId="profile-runs-range"
-        />
-      </div>
+      <ProfileRunsHeading rangeMs={rangeMs} onRangeChange={setRangeMs} />
 
       <ErrorBanner
         errorSource="profile-runs-section"
@@ -119,15 +64,7 @@ export function ProfileRunsSection({
       {loading && !usage ? (
         <div data-testid="profile-runs-loading">
           <DelayedLoadingPlaceholder>
-            <Skeleton
-              loading
-              label="Loading sessions"
-              testId="settings-skeleton-list"
-            >
-              <Surface variant="elevated" corner="16" padding="default">
-                <MostExpensiveRuns runs={SAMPLE_EXPENSIVE_RUNS} />
-              </Surface>
-            </Skeleton>
+            <ExpensiveRunsSkeleton />
           </DelayedLoadingPlaceholder>
         </div>
       ) : error ? null : !usage ? (

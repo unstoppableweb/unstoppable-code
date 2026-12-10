@@ -206,10 +206,38 @@ export interface ChannelSetupNoticeStore<N> {
   ): Promise<void>;
 }
 
+/** Whose agent an ambient message goes to, as the channel settled it. */
+export type ChannelAmbientOwner<N> =
+  | { readonly kind: 'owner'; readonly row: N }
+  | { readonly kind: 'none' }
+  /** Can't tell yet (a transient failure): retry the message. */
+  | { readonly kind: 'retry' }
+  | { readonly kind: 'claim_lost' };
+
 /** The follow-up window and the stop command, per sender and thread. */
 export interface ChannelFollowUpStore<N> {
   isEligible(row: N): Promise<boolean>;
-  /** Stops the sender's conversation in the thread, before this message. */
+  /**
+   * Whether an ambient message may still be sent (CAN-9801): it still holds
+   * its claim, the thread's ambient replies aren't stopped and nobody wrote
+   * in the thread since. A channel without it never sends one.
+   */
+  isAmbientEligible?(row: N): Promise<boolean>;
+  /**
+   * Settles whose agent an eligible ambient message goes to, under the
+   * dispatch claim `claimToken`, before anything reads its owner (CAN-9802):
+   * the row, with its owner changed when the channel's own rule picks another
+   * (written to the row first), or `none` when nobody may have it. A channel
+   * without it keeps the row's owner.
+   */
+  settleAmbientOwner?(
+    row: N,
+    claimToken: string,
+  ): Promise<ChannelAmbientOwner<N>>;
+  /**
+   * Stops the sender's conversation in the thread, before this message, and
+   * the thread's ambient replies.
+   */
   stopConversation(row: N, now: Date): Promise<void>;
 }
 
@@ -252,6 +280,11 @@ export interface ChannelReplyRow<N> {
   /** The posted final message's id on the app (a tracked row's card). */
   readonly finalMessageRef: string | null;
   readonly approvalReservedAt: Date | null;
+  /**
+   * When a follow-up's pending mark was added (CAN-9846), once its turn
+   * decided to reply; null while it never was.
+   */
+  readonly pendingMarkedAt: Date | null;
   readonly resultExpectedAt: Date | null;
   readonly resultMessageId: string | null;
   readonly resultKind: ChannelReplyResultKind | null;
@@ -282,8 +315,45 @@ export type ChannelReplySlotReservation = 'reserved' | 'already' | 'claim_lost';
 
 export type ChannelReplyResultClaim = 'claimed' | 'taken' | 'claim_lost';
 
+/** The ambient reply limits (CAN-9801), per conversation (a Slack channel). */
+export interface ChannelAmbientLimits {
+  /** Across every agent, in the rolling window. */
+  readonly perConversation: number;
+  /** For one owner's agent, in the rolling window. */
+  readonly perOwner: number;
+  readonly windowMs: number;
+}
+
+/**
+ * An ambient final reservation's answer (CAN-9801): reserved, or why the
+ * reply stays silent. `superseded`: a person or another agent wrote in the
+ * thread after the message; `stopped`: the thread's ambient replies were
+ * stopped; `limited`: a limit is reached.
+ */
+export type ChannelAmbientReservation =
+  | 'reserved'
+  | 'superseded'
+  | 'stopped'
+  | 'limited'
+  | 'already'
+  | 'claim_lost';
+
 export interface ChannelReplyStore<K, N> {
   load(key: K): Promise<ChannelReplyRow<N> | null>;
+  /**
+   * Reserves an ambient row's final reply slot (CAN-9801), under one lock per
+   * conversation, only while: the thread's ambient replies aren't stopped, no
+   * person other than the message's own sender wrote in the thread after it
+   * (CAN-9835), no agent post in the thread was reserved or posted after it,
+   * and the conversation's ambient replies in `limits.windowMs` are under
+   * both limits. A channel without it never posts an ambient reply.
+   */
+  reserveAmbientFinal?(
+    key: K,
+    token: string,
+    limits: ChannelAmbientLimits,
+    now: Date,
+  ): Promise<ChannelAmbientReservation>;
   claim(
     key: K,
     token: string,
@@ -323,6 +393,15 @@ export interface ChannelReplyStore<K, N> {
     token: string,
     reservedAt: Date,
   ): Promise<ChannelClaimedWrite>;
+  /**
+   * Records, before a follow-up's pending mark is added (CAN-9846), that it
+   * is: `already` when an earlier copy did, so the mark is added at most once.
+   */
+  reservePendingMark(
+    key: K,
+    token: string,
+    now: Date,
+  ): Promise<ChannelReplySlotReservation>;
   expectResult(key: K, token: string, now: Date): Promise<ChannelClaimedWrite>;
   claimResultMessage(
     key: K,

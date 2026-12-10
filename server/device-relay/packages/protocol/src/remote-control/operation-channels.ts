@@ -1039,6 +1039,15 @@ export const REMOTE_MEMBER_CHANNELS = {
     invoke: [C.activityReadChatWorkflowAgentTranscript],
   },
   /**
+   * An agent's Slack interest terms and the removal of one (CAN-9847), for
+   * the agent's Slack tab. Sent only to a host that announces
+   * `features.slackInterestTerms`.
+   */
+  slackInterestTerms: {
+    requires: ['slackInterestTerms'],
+    invoke: [C.slackInterestListTerms, C.slackInterestRemoveTerm],
+  },
+  /**
    * Voice calls over the phone's call protocol (CAN-8620): web Remote
    * Control's voice mode signaling and the computer's call events. Served
    * only under the `voiceCalls` capability, and sent only to a host that

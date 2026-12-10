@@ -297,6 +297,18 @@ export function slackReplyEgress(
             blocks: message.blocks ?? [],
           }),
       ),
+    markPending: async (credential, target) => {
+      const result = await slack.addReaction(credential.botToken, {
+        channel: target.conversationId,
+        timestamp: target.messageId,
+        name: SLACK_PENDING_REACTION,
+      });
+      // A follow-up handed off before CAN-9846 has its 👀 already.
+      if (!result.ok && result.error === 'already_reacted') {
+        return { ok: true, ref: null };
+      }
+      return callResult(result);
+    },
     clearPending: async (credential, target) =>
       callResult(
         await slack.removeReaction(credential.botToken, {

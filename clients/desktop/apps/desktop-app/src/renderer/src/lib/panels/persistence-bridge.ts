@@ -107,7 +107,10 @@ import {
   repairMinimalLayout,
   type MinimalAuxiliaryLayoutSource,
 } from './minimal-layout';
-import { usesSimplifiedMinimalDefaults } from './minimal-layout-defaults';
+import {
+  minimalSidePanelOptions,
+  usesSimplifiedMinimalDefaults,
+} from './minimal-layout-defaults';
 import { withoutEphemeralPanels } from './ephemeral-panels';
 import { useChatStore } from '@/stores/chatStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
@@ -343,10 +346,13 @@ function canonicalLiveMinimalLayout(
     worktreeKey,
     persisted,
   );
-  return repairMinimalLayout(current, [...auxiliary, ...missing], {
-    // Minimal adds nothing to the Side Panel and keeps what it holds.
-    seedSidePanels: !usesSimplifiedMinimalDefaults(worktreeKey),
-  });
+  // Minimal adds nothing to the Side Panel and keeps what it holds, but for
+  // the retired Activity tab.
+  return repairMinimalLayout(
+    current,
+    [...auxiliary, ...missing],
+    minimalSidePanelOptions(worktreeKey),
+  );
 }
 
 /**
@@ -1259,7 +1265,7 @@ export function ensureWorktreePanelLayout(worktreeKey: string): Promise<void> {
             initial: true,
             // Simplified Minimal: the Side Panel starts empty and lists what can
             // be opened there.
-            seedSidePanels: !usesSimplifiedMinimalDefaults(worktreeKey),
+            ...minimalSidePanelOptions(worktreeKey),
           }).layout;
           usePanelLayoutStore.getState().restoreLayout(
             worktreeKey,

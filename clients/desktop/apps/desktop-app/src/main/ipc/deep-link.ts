@@ -282,6 +282,7 @@ export function parseHandoffEventRequest(request: unknown): {
     | 'pipeline'
     | 'plugin'
     | 'agent'
+    | 'bot'
     | 'workspace'
     | 'collection'
     | 'automation';
@@ -305,6 +306,8 @@ export function parseHandoffEventRequest(request: unknown): {
       entity !== 'pipeline' &&
       entity !== 'plugin' &&
       entity !== 'agent' &&
+      // CAN-9527: the install modal's Add, counted by the share's beacon.
+      entity !== 'bot' &&
       entity !== 'workspace' &&
       entity !== 'collection' &&
       entity !== 'automation') ||

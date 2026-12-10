@@ -5,7 +5,6 @@ import {
   CustomizeSearchRow,
   CustomizeTypeTabs,
   customizeDiscoveryDescription,
-  customizeTabOffersUpdateFilter,
   effectiveInstalledStatusFilter,
   type CustomizeUpdateKind,
   type InstalledStatusSnapshot,
@@ -483,10 +482,6 @@ export function MarketplaceHeader({
                 REMOTE_CONTROL_SUPPORTED_UPDATE_KINDS,
               ) ?? null
             }
-            updateFilterAvailable={customizeTabOffersUpdateFilter(
-              activeFilter,
-              REMOTE_CONTROL_SUPPORTED_UPDATE_KINDS,
-            )}
             onInstalledStatusFilterChange={ui.setInstalledStatusFilter}
             workflowFilters={{
               values: ui.pipelineFilterValues,

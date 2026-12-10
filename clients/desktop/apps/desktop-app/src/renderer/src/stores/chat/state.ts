@@ -1632,6 +1632,13 @@ export interface ChatComposerSlice {
   composerTextPresent: Record<string, boolean>;
   setComposerTextPresent: (tabId: string, present: boolean) => void;
   saveTabDraft: (tabId: string, content: Descendant[]) => void;
+  /**
+   * Stores the draft, then keeps it in memory (CAN-9556 Rule B). False when
+   * it wasn't stored (empty, too long, storage refused it, or a released
+   * paired computer's chat), with the stored and in-memory drafts left as
+   * they were.
+   */
+  commitTabDraft: (tabId: string, content: Descendant[]) => boolean;
   /** Stores the composer's draft after typing pauses, without a state update. */
   scheduleTabDraftWrite: (tabId: string, content: Descendant[]) => void;
   getTabDraft: (tabId: string) => Descendant[] | undefined;

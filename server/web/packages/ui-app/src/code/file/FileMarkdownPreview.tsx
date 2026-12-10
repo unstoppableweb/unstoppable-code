@@ -136,7 +136,7 @@ export function useFileMarkdownOptions(
         if (!target || isExternalHref(target)) {
           return (
             <TextLink
-              variant="inherited"
+              variant="inline"
               href={target}
               target="_blank"
               rel="noreferrer noopener"

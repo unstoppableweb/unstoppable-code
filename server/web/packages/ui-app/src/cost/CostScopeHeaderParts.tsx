@@ -10,14 +10,13 @@ import {
 } from '@canopy/ui-shared/components/cost';
 import { withCostCoverage } from './cost-coverage';
 
-/** The entry total for the rail section's inline subtitle (`$21.66`); nothing until the first read. */
-export function CostScopeTotalLabel({
-  store,
-}: {
-  readonly store: CostScopeStore;
-}): JSX.Element | null {
+/**
+ * The entry total as plain text (`$21.66`), null until the first read: for a
+ * row that shows it as text and remembers it.
+ */
+export function useCostScopeTotalText(store: CostScopeStore): string | null {
   const currency = useCostCurrency();
-  const total = store(
+  return store(
     useShallow((state) =>
       state.value === null
         ? null
@@ -27,6 +26,15 @@ export function CostScopeTotalLabel({
           ),
     ),
   );
+}
+
+/** The entry total for the rail section's inline subtitle (`$21.66`); nothing until the first read. */
+export function CostScopeTotalLabel({
+  store,
+}: {
+  readonly store: CostScopeStore;
+}): JSX.Element | null {
+  const total = useCostScopeTotalText(store);
   if (total === null) return null;
   return (
     <span data-testid="cost-section-total" className="tabular-nums">

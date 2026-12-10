@@ -85,6 +85,32 @@ function recordingOwner(received: TabMessage[]): DirectOwnerHost {
   };
 }
 
+/**
+ * An owner that answers `attach`, advertising core calls or not (an owner
+ * from a build before them never does), records the rest, and answers nothing
+ * else.
+ */
+function attachingOwner(
+  received: TabMessage[],
+  coreCalls: boolean,
+): DirectOwnerHost {
+  return {
+    connect(port: DirectPort) {
+      port.onMessage((data) => {
+        const message = data as TabMessage;
+        received.push(message);
+        if (message.type === 'attach')
+          port.postMessage({
+            v: 1,
+            type: 'attached',
+            accountKey: message.accountKey,
+            ...(coreCalls ? { coreCalls: true } : {}),
+          });
+      });
+    },
+  };
+}
+
 function settles(messages: readonly unknown[]): unknown[] {
   return messages.filter((message) =>
     JSON.stringify(message).includes('"secret-request-settle"'),
@@ -229,5 +255,73 @@ describe('paired secret answer handoff (U7)', () => {
     for (const port of ports) port.close();
     attacker.close();
     leader.close();
+  });
+});
+
+// CAN-8398 4b-1: in leader-tab mode a tab can meet an owner from an older
+// build, which drops a core message it doesn't know. The tab asks an owner for
+// a core listing only when the owner's `attached` advertised core calls, so it
+// never waits on one that won't answer; otherwise it keeps today's channel.
+describe('core calls across owner builds (CAN-8398 4b-1)', () => {
+  const coreListings = (received: readonly TabMessage[]): TabMessage[] =>
+    received.filter((message) => message.type === 'core-lists');
+
+  async function tabWith(coreCalls: boolean): Promise<{
+    received: TabMessage[];
+    lists: Promise<boolean>;
+    close: () => void;
+  }> {
+    const received: TabMessage[] = [];
+    const port = createLeaderTabPort({
+      accountKey: 'account-1',
+      tabId: 'tab-leader',
+      locks: singleLock(),
+      openChannel: channelHub().open,
+      startOwner: () => attachingOwner(received, coreCalls),
+    });
+    await Promise.resolve();
+    const client = createDirectControlClient({
+      port,
+      accountKey: 'account-1',
+      authGeneration: 'g1',
+    });
+    const lists = client
+      .core(DEVICE)
+      .lists('worker.filesystem.directory.list', 1);
+    // Closing the tab rejects a call its owner never answered.
+    lists.catch(() => undefined);
+    return {
+      received,
+      lists,
+      close: () => {
+        client.detach();
+        port.close();
+      },
+    };
+  }
+
+  it('answers not listed, sending nothing, to an owner that did not advertise core calls', async () => {
+    const tab = await tabWith(false);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(coreListings(tab.received)).toEqual([]);
+    const pending = Symbol('pending');
+    expect(await Promise.race([tab.lists, Promise.resolve(pending)])).toBe(
+      false,
+    );
+    tab.close();
+  });
+
+  it('asks an owner that advertised core calls', async () => {
+    const tab = await tabWith(true);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(coreListings(tab.received)).toEqual([
+      expect.objectContaining({
+        type: 'core-lists',
+        deviceId: DEVICE,
+        operation: 'worker.filesystem.directory.list',
+        version: 1,
+      }),
+    ]);
+    tab.close();
   });
 });

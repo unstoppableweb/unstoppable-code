@@ -1,6 +1,6 @@
 import { CodeBlock } from '@canopy/ui-shared/components';
 import { ImageThumbnail } from '@canopy/ui-shared/components';
-import { InlineCode } from '@canopy/ui-shared/components';
+import { StepRow } from '@canopy/ui-shared/components';
 import {
   DelegationTranscriptSourceContext,
   PairedDelegationReadSourceContext,
@@ -1771,9 +1771,13 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
         let skillName = 'skill';
         let rawCommand = '';
         try {
-          const p = JSON.parse(block.input) as Record<string, unknown>;
-          if (typeof p.skill === 'string') skillName = p.skill;
-          if (typeof p.raw_command === 'string') rawCommand = p.raw_command;
+          const p: unknown = JSON.parse(block.input);
+          if (p !== null && typeof p === 'object') {
+            if ('skill' in p && typeof p.skill === 'string')
+              skillName = p.skill;
+            if ('raw_command' in p && typeof p.raw_command === 'string')
+              rawCommand = p.raw_command;
+          }
         } catch {
           // ignore
         }
@@ -1796,27 +1800,26 @@ export const ChatBlockRenderer = memo(function ChatBlockRenderer({
           invocableMentionIndex,
           skillName,
         );
+        // A step row like the web's Skill row: the words shimmer while the
+        // skill loads, with no spinner.
         return (
-          <div className="flex items-center gap-1.5 py-1 text-xs fg-secondary">
-            <span className="flex-shrink-0">
-              <SkillIcon />
-            </span>
-            <span className="inline-flex items-center gap-2.5">
-              <span>
+          <StepRow
+            step
+            icon={<SkillIcon />}
+            label={
+              <>
                 Using skill{' '}
                 {skillTarget ? (
                   <InvocableDetailsButton target={skillTarget}>
                     {skillName}
                   </InvocableDetailsButton>
                 ) : (
-                  <InlineCode variant="skill-name">{skillName}</InlineCode>
+                  skillName
                 )}
-              </span>
-              {!block.result && (
-                <ThinkingSpinner tone="accent" className="flex-shrink-0" />
-              )}
-            </span>
-          </div>
+              </>
+            }
+            running={!block.result}
+          />
         );
       }
 

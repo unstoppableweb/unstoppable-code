@@ -144,6 +144,8 @@ export interface UpdateSharedSkillRequest {
    * (409 `audience_changed`) when that is no longer so.
    */
   expectedAudience?: 'private' | 'public_link' | 'team' | 'organization';
+  /** As on the protocol's UpdateSharedSkillRequest. */
+  expectedCurrentPackageDigest?: string | null;
 }
 
 /**

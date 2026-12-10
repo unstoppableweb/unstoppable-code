@@ -4,18 +4,8 @@ import { useCallback, useMemo, useState, type JSX } from 'react';
 import {
   ORG_TRANSCRIPT_SESSIONS_DEFAULT_LIMIT,
   type OrgTranscriptFilterOptions,
-  type OrgTranscriptSessionSummary,
 } from '@canopy/protocol/canopy-core/core';
-import {
-  Badge,
-  Button,
-  DataTable,
-  DisplayAvatar,
-  ErrorBanner,
-  SettingsSelect,
-  type DataTableColumn,
-} from '@canopy/ui-shared/components';
-import { withPrivacyClass } from '../../account/privacy-class';
+import { DataTable, ErrorBanner } from '@canopy/ui-shared/components';
 import {
   useSettingsClient,
   useSettingsPrivacy,
@@ -28,53 +18,24 @@ import {
 import { useTranscriptsErrorCopy } from './transcripts-errors';
 import {
   DEFAULT_TRANSCRIPT_RANGE,
-  TRANSCRIPT_RANGE_PRESETS,
-  formatCount,
-  formatTranscriptActivity,
-  formatTranscriptCost,
-  memberName,
   transcriptRangeForPreset,
-  transcriptRangeLabel,
   transcriptSessionHref,
   transcriptsViewHref,
   type TranscriptRangePreset,
 } from './transcripts-format';
+import {
+  ALL_TRANSCRIPTS,
+  TranscriptSessionsFilterBar,
+  transcriptSessionColumns,
+  transcriptSessionFilterSelects,
+} from './transcripts-views-parts';
 import { useLoadMoreSentinel, usePagedList } from './use-paged-list';
 import { useTranscriptExportsStatus } from './use-transcript-exports-status';
-
-const ALL = 'all';
 
 export interface TranscriptSessionsViewProps {
   readonly organizationId: string;
   /** From page data: false when this server has no export storage. */
   readonly storageAvailable: boolean;
-}
-
-/** The member cell: avatar with initials, the name, and "Former member". */
-export function TranscriptMemberCell({
-  member,
-}: {
-  readonly member: OrgTranscriptSessionSummary['member'];
-}): JSX.Element {
-  const { blockClassName } = useSettingsPrivacy();
-  const name = memberName(member);
-  return (
-    <span className="flex min-w-0 items-center gap-2">
-      <DisplayAvatar
-        name={name}
-        size="md"
-        replayBlocked={blockClassName !== ''}
-      />
-      <span className={withPrivacyClass('min-w-0 truncate', blockClassName)}>
-        {name}
-      </span>
-      {member.formerMember && member.name !== null ? (
-        <Badge tone="neutral" muted>
-          Former member
-        </Badge>
-      ) : null}
-    </span>
-  );
 }
 
 /**
@@ -89,7 +50,7 @@ export function TranscriptSessionsView({
   const client = useSettingsClient();
   const router = useSettingsRouter();
   const errorCopy = useTranscriptsErrorCopy();
-  const { blockClassName, maskClassName } = useSettingsPrivacy();
+  const { maskClassName } = useSettingsPrivacy();
   const [rangePreset, setRangePreset] = useState<TranscriptRangePreset>(
     DEFAULT_TRANSCRIPT_RANGE,
   );
@@ -152,120 +113,23 @@ export function TranscriptSessionsView({
     loadMore,
   );
 
-  const memberOptions = useMemo(
-    () => [
-      { value: ALL, label: 'All members' },
-      ...(filterOptions?.members ?? []).map((member) => ({
-        value: member.id,
-        label: memberName(member),
-      })),
-    ],
+  const selects = useMemo(
+    () => transcriptSessionFilterSelects(filterOptions),
     [filterOptions],
   );
-  const projectOptions = useMemo(
-    () => [
-      { value: ALL, label: 'All projects' },
-      ...(filterOptions?.projects ?? []).map((project) => ({
-        value: project.id,
-        label: project.name,
-      })),
-    ],
-    [filterOptions],
-  );
-  const modelOptions = useMemo(
-    () => [
-      { value: ALL, label: 'Any model' },
-      ...(filterOptions?.models ?? []).map((value) => ({
-        value,
-        label: value,
-      })),
-    ],
-    [filterOptions],
-  );
-  const rangeOptions = useMemo(
-    () =>
-      TRANSCRIPT_RANGE_PRESETS.map((preset) => ({
-        value: String(preset),
-        label: transcriptRangeLabel(preset),
-      })),
-    [],
-  );
-
   const columns = useMemo(
-    (): ReadonlyArray<DataTableColumn<OrgTranscriptSessionSummary>> => [
-      {
-        key: 'member',
-        header: 'Member',
-        rowHeader: true,
-        render: (session) => <TranscriptMemberCell member={session.member} />,
-      },
-      {
-        key: 'project',
-        header: 'Project · branch',
-        overflow: 'truncate',
-        render: (session) => (
-          <span className="flex min-w-0 items-baseline gap-2">
-            <span className={withPrivacyClass('truncate', maskClassName)}>
-              {session.project.name}
-            </span>
-            <span
-              className={withPrivacyClass(
-                'truncate font-mono text-xs fg-secondary',
-                maskClassName,
-              )}
-            >
-              {session.branchName}
-            </span>
-          </span>
-        ),
-      },
-      {
-        key: 'lastActivity',
-        header: 'Last activity',
-        overflow: 'nowrap',
-        render: (session) => formatTranscriptActivity(session.lastActivityAt),
-      },
-      {
-        key: 'turns',
-        header: 'Turns',
-        align: 'right',
-        showFrom: 'md',
-        render: (session) => formatCount(session.turnCount),
-      },
-      {
-        key: 'model',
-        header: 'Model',
-        overflow: 'truncate',
-        showFrom: 'lg',
-        render: (session) => session.model ?? '—',
-      },
-      {
-        key: 'cost',
-        header: 'Cost',
-        align: 'right',
-        showFrom: 'md',
-        render: (session) => formatTranscriptCost(session.totalCostUsd),
-      },
-      {
-        key: 'status',
-        header: 'Status',
-        render: (session) =>
-          session.status === 'failed' ? (
-            <Badge tone="danger">Failed</Badge>
-          ) : (
-            <Badge tone="success">Done</Badge>
-          ),
-      },
-    ],
+    () => transcriptSessionColumns(maskClassName),
     [maskClassName],
   );
 
   const memberLabel =
-    memberOptions.find((option) => option.value === (memberUserId ?? ALL))
-      ?.label ?? 'All members';
+    selects.members.find(
+      (option) => option.value === (memberUserId ?? ALL_TRANSCRIPTS),
+    )?.label ?? 'All members';
   const projectLabel =
-    projectOptions.find((option) => option.value === (projectId ?? ALL))
-      ?.label ?? 'All projects';
+    selects.projects.find(
+      (option) => option.value === (projectId ?? ALL_TRANSCRIPTS),
+    )?.label ?? 'All projects';
   const exportDisabled =
     !storageAvailable ||
     exportsStatus.status !== 'ready' ||
@@ -274,63 +138,19 @@ export function TranscriptSessionsView({
 
   return (
     <div className="flex flex-col gap-4" data-testid="transcripts-sessions">
-      <div className="flex flex-wrap items-center gap-2">
-        <SettingsSelect
-          aria-label="Member"
-          width="fit"
-          options={memberOptions}
-          value={memberUserId ?? ALL}
-          onValueChange={(value): void =>
-            setMemberUserId(value === ALL ? null : value)
-          }
-          replayPrivacy={{ blockClassName }}
-          data-testid="transcripts-filter-member"
-        />
-        <SettingsSelect
-          aria-label="Project"
-          width="fit"
-          options={projectOptions}
-          value={projectId ?? ALL}
-          onValueChange={(value): void =>
-            setProjectId(value === ALL ? null : value)
-          }
-          replayPrivacy={{ maskClassName }}
-          data-testid="transcripts-filter-project"
-        />
-        <SettingsSelect
-          aria-label="Date range"
-          width="fit"
-          options={rangeOptions}
-          value={String(rangePreset)}
-          onValueChange={(value): void => {
-            const preset = TRANSCRIPT_RANGE_PRESETS.find(
-              (candidate) => String(candidate) === value,
-            );
-            if (preset !== undefined) setRangePreset(preset);
-          }}
-          data-testid="transcripts-filter-range"
-        />
-        <SettingsSelect
-          aria-label="Model"
-          width="fit"
-          options={modelOptions}
-          value={model ?? ALL}
-          onValueChange={(value): void =>
-            setModel(value === ALL ? null : value)
-          }
-          data-testid="transcripts-filter-model"
-        />
-        <Button
-          variant="primary"
-          size="compact"
-          className="ml-auto"
-          disabled={exportDisabled}
-          onClick={(): void => setExporting(true)}
-          data-testid="transcripts-export"
-        >
-          Export
-        </Button>
-      </div>
+      <TranscriptSessionsFilterBar
+        selects={selects}
+        memberUserId={memberUserId}
+        projectId={projectId}
+        rangePreset={rangePreset}
+        model={model}
+        onMemberChange={setMemberUserId}
+        onProjectChange={setProjectId}
+        onRangeChange={setRangePreset}
+        onModelChange={setModel}
+        exportDisabled={exportDisabled}
+        onExport={(): void => setExporting(true)}
+      />
 
       {state.status === 'error' ? (
         <ErrorBanner

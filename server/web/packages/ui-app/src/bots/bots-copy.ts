@@ -3,6 +3,8 @@
  * and "Bots" name the product surface, as "Orchestrator" does, so they keep
  * their capital inside a sentence.
  */
+import { SHARED_BOT_MAX_ROUTINES } from '@canopy/protocol/bots';
+
 export const BOTS_COPY = {
   sectionLabel: 'Bots',
   expandSection: 'Expand Bots',
@@ -194,7 +196,15 @@ export const BOT_SETTINGS_FAILURE_COPY = {
   experiment_off: 'Bots are turned off in Labs.',
   offline:
     'The change may not have been saved. Check the settings and try again.',
+  // Retention saves last, after the Bot's identity and instructions, so
+  // only it is named as unsaved (CAN-9525).
+  settings_unreadable:
+    'Couldn’t save how long to keep chats, because this Bot’s settings file couldn’t be read. Your other changes were saved.',
   fallback: 'The change wasn’t saved. Try again.',
+  // Plugins save on their own as soon as they change, so nothing else is
+  // claimed as saved.
+  pluginsUnreadable:
+    'Couldn’t save plugins, because this Bot’s settings file couldn’t be read. Try again.',
 } as const;
 
 export const NEW_BOT_FIELD_ERRORS = {
@@ -217,15 +227,22 @@ export const NEW_BOT_FAILURE_COPY = {
 
 /**
  * Migrate into a Bot (CAN-9530): a legacy Orchestrator task moves into a new
- * Bot of its own, whose chat starts with the task's handoff, and the task is
- * archived.
+ * Bot of its own and is archived; the task's handoff waits in the Bot's chat
+ * as a draft (CAN-9556).
  */
 export const MIGRATE_TO_BOT_COPY = {
   action: 'Migrate into a Bot',
   title: 'Migrate into a Bot',
   /** Follows the quoted task title, which the dialog masks for replay. */
   bodyAfterTitle:
-    'moves into a new Bot of its own in the Bots list. The Bot’s chat starts with a handoff from this task, then the task is archived. You can restore it from Archived and deleted.',
+    'moves into a new Bot of its own in the Bots list, and the task is archived. The Bot’s chat then has a handoff from this task as a draft for you to send. You can restore the task from Archived and deleted.',
+  /** Followed by the Bot's name while main holds this task's migration. */
+  archiveIntoPrefix: 'Archive into',
+  /**
+   * The sidebar's entry for a migration main still holds, followed by the
+   * quoted Bot name; its action is Try again (CAN-9556 Rule P).
+   */
+  pendingEntryPrefix: 'Still finishing the migration into',
   moreOptions: 'More options',
   confirm: 'Migrate',
   migrating: 'Migrating…',
@@ -233,7 +250,7 @@ export const MIGRATE_TO_BOT_COPY = {
   cancel: 'Cancel',
   failedTitle: 'Couldn’t migrate this task',
   /** A step's outcome isn't known yet; Try again continues from it. */
-  pending: 'Still finishing. Try again to continue.',
+  pending: 'Still finishing. Try again to complete it.',
 } as const;
 
 /**
@@ -244,10 +261,40 @@ export const MIGRATE_TO_BOT_FAILURE_COPY = {
   admission: 'This task can’t be migrated right now.',
   create: 'The Bot wasn’t created. Try again.',
   primary: 'The Bot was created, but its chat isn’t ready. Try again.',
-  send: 'The handoff wasn’t sent to the Bot’s chat. Try again.',
-  accept: 'The Bot’s chat didn’t confirm the handoff. Try again.',
-  archive:
-    'The handoff is in the new Bot, but this task wasn’t archived. Try again, or archive it yourself.',
+  accept: 'The new Bot is ready, but this task wasn’t archived. Try again.',
+  archive: 'The new Bot is ready, but this task wasn’t archived. Try again.',
+} as const;
+
+/**
+ * Why a migration stopped, one sentence per reason the host names (CAN-9556);
+ * a reason without its own line shows its step's line above.
+ */
+export const MIGRATE_TO_BOT_REASON_COPY = {
+  no_conversation: 'This task has no conversation to hand off.',
+  handoff_model_unavailable:
+    'The handoff summary model isn’t available. Choose another in Settings, then try again.',
+  handoff_failed: 'The handoff couldn’t be written. Try again.',
+  /** Refused before any call: even an empty draft can't hold it. */
+  handoff_too_long:
+    'The handoff is too long for a chat draft, so this task wasn’t migrated.',
+  instructions_not_saved:
+    'The Bot was created, but its instructions weren’t saved. Try again to save them.',
+  destination_unavailable:
+    'The new Bot or its chat isn’t available, so this task wasn’t archived. Check the Bot, then try again.',
+  /**
+   * `bot_inactive` from the archive step or later: main may already have
+   * archived the task before it found the Bot gone (Rule J), so this line
+   * holds either way.
+   */
+  destination_removed:
+    'The new Bot isn’t available anymore. If this task was archived, you can restore it from Archived and deleted.',
+  archive_failed:
+    'The new Bot is ready, but this task wasn’t archived. Try again.',
+  source_removed:
+    'Another app action removed this task first. The new Bot is in the Bots list.',
+  /** A turn or background work ran when the archive began. */
+  task_busy:
+    'This task is still working, so it wasn’t archived. Try again when it finishes.',
 } as const;
 
 /** Each kind of activity an archive stops, in the order it stops them. */
@@ -321,4 +368,92 @@ export const BOTS_WRITE_FAILURE_COPY = {
   archive_in_progress:
     'This Bot is being archived. Try again when it finishes.',
   fallback: 'Try again in a moment.',
+} as const;
+
+/** Share a Bot (CAN-9525). */
+export const BOT_SHARE_COPY = {
+  share: 'Share…',
+  neverShared: 'Memory, chats and logins are never shared.',
+  instructions: 'Instructions',
+  instructionsEmpty: 'No instructions yet.',
+  plugins: 'Plugins',
+  pluginCount: (count: number): string =>
+    count === 1 ? '1 plugin' : `${String(count)} plugins`,
+  routines: 'Routines',
+  // Neutral counts, as for plugins: adding a shared Bot's routines on the
+  // other side is CAN-9833, so this copy promises nothing about them.
+  routineCount: (count: number): string =>
+    count === 1 ? '1 routine' : `${String(count)} routines`,
+  notIncluded: 'Not included',
+  exclusionReason: {
+    'local-only': 'only on this computer',
+    'project-target': 'sends to one task',
+    'if-command': 'has a custom condition',
+    'one-time': 'runs only once',
+    // Also a chat routine stored as its own pipeline: Share reads it as the
+    // workflow it runs (CAN-9550), never as a chat action.
+    workflow: 'runs as a workflow, which can’t be shared yet',
+    'needs-plugin': 'mentions a plugin, which isn’t added with the Bot',
+    'plan-only': 'runs in plan mode, which a shared routine can’t keep',
+    'approval-mode':
+      'sets its own tool approvals, which a shared routine can’t keep',
+    'too-many': `over the ${String(SHARED_BOT_MAX_ROUTINES)} routine limit`,
+    'not-installable': 'can’t be added on another computer',
+  },
+  warning: {
+    'local-path': (line: number): string =>
+      `Line ${String(line)} looks like a path on this computer. People you share with won’t have it.`,
+    email: (line: number): string =>
+      `Line ${String(line)} has an email address. Check that you want to share it.`,
+  },
+  /** A finding outside the instructions, named by its field. */
+  fieldWarning: {
+    'local-path': (field: string): string =>
+      `${field}: looks like a path on this computer. People you share with won’t have it.`,
+    email: (field: string): string =>
+      `${field}: has an email address. Check that you want to share it.`,
+  },
+  field: {
+    name: 'Name',
+    description: 'Description',
+    glyph: 'Icon',
+    plugins: 'Plugins',
+    routine: (index: number): string => `Routine ${String(index)}`,
+  },
+  archiveStopSharing: 'This Bot is shared. Stop sharing too?',
+  archiveStopSharingUnknown:
+    'Couldn’t check whether this Bot is shared. Stop any sharing too?',
+  deleteStopsSharing:
+    'This also stops sharing it. People who already added a copy keep theirs.',
+  deleteStopsSharingUnknown:
+    'Couldn’t check whether this Bot is shared. Deleting it also stops any sharing.',
+  unconfirmedShare:
+    'Couldn’t confirm whether this Bot is still shared. This account may have lost access to the team or organization it was shared with. Forget this share to stop tracking it here; anyone who still has access keeps it.',
+  forgetShare: 'Forget this share',
+  /** Rule Q″: the share read cancelled an earlier Share that didn't finish. */
+  earlierShareCancelled:
+    'Your earlier share didn’t finish, so it was cancelled. Share again to share it.',
+  /** Rule U: the share couldn't be read or confirmed gone; nothing stopped. */
+  deleteAnyway: 'Delete anyway',
+  archiveAnyway: 'Archive anyway',
+  deleteAnywayForgets:
+    'Delete anyway forgets this share on this computer. Anyone it was shared with may keep it.',
+  archiveAnywayForgets:
+    'Archive anyway forgets this share on this computer. Anyone it was shared with may keep it.',
+  loading: 'Checking what this Bot shares…',
+} as const;
+
+/** The shared Bot preview (CAN-9526): web page, install modal, share dialog. */
+export const SHARED_BOT_PREVIEW_COPY = {
+  byAuthor: (username: string): string => `by @${username}`,
+  showDetails: 'Show details',
+  instructions: 'Instructions',
+  instructionsEmpty: 'No instructions.',
+  needs: 'Needs',
+  needsNothing: 'No plugins or skills.',
+  needKind: { skill: 'Skill', plugin: 'Plugin' },
+  routines: 'Routines',
+  // Adding a shared Bot doesn't add its routines yet (CAN-9833).
+  routinesNotAdded: 'Routines aren’t added with the Bot yet.',
+  neverIncluded: 'Never included',
 } as const;

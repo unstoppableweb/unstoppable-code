@@ -27,6 +27,7 @@ import type { PlanModeHintRecord } from '../onboarding';
 import type { OnboardingTipDismissals } from '../onboarding-tips';
 import type { GitHubStarPromptRecord } from '../onboarding/github-star-prompt';
 import type { PlanDetectionRule } from '../plan-detection';
+import type { SendWhileRunning } from '../remote-control/shell/input-delivery';
 import type { ProfileRoleId } from '../plugin-catalog';
 import type { ChatTabPluginSelections } from '../plugins/selections';
 import type { ReferenceEnrichmentMode } from '../reference-previews';
@@ -1337,6 +1338,15 @@ export interface PreferencesData extends TerminalDrawerPreferences {
    * `compact`, anything else as the default `recent`.
    */
   chatDetail?: ChatDetail;
+  /**
+   * Settings → Chat → "When a turn is running" (CAN-7351): whether a message
+   * sent while a turn runs steers it or waits in the queue, for every chat on
+   * this computer. Unset until the person picks one; read it through
+   * `resolveSendWhileRunningPreference`, which then follows the Labs "Steer
+   * by default" experiment. Normalization drops anything but `steer` or
+   * `queue`.
+   */
+  sendWhileRunning?: SendWhileRunning;
   windowBounds: WindowBounds | null;
   windowMaximized: boolean;
   windowFullScreen: boolean;

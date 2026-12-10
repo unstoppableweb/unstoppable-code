@@ -18,7 +18,7 @@ draft: false
 
 Most of Unstoppable Code works well with its defaults. A few settings shape every task you run, so it's worth checking them once, early. This article points out those settings and where to find them.
 
-Open **Settings** with the gear beside your name at the bottom of the sidebar, or press ⌘, (Ctrl+, on Windows). The settings pages are grouped under **Personal**, **Agents**, **Integrations**, **Workflow**, and **Advanced**.
+Open **Settings** with the gear beside your name at the bottom of the sidebar, or press ⌘, (Ctrl+, on Windows). The pages start with your organization's, then come **You**, **Agents**, **Tools**, **App**, and **System**.
 
 ## Accounts and models
 
@@ -54,7 +54,7 @@ Each project can choose the first tab that opens in each new worktree. In the si
 
 ## Labs
 
-**Labs**, in the **Advanced** group, lists experimental features and extra pages. They stay off until you turn them on.
+**Labs**, in the **System** group, lists experimental features and extra pages. They stay off until you turn them on.
 
 ## Next steps
 

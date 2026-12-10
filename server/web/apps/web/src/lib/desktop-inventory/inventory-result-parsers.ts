@@ -249,10 +249,29 @@ export function parseMarketplacesListResult(
   if (!isRecord(value) || !isArray(value.marketplaces, isMarketplaceRow)) {
     return null;
   }
+  const truncated = value.truncated === true;
   return {
-    marketplaces: value.marketplaces,
+    // A truncated list may have left out the marketplaces whose plugins link
+    // a copy too, so none of its companion links is read (CAN-9832): each
+    // copy then lists as its own entry. The keys themselves are read at use
+    // (`readCompanionLinkKeys`).
+    marketplaces: truncated
+      ? value.marketplaces.map(withoutCompanionKeys)
+      : value.marketplaces,
     lastRefreshed: isString(value.lastRefreshed) ? value.lastRefreshed : '',
-    ...(value.truncated === true ? { truncated: true } : {}),
+    ...(truncated ? { truncated: true } : {}),
+  };
+}
+
+function withoutCompanionKeys(
+  row: RemoteControlMarketplaceRow,
+): RemoteControlMarketplaceRow {
+  return {
+    ...row,
+    plugins: row.plugins.map((plugin) => ({
+      ...plugin,
+      companionKeys: undefined,
+    })),
   };
 }
 

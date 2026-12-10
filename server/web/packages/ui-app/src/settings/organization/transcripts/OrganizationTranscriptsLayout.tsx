@@ -1,7 +1,6 @@
 'use client';
 
 import type { JSX, ReactNode } from 'react';
-import { TabBar } from '@canopy/ui-shared/components';
 import type {
   OrganizationTeamPageData,
   OrganizationTranscriptView,
@@ -10,39 +9,7 @@ import { useSettingsRouter } from '../../host';
 import { TeamPage } from '../team-page';
 import { teamPagePropsFromData } from '../team-page-props';
 import { transcriptsViewHref } from './transcripts-format';
-
-const VIEWS: ReadonlyArray<{
-  readonly key: OrganizationTranscriptView;
-  readonly label: string;
-}> = [
-  { key: 'sessions', label: 'Sessions' },
-  { key: 'exports', label: 'Exports' },
-  { key: 'access', label: 'Access history' },
-];
-
-function TranscriptViewsNav({
-  orgId,
-  view,
-}: {
-  readonly orgId: string;
-  readonly view: OrganizationTranscriptView;
-}): JSX.Element {
-  const router = useSettingsRouter();
-  return (
-    <TabBar
-      items={VIEWS.map((entry) => ({
-        id: entry.key,
-        label: entry.label,
-        dataTestId: `transcripts-views-tab-${entry.key}`,
-      }))}
-      value={view}
-      onChange={(next): void => router.push(transcriptsViewHref(orgId, next))}
-      label="Transcripts views"
-      scrollable
-      dataTestId="transcripts-views-tabs"
-    />
-  );
-}
+import { TranscriptViewFrame } from './transcripts-views-parts';
 
 export interface OrganizationTranscriptsLayoutProps {
   readonly team: OrganizationTeamPageData;
@@ -60,16 +27,22 @@ export function OrganizationTranscriptsLayout({
   view,
   children,
 }: OrganizationTranscriptsLayoutProps): JSX.Element {
+  const router = useSettingsRouter();
+  const orgId = team.detail.id;
   return (
     <TeamPage
-      key={team.detail.id}
+      key={orgId}
       {...teamPagePropsFromData(team)}
       activeTab="transcripts"
       transcriptsContent={
-        <div className="flex flex-col gap-6" data-testid="transcripts-view">
-          <TranscriptViewsNav orgId={team.detail.id} view={view} />
+        <TranscriptViewFrame
+          view={view}
+          onViewChange={(next): void =>
+            router.push(transcriptsViewHref(orgId, next))
+          }
+        >
           {children}
-        </div>
+        </TranscriptViewFrame>
       }
     />
   );

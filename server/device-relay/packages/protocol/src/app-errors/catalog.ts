@@ -120,6 +120,17 @@ export const APP_ERROR_CATALOG = {
     },
     summary: "Remote change to a message this computer's agent sent refused",
   },
+  // Worktree create refusals (CAN-9854): fixed copy that never repeats the
+  // branch or a path. `WorktreeCreationRefusedError` picks the code.
+  'input.worktree_branch_name_invalid': {
+    kind: 'input',
+    recovery: 'fix_first',
+    copy: {
+      title: "Git doesn't accept this branch name.",
+      description: 'Pick another name.',
+    },
+    summary: 'Worktree create refused an invalid branch name',
+  },
   'app.runtime_unreachable': {
     kind: 'defect',
     copy: {
@@ -195,6 +206,19 @@ export const APP_ERROR_CATALOG = {
       description: 'Check your connection, then try again.',
     },
     summary: 'Network unavailable',
+  },
+  // CAN-9084: the local loopback between the harness and the app's gateway
+  // proxy closed mid-stream. Shown on web transcripts too, so the copy names
+  // the computer running the chat, not "this computer".
+  'external.local_connection_interrupted': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: "Couldn't receive the full response.",
+      description:
+        'A proxy, VPN, or security app on the computer running this chat closed the connection. Allow localhost (127.0.0.1) through it.',
+    },
+    summary: 'Local connection to the model gateway interrupted',
   },
   'external.service_unavailable': {
     kind: 'external',
@@ -274,6 +298,33 @@ export const APP_ERROR_CATALOG = {
     },
     summary: 'State changed',
     status: 409,
+  },
+  'external.worktree_branch_name_taken': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: 'This branch name is already taken.',
+      description: 'Pick another name.',
+    },
+    summary: 'Worktree create refused a branch name that already exists',
+  },
+  'external.worktree_branch_in_use': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: 'Another worktree has this branch checked out.',
+      description: 'Pick another branch, or remove that worktree.',
+    },
+    summary: 'Worktree create refused a branch checked out elsewhere',
+  },
+  'external.worktree_branch_not_found': {
+    kind: 'external',
+    recovery: 'fix_first',
+    copy: {
+      title: "Couldn't find the branch or base you picked.",
+      description: 'Check that it still exists, or pick another one.',
+    },
+    summary: 'Worktree create refused a missing branch or base',
   },
   'external.worktree_branch_changed': {
     kind: 'external',

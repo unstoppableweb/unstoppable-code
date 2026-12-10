@@ -83,6 +83,39 @@ interface PendingPublish {
   detail: PublicProfileArtifactDetail | null;
 }
 
+const noop = (): void => undefined;
+
+/**
+ * The box with nothing featured: its action adds the first piece. A sample
+ * (`onAdd` null) carries no test ids, so it is never taken for the real one.
+ */
+function FeaturedWorkEmpty({
+  onAdd,
+}: {
+  readonly onAdd: (() => void) | null;
+}): JSX.Element {
+  return (
+    <div className="py-8">
+      <EmptyState
+        testId={onAdd === null ? undefined : 'featured-work-empty'}
+        art={CardStackIcon}
+        title="No featured work"
+        titleWeight="normal"
+        action={
+          <Button
+            size="compact"
+            onClick={onAdd ?? noop}
+            data-testid={onAdd === null ? undefined : 'featured-work-add'}
+          >
+            <Plus size={14} aria-hidden="true" />
+            Add work
+          </Button>
+        }
+      />
+    </div>
+  );
+}
+
 /**
  * "Featured work" manager (GitHub pinned-items pattern): the page lists only
  * the artifacts currently on the profile — a small, user-curated set — and new
@@ -198,24 +231,15 @@ export function PublishedArtifactsManager(): JSX.Element {
           wrong, the row that adds more leads the list. */}
       <SettingsRowsGroup>
         {published && published.length === 0 && failure === null ? (
-          <div className="py-8">
-            <EmptyState
-              testId="featured-work-empty"
-              art={CardStackIcon}
-              title="No featured work"
-              titleWeight="normal"
-              action={
-                <Button
-                  size="compact"
-                  onClick={() => setPickerOpen(true)}
-                  data-testid="featured-work-add"
-                >
-                  <Plus size={14} aria-hidden="true" />
-                  Add work
-                </Button>
-              }
-            />
-          </div>
+          <FeaturedWorkEmpty onAdd={() => setPickerOpen(true)} />
+        ) : published === null && failure === null ? (
+          // The empty state until the list is read: most profiles feature
+          // nothing.
+          <DelayedLoadingPlaceholder>
+            <Skeleton loading label="Loading featured work">
+              <FeaturedWorkEmpty onAdd={null} />
+            </Skeleton>
+          </DelayedLoadingPlaceholder>
         ) : (
           <SettingsRowsRow
             label="Add work"

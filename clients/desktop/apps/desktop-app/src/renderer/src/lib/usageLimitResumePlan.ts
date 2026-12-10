@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, type RefObject } from 'react';
 import {
   type AgentUsageOverview,
+  type AutomationCreateRequest,
   type ResumeUsageLimitedChatsRequest,
   type ResumeUsageLimitedChatsResponse,
   type UsageLimitedChatTarget,
@@ -19,6 +20,7 @@ import {
   USAGE_RESUME_FRESHNESS_MS,
 } from '@canopy/desktop-shared/lib/usage-limit-resume-outlook';
 import { usageLimitInterruptionEndedByTurn } from '@canopy/desktop-shared/lib/usage-limit-interruption';
+import type { UsageLimitResumePrompt } from '@canopy/execution-engine/lib/usage-limit-resume-prompt';
 
 /**
  * What the usage-limit notice's Resume click does (CAN-7483). It is decided
@@ -29,7 +31,8 @@ import { usageLimitInterruptionEndedByTurn } from '@canopy/desktop-shared/lib/us
  * - `check`: usage isn't known to be clear; schedule a usage check at
  *   `runAt` (the next check, not a promised send).
  * - `schedule`: every blocking window has a known future reset; schedule the
- *   ordinary timed resume at the latest one.
+ *   ordinary timed resume at the latest one, or, in an Orchestrator or Bot
+ *   chat, the usage check at that time (CAN-8505).
  * - `resume`: a fresh read for this interruption shows usage clear; resume
  *   once through the trusted handler, which checks again before it sends.
  */
@@ -170,7 +173,8 @@ export function sameUsageLimitResumeInterruption(
  * A Resume that queues behind a running turn (`queuesBehindTurn`: an
  * Orchestrator or Bot chat outside the terminal interface, CAN-8555) is not
  * stopped by the running turn: it goes on with the interruption the notice
- * showed, which main checks again before it starts or queues the send. Only
+ * showed, which main checks again before it starts or queues the send, or
+ * binds to its own record when it creates the usage check (CAN-8505). Only
  * a notice that showed none (its record not read yet) stays busy, since main
  * resumes these chats only by their interruption.
  *
@@ -299,13 +303,16 @@ export type UsageLimitResumeClickReply =
  * develop's behavior: `explain` is unreadable, every other plan resumes or
  * schedules.
  *
- * An Orchestrator or Bot chat resumes only at once (CAN-8555; CAN-8505 adds
- * the resume after the reset). A `resume` plan, a fresh read showing usage
- * clear, goes on to the send, which starts now or queues behind a running
- * turn (see {@link sendUsageLimitResume}). Any other plan sends and schedules
- * nothing, and its reply states only what the app confirmed:
+ * An Orchestrator or Bot chat outside the terminal interface goes on for every
+ * plan but `explain`: a `resume` plan, a fresh read showing usage clear, to
+ * the send, which starts now or queues behind a running turn (CAN-8555, see
+ * {@link sendUsageLimitResume}); a `check` or `schedule` plan to the usage
+ * check bound to the interruption, which main resumes once usage is clear
+ * (CAN-8505, see {@link usageLimitResumeScheduleRequest}). Otherwise it sends
+ * and schedules nothing, and its reply states only what the app confirmed:
  * - `reset_passed` ("has reset") for `resume` in a terminal-interface chat,
- *   which takes its prompt in the terminal, so main refuses its resume;
+ *   which takes its prompt in the terminal, so main refuses its resume and
+ *   its usage check alike;
  * - `reset_ahead` ("resets at <time>") only for a known reset still after
  *   `now`: the read's reset for `schedule`, otherwise the notice's reset;
  * - `reset_unconfirmed` for everything else: a failed read or refresh, a
@@ -323,11 +330,72 @@ export function usageLimitResumeClickReply(
   }
   if (plan.kind === 'resume')
     return resumeNeedsSend ? { kind: 'reset_passed' } : undefined;
+  if (plan.kind !== 'explain' && !resumeNeedsSend) return undefined;
   const resetAt =
     plan.kind === 'schedule' ? Date.parse(plan.runAt) : bannerResetAt;
   return resetAt !== undefined && Number.isFinite(resetAt) && resetAt > now
     ? { kind: 'reset_ahead', resetAt }
     : { kind: 'reset_unconfirmed' };
+}
+
+/**
+ * The schedule a Resume click creates for a `check` or `schedule` plan
+ * (CAN-7483, CAN-8505), at the plan's time. A `check` plan creates the usage
+ * check bound to the interruption, which runs once usage reads clear; a
+ * `schedule` plan creates the ordinary timed resume at the known reset,
+ * except in an Orchestrator or Bot chat, which resumes only through that
+ * usage check (main refuses a timed resume for these chats). Main binds the
+ * check to its own record of the interruption, refuses one that no longer
+ * matches it, and returns an existing check for the same interruption
+ * instead of a second one. Main derives a usage check's prompt from the
+ * transcript when it runs; `prompt` is what a timed resume sends.
+ */
+export function usageLimitResumeScheduleRequest(input: {
+  readonly target: UsageLimitedChatTarget;
+  readonly plan: Extract<UsageLimitResumePlan, { kind: 'check' | 'schedule' }>;
+  /** The interruption the click read; a plan other than `explain` has one. */
+  readonly interruption: UsageLimitResumeInterruption;
+  readonly providerName: string;
+  readonly prompt: UsageLimitResumePrompt;
+  readonly displayFields: {
+    readonly workspaceName?: string;
+    readonly worktreeName?: string;
+    readonly chatTitle?: string;
+  };
+}): AutomationCreateRequest {
+  const { target, plan, interruption, providerName, prompt } = input;
+  const gated = plan.kind === 'check' || isBotProjectId(target.projectId);
+  return {
+    name: gated
+      ? `Resume chat when ${providerName} is back`
+      : `Resume chat after ${providerName} usage reset`,
+    schedule: { kind: 'one_time', runAt: plan.runAt, timezone: 'local' },
+    action: {
+      type: 'worktree_session_prompt',
+      workspaceId: target.projectId,
+      worktreeId: target.worktreeId,
+      chatId: target.chatId,
+      prompt: prompt.text,
+      ...(prompt.fileReferences?.length
+        ? { fileReferences: prompt.fileReferences }
+        : {}),
+      ...(prompt.attachmentPaths?.length
+        ? { attachmentPaths: prompt.attachmentPaths }
+        : {}),
+      ...(prompt.attachmentPromptContexts?.length
+        ? { attachmentPromptContexts: prompt.attachmentPromptContexts }
+        : {}),
+      inputMode: prompt.inputMode ?? 'typed',
+      purpose: 'usage_limit_resume',
+      ...(gated
+        ? {
+            resumeWhen: 'provider_usage_clear' as const,
+            usageResumeInterruption: interruption,
+          }
+        : {}),
+      ...input.displayFields,
+    },
+  };
 }
 
 /** What a Resume click's send ended with, and what the composer says. */

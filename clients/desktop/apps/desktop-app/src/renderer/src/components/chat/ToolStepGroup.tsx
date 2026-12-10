@@ -98,6 +98,7 @@ export const CleanToolStepGroup = memo(function CleanToolStepGroup({
   live,
   workingLabel,
   forceExpanded = false,
+  forceExpandedFor,
   openRequest,
   isCodeReviewChat,
   liveSteps,
@@ -130,6 +131,8 @@ export const CleanToolStepGroup = memo(function CleanToolStepGroup({
   /** Replaces "Thinking" while the turn waits on something else. */
   workingLabel?: string;
   forceExpanded?: boolean;
+  /** Which hit forced the group open; see `ChatToolStepGroup`. */
+  forceExpandedFor?: string;
   /** Opens the line as saved state once per new object (a call reveal). */
   openRequest?: object;
   isCodeReviewChat?: boolean;
@@ -190,6 +193,7 @@ export const CleanToolStepGroup = memo(function CleanToolStepGroup({
       interruptedCount={done?.interrupted ?? 0}
       icon={done?.firstKind ? stepKindIcon(done.firstKind) : undefined}
       forceExpanded={forceExpanded}
+      forceExpandedFor={forceExpandedFor}
       openRequest={openRequest}
       liveSteps={liveSteps}
       hiddenSteps={hiddenSteps}

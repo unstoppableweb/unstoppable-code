@@ -1,18 +1,20 @@
 import type { JSX } from 'react';
-import { ThinkingSpinner } from '../../primitives/ThinkingSpinner';
+import { StepRow } from './StepRow';
+import { getToolFamilyIcon } from './tool-display-info';
 
 /**
  * The agent's question is on its way: an answer was given or the question
- * hasn't reached the composer yet. One line, as wide as its text.
+ * hasn't reached the composer yet. A running step row, like any other step.
  */
 export function AskUserQuestionPreparingRow(): JSX.Element {
+  const QuestionIcon = getToolFamilyIcon('ask-user');
   return (
-    <div
-      className="flex items-center gap-1.5 py-1 text-xs fg-secondary"
-      data-testid="ask-user-question-preparing"
-    >
-      <ThinkingSpinner tone="accent" />
-      <span>Preparing question…</span>
-    </div>
+    <StepRow
+      step
+      icon={<QuestionIcon />}
+      label="Preparing question…"
+      running
+      dataTestId="ask-user-question-preparing"
+    />
   );
 }

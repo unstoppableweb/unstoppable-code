@@ -9,6 +9,7 @@ import {
 import type { WorkflowWebhookRecentRun } from '@canopy/protocol/settings/account-workflow-webhooks';
 import { MessageWebhooks } from './WebhookMessagingApp';
 import { WorkflowWebhooks } from './WorkflowWebhooks';
+import { WebhookRowsSkeleton } from './webhooks-skeleton';
 import { WEBHOOKS_SECTION_TITLE } from './workflow-webhook-copy';
 
 export interface WebhooksSectionProps {
@@ -52,10 +53,10 @@ export function WebhooksSection({
                 dataTestId="webhooks-section"
               >
                 {loading && !message.offered ? (
+                  // Workflow webhooks may turn out not to be offered, so
+                  // their row is a sample until the read answers.
                   <DelayedLoadingPlaceholder>
-                    <span data-testid="webhooks-loading">
-                      Loading webhooks…
-                    </span>
+                    <WebhookRowsSkeleton kinds={['workflow']} />
                   </DelayedLoadingPlaceholder>
                 ) : (
                   <SettingsRowsGroup dataTestId="webhooks-group">

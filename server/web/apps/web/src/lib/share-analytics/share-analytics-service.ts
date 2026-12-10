@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { safeErrorMeta } from '@canopy/backend-logging';
 import { loggerFor } from '@/lib/logger';
 import { prisma } from '@/lib/prisma';
 import {
@@ -142,8 +144,20 @@ export async function recordShareEvent(
     await prisma.shareEvent.create({ data: input });
     await bumpPublicShareCounter(input);
   } catch (error) {
-    // Input carries only ids/enums (see the ShareEvent privacy invariant), so
-    // spreading it into the log cannot leak content or PII.
-    logger.error('Failed to record share event', { error, ...input });
+    // The external id is a bearer secret for some kinds: a public Bot's id is
+    // its redeemable "Anyone with the link" path segment, and other public
+    // share links carry their entity's id the same way. Log only a short,
+    // non-reversible hash of it, and only message-free error fields: a Prisma
+    // or driver message can echo the query arguments, the id included.
+    const { entityExternalId, ...fields } = input;
+    logger.error('Failed to record share event', {
+      ...safeErrorMeta(error),
+      ...fields,
+      entityExternalIdHash: shortHash(entityExternalId),
+    });
   }
+}
+
+function shortHash(value: string): string {
+  return createHash('sha256').update(value).digest('hex').slice(0, 12);
 }

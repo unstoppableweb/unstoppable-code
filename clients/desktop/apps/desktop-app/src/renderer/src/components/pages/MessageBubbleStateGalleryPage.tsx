@@ -15,13 +15,20 @@ import {
   GALLERY_FIXED_NOW,
   QUEUED_BUBBLE_STATES,
   RECURRING_NOTICE_STATES,
+  STEER_DELIVERY_STATES,
   USER_BUBBLE_STATES,
   messageSectionSlug,
   type MessageGalleryState,
   type QueuedGalleryState,
   type RecurringNoticeGalleryState,
+  type SteerDeliveryGalleryState,
 } from './messageBubbleStateGalleryData';
-import { Stack, Heading, Surface } from '@canopy/ui-shared/components';
+import {
+  Stack,
+  Heading,
+  InputDeliveryList,
+  Surface,
+} from '@canopy/ui-shared/components';
 
 /**
  * Dev-only reference page rendering the real chat message components
@@ -115,6 +122,28 @@ function QueuedStateRow({ state }: QueuedStateRowProps): JSX.Element {
         canForce={state.canForce}
         scheduled={scheduled}
       />
+    </Stack>
+  );
+}
+
+interface SteerDeliveryRowProps {
+  state: SteerDeliveryGalleryState;
+}
+
+function SteerDeliveryRow({ state }: SteerDeliveryRowProps): JSX.Element {
+  return (
+    <Stack
+      data-testid={`bubble-gallery-row-${state.id}`}
+      gap="inline"
+      className="min-w-0"
+    >
+      <div className="flex flex-col gap-0">
+        <p className="text-xs font-medium fg-primary">{state.title}</p>
+        <p className="mt-0.5 text-xs leading-relaxed fg-secondary">
+          {state.description}
+        </p>
+      </div>
+      <InputDeliveryList rows={[state.row]} onAction={noopAsync} />
     </Stack>
   );
 }
@@ -255,6 +284,15 @@ function MessageBubbleStateGalleryContent(): JSX.Element {
           >
             {QUEUED_BUBBLE_STATES.map((state) => (
               <QueuedStateRow key={state.id} state={state} />
+            ))}
+          </GallerySection>
+
+          <GallerySection
+            title="Steer deliveries"
+            description="A message sent into a running turn, rendered by the shared InputDeliveryList (packages/ui-shared) that the desktop chat and the web Portal both mount."
+          >
+            {STEER_DELIVERY_STATES.map((state) => (
+              <SteerDeliveryRow key={state.id} state={state} />
             ))}
           </GallerySection>
 

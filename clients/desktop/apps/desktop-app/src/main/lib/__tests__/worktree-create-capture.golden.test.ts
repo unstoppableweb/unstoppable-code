@@ -140,6 +140,8 @@ import {
 } from '../../canopy-runtime/desktop-runtime';
 import { registerWorktreeHandlers } from '../../ipc/worktrees';
 import { registerWorkspaceHandlers } from '../../ipc/workspaces';
+import { IpcAppErrorRejection } from '@canopy/protocol/app-errors/ipc-rejection';
+import { isRecord } from '../type-guards';
 import {
   dispatchAdvisorWorktreeAction,
   type AdvisorWorktreeActionCall,
@@ -1853,6 +1855,81 @@ describe('worktree create capture (CAN-4097 L5-0, real git and fs)', () => {
             },
           },
         ]);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      'IPC create refusals reach the window as readable copy, not a defect, and save no row (CAN-9854)',
+      async () => {
+        const held = idOf(
+          await invokeIpcCreate({ projectId: SINGLE, branchName: 'cap/held' }),
+        );
+        await settleDetachedWork();
+        const presented = async (
+          request: Record<string, unknown>,
+        ): Promise<{ appError: Record<string, unknown> }> => {
+          const thrown = await invokeIpcCreate({
+            projectId: SINGLE,
+            ...request,
+          }).then(
+            () => {
+              throw new Error('Expected the create to be refused');
+            },
+            (error: unknown) => error,
+          );
+          // The registered handler rejects as the window reads it.
+          if (!(thrown instanceof IpcAppErrorRejection))
+            throw new Error('Expected an IPC app error rejection');
+          expect(thrown.cause).toBeInstanceOf(WorktreeCreationRefusedError);
+          const wire: unknown = JSON.parse(thrown.message);
+          if (!isRecord(wire) || !isRecord(wire.appError))
+            throw new Error('Expected an app error on the rejection');
+          return { appError: wire.appError };
+        };
+        // A new branch whose name is taken, and an existing branch another
+        // worktree has checked out (CAN-9852's refusal).
+        expect(await presented({ branchName: 'cap/held' })).toMatchObject({
+          appError: {
+            code: 'external.worktree_branch_name_taken',
+            kind: 'external',
+            copy: {
+              title: 'This branch name is already taken.',
+              description: 'Pick another name.',
+            },
+          },
+        });
+        const checkedOut = await presented({ existingBranch: 'cap/held' });
+        expect(checkedOut).toMatchObject({
+          appError: {
+            code: 'external.worktree_branch_in_use',
+            kind: 'external',
+            copy: {
+              title: 'Another worktree has this branch checked out.',
+              description: 'Pick another branch, or remove that worktree.',
+            },
+          },
+        });
+        expect(await presented({ existingBranch: 'cap/gone' })).toMatchObject({
+          appError: {
+            code: 'external.worktree_branch_not_found',
+            kind: 'external',
+          },
+        });
+        expect(await presented({ branchName: 'cap/bad..name' })).toMatchObject({
+          appError: {
+            code: 'input.worktree_branch_name_invalid',
+            kind: 'input',
+          },
+        });
+        // The copy repeats neither the branch nor the checkout path the
+        // refusal's own message names.
+        expect(JSON.stringify(checkedOut.appError.copy)).not.toMatch(
+          /cap\/held|\//,
+        );
+        expect(
+          (await readWorkspaceWorktrees(SINGLE)).map((row) => row.uuid),
+        ).toEqual([held]);
       },
       TEST_TIMEOUT_MS,
     );

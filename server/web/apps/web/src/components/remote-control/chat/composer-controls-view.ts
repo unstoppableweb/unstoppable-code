@@ -2,6 +2,7 @@ import { resolveModelSelectionMetadata } from '@canopy/protocol/models';
 import type {
   RemoteControlChatProviderAvailability,
   RemoteControlChatTabPluginSelections,
+  SendWhileRunning,
 } from '@canopy/protocol/remote-control/shell';
 import {
   getModelCatalogProviderLabel,
@@ -19,6 +20,7 @@ import {
   offersThinkingLevelChoice,
   thinkingLevelLabel,
   defaultChatPlaceholder,
+  runningTurnPlaceholder,
   type ChatThinkingProviderHint,
 } from '@canopy/ui-shared/lib';
 
@@ -95,6 +97,11 @@ export interface ComposerModelView {
 export interface ComposerPlaceholderInput {
   readonly queuedWhileReconnecting: boolean;
   readonly planMode: boolean;
+  /**
+   * What a send does while a turn runs (steer or queue); undefined while no
+   * turn runs.
+   */
+  readonly runningTurn: SendWhileRunning | undefined;
   readonly placeholderOverride: string | undefined;
   readonly commandsAvailable: boolean;
   readonly fileMentionsAvailable: boolean;
@@ -283,9 +290,10 @@ export function resolveComposerModelView(
 }
 
 /**
- * The idle placeholder sits below the two state placeholders: a host's copy
- * must never mask "your message will queue" or the plan-mode prompt, both of
- * which describe what the next Enter actually does.
+ * The idle placeholder sits below the state placeholders: a host's copy must
+ * never mask "your message will queue", the plan-mode prompt or what a send
+ * does while a turn runs, which all describe what the next Enter actually
+ * does.
  */
 export function resolveComposerPlaceholder(
   input: ComposerPlaceholderInput,
@@ -294,12 +302,14 @@ export function resolveComposerPlaceholder(
     ? 'Reconnecting — your message will queue'
     : input.planMode
       ? 'Plan mode: describe what you want planned'
-      : (input.placeholderOverride ??
-        defaultChatPlaceholder(
-          input.commandsAvailable,
-          input.fileMentionsAvailable,
-          input.phone,
-        ));
+      : input.runningTurn !== undefined
+        ? runningTurnPlaceholder(input.runningTurn, input.phone)
+        : (input.placeholderOverride ??
+          defaultChatPlaceholder(
+            input.commandsAvailable,
+            input.fileMentionsAvailable,
+            input.phone,
+          ));
 }
 
 export function resolveComposerControlsView(

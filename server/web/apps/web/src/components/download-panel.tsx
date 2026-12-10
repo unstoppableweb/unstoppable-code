@@ -5,7 +5,6 @@ import {
   Stack,
   ErrorBanner,
   Surface,
-  TextLink,
   Button,
 } from '@canopy/ui-shared/components';
 import { Terminal } from '@canopy/ui-shared/icons/AppIcons';
@@ -115,22 +114,22 @@ export function LinuxDownloadLinks({
   return (
     <div className="inline-flex flex-wrap items-center gap-x-3 gap-y-1">
       {platform.checksumsUrl && (
-        <TextLink
+        <a
           href={platform.checksumsUrl}
-          variant="quiet-underlined"
+          className="focus-ring text-xs fg-secondary underline underline-offset-4 transition-colors hover:fg-primary"
           target="_self"
         >
           Checksums
-        </TextLink>
+        </a>
       )}
       {platform.cliArchiveUrl && (
-        <TextLink
+        <a
           href={platform.cliArchiveUrl}
-          variant="quiet-underlined"
+          className="focus-ring text-xs fg-secondary underline underline-offset-4 transition-colors hover:fg-primary"
           target="_self"
         >
           Command-line tool
-        </TextLink>
+        </a>
       )}
     </div>
   );

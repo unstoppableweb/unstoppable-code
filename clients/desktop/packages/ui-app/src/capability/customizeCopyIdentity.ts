@@ -1,5 +1,4 @@
 import { useMemo } from 'react';
-import { useCustomizeDiscoveryEnabled } from './CustomizeDiscoveryProvider';
 import { customizePublisherLogoKey } from '@canopy/ui-shared/components';
 import { entryIsBuiltIn, type UnifiedPluginEntry } from '@canopy/ui-shared/lib';
 import { curatedLogoKey } from '@canopy/ui-shared/lib/curated-logo-key';
@@ -225,15 +224,11 @@ export function marketplacePluginTileListing(
 }
 
 /**
- * An entry as New Customize shows it, for surfaces outside the section model
- * (detail pages). With the Labs experiment off it is the entry unchanged.
+ * An entry as Customize shows it, for surfaces outside the section model
+ * (detail pages).
  */
 export function useCustomizeEntryIdentity(
   entry: UnifiedPluginEntry,
 ): UnifiedPluginEntry {
-  const enabled = useCustomizeDiscoveryEnabled();
-  return useMemo(
-    () => (enabled ? customizeDiscoveryIdentity(entry) : entry),
-    [enabled, entry],
-  );
+  return useMemo(() => customizeDiscoveryIdentity(entry), [entry]);
 }

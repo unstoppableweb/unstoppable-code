@@ -15,12 +15,13 @@ import { BotInstructionsChangeError } from '../../bots/instructions-change';
 import { isLocalPersonBotChatTurn } from '../../bots/memory-session';
 import {
   BotProposalError,
+  type BotProposalChangeRequest,
   type BotProposalFailure,
   type BotProposer,
   parseBotProposalChange,
 } from '../../bots/proposal-store';
 import { BotIdSchema } from '@canopy/protocol/canopy-core';
-import type { BotId } from '@canopy/protocol/chat-targets';
+import { botIdForProjectId, type BotId } from '@canopy/protocol/chat-targets';
 import { BOT_INSTRUCTIONS_MAX_LENGTH } from '@canopy/agent-actions/families/bots/actions';
 import { DiscoveryError } from '../errors';
 import type { ProjectDiscoveryCaller } from '../index';
@@ -64,6 +65,32 @@ const PROPOSE_ERRORS: Partial<
   instructions_too_long: {
     code: 'validation_failed',
     message: `Instructions can be at most ${BOT_INSTRUCTIONS_MAX_LENGTH.toLocaleString('en-US')} characters.`,
+  },
+  // CAN-9816: wake checks.
+  unknown_routine: {
+    code: 'not_found',
+    message:
+      'That routine was not found, or it does not run on this computer. Read your routines with automation.list and try again. No proposal was recorded.',
+  },
+  not_own_routine: {
+    code: 'validation_failed',
+    message:
+      "A Bot can propose a wake check only from its own chat, for a routine it made or that runs it. This routine isn't this Bot's. No proposal was recorded.",
+  },
+  wake_check_secret: {
+    code: 'validation_failed',
+    message:
+      'The wake check holds what looks like a secret (a token, key or password), in some quoting. Reference it as an environment variable ($NAME), or call a script file that reads it. No proposal was recorded.',
+  },
+  wake_check_invisible: {
+    code: 'validation_failed',
+    message:
+      'The wake check holds invisible or text-direction characters, so the person would not see the command that runs. Send it as plain visible text. No proposal was recorded.',
+  },
+  wake_check_unchanged: {
+    code: 'validation_failed',
+    message:
+      'The routine already has that wake check (or has none to remove). No proposal was recorded.',
   },
 };
 
@@ -207,8 +234,25 @@ export async function dispatchBotProposeAction(
         context,
       );
   }
-  // The action takes any opaque Bot ID; one the registry can't hold is unknown.
-  const change = parseBotProposalChange(fields);
+  let change: BotProposalChangeRequest | null;
+  if (fields.kind === 'wake_check') {
+    // CAN-9816: the Bot is the calling chat's own, never the payload's.
+    const botId = botIdForProjectId(context.chat.projectId);
+    if (botId === null)
+      return failure(
+        'unsupported_action',
+        "Only a Bot's own chat can propose a wake check, for a routine that Bot owns.",
+      );
+    change = {
+      kind: 'wake_check',
+      botId,
+      automationId: fields.automationId,
+      ifCommand: fields.ifCommand,
+    };
+  } else {
+    // The action takes any opaque Bot ID; one the registry can't hold is unknown.
+    change = parseBotProposalChange(fields);
+  }
   if (change === null) return failure('unknown_bot', 'Bot was not found.');
   try {
     const { getBotProposalService } = await import('../../bots/proposals-host');

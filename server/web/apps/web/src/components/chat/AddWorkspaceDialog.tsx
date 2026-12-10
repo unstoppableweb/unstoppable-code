@@ -1152,9 +1152,7 @@ function AddWorkspaceDialogBody({
       </FormField>
       {selected.id === 'cloud' ? (
         // Selected state uses `inset-ring-*`, not a `border-<color>`
-        // utility: an unlayered `* { border-color: var(--line-base) }` in
-        // `canopy-tokens.css` makes every border-color utility inert
-        // (CAN-2734).
+        // utility, so the selection edge adds no layout box.
         <div
           className="flex flex-col gap-1.5"
           data-testid="chat-add-workspace-blueprints"

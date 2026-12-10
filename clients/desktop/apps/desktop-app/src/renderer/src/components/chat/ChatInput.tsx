@@ -668,6 +668,14 @@ import {
 import { readTryItDraft, saveTryItDraft } from '@/lib/tryItDraftStorage';
 import { installChatDraftQuitFlush } from '@/lib/chatDraftStorage';
 import {
+  receiveChatDraftTexts,
+  saveInsertedDraftText,
+  useWaitingChatDrafts,
+} from '@/lib/chatDraftInbox';
+import {
+  DRAFT_HANDOFF_WAITING_MESSAGE,
+  DRAFT_HANDOFF_WAITING_RETRY,
+  DRAFT_HANDOFF_WAITING_TITLE,
   DRAFT_NOTICE_DISMISS_LABEL,
   DRAFT_RESTORE_FAILED_MESSAGE,
   DRAFT_RESTORE_FAILED_TITLE,
@@ -692,6 +700,7 @@ import {
   NoticeButton,
   StuckAgentNotice,
   CatchingUpNotice,
+  SettingsNextTurnNotice,
   ConfirmDialog,
   ThinkingLevelPanelPicker,
   offersThinkingLevelChoice,
@@ -703,6 +712,7 @@ import {
   buildQuestionReadyChip,
   ComposerSendButton,
   defaultChatPlaceholder,
+  runningTurnPlaceholder,
   planCopyStateFromMarkdown,
   type PlanCopyState,
 } from '@canopy/ui-shared';
@@ -726,7 +736,15 @@ import {
   type ContinuableTabLike,
 } from '@/lib/chatProviderLock';
 import { isContinuableHarnessPair } from '@canopy/desktop-shared/lib/chat-continuation';
-import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
+import {
+  BOTS_EXPERIMENT_ID,
+  STEER_BY_DEFAULT_EXPERIMENT,
+} from '@canopy/protocol/experiments';
+import {
+  composerSteerIntent,
+  decideDesktopRunningTurnSend,
+  useRunningTurnSendChoice,
+} from '@/stores/chat/running-turn-send';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import { nextMsgId } from '@/stores/chat/ids';
 import { ChatStateNotices } from './ChatStateNotices';
@@ -771,6 +789,7 @@ import {
   readUsageLimitResumeInterruption,
   readUsageLimitResumeRecord,
   usageLimitResumeClickReply,
+  usageLimitResumeScheduleRequest,
   isSameUsageLimitClickDecision,
   useUsageLimitClickMount,
   isSameUsageLimitNotice,
@@ -1397,6 +1416,9 @@ function ChatInputContent({
   const draftSaveFailed = useChatStore(
     (s) => tabId !== undefined && s.tabDraftSaveFailure === tabId,
   );
+  const draftHandoffWaiting = useWaitingChatDrafts(
+    (s) => tabId !== undefined && s.chatIds.includes(tabId),
+  );
   const cancelSession = useChatStore((s) => s.cancelSession);
   const resumeStoppedTurn = useChatStore((s) => s.resumeStoppedTurn);
   // Escape-to-cancel confirmation (ECW-8986): the arming hook may live in a
@@ -1659,6 +1681,27 @@ function ChatInputContent({
         return;
       }
 
+      // A handoff (CAN-9556 Rules D2, D3): merged into the draft this
+      // composer would save, its stash while it shows a recalled message,
+      // and stored before it is acknowledged. One that doesn't fit, or isn't
+      // stored, leaves the composer and the stored draft as they were.
+      if (detail.persist === true && tabId) {
+        const next = saveInsertedDraftText(
+          tabId,
+          getDraftForSave(tabId, editor.children),
+          text,
+        );
+        if (next === null) {
+          detail.markFailed?.(new Error('The draft was not stored.'));
+          return;
+        }
+        messageHistoryNavigationRef.current = null;
+        restoreEditorContent(editor, next);
+        setValue([...editor.children]);
+        detail.markHandled?.();
+        if (composerVisible) focusEditor(editor);
+        return;
+      }
       if (detail.stagingId && tabId) {
         if (readTryItDraft(tabId)?.stagingIds.includes(detail.stagingId)) {
           detail.markHandled?.();
@@ -3669,6 +3712,23 @@ function ChatInputContent({
   );
   const isStreaming =
     (composerTurn.activity !== 'idle' || cloudTurnStarting) && !pendingExit;
+  // Labs "Steer by default" (CAN-7356): the running reply keeps the settings
+  // it started with, so say before sending that a new message will queue.
+  // A paired chat follows its host's Labs choice, so this computer's flag
+  // doesn't speak for it.
+  const steerByDefault = useLabsExperimentEnabled(
+    STEER_BY_DEFAULT_EXPERIMENT.id,
+  );
+  const sessionSettingsChanged = useChatTabRenderState(
+    composerChatTarget,
+    ({ runtime }) =>
+      runtime?.steeringCapabilities?.steerBlockedReason === 'settings_change',
+  );
+  const showSettingsNextTurn =
+    steerByDefault &&
+    isStreaming &&
+    sessionSettingsChanged &&
+    pairedComputerProjectId === undefined;
   // Read again when a secret request appears or settles here, and when a
   // turn ends: a request answered elsewhere (the web) before this window saw
   // it still adds secrets.
@@ -4181,6 +4241,20 @@ function ChatInputContent({
     onSent: handleTerminalCommandSent,
   });
   const isTerminalMode = terminalMode.active;
+  // Whether a send now asks to steer the running turn or waits in the queue
+  // (CAN-7353). Only this composer's own native send carries the request.
+  const runningTurnSendChoice = useRunningTurnSendChoice();
+  const runningTurnSendMode = useChatTabRenderState(
+    composerChatTarget,
+    (entry) =>
+      composerChatTarget === null || onSendMessage || isTerminalMode
+        ? 'queue'
+        : decideDesktopRunningTurnSend(
+            composerChatTarget.projectId,
+            entry,
+            runningTurnSendChoice,
+          ).mode,
+  );
   const terminalCommand = terminalMode.command;
   const composerCommands = useMemo(
     () =>
@@ -6133,7 +6207,8 @@ function ChatInputContent({
     // An Orchestrator or Bot chat's Resume queues behind a running turn
     // (CAN-8555), so a running turn, which hides the record from the read,
     // doesn't stop it: it sends the interruption the notice showed, and main
-    // decides to start, queue or refuse it.
+    // decides to start, queue or refuse it, or creates the usage check bound
+    // to it (CAN-8505).
     const queuesBehindTurn = usageLimitResumeQueuesBehindTurn(
       target,
       clickedOffer,
@@ -6192,12 +6267,12 @@ function ChatInputContent({
           .resetsAt,
         now: Date.now(),
       });
-      // An Orchestrator or Bot chat resumes only at once (CAN-8555): with
-      // usage read clear it goes on to the send below; otherwise Resume
-      // sends and schedules nothing and says only what the app confirmed: a
-      // known reset is still ahead, or it couldn't confirm the reset.
-      // A terminal-interface chat takes its prompt in the terminal, so its
-      // Resume only asks for a message; every other harness sends (CAN-8555).
+      // An Orchestrator or Bot chat goes on to the send below with usage read
+      // clear (CAN-8555), or to its usage check otherwise (CAN-8505). When
+      // usage can't be checked it sends and schedules nothing and says only
+      // what the app confirmed: a known reset is still ahead, or it couldn't
+      // confirm the reset. A terminal-interface chat takes its prompt in the
+      // terminal, so its Resume only asks for a message (CAN-8555).
       const reply = usageLimitResumeClickReply(
         target,
         plan,
@@ -6250,7 +6325,6 @@ function ChatInputContent({
         }
         return;
       }
-      const runAt = plan.runAt;
       // If the last turn was just the user's message hitting the usage limit
       // before the agent did anything, resume by re-sending that message;
       // otherwise fall back to the plain "Continue" nudge.
@@ -6260,44 +6334,20 @@ function ChatInputContent({
         .worktreeChats[
           key
         ]?.tabs.find((candidate) => candidate.id === target.chatId);
-      const resumePrompt = computeUsageLimitResumePrompt(
-        resumeTab?.messages ?? [],
-      );
-      const gated = plan.kind === 'check';
+      if (!interruption) return;
       creating = true;
-      const response = await createAutomationActivity({
-        name: gated
-          ? `Resume chat when ${providerName} is back`
-          : `Resume chat after ${providerName} usage reset`,
-        schedule: { kind: 'one_time', runAt, timezone: 'local' },
-        action: {
-          type: 'worktree_session_prompt',
-          workspaceId: target.projectId,
-          worktreeId: target.worktreeId,
-          chatId: target.chatId,
-          prompt: resumePrompt.text,
-          ...(resumePrompt.fileReferences?.length
-            ? { fileReferences: resumePrompt.fileReferences }
-            : {}),
-          ...(resumePrompt.attachmentPaths?.length
-            ? { attachmentPaths: resumePrompt.attachmentPaths }
-            : {}),
-          ...(resumePrompt.attachmentPromptContexts?.length
-            ? {
-                attachmentPromptContexts: resumePrompt.attachmentPromptContexts,
-              }
-            : {}),
-          inputMode: resumePrompt.inputMode ?? 'typed',
-          purpose: 'usage_limit_resume',
-          ...(gated && interruption
-            ? {
-                resumeWhen: 'provider_usage_clear' as const,
-                usageResumeInterruption: interruption,
-              }
-            : {}),
-          ...buildWorktreeSessionDisplayFields(),
-        },
-      });
+      // An Orchestrator or Bot chat gets the usage check bound to its
+      // interruption, at a known reset too (CAN-8505).
+      const response = await createAutomationActivity(
+        usageLimitResumeScheduleRequest({
+          target,
+          plan,
+          interruption,
+          providerName,
+          prompt: computeUsageLimitResumePrompt(resumeTab?.messages ?? []),
+          displayFields: buildWorktreeSessionDisplayFields(),
+        }),
+      );
       if (!response.ok && stillCurrent()) {
         setScheduleResumeError(USAGE_LIMIT_RESUME_COPY.scheduleFailed);
       }
@@ -7210,6 +7260,15 @@ function ChatInputContent({
       }
     };
 
+    // Only a person's send from this composer asks to steer the running turn
+    // (CAN-7353). Decided here, when Send is pressed and before anything
+    // yields, for the chat the send goes to, so it names the turn the person
+    // saw running. `messaging.ts` drops it if that turn is no longer running.
+    const steerIntent =
+      !onSendMessage && !editingState && !isTerminalMode && attachmentTarget
+        ? composerSteerIntent(useChatStore.getState(), attachmentTarget)
+        : undefined;
+
     const submission = pendingSendRef.current.then(async (): Promise<void> => {
       // A paired send pressed before an account switch or an unpair touches
       // nothing once it is let through (CAN-8042): no draft of the chat as
@@ -7557,6 +7616,7 @@ function ChatInputContent({
                   onQueuedWithoutDispatch: queueNativeSend,
                   onDispatchRejected: rejectNativeDispatch,
                   onPreDispatchRejected: rejectNativePreDispatch,
+                  ...(steerIntent ? { steerIntent } : {}),
                 }
               : {
                   ...(activePlan ? { activePlan } : {}),
@@ -7572,6 +7632,7 @@ function ChatInputContent({
                   onQueuedWithoutDispatch: queueNativeSend,
                   onDispatchRejected: rejectNativeDispatch,
                   onPreDispatchRejected: rejectNativePreDispatch,
+                  ...(steerIntent ? { steerIntent } : {}),
                 },
           );
         } catch (error) {
@@ -8393,19 +8454,22 @@ function ChatInputContent({
     planReady ||
     (showScheduledSendDraft && scheduledSendDraft !== null) ||
     isTerminalMode;
+  // Nothing but the text line (or voice mode's row in its place) fills the
+  // box: no prompt, chips row or attachments.
+  const composerHoldsOneRow =
+    !isEditingQueued &&
+    // A prompt lays out its own rows.
+    !promptOpen &&
+    pendingSelections.length === 0 &&
+    pendingAttachments.length === 0 &&
+    // Catalog selections awaiting setup get their own row above the text.
+    !effectivePluginSelections?.unresolvedCapabilities?.length;
   const composerInline = useOneLineComposer({
     boxRef: dropContainerRef,
     hasDraftText: serializedDraft.text.length > 0,
-    allowed:
-      !isEditingQueued &&
-      // A prompt lays out its own rows.
-      !promptOpen &&
-      // Voice mode's row spans the box and its live words wrap.
-      !voiceModeActive &&
-      pendingSelections.length === 0 &&
-      pendingAttachments.length === 0 &&
-      // Catalog selections awaiting setup get their own row above the text.
-      !effectivePluginSelections?.unresolvedCapabilities?.length,
+    // Voice mode's row spans the box and its live words wrap; the shell
+    // keeps it a pill on its own (`voiceOnly`).
+    allowed: composerHoldsOneRow && !voiceModeActive,
     draftRevision: value,
     minTextWidth: composerHasSideChips
       ? CHAT_COMPOSER_MIN_TEXT_WIDTH_PX
@@ -9155,22 +9219,28 @@ function ChatInputContent({
     expandedComposerEditorContainerClassName(composerDensity);
   const slateContainerClassName = expandedEditorContainerClassName;
 
-  const voiceModeButton =
+  const renderVoiceModeButton = (primary: boolean): JSX.Element | null =>
     voiceMode !== null ? (
       <ComposerVoiceModeButton
         voiceMode={voiceMode}
         disabled={isTerminalMode || sandbox}
+        primary={primary}
       />
     ) : null;
-  // The dictation microphone, then the voice mode button beside it.
-  const renderVoiceButton = (primary: boolean): JSX.Element | null =>
-    voiceAvailable || voiceModeButton !== null ? (
-      <>
-        {renderDictationButton(primary)}
-        {voiceModeButton}
-      </>
+  // The dictation microphone, then the voice mode button beside it. The
+  // microphone is the secondary action: it keeps its place and its quiet
+  // look whether or not there is a draft.
+  const renderVoiceButton = (): JSX.Element | null =>
+    voiceAvailable || voiceMode !== null ? (
+      // No gap inside the pair: two quiet buttons carry their own padding,
+      // so their icons sit as far apart as the second is from the filled
+      // button after it.
+      <div className="flex shrink-0 items-center">
+        {renderDictationButton()}
+        {renderVoiceModeButton(false)}
+      </div>
     ) : null;
-  const renderDictationButton = (primary: boolean): JSX.Element | null =>
+  const renderDictationButton = (): JSX.Element | null =>
     voiceAvailable ? (
       <VoiceInputButton
         state={voice.state}
@@ -9181,7 +9251,6 @@ function ChatInputContent({
         onStop={(): void => void voice.stop()}
         disabled={isTerminalMode || sandbox}
         capsule
-        primary={primary}
         shortcut={DICTATION_SHORTCUT_LABEL}
         preparing={speechModelPrompt.preparing}
       />
@@ -9468,7 +9537,7 @@ function ChatInputContent({
                     : approvalPending
                       ? 'Answer the approval above first'
                       : isStreaming
-                        ? 'Type to queue a follow-up message…'
+                        ? runningTurnPlaceholder(runningTurnSendMode)
                         : isAccountHarness
                           ? 'Send a message'
                           : (promptSuggestion ?? chatPlaceholder)
@@ -9671,10 +9740,10 @@ function ChatInputContent({
         trailingSlot={
           // Editing a queued message, Cancel and Save take send's place,
           // as capsules at send's height. Otherwise (the plan prompt's text
-          // row too) the microphone sits beside the trailing action, and
-          // with an empty draft it takes that place as the primary action
-          // instead of a disabled send. A shell command is typed, not
-          // dictated: no microphone.
+          // row too) the microphone keeps its place beside the trailing
+          // action, and with an empty draft voice mode takes Send's slot,
+          // so nothing moves or changes weight as the person types.
+          // A shell command is typed, not dictated: no microphone.
           isEditingQueued && editingState ? (
             <MessageEditCancelSave
               onCancel={editingState.onCancel}
@@ -9697,7 +9766,7 @@ function ChatInputContent({
             // returns once the question is closed (x or Esc).
             // Until something is answered, Skip takes send's place.
             <>
-              {renderVoiceButton(false)}
+              {renderVoiceButton()}
               {questionPrompt.prompt.skips(serializedDraft.text) &&
               scopeCapabilities.chatQuestionDismiss === true ? (
                 <QuestionSkipButton
@@ -9729,7 +9798,7 @@ function ChatInputContent({
             />
           ) : isStreaming ? (
             <>
-              {renderVoiceButton(false)}
+              {renderVoiceButton()}
               <ComposerSendButton
                 kind="stop"
                 onStop={handleCancelRunningChat}
@@ -9744,13 +9813,21 @@ function ChatInputContent({
                 dataTestId="chat-stop-generation"
               />
             </>
-          ) : voiceAvailable &&
+          ) : voiceMode !== null &&
             !draftHasSendableContent &&
             pendingModelChange === undefined ? (
-            renderVoiceButton(true)
+            // Nothing to send: voice mode is the primary action, in Send's
+            // slot and Send's look. Typing swaps only the icon in that
+            // slot, so nothing beside it moves or changes weight.
+            <>
+              {renderDictationButton()}
+              {renderVoiceModeButton(true)}
+            </>
           ) : (
             <>
-              {renderVoiceButton(false)}
+              {voiceMode !== null
+                ? renderDictationButton()
+                : renderVoiceButton()}
               <ComposerSendButton
                 kind="send"
                 onSend={handleSend}
@@ -10012,6 +10089,24 @@ function ChatInputContent({
             {draftSaveFailedMessage()}
           </Notice>
         ) : null}
+        {!isEditingQueued && draftHandoffWaiting ? (
+          <Notice
+            intent="attention"
+            composerRank="draft-handoff-waiting"
+            data-testid="chat-input-draft-handoff-waiting"
+            title={DRAFT_HANDOFF_WAITING_TITLE}
+            actions={
+              <NoticeButton
+                variant="primary"
+                onClick={(): void => receiveChatDraftTexts()}
+              >
+                {DRAFT_HANDOFF_WAITING_RETRY}
+              </NoticeButton>
+            }
+          >
+            {DRAFT_HANDOFF_WAITING_MESSAGE}
+          </Notice>
+        ) : null}
         {/* A Home first send whose model was refused (CAN-5021). First in
             the stack: it says why the prompt above never sent. Only the
             chat the user is looking at takes focus. */}
@@ -10184,6 +10279,12 @@ function ChatInputContent({
         {!isEditingQueued && catchingUpLag !== null && (
           <ComposerNoticeRank kind="catching-up">
             <CatchingUpNotice lagMs={catchingUpLag.lagMs} />
+          </ComposerNoticeRank>
+        )}
+
+        {!isEditingQueued && showSettingsNextTurn && (
+          <ComposerNoticeRank kind="settings-next-turn">
+            <SettingsNextTurnNotice />
           </ComposerNoticeRank>
         )}
 
@@ -10698,6 +10799,7 @@ function ChatInputContent({
 
       <ChatComposerShell
         shellRef={dropContainerRef}
+        voiceOnly={voiceModeActive && composerHoldsOneRow}
         layout={
           questionPromptOpen
             ? 'question'

@@ -14,7 +14,7 @@
  *   never loads the projects list;
  * - pinned right, as in the cowork top bar: the archived-chats control,
  *   scoped to the active Work Entry's `(app-advisor, entryId)` chat unit, the
- *   "Open in" dropdown and the layout dropdown.
+ *   "Open in" dropdown, the Activity button and the layout dropdown.
  *
  * New Chat lives in the panel tab strip's `+`, matching the worktree and
  * cowork top bars. The frame (fill, divider, 9px right edge) matches the
@@ -30,6 +30,7 @@ import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { OpenDropdown } from '@/components/worktree/OpenDropdown';
 import { ArchivedChatsControl } from '@/components/chat/ArchivedChatsControl';
 import { SaveLayoutDefaultControl } from '@/components/panels/SaveLayoutDefaultControl';
+import { ActivityCardToggle } from '@/components/activity/ActivityCardControl';
 import { shouldReserveSidebarTrafficLightRegion } from '../sidebar-layout';
 import { appAdvisorTitlebarCornerWidthCss } from '@/components/app-advisor/AppAdvisorTitlebarCorner';
 import { localPlatform } from '@/lib/local-platform';
@@ -80,6 +81,10 @@ export const AppAdvisorTopBar = memo(function AppAdvisorTopBar({
             scope={{ projectId: workspaceId, worktreeId: activeWorkEntryId }}
           />
           <OpenDropdown
+            projectId={workspaceId}
+            worktreeId={activeWorkEntryId}
+          />
+          <ActivityCardToggle
             projectId={workspaceId}
             worktreeId={activeWorkEntryId}
           />

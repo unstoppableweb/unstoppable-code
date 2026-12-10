@@ -30,9 +30,12 @@ const DESCRIPTION =
   'When someone shares an artifact with your team or organization.';
 
 export type ArtifactShareEmailState =
-  // The host does not offer the setting, the first read has not answered, or
-  // the setting does not exist for this account: the row renders nothing.
+  // The host does not offer the setting, or it does not exist for this
+  // account: the row renders nothing.
   | { readonly kind: 'hidden' }
+  // The host offers it and the first read has not answered. The row renders
+  // nothing; its section draws a skeleton of it.
+  | { readonly kind: 'loading' }
   // The read failed, so there is no real value to show or write.
   | {
       readonly kind: 'locked';
@@ -56,6 +59,8 @@ export interface ArtifactShareEmailPreferenceController {
   readonly state: ArtifactShareEmailState;
   /** The row renders: the setting is available, or its read failed. */
   readonly shown: boolean;
+  /** The first read has not answered yet. */
+  readonly loading: boolean;
   readonly toggle: (next: boolean) => void;
   readonly retry: () => void;
 }
@@ -64,7 +69,8 @@ export interface ArtifactShareEmailPreferenceController {
  * The account's "Artifacts shared with me" email preference (CAN-8390).
  *
  * Reads nothing unless the host reports `artifactShareEmails`. The row stays
- * hidden while the first read is in flight and when the read answers that
+ * hidden while the first read is in flight (`loading`, for the section's
+ * skeleton) and when the read answers that
  * the setting does not exist for this account (shared artifacts off, signed
  * out, guest, or an older server), so an unreleased feature never flashes.
  * A failed read shows the locked row with Try again and never persists a
@@ -78,9 +84,9 @@ export interface ArtifactShareEmailPreferenceController {
 export function useArtifactShareEmailPreference(): ArtifactShareEmailPreferenceController {
   const client = useCanopyClient();
   const offered = client.capabilities.artifactShareEmails === true;
-  const [state, setState] = useState<ArtifactShareEmailState>({
-    kind: 'hidden',
-  });
+  const [state, setState] = useState<ArtifactShareEmailState>(
+    offered ? { kind: 'loading' } : { kind: 'hidden' },
+  );
   const mounted = useRef(true);
   // Rendered state lags a burst of clicks; this does not.
   const saveInFlight = useRef(false);
@@ -196,12 +202,18 @@ export function useArtifactShareEmailPreference(): ArtifactShareEmailPreferenceC
     }
   }, [load, save, state]);
 
-  return { state, shown: state.kind !== 'hidden', toggle, retry };
+  return {
+    state,
+    shown: state.kind !== 'hidden' && state.kind !== 'loading',
+    loading: state.kind === 'loading',
+    toggle,
+    retry,
+  };
 }
 
 /**
  * One row of the Notifications page's Email box on desktop and web. Renders
- * nothing while {@link useArtifactShareEmailPreference} says it is hidden;
+ * nothing while {@link useArtifactShareEmailPreference} is hidden or loading;
  * the capability and the read result are its only inputs.
  */
 export function ArtifactShareEmailsRow({
@@ -210,7 +222,7 @@ export function ArtifactShareEmailsRow({
   readonly preference: ArtifactShareEmailPreferenceController;
 }): JSX.Element | null {
   const { state, toggle, retry } = preference;
-  if (state.kind === 'hidden') return null;
+  if (state.kind === 'hidden' || state.kind === 'loading') return null;
 
   const error =
     state.kind === 'locked'

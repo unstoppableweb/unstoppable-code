@@ -58,6 +58,14 @@ const REFUSAL_TEXT: Record<BotProposalRefusalReason, string> = {
   chat_archived: 'the chat is archived',
   instructions_changed: "the Bot's instructions changed since it was proposed",
   instructions_too_long: 'the instructions would be too long',
+  unknown_routine: 'the routine was deleted or no longer runs here',
+  not_own_routine: 'the routine no longer belongs to this Bot',
+  routine_changed:
+    'the routine or its wake check changed since it was proposed',
+  wake_check_secret: 'the wake check may hold a secret',
+  wake_check_invisible: 'the wake check holds hidden characters',
+  wake_check_blank: 'the wake check is empty',
+  wake_check_too_long: 'the wake check is too long',
 };
 
 function proposedName(record: BotProposalRecord): string | undefined {
@@ -80,7 +88,9 @@ function visibleText(
       ? `Bot created${suffix}`
       : record.change.kind === 'instructions'
         ? 'Bot instructions changed'
-        : `Bot changes applied${suffix}`;
+        : record.change.kind === 'wake_check'
+          ? 'Wake check applied'
+          : `Bot changes applied${suffix}`;
   if (notice.outcome === 'declined') return `Bot proposal declined${suffix}`;
   return `Bot proposal not applied: ${
     notice.reason === null ? 'it was refused' : REFUSAL_TEXT[notice.reason]

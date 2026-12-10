@@ -73,7 +73,6 @@ import { CURATED_PLUGIN_MARKETPLACE_ID } from '@canopy/protocol/plugins';
 import { curatedMcpDesktopOnly } from '@canopy/protocol/mcp-catalog';
 
 import {
-  customizeDiscoveryTabs,
   customizeTabListsWorkflows,
   DEFAULT_PIPELINE_FILTERS,
   PIPELINE_FILTER_SOURCES,
@@ -94,7 +93,6 @@ import {
   McpAccountControls,
   type CustomizeTabSectionsProps,
   useCustomizeDiscoveryEnabled,
-  useCustomizeDiscoveryFilters,
   type CustomizeInventoryState,
   buildMarketplaceBrowseGroups,
   filterMarketplaceEntries,
@@ -203,16 +201,11 @@ import {
 } from './remote-control-plugins-connect-prompt';
 import { BrandLogo } from '@/components/canopy-logo';
 import { useBrand } from '@/components/brand-provider';
+import { customizeHeaderTabs } from './customize-header-tabs';
+import { useCustomizeAlsoShowLanding } from './customize-also-show-landing';
 import type { MarketplaceCatalogView } from '@/lib/marketplace/catalog-contract';
-import {
-  CUSTOMIZE_ALSO_SHOW_PARAM,
-  marketplaceListPath,
-  parseCustomizeAlsoShow,
-} from '@/lib/marketplace/marketplace-params';
-import {
-  marketplaceTabListsAccountMcp,
-  marketplaceTabPath,
-} from './marketplace-tabs';
+import { marketplacePagerPath } from '@/lib/marketplace/marketplace-params';
+import { marketplaceTabListsAccountMcp } from './marketplace-tabs';
 import type { CuratedPluginEntry } from '@canopy/protocol/plugin-catalog';
 import type { SystemMarketplaceCatalog } from '@/lib/plugin-marketplaces/marketplace-catalog';
 import { isCatalogPluginLogoUrl } from '@/lib/marketplace/catalog-plugin-detail-model';
@@ -1176,17 +1169,22 @@ export function UnifiedMarketplace({
   // New Customize (CAN-6809) shows its own tabs in the header; `tabs` above
   // stays the lists' availability.
   const discoveryEnabled = useCustomizeDiscoveryEnabled();
-  const headerTabs = discoveryEnabled
-    ? customizeDiscoveryTabs(tabs.some((tab) => tab.id === 'agent'))
-    : tabs;
   // A bookmarked tab the account cannot list falls back to All rather than
   // selecting a tab that is not on screen.
   const activeFilter =
     filter !== 'sources' && tabs.some((tab) => tab.id === filter)
       ? filter
       : 'all';
+  const headerTabs = discoveryEnabled
+    ? customizeHeaderTabs(
+        tabs.some((tab) => tab.id === 'agent'),
+        activeFilter,
+      )
+    : tabs;
   const customizeAllSearch =
     discoveryEnabled && activeFilter === 'all' && deferredQuery.trim() !== '';
+  // A pager link keeps the link's own state (`installed`, `section`, …).
+  const pagerParams = new URLSearchParams(navigationQuery);
   // New Customize's All leaves workflows to their own view (CAN-7691), so
   // its list neither pages nor retries the curated workflow catalog.
   const workflowsListed = customizeTabListsWorkflows(
@@ -2366,11 +2364,12 @@ export function UnifiedMarketplace({
               <Link
                 rel="prev"
                 data-testid="plugins-page-prev"
-                href={marketplaceListPath(
+                href={marketplacePagerPath(
                   ui.servedTab,
                   catalog.paging.query,
                   catalog.paging.page - 1,
                   { discover: ui.discover },
+                  pagerParams,
                 )}
                 className="focus-ring rounded-md px-2 py-1 font-medium fg-secondary hover:fg-primary"
               >
@@ -2384,11 +2383,12 @@ export function UnifiedMarketplace({
               <Link
                 rel="next"
                 data-testid="plugins-page-next"
-                href={marketplaceListPath(
+                href={marketplacePagerPath(
                   ui.servedTab,
                   catalog.paging.query,
                   catalog.paging.page + 1,
                   { discover: ui.discover },
+                  pagerParams,
                 )}
                 className="focus-ring rounded-md px-2 py-1 font-medium fg-secondary hover:fg-primary"
               >
@@ -3067,7 +3067,7 @@ function AccountRemoteControlPluginsPage({
       setInstalledStatusFilter(null);
     },
   );
-  useCustomizeAlsoShowLanding(initialFilter, ui.query);
+  useCustomizeAlsoShowLanding(initialFilter);
   const callbackNotice = useMcpCallbackNotice(accountMcpEnabled);
   const page: MarketplacePageContext = {
     viewerId,
@@ -3090,36 +3090,6 @@ function AccountRemoteControlPluginsPage({
       )}
     </MarketplaceUiProvider>
   );
-}
-
-/**
- * New Customize (CAN-6809): an old Collections or Agents link lands here as
- * `?show=…` (see `customizeDiscoveryLegacyRedirect`). Turn that filter
- * on (Only collections, or agents shown), then drop the param so a reload or Back does not repeat it.
- */
-function useCustomizeAlsoShowLanding(
-  filter: RemoteControlPluginsFilter,
-  query: string,
-): void {
-  const router = useRouter();
-  const searchParams = useSearchParams();
-  const discoveryEnabled = useCustomizeDiscoveryEnabled();
-  const { setFilters } = useCustomizeDiscoveryFilters();
-  const alsoShow = discoveryEnabled
-    ? parseCustomizeAlsoShow(searchParams?.get(CUSTOMIZE_ALSO_SHOW_PARAM))
-    : null;
-  // Applied once per landing, even while the search changes under it.
-  const applied = useRef<string | null>(null);
-  useEffect(() => {
-    if (alsoShow === null) {
-      applied.current = null;
-      return;
-    }
-    if (applied.current === alsoShow) return;
-    applied.current = alsoShow;
-    setFilters((current) => ({ ...current, [alsoShow]: true }));
-    router.replace(marketplaceTabPath(filter, query));
-  }, [alsoShow, filter, query, router, setFilters]);
 }
 
 /** The page's title, search and tabs, outside its data regions. */
@@ -3145,8 +3115,9 @@ function MarketplacePageHeader({
   const tabs = useMemo(
     () =>
       discoveryEnabled
-        ? customizeDiscoveryTabs(
+        ? customizeHeaderTabs(
             publicAgents || (sharedAgentsEnabled && !ui.agentsUnavailable),
+            ui.filter,
           )
         : marketplaceTypeTabs({
             agents:
@@ -3160,6 +3131,7 @@ function MarketplacePageHeader({
       sharedAgentsEnabled,
       sourcesAvailable,
       ui.agentsUnavailable,
+      ui.filter,
     ],
   );
   if (page.pipelinesHome)

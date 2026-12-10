@@ -14,6 +14,7 @@ import { PencilIcon } from '../../icons';
 import {
   BUBBLE_SURFACE_CLASS,
   BUBBLE_INFO_SURFACE_CLASS,
+  BUBBLE_MUTED_SURFACE_CLASS,
 } from '../bubble-badge';
 import { Button } from '../../primitives/Button';
 import { CopyButton } from '../../primitives/CopyButton';
@@ -217,8 +218,11 @@ export function MessageEditSurface({
   readonly onEdit?: MessageEditHandler;
   /** Drafts use the shared neutral group; ordinary message bubbles retain their tone. */
   readonly variant?: 'message' | 'draft';
-  /** `bot` tints a message bubble with `botColor`, the sending Bot's color. */
-  readonly tone?: 'default' | 'info' | 'bot';
+  /**
+   * `bot` tints a message bubble with `botColor`, the sending Bot's color.
+   * `muted` is the gray of a message the running turn hasn't taken yet.
+   */
+  readonly tone?: 'default' | 'info' | 'bot' | 'muted';
   /** The sending Bot's identity color, read only by the `bot` tone. */
   readonly botColor?: BotColor | null;
 }): JSX.Element {
@@ -242,7 +246,7 @@ export function MessageEditSurface({
       {...props}
       {...gesture}
       data-bot-tint={botTint ? '' : undefined}
-      className={`relative ${tone === 'info' ? BUBBLE_INFO_SURFACE_CLASS : BUBBLE_SURFACE_CLASS} text-s fg-secondary${botTint ? ' isolate' : ''}`}
+      className={`relative ${tone === 'info' ? BUBBLE_INFO_SURFACE_CLASS : tone === 'muted' ? BUBBLE_MUTED_SURFACE_CLASS : BUBBLE_SURFACE_CLASS} text-s fg-secondary${botTint ? ' isolate' : ''}`}
     >
       {/* A fixed first slot: the tint comes and goes without a remount. */}
       {botTint ? <BotTintLayer color={botTint} /> : null}

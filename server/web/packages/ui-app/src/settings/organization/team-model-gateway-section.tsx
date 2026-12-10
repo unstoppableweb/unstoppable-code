@@ -2,7 +2,6 @@
 import {
   SETTINGS_CARD_CLASS,
   SETTINGS_CARD_GROUP_CLASS,
-  SETTINGS_CARD_SUBTITLE_CLASS,
 } from '@canopy/ui-shared/components/settings/SettingsCard';
 
 import { useEffect, useRef, useState, type JSX } from 'react';
@@ -11,16 +10,10 @@ import {
   GatewayModelList,
 } from '../ai-gateway/gateway-model-list';
 import {
-  Stack,
-  Button,
   DelayedLoadingPlaceholder,
+  Divider,
   ErrorBanner,
-  Skeleton,
-  FormField,
-  SettingsRowsRow,
-  TextInput,
-  ToggleSwitch,
-  Heading,
+  Stack,
 } from '@canopy/ui-shared/components';
 import {
   MODEL_GATEWAY_MAX_MODELS,
@@ -37,11 +30,20 @@ import {
   useSettingsPrivacy,
 } from '../host';
 import { useSettingsErrorCopy, useSettingsLoadFailure } from '../errors';
-import { joinClassNames } from './settings/join-class-names';
 import { getOrganizationConfig, updateModelGatewayConfig } from './team-api';
 import type { SettingsFailure } from '../errors';
-import { Divider, Surface } from '@canopy/ui-shared/components';
 import { Badge } from '@canopy/ui-shared/primitives/Badge';
+import {
+  MODEL_GATEWAY_SUBTITLE,
+  MODEL_GATEWAY_TITLE,
+  ModelGatewaySkeleton,
+} from './team-model-gateway-skeleton';
+import { SettingsCardHeader } from './settings-card-header';
+import {
+  EMPTY_MODEL_GATEWAY,
+  ModelGatewayPanels,
+  type ModelGatewayState,
+} from './team-model-gateway-panels';
 
 interface TeamModelGatewaySectionProps {
   detail: OrganizationDetail;
@@ -79,24 +81,7 @@ export function TeamModelGatewaySection({
 
 const MODEL_GATEWAY_ERROR_SCOPE = 'settings.organization.model-gateway';
 
-/** The gateway fields exactly as the server last confirmed them. */
-interface GatewayState {
-  enabled: boolean;
-  baseUrl: string;
-  models: ModelGatewayModel[];
-  enforced: boolean;
-  promptCachePassthrough: boolean;
-}
-
-const EMPTY_GATEWAY: GatewayState = {
-  enabled: false,
-  baseUrl: '',
-  models: [],
-  enforced: false,
-  promptCachePassthrough: true,
-};
-
-function readGateway(config: OrganizationConfigDetail): GatewayState {
+function readGateway(config: OrganizationConfigDetail): ModelGatewayState {
   return {
     enabled: config.enforceMemberModelGateway,
     baseUrl: config.modelGatewayBaseUrl ?? '',
@@ -115,7 +100,7 @@ function ModelGatewayCard({
   const { maskClassName } = useSettingsPrivacy();
   const orgId = detail.id;
 
-  const [gateway, setGateway] = useState<GatewayState | null>(null);
+  const [gateway, setGateway] = useState<ModelGatewayState | null>(null);
   const [baseUrlDraft, setBaseUrlDraft] = useState('');
   const [loadError, setLoadError] = useState<SettingsFailure | null>(null);
   const [error, setError] = useState<SettingsFailure | null>(null);
@@ -131,10 +116,7 @@ function ModelGatewayCard({
    * let a second edit started mid-flight send the first one's pre-edit value
    * back and silently revert it.
    */
-  const latestRef = useRef<GatewayState>(EMPTY_GATEWAY);
-
-  const canEnableGateway =
-    gateway !== null && gateway.baseUrl.length > 0 && gateway.models.length > 0;
+  const latestRef = useRef<ModelGatewayState>(EMPTY_MODEL_GATEWAY);
 
   useEffect(() => {
     let cancelled = false;
@@ -167,7 +149,7 @@ function ModelGatewayCard({
     setLoadAttempt((attempt) => attempt + 1);
   };
 
-  const save = async (next: GatewayState): Promise<boolean> => {
+  const save = async (next: ModelGatewayState): Promise<boolean> => {
     try {
       setSaving(true);
       setError(null);
@@ -196,8 +178,6 @@ function ModelGatewayCard({
   };
 
   // The catalog is capped, so the form hides rather than fail the save.
-  const onlyRouteLocked =
-    gateway !== null && !gateway.enforced && !gateway.enabled;
   const canAddModel =
     gateway !== null && gateway.models.length < MODEL_GATEWAY_MAX_MODELS;
 
@@ -226,17 +206,11 @@ function ModelGatewayCard({
       className={SETTINGS_CARD_CLASS}
       data-testid="team-model-gateway-section"
     >
-      <div className="flex min-w-0 flex-col gap-1">
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <Heading level={2} variant="section">
-              AI gateway
-            </Heading>
-            <p className={SETTINGS_CARD_SUBTITLE_CLASS}>
-              Specify a custom AI gateway available to your members
-            </p>
-          </div>
-          {gateway?.enabled === true ? (
+      <SettingsCardHeader
+        title={MODEL_GATEWAY_TITLE}
+        subtitle={MODEL_GATEWAY_SUBTITLE}
+        trailing={
+          gateway?.enabled === true ? (
             <Badge
               tone="success"
               className="shrink-0"
@@ -244,9 +218,9 @@ function ModelGatewayCard({
             >
               {gateway.enforced ? 'Only route' : 'Active'}
             </Badge>
-          ) : null}
-        </div>
-      </div>
+          ) : null
+        }
+      />
       <div className={SETTINGS_CARD_GROUP_CLASS}>
         <div className="flex flex-col gap-4">
           {error?.copy || loadError?.copy ? (
@@ -271,174 +245,38 @@ function ModelGatewayCard({
               </DelayedLoadingPlaceholder>
             </div>
           ) : (
-            /*
-             * Three panels, in the order the admin has to think about them:
-             * whether traffic moves at all, where it goes, and what it may
-             * ask for. Everything below the first panel is configuration for
-             * a route that only the first panel can switch on.
-             */
-            <div className="flex flex-col gap-3">
-              <Surface gap="item" variant="subtle" padding="default">
-                <Stack gap="inline">
-                  <SettingsRowsRow
-                    label="Route member traffic through your gateway"
-                    description="Members add their own gateway key in desktop settings."
-                    control={
-                      <ToggleSwitch
-                        label="Route member traffic through your gateway"
-                        checked={gateway.enabled}
-                        disabled={
-                          saving || (!gateway.enabled && !canEnableGateway)
-                        }
-                        dataTestId="enforce-member-model-gateway-checkbox"
-                        onChange={(next) => {
-                          if (!next) {
-                            setError(null);
-                            setConfirmDisable(true);
-                            return;
-                          }
-                          void save({ ...latestRef.current, enabled: true });
-                        }}
-                      />
-                    }
-                  />
-
-                  {!gateway.enabled && !canEnableGateway ? (
-                    <p className="text-xs fg-secondary">
-                      Add a gateway URL and one model to turn this on.
-                    </p>
-                  ) : null}
-                </Stack>
-                <div>
-                  <Divider />
-                  <div
-                    className={`pt-3 ${onlyRouteLocked ? 'opacity-60' : ''}`}
-                  >
-                    <SettingsRowsRow
-                      label="Make this the only route"
-                      description="Members can't use their own provider sign-ins or hosted credits."
-                      control={
-                        <ToggleSwitch
-                          label="Make this the only route"
-                          checked={gateway.enforced}
-                          disabled={saving || onlyRouteLocked}
-                          dataTestId="model-gateway-enforced-checkbox"
-                          onChange={(next) =>
-                            void save({
-                              ...latestRef.current,
-                              enforced: next,
-                            })
-                          }
-                        />
-                      }
-                    />
-                  </div>
-                </div>
-              </Surface>
-
-              <>
-                <Surface gap="item" variant="outline" padding="default">
-                  <FormField
-                    id="model-gateway-base-url"
-                    label="Gateway URL"
-                    description={
-                      <>
-                        The HTTPS base serving{' '}
-                        <code className="font-mono">/v1/messages</code> and{' '}
-                        <code className="font-mono">/v1/responses</code>
-                      </>
-                    }
-                  >
-                    {(control) => (
-                      <div className="flex gap-2">
-                        <div
-                          className={joinClassNames(
-                            'min-w-0 flex-1',
-                            maskClassName,
-                          )}
-                        >
-                          <TextInput
-                            {...control}
-                            density="settings"
-                            mono
-                            type="url"
-                            value={baseUrlDraft}
-                            disabled={saving}
-                            placeholder="https://gateway.example.com"
-                            data-testid="model-gateway-base-url-input"
-                            onChange={(event) =>
-                              setBaseUrlDraft(event.target.value)
-                            }
-                          />
-                        </div>
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="compact"
-                          disabled={saving || !baseUrlChanged}
-                          data-testid="model-gateway-base-url-save"
-                          onClick={() =>
-                            void save({
-                              ...latestRef.current,
-                              baseUrl: trimmedDraft,
-                            })
-                          }
-                        >
-                          Save
-                        </Button>
-                      </div>
-                    )}
-                  </FormField>
-                  <div>
-                    <Divider />
-                    <div className="pt-3">
-                      <SettingsRowsRow
-                        label="Gateway supports prompt caching"
-                        description="Most of the savings come from caching. Turn it off only if your gateway rejects cache markers."
-                        control={
-                          <ToggleSwitch
-                            label="Gateway supports prompt caching"
-                            checked={gateway.promptCachePassthrough}
-                            disabled={saving}
-                            dataTestId="model-gateway-prompt-cache-checkbox"
-                            onChange={(next) =>
-                              void save({
-                                ...latestRef.current,
-                                promptCachePassthrough: next,
-                              })
-                            }
-                          />
-                        }
-                      />
-                    </div>
-                  </div>
-                </Surface>
-
-                <Surface
-                  variant="outline"
-                  data-testid="model-gateway-models-panel"
-                >
-                  <div className="flex items-center justify-between gap-3 px-4 py-3">
-                    <Heading level={3} variant="title">
-                      Models
-                      {gateway.models.length > 0
-                        ? ` (${gateway.models.length})`
-                        : ''}
-                    </Heading>
-                    {canAddModel && !addOpen ? (
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="compact"
-                        disabled={saving}
-                        data-testid="model-gateway-add-model-toggle"
-                        onClick={() => setAddOpen(true)}
-                      >
-                        Add model
-                      </Button>
-                    ) : null}
-                  </div>
-
+            <ModelGatewayPanels
+              gateway={gateway}
+              baseUrlDraft={baseUrlDraft}
+              baseUrlChanged={baseUrlChanged}
+              saving={saving}
+              canAddModel={canAddModel}
+              addOpen={addOpen}
+              privacyMask={maskClassName}
+              onEnabledChange={(next) => {
+                if (!next) {
+                  setError(null);
+                  setConfirmDisable(true);
+                  return;
+                }
+                void save({ ...latestRef.current, enabled: true });
+              }}
+              onEnforcedChange={(next) =>
+                void save({ ...latestRef.current, enforced: next })
+              }
+              onPromptCacheChange={(next) =>
+                void save({
+                  ...latestRef.current,
+                  promptCachePassthrough: next,
+                })
+              }
+              onBaseUrlDraftChange={setBaseUrlDraft}
+              onBaseUrlSave={() =>
+                void save({ ...latestRef.current, baseUrl: trimmedDraft })
+              }
+              onAddOpen={() => setAddOpen(true)}
+              models={
+                <>
                   {gateway.models.length > 0 ? (
                     <GatewayModelList
                       models={gateway.models}
@@ -446,16 +284,6 @@ function ModelGatewayCard({
                       canRemove
                       onRemove={removeModel}
                     />
-                  ) : !addOpen ? (
-                    <div>
-                      <Divider />
-                      <p
-                        className="px-4 py-5 text-center text-xs fg-secondary"
-                        data-testid="model-gateway-models-empty"
-                      >
-                        Add a model so your members have something to pick.
-                      </p>
-                    </div>
                   ) : null}
 
                   {addOpen && canAddModel ? (
@@ -481,9 +309,9 @@ function ModelGatewayCard({
                       </p>
                     </div>
                   ) : null}
-                </Surface>
-              </>
-            </div>
+                </>
+              }
+            />
           )}
         </div>
 
@@ -524,55 +352,5 @@ function ModelGatewayCard({
         ) : null}
       </div>
     </section>
-  );
-}
-
-const noop = (): void => undefined;
-
-/** The route switches, as the loaded card's first panel shows them. */
-const SAMPLE_GATEWAY_ROWS: readonly { label: string; description: string }[] = [
-  {
-    label: 'Route member traffic through your gateway',
-    description: 'Members add their own gateway key.',
-  },
-  {
-    label: 'Make this the only route',
-    description: 'Members use only this gateway.',
-  },
-];
-
-/**
- * The card body while the gateway loads: its first panel with sample rows
- * inside `Skeleton`, so skullet measures them into bars in place.
- */
-function ModelGatewaySkeleton(): JSX.Element {
-  return (
-    <Skeleton
-      loading
-      label="Loading AI gateway"
-      testId="settings-skeleton-form"
-      className="w-full"
-    >
-      <Surface variant="subtle" padding="default" gap="item">
-        {SAMPLE_GATEWAY_ROWS.map((row, index) => (
-          <div key={row.label}>
-            {index > 0 ? <Divider /> : null}
-            <div className={index > 0 ? 'pt-3' : undefined}>
-              <SettingsRowsRow
-                label={row.label}
-                description={row.description}
-                control={
-                  <ToggleSwitch
-                    label={row.label}
-                    checked={false}
-                    onChange={noop}
-                  />
-                }
-              />
-            </div>
-          </div>
-        ))}
-      </Surface>
-    </Skeleton>
   );
 }

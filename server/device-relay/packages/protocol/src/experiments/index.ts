@@ -166,19 +166,6 @@ export interface SharedLabsExperiment {
 }
 
 /**
- * New Customize (CAN-6809): five tabs and one filter menu. Desktop lists it
- * in Settings → Labs; Portal follows the account's choice without listing it
- * (see {@link WEB_FOLLOWED_LABS_EXPERIMENTS}).
- */
-export const CUSTOMIZE_DISCOVERY_EXPERIMENT: SharedLabsExperiment = {
-  id: 'customize-discovery',
-  name: 'New Customize',
-  description: 'Simpler Customize with fewer tabs and one filter menu.',
-  // `CLIENT_FEATURE_FLAGS.canopyDesktopLabsCustomizeDiscovery.key`.
-  flagKey: 'canopy-desktop-labs-customize-discovery',
-};
-
-/**
  * Steer by default (CAN-7349): nothing reads it yet; later changes gate their
  * behavior on it. Desktop lists it in Settings → Labs; web follows the
  * account's choice without listing it (see {@link WEB_FOLLOWED_LABS_EXPERIMENTS}).
@@ -212,7 +199,6 @@ export const BOTS_EXPERIMENT: SharedLabsExperiment = {
  * They never make web's Labs navigation visible.
  */
 export const WEB_FOLLOWED_LABS_EXPERIMENTS: readonly SharedLabsExperiment[] = [
-  CUSTOMIZE_DISCOVERY_EXPERIMENT,
   STEER_BY_DEFAULT_EXPERIMENT,
   BOTS_EXPERIMENT,
 ];

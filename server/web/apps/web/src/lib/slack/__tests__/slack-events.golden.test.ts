@@ -32,6 +32,21 @@
  * drop is silent.
  * File counts: a mention, follow-up or DM records how many files Slack
  * listed on it, and 0 when the list is missing or malformed.
+ * Tagged people (CAN-9802): a top-level post without text is still
+ * dropped before the install read; a thread reply or top-level post that tags
+ * someone is recorded as `tagged` for the tagged people with a link, in the
+ * message's order, only for an install with `channels:read` and
+ * `groups:read` and never in a Slack Connect channel; an install without
+ * those scopes behaves as before. Membership events keep the cached member
+ * lists current whatever the flag says.
+ * Topic posts (CAN-9803): an untagged top-level post is matched inside the
+ * ack against linked people's interest profiles (never the sender's), with
+ * the protocol's weights; one that matches nobody stores nothing and reaches
+ * no computer; a match is recorded as `topic` with the candidates ranked by
+ * match sum, narrowed to members when the cached list is fresh; Slack
+ * Connect channels, installs without the membership scopes, thread replies,
+ * and posts that mention the bot or tag someone never reach the prefilter;
+ * logs carry counts only.
  *
  * What it does not prove: the Prisma adapter's `ON CONFLICT` insert and
  * `FOR UPDATE SKIP LOCKED` claim (the generated client is mocked); the memory
@@ -66,13 +81,24 @@ import {
 } from '@/lib/slack/event-forward';
 import {
   receiveSlackEvent,
+  slackTaggedPeopleOf,
   verifySlackSignature,
   type SlackEventDeps,
 } from '@/lib/slack/events';
 import type {
-  SlackConversationKey,
-  SlackFollowUpMessage,
-  SlackFollowUpReactionStop,
+  SlackConversationRef,
+  SlackMemberRead,
+} from '@/lib/slack/channel-members';
+import type { SlackInterestProfileForMatch } from '@/lib/slack/interest-profiles';
+import { prepareInterestTerms } from '@/lib/messaging-channels/core/interest-match';
+import type { SlackInterestTerm } from '@canopy/protocol/canopy-core';
+import {
+  slackThreadReplyRouteOf,
+  type SlackFollowUpReactionStop,
+  type SlackTaggedPeople,
+  type SlackThreadKey,
+  type SlackThreadReply,
+  type SlackThreadReplyRoute,
 } from '@/lib/slack/follow-up-store';
 
 const logs: { level: string; message: string; meta: unknown }[] = [];
@@ -133,6 +159,7 @@ function memoryEventStore(): SlackEventStore & {
   failStamps: number;
 } {
   const rows: EventRow[] = [];
+  const claims = new Map<string, string>();
   const keyOf = (r: {
     teamId: string;
     appId: string;
@@ -146,6 +173,18 @@ function memoryEventStore(): SlackEventStore & {
       if (store.failInsert) return Promise.reject(new Error(RAW_ERROR));
       if (rows.some((row) => keyOf(row) === keyOf(record))) {
         return Promise.resolve('duplicate');
+      }
+      // The message claim (CAN-9801): one per team, app, channel and ts. A
+      // mention takes it; an untagged path never does, and is not recorded.
+      if (record.claim !== undefined) {
+        const claimKey = `${record.teamId}/${record.appId}/${record.channelId}/${record.messageTs}`;
+        const held = claims.get(claimKey);
+        if (held !== undefined && record.claim !== 'mention') {
+          return Promise.resolve('duplicate');
+        }
+        if (held === undefined || held !== 'mention') {
+          claims.set(claimKey, record.claim);
+        }
       }
       rows.push({
         ...record,
@@ -285,6 +324,7 @@ function memoryInstallStore(): SlackBotInstallStore & {
   return store;
 }
 
+/** An install from before CAN-9802's reinstall: no membership scopes. */
 function installRow(): InstallRow {
   return {
     botUserId: BOT_USER,
@@ -298,6 +338,14 @@ function installRow(): InstallRow {
   };
 }
 
+/** An install that granted the membership scopes (CAN-9802). */
+function scopedInstallRow(): InstallRow {
+  return {
+    ...installRow(),
+    scopes: ['app_mentions:read', 'users:read', 'channels:read', 'groups:read'],
+  };
+}
+
 let clock: Date;
 let events: ReturnType<typeof memoryEventStore>;
 let installs: ReturnType<typeof memoryInstallStore>;
@@ -306,13 +354,39 @@ let publishImpl: (job: SlackDispatchJob) => Promise<PublishResult>;
 let flagImpl: (teamId: string) => Promise<boolean>;
 let flagReads: number;
 let installReads: number;
-let eligibilityReads: {
-  key: SlackConversationKey;
-  message: SlackFollowUpMessage;
+let routeReads: SlackThreadReply[];
+let routeImpl: () => Promise<SlackThreadReplyRoute>;
+let humanNotes: {
+  thread: SlackThreadKey;
+  messageTs: string;
+  senderUserId: string;
 }[];
-let eligibleImpl: () => Promise<boolean>;
+let noteImpl: () => Promise<void>;
 let reactionStops: SlackFollowUpReactionStop[];
 let stopImpl: () => Promise<void>;
+let linkedReads: SlackTaggedPeople[];
+let threadOpens: {
+  thread: SlackThreadKey;
+  messageTs: string;
+  senderUserId: string;
+}[];
+let openImpl: () => Promise<void>;
+let linkedImpl: (tagged: SlackTaggedPeople) => Promise<readonly string[]>;
+let memberWrites: {
+  change: 'joined' | 'left' | 'invalidated';
+  ref: SlackConversationRef;
+  userId?: string;
+  eventTime?: Date;
+}[];
+let memberImpl: () => Promise<void>;
+let memberReads: { ref: SlackConversationRef; userIds: readonly string[] }[];
+let memberReadImpl: () => Promise<SlackMemberRead>;
+let interestReads: {
+  teamId: string;
+  appId: string;
+  exceptSlackUserId: string;
+}[];
+let interestImpl: () => Promise<readonly SlackInterestProfileForMatch[]>;
 
 const publish = (job: SlackDispatchJob): Promise<PublishResult> =>
   publishImpl(job);
@@ -339,13 +413,49 @@ function deps(
     },
     publish,
     followUps: {
-      isEligible: (key, message) => {
-        eligibilityReads.push({ key, message });
-        return eligibleImpl();
+      routeThreadReply: (reply) => {
+        routeReads.push(reply);
+        return routeImpl();
+      },
+      noteHumanMessage: (thread, messageTs, senderUserId) => {
+        humanNotes.push({ thread, messageTs, senderUserId });
+        return noteImpl();
       },
       stopByReaction: (input) => {
         reactionStops.push(input);
         return stopImpl();
+      },
+      linkedPeople: (tagged) => {
+        linkedReads.push(tagged);
+        return linkedImpl(tagged);
+      },
+      openThread: (thread, messageTs, senderUserId) => {
+        threadOpens.push({ thread, messageTs, senderUserId });
+        return openImpl();
+      },
+    },
+    members: {
+      noteJoined: (ref, userId, eventTime) => {
+        memberWrites.push({ change: 'joined', ref, userId, eventTime });
+        return memberImpl();
+      },
+      noteLeft: (ref, userId, eventTime) => {
+        memberWrites.push({ change: 'left', ref, userId, eventTime });
+        return memberImpl();
+      },
+      invalidate: (ref) => {
+        memberWrites.push({ change: 'invalidated', ref });
+        return memberImpl();
+      },
+      readMembers: (ref, userIds) => {
+        memberReads.push({ ref, userIds });
+        return memberReadImpl();
+      },
+    },
+    interests: {
+      linkedProfiles: (input) => {
+        interestReads.push({ ...input });
+        return interestImpl();
       },
     },
     isMentionIngressEnabled: (teamId) => {
@@ -465,6 +575,7 @@ const sweepDeps = (enabled = true): Parameters<typeof sweepSlackEvents>[1] => ({
   isPublishingEnabled: () => Promise.resolve(enabled),
   // Setup notice pruning is covered by the dispatch golden (CAN-7607).
   notices: { prune: () => Promise.resolve(0) },
+  deleteExpiredProfiles: () => Promise.resolve(0),
 });
 
 const sweep = (enabled = true): ReturnType<typeof sweepSlackEvents> =>
@@ -501,10 +612,22 @@ beforeEach(() => {
   flagImpl = () => Promise.resolve(true);
   flagReads = 0;
   installReads = 0;
-  eligibilityReads = [];
-  eligibleImpl = () => Promise.resolve(true);
+  routeReads = [];
+  routeImpl = () => Promise.resolve({ kind: 'follow_up' });
+  humanNotes = [];
+  noteImpl = () => Promise.resolve();
   reactionStops = [];
   stopImpl = () => Promise.resolve();
+  linkedReads = [];
+  linkedImpl = (tagged) => Promise.resolve(tagged.userIds);
+  threadOpens = [];
+  openImpl = () => Promise.resolve();
+  memberWrites = [];
+  memberImpl = () => Promise.resolve();
+  memberReads = [];
+  memberReadImpl = () => Promise.resolve({ kind: 'stale' });
+  interestReads = [];
+  interestImpl = () => Promise.resolve([]);
 });
 
 afterEach(() => {
@@ -1006,7 +1129,9 @@ describe('thread follow-ups', () => {
 
   it('drops what can never count before the install read, at debug', async () => {
     const cases: Record<string, unknown>[] = [
-      threadReply({ thread_ts: undefined }),
+      // A top-level post with text reaches the topic prefilter (CAN-9803);
+      // one without text never counts.
+      threadReply({ thread_ts: undefined, text: '' }),
       threadReply({ thread_ts: REPLY_TS }),
       threadReply({ bot_id: 'B0BOT00001' }),
       threadReply({ edited: { user: SENDER, ts: REPLY_TS } }),
@@ -1031,7 +1156,8 @@ describe('thread follow-ups', () => {
     }
     expect(installReads).toBe(0);
     expect(flagReads).toBe(0);
-    expect(eligibilityReads).toEqual([]);
+    expect(routeReads).toEqual([]);
+    expect(humanNotes).toEqual([]);
     expect(reactionStops).toEqual([]);
     nothingStored();
     expect(handled()).toHaveLength(cases.length);
@@ -1040,16 +1166,16 @@ describe('thread follow-ups', () => {
 
   it('records an eligible follow-up once under its root thread; a retry adds nothing', async () => {
     expect((await send(slackRequest(threadReply()))).status).toBe(200);
-    expect(eligibilityReads).toEqual([
+    expect(routeReads).toEqual([
       {
-        key: {
-          teamId: TEAM_A,
-          appId: APP,
-          channelId: CHANNEL,
-          threadTs: ROOT_TS,
-          senderUserId: SENDER,
-        },
-        message: { messageTs: REPLY_TS, eventTime: clock },
+        teamId: TEAM_A,
+        appId: APP,
+        channelId: CHANNEL,
+        threadTs: ROOT_TS,
+        senderUserId: SENDER,
+        messageTs: REPLY_TS,
+        eventTime: clock,
+        ambientAllowed: true,
       },
     ]);
     expect(events.rows).toHaveLength(1);
@@ -1058,8 +1184,10 @@ describe('thread follow-ups', () => {
       messageTs: REPLY_TS,
       threadTs: ROOT_TS,
       senderUserId: SENDER,
+      claim: 'follow_up',
       publishedAt: clock,
     });
+    expect(events.rows[0]?.owner).toBeUndefined();
     expect(events.rows[0]?.textEnc).not.toContain(TEXT);
     expect(jobs).toEqual([
       {
@@ -1093,8 +1221,20 @@ describe('thread follow-ups', () => {
     ]) {
       await send(slackRequest(threadReply({ text })));
     }
-    expect(eligibilityReads).toEqual([]);
-    eligibleImpl = () => Promise.resolve(false);
+    expect(routeReads).toEqual([]);
+    // Each is still a person answering in the thread (CAN-9801).
+    expect(humanNotes).toHaveLength(4);
+    expect(humanNotes[0]).toEqual({
+      thread: {
+        teamId: TEAM_A,
+        appId: APP,
+        channelId: CHANNEL,
+        threadTs: ROOT_TS,
+      },
+      messageTs: REPLY_TS,
+      senderUserId: SENDER,
+    });
+    routeImpl = () => Promise.resolve({ kind: 'none' });
     await send(slackRequest(threadReply()));
     nothingStored();
     expect(handled().map((line) => line.outcome)).toEqual([
@@ -1109,7 +1249,8 @@ describe('thread follow-ups', () => {
 
   it('drops a thread reply that mentions the bot; the same message as app_mention is recorded once', async () => {
     await send(slackRequest(threadReply({ text: `<@${BOT_USER}> ${TEXT}` })));
-    expect(eligibilityReads).toEqual([]);
+    expect(routeReads).toEqual([]);
+    expect(humanNotes).toHaveLength(1);
     nothingStored();
     await send(
       slackRequest(
@@ -1126,22 +1267,34 @@ describe('thread follow-ups', () => {
     ]);
   });
 
-  it('answers 500 when the eligibility read or the stop write throws, storing nothing', async () => {
-    eligibleImpl = () => Promise.reject(new Error(RAW_ERROR));
+  it('answers 500 when the routing read or the stop write throws, storing nothing; a failed note on a dropped reply still answers 200', async () => {
+    routeImpl = () => Promise.reject(new Error(RAW_ERROR));
     expect((await send(slackRequest(threadReply()))).status).toBe(500);
+    // A dropped reply's note is best effort: no Slack retry for it.
+    noteImpl = () => Promise.reject(new Error(RAW_ERROR));
+    expect(
+      (await send(slackRequest(threadReply({ text: `<@${OTHER_USER}> look` }))))
+        .status,
+    ).toBe(200);
+    expect(
+      logs.some((line) => line.message === 'Slack human-message note failed'),
+    ).toBe(true);
     stopImpl = () => Promise.reject(new Error(RAW_ERROR));
     expect((await send(slackRequest(handRaised()))).status).toBe(500);
     nothingStored();
   });
 
-  it('the flag off drops a follow-up and a reaction with no eligibility read or stop write', async () => {
+  it('the flag off drops a follow-up and a reaction with no routing read, note or stop write', async () => {
     flagImpl = () => Promise.resolve(false);
     await send(slackRequest(threadReply()));
+    await send(slackRequest(threadReply({ text: `<@${OTHER_USER}> look` })));
     await send(slackRequest(handRaised()));
-    expect(eligibilityReads).toEqual([]);
+    expect(routeReads).toEqual([]);
+    expect(humanNotes).toEqual([]);
     expect(reactionStops).toEqual([]);
     nothingStored();
     expect(handled().map((line) => line.outcome)).toEqual([
+      'ignored:flag_off',
       'ignored:flag_off',
       'ignored:flag_off',
     ]);
@@ -1179,6 +1332,468 @@ describe('thread follow-ups', () => {
       'reaction:stop',
       'reaction:stop',
       'reaction:stop',
+    ]);
+  });
+});
+
+describe('ambient thread replies (CAN-9801)', () => {
+  // Aaron owns the agent that replied in the thread; Carol is SENDER.
+  const OWNER = 'U0OWNER001';
+  const OWNER_TEAM = 'T0OWNTEAM1';
+  const REPLY_TS = '1763900100.000300';
+  const OTHER_EVENT = 'Ev0PV52K29';
+  const threadReply = (
+    overrides: Record<string, unknown> = {},
+    envelopeOverrides: Record<string, unknown> = {},
+  ): Record<string, unknown> =>
+    envelope(
+      {
+        type: 'message',
+        channel_type: 'channel',
+        user: SENDER,
+        text: TEXT,
+        ts: REPLY_TS,
+        thread_ts: ROOT_TS,
+        channel: CHANNEL,
+        event_ts: REPLY_TS,
+        ...overrides,
+      },
+      envelopeOverrides,
+    );
+  const outcomes = (): unknown[] =>
+    logs
+      .filter((line) => line.message === 'Slack event handled')
+      .map((line) => (line.meta as { outcome?: unknown }).outcome);
+
+  afterEach(() => {
+    // Never the owner, the channel or the message ts, on any path.
+    const recorded = inspect(logs, { depth: 8 });
+    for (const sentinel of [OWNER, OWNER_TEAM, CHANNEL, REPLY_TS, ROOT_TS]) {
+      expect(recorded).not.toContain(sentinel);
+    }
+  });
+
+  it("records Carol's untagged reply for the agent of Aaron, who replied in the thread", async () => {
+    routeImpl = () =>
+      Promise.resolve({
+        kind: 'ambient',
+        owner: { userId: OWNER, teamId: OWNER_TEAM },
+      });
+    expect((await send(slackRequest(threadReply()))).status).toBe(200);
+    expect(events.rows).toHaveLength(1);
+    expect(events.rows[0]).toMatchObject({
+      eventType: 'ambient',
+      senderUserId: SENDER,
+      owner: { userId: OWNER, teamId: OWNER_TEAM },
+      claim: 'ambient',
+      messageTs: REPLY_TS,
+      threadTs: ROOT_TS,
+    });
+    expect(events.rows[0]?.textEnc).not.toContain(TEXT);
+    expect(jobs.map((job) => job.eventType)).toEqual(['ambient']);
+    // The same outcome as a follow-up: the log never says whose agent.
+    expect(outcomes()).toEqual(['published']);
+  });
+
+  it('never lets a Slack Connect channel, or an envelope that does not say, reach someone else', async () => {
+    await send(slackRequest(threadReply({}, { is_ext_shared_channel: true })));
+    await send(
+      slackRequest(
+        threadReply(
+          {},
+          { is_ext_shared_channel: undefined, event_id: OTHER_EVENT },
+        ),
+      ),
+    );
+    await send(
+      slackRequest(
+        threadReply(
+          {},
+          { is_ext_shared_channel: 'false', event_id: 'Ev0PV52K31' },
+        ),
+      ),
+    );
+    expect(routeReads.map((read) => read.ambientAllowed)).toEqual([
+      false,
+      false,
+      false,
+    ]);
+  });
+
+  it('claims each message once: a second untagged path is dropped, a mention still takes it', async () => {
+    routeImpl = () =>
+      Promise.resolve({
+        kind: 'ambient',
+        owner: { userId: OWNER, teamId: null },
+      });
+    await send(slackRequest(threadReply()));
+    await send(slackRequest(threadReply({}, { event_id: OTHER_EVENT })));
+    expect(events.rows.map((row) => row.eventId)).toEqual([EVENT_ID]);
+    expect(jobs).toHaveLength(1);
+    await send(
+      slackRequest(
+        mention(
+          { ts: REPLY_TS, thread_ts: ROOT_TS },
+          { event_id: 'Ev0PV52K30' },
+        ),
+      ),
+    );
+    expect(events.rows.map((row) => [row.eventType, row.claim])).toEqual([
+      ['ambient', 'ambient'],
+      ['app_mention', 'mention'],
+    ]);
+    expect(outcomes()).toEqual(['published', 'duplicate', 'published']);
+  });
+
+  describe('the routing rule', () => {
+    const at = (minutes: number, seconds = 0): Date =>
+      new Date(START.getTime() + minutes * 60_000 + seconds * 1000);
+    const reply = { eventTime: at(30), ambientAllowed: true };
+    const none = {
+      own: { open: null, anchor: null },
+      ambientOwner: null,
+      ambientAnchor: null,
+      threadStopped: false,
+    };
+    const aaron = { userId: OWNER, teamId: null };
+
+    it("the sender's own live conversation comes first: a follow-up, even in a stopped thread", () => {
+      expect(
+        slackThreadReplyRouteOf(
+          {
+            own: { open: true, anchor: at(1) },
+            ambientOwner: aaron,
+            ambientAnchor: at(2),
+            threadStopped: true,
+          },
+          reply,
+        ),
+      ).toEqual({ kind: 'follow_up' });
+    });
+
+    it("then the latest other agent's owner, within 30 minutes of that agent's latest post", () => {
+      const read = { ...none, ambientOwner: aaron, ambientAnchor: at(0) };
+      expect(slackThreadReplyRouteOf(read, reply)).toEqual({
+        kind: 'ambient',
+        owner: aaron,
+      });
+      expect(
+        slackThreadReplyRouteOf(read, { ...reply, eventTime: at(30, 1) }),
+      ).toEqual({ kind: 'none' });
+    });
+
+    it('never in a Slack Connect channel or a thread whose ambient replies were stopped', () => {
+      const read = { ...none, ambientOwner: aaron, ambientAnchor: at(1) };
+      expect(
+        slackThreadReplyRouteOf(read, { ...reply, ambientAllowed: false }),
+      ).toEqual({ kind: 'none' });
+      expect(
+        slackThreadReplyRouteOf({ ...read, threadStopped: true }, reply),
+      ).toEqual({ kind: 'none' });
+    });
+
+    it("a person's own untagged post in a thread their agent hasn't joined wakes nothing", () => {
+      // The read never names the sender as another agent's owner.
+      expect(slackThreadReplyRouteOf(none, reply)).toEqual({ kind: 'none' });
+      expect(
+        slackThreadReplyRouteOf(
+          { ...none, own: { open: false, anchor: at(29) } },
+          reply,
+        ),
+      ).toEqual({ kind: 'none' });
+    });
+  });
+});
+
+describe('tagged people (CAN-9802)', () => {
+  // Carol (SENDER) tags Aaron, who linked Slack; Bea is tagged but unlinked.
+  const AARON = 'U0AARON001';
+  const BEA = 'U0BEA00001';
+  const REPLY_TS = '1763900100.000300';
+  const OTHER_EVENT = 'Ev0PV52K40';
+  const post = (
+    overrides: Record<string, unknown> = {},
+    envelopeOverrides: Record<string, unknown> = {},
+  ): Record<string, unknown> =>
+    envelope(
+      {
+        type: 'message',
+        channel_type: 'channel',
+        user: SENDER,
+        text: `<@${AARON}> ${TEXT}`,
+        ts: MESSAGE_TS,
+        channel: CHANNEL,
+        event_ts: MESSAGE_TS,
+        ...overrides,
+      },
+      envelopeOverrides,
+    );
+  const reply = (
+    overrides: Record<string, unknown> = {},
+    envelopeOverrides: Record<string, unknown> = {},
+  ): Record<string, unknown> =>
+    post(
+      { ts: REPLY_TS, thread_ts: ROOT_TS, event_ts: REPLY_TS, ...overrides },
+      envelopeOverrides,
+    );
+  const outcomes = (): unknown[] =>
+    logs
+      .filter((line) => line.message === 'Slack event handled')
+      .map((line) => (line.meta as { outcome?: unknown }).outcome);
+  const scoped = (): void => {
+    installs.rows.set(`${TEAM_A}/${APP}`, scopedInstallRow());
+  };
+
+  afterEach(() => {
+    // Never who was tagged, the channel or the message ts, on any path.
+    const recorded = inspect(logs, { depth: 8 });
+    for (const sentinel of [AARON, BEA, CHANNEL, MESSAGE_TS, REPLY_TS]) {
+      expect(recorded).not.toContain(sentinel);
+    }
+  });
+
+  it('drops a top-level post without text before the install read; an untagged one reaches only the topic prefilter, a tagged one the link read', async () => {
+    scoped();
+    await send(slackRequest(post({ text: '  ' })));
+    expect(installReads).toBe(0);
+    expect(flagReads).toBe(0);
+    // CAN-9803: an untagged post, a broadcast included, is read for the
+    // topic prefilter, which matches nobody here.
+    await send(slackRequest(post({ text: TEXT })));
+    await send(slackRequest(post({ text: '<!here> deploy is out' })));
+    expect(installReads).toBe(2);
+    expect(linkedReads).toEqual([]);
+    expect(interestReads).toHaveLength(2);
+    expect(outcomes()).toEqual([
+      'ignored:not_thread',
+      'ignored:no_topic',
+      'ignored:no_topic',
+    ]);
+    await send(slackRequest(post()));
+    expect(interestReads).toHaveLength(2);
+    expect(outcomes()[3]).toBe('published');
+  });
+
+  it("records a top-level post that tags Aaron for Aaron's agent, in a thread under the post", async () => {
+    scoped();
+    expect((await send(slackRequest(post()))).status).toBe(200);
+    expect(linkedReads).toEqual([
+      { teamId: TEAM_A, appId: APP, userIds: [AARON] },
+    ]);
+    expect(events.rows).toHaveLength(1);
+    expect(events.rows[0]).toMatchObject({
+      eventType: 'tagged',
+      senderUserId: SENDER,
+      owner: { userId: AARON, teamId: TEAM_A },
+      ownerCandidates: [AARON],
+      claim: 'ambient',
+      messageTs: MESSAGE_TS,
+      // The post is the root of the thread the reply goes in.
+      threadTs: MESSAGE_TS,
+    });
+    expect(events.rows[0]?.textEnc).not.toContain(TEXT);
+    expect(jobs.map((job) => job.eventType)).toEqual(['tagged']);
+    // No thread an agent is in yet: nothing to note.
+    expect(humanNotes).toEqual([]);
+    expect(routeReads).toEqual([]);
+    expect(outcomes()).toEqual(['published']);
+  });
+
+  it('keeps the tagged linked people in the message order, never the sender or a repeat', async () => {
+    scoped();
+    linkedImpl = () => Promise.resolve([AARON]);
+    await send(
+      slackRequest(
+        reply({
+          text: `<@${BEA}> <@${SENDER}> <@${AARON}|aaron> <@${BEA}> ${TEXT}`,
+        }),
+      ),
+    );
+    expect(linkedReads.map((read) => read.userIds)).toEqual([[BEA, AARON]]);
+    expect(events.rows[0]).toMatchObject({
+      eventType: 'tagged',
+      owner: { userId: AARON, teamId: TEAM_A },
+      ownerCandidates: [AARON],
+      threadTs: ROOT_TS,
+    });
+    // A tagged thread reply is still a person answering in the thread.
+    expect(humanNotes).toEqual([
+      {
+        thread: {
+          teamId: TEAM_A,
+          appId: APP,
+          channelId: CHANNEL,
+          threadTs: ROOT_TS,
+        },
+        messageTs: REPLY_TS,
+        senderUserId: SENDER,
+      },
+    ]);
+    expect(
+      slackTaggedPeopleOf(
+        Array.from({ length: 12 }, (_, i) => `<@U0PERSON${i % 10}${i}>`).join(
+          ' ',
+        ),
+        BOT_USER,
+        SENDER,
+      ),
+    ).toHaveLength(10);
+  });
+
+  it('an install without channels:read and groups:read behaves as today: a tag reaches nobody, with no link read', async () => {
+    await send(slackRequest(reply()));
+    await send(slackRequest(post({}, { event_id: OTHER_EVENT })));
+    installs.rows.set(`${TEAM_A}/${APP}`, {
+      ...installRow(),
+      scopes: ['app_mentions:read', 'channels:read'],
+    });
+    await send(slackRequest(post({}, { event_id: 'Ev0PV52K41' })));
+    expect(linkedReads).toEqual([]);
+    expect(events.rows).toEqual([]);
+    expect(jobs).toEqual([]);
+    expect(outcomes()).toEqual([
+      'ignored:mentions_other',
+      'ignored:mentions_other',
+      'ignored:mentions_other',
+    ]);
+  });
+
+  it('never in a Slack Connect channel, or one whose envelope does not say', async () => {
+    scoped();
+    await send(slackRequest(post({}, { is_ext_shared_channel: true })));
+    await send(
+      slackRequest(
+        post({}, { is_ext_shared_channel: undefined, event_id: OTHER_EVENT }),
+      ),
+    );
+    expect(linkedReads).toEqual([]);
+    expect(events.rows).toEqual([]);
+  });
+
+  it("a message that also mentions the bot stays the sender's own", async () => {
+    scoped();
+    await send(slackRequest(post({ text: `<@${BOT_USER}> <@${AARON}> look` })));
+    expect(linkedReads).toEqual([]);
+    expect(events.rows).toEqual([]);
+    await send(slackRequest(mention({}, { event_id: OTHER_EVENT })));
+    expect(events.rows.map((row) => [row.eventType, row.owner])).toEqual([
+      ['app_mention', undefined],
+    ]);
+    expect(outcomes()).toEqual(['ignored:mentions_bot', 'published']);
+  });
+
+  it("opens the thread's state with each recorded tagged message and its sender, never for one it doesn't record", async () => {
+    scoped();
+    await send(slackRequest(post()));
+    await send(slackRequest(reply({}, { event_id: OTHER_EVENT })));
+    const thread = (threadTs: string) => ({
+      teamId: TEAM_A,
+      appId: APP,
+      channelId: CHANNEL,
+      threadTs,
+    });
+    expect(threadOpens).toEqual([
+      {
+        thread: thread(MESSAGE_TS),
+        messageTs: MESSAGE_TS,
+        senderUserId: SENDER,
+      },
+      { thread: thread(ROOT_TS), messageTs: REPLY_TS, senderUserId: SENDER },
+    ]);
+    // Only for a message that is recorded; a failed open records nothing.
+    linkedImpl = () => Promise.resolve([]);
+    await send(slackRequest(post({}, { event_id: 'Ev0PV52K43' })));
+    expect(threadOpens).toHaveLength(2);
+    linkedImpl = (tagged) => Promise.resolve(tagged.userIds);
+    openImpl = () => Promise.reject(new Error(RAW_ERROR));
+    expect(
+      (await send(slackRequest(post({}, { event_id: 'Ev0PV52K44' })))).status,
+    ).toBe(500);
+    expect(events.rows.map((row) => row.eventId)).toEqual([
+      EVENT_ID,
+      OTHER_EVENT,
+    ]);
+  });
+
+  it('a tag of nobody linked records nothing; a failed link read answers 500', async () => {
+    scoped();
+    linkedImpl = () => Promise.resolve([]);
+    await send(slackRequest(post()));
+    linkedImpl = () => Promise.reject(new Error(RAW_ERROR));
+    expect((await send(slackRequest(post()))).status).toBe(500);
+    expect(events.rows).toEqual([]);
+    // The failure logs as `Slack event failed`, by error name only.
+    expect(outcomes()).toEqual(['ignored:mentions_other']);
+  });
+
+  it('claims each message once, and the flag off reads no link', async () => {
+    scoped();
+    await send(slackRequest(post()));
+    await send(slackRequest(post({}, { event_id: OTHER_EVENT })));
+    expect(events.rows.map((row) => row.eventId)).toEqual([EVENT_ID]);
+    flagImpl = () => Promise.resolve(false);
+    await send(slackRequest(post({}, { event_id: 'Ev0PV52K42' })));
+    expect(linkedReads).toHaveLength(2);
+    expect(outcomes()).toEqual(['published', 'duplicate', 'ignored:flag_off']);
+  });
+
+  it('membership events keep the cached member list current whatever the flag says', async () => {
+    flagImpl = () => Promise.resolve(false);
+    const member = (
+      type: string,
+      overrides: Record<string, unknown> = {},
+      envelopeOverrides: Record<string, unknown> = {},
+    ) =>
+      envelope(
+        {
+          type,
+          user: AARON,
+          channel: CHANNEL,
+          channel_type: 'G',
+          team: TEAM_A,
+          ...overrides,
+        },
+        envelopeOverrides,
+      );
+    const earlier = nowSeconds() - 30;
+    await send(slackRequest(member('member_joined_channel')));
+    // A late delivery carries its own, earlier, event time: the store
+    // orders each person's events by it.
+    await send(
+      slackRequest(member('member_left_channel', {}, { event_time: earlier })),
+    );
+    await send(slackRequest(member('member_left_channel', { user: 7 })));
+    await send(
+      slackRequest(
+        member('member_left_channel', {}, { event_time: 'yesterday' }),
+      ),
+    );
+    // The bot's own join or leave: it heard nothing while it was out.
+    await send(
+      slackRequest(member('member_joined_channel', { user: BOT_USER })),
+    );
+    const ref = { teamId: TEAM_A, appId: APP, channelId: CHANNEL };
+    expect(memberWrites).toEqual([
+      { change: 'joined', ref, userId: AARON, eventTime: clock },
+      {
+        change: 'left',
+        ref,
+        userId: AARON,
+        eventTime: new Date(earlier * 1000),
+      },
+      { change: 'invalidated', ref },
+    ]);
+    memberImpl = () => Promise.reject(new Error(RAW_ERROR));
+    expect(
+      (await send(slackRequest(member('member_left_channel')))).status,
+    ).toBe(500);
+    expect(flagReads).toBe(0);
+    expect(outcomes()).toEqual([
+      'member:joined',
+      'member:left',
+      'ignored:malformed',
+      'ignored:malformed',
+      'member:joined',
     ]);
   });
 });
@@ -1431,6 +2046,304 @@ describe('lifecycle', () => {
     }
     expect(installs.rows.size).toBe(2);
     expect(disabledReason()).toBeNull();
+  });
+});
+
+describe('topic posts (CAN-9803)', () => {
+  // Carol (SENDER) posts at the top level without tagging anyone. Aaron, Bea,
+  // Dee, Eve and Fay linked Slack and shared what they work on.
+  const AARON = 'U0AARON001';
+  const BEA = 'U0BEA00001';
+  const DEE = 'U0DEE00001';
+  const EVE = 'U0EVE00001';
+  const FAY = 'U0FAY00001';
+  const PULL_REQUEST = '#12544';
+  const QUESTION = 'anyone know why #12544 is red on main';
+  const profile = (
+    slackUserId: string,
+    terms: readonly SlackInterestTerm[],
+  ): SlackInterestProfileForMatch => ({
+    slackUserId,
+    terms: prepareInterestTerms(terms),
+  });
+  const AARON_PROFILE = profile(AARON, [
+    { text: PULL_REQUEST, kind: 'id' },
+    { text: 'canopy', kind: 'name' },
+    { text: 'Answer untagged Slack posts', kind: 'phrase' },
+  ]);
+  const BEA_PROFILE = profile(BEA, [{ text: 'billing-service', kind: 'name' }]);
+  const post = (
+    overrides: Record<string, unknown> = {},
+    envelopeOverrides: Record<string, unknown> = {},
+  ): Record<string, unknown> =>
+    envelope(
+      {
+        type: 'message',
+        channel_type: 'channel',
+        user: SENDER,
+        text: QUESTION,
+        ts: MESSAGE_TS,
+        channel: CHANNEL,
+        event_ts: MESSAGE_TS,
+        ...overrides,
+      },
+      envelopeOverrides,
+    );
+  const outcomes = (): unknown[] =>
+    logs
+      .filter((line) => line.message === 'Slack event handled')
+      .map((line) => (line.meta as { outcome?: unknown }).outcome);
+  const matchedLogs = (): unknown[] =>
+    logs
+      .filter((line) => line.message === 'slack.topic.matched')
+      .map((line) => line.meta);
+  const scoped = (): void => {
+    installs.rows.set(`${TEAM_A}/${APP}`, scopedInstallRow());
+  };
+
+  afterEach(() => {
+    // Counts and timings only: never a term, a person, the channel or ts.
+    const recorded = inspect(logs, { depth: 8 });
+    for (const sentinel of [
+      AARON,
+      BEA,
+      DEE,
+      EVE,
+      FAY,
+      'U0OTHER',
+      PULL_REQUEST,
+      'canopy',
+      'billing-service',
+      CHANNEL,
+      MESSAGE_TS,
+    ]) {
+      expect(recorded).not.toContain(sentinel);
+    }
+  });
+
+  it("records a top-level post naming Aaron's open pull request for Aaron's agent, in a thread under the post", async () => {
+    scoped();
+    interestImpl = () => Promise.resolve([AARON_PROFILE, BEA_PROFILE]);
+    expect((await send(slackRequest(post()))).status).toBe(200);
+    // Linked people of the install's team, never the sender's own profile.
+    expect(interestReads).toEqual([
+      { teamId: TEAM_A, appId: APP, exceptSlackUserId: SENDER },
+    ]);
+    expect(events.rows).toHaveLength(1);
+    expect(events.rows[0]).toMatchObject({
+      eventType: 'topic',
+      senderUserId: SENDER,
+      owner: { userId: AARON, teamId: TEAM_A },
+      ownerCandidates: [AARON],
+      ownerCandidateWeights: [1],
+      claim: 'ambient',
+      messageTs: MESSAGE_TS,
+      threadTs: MESSAGE_TS,
+    });
+    expect(events.rows[0]?.textEnc).not.toContain(QUESTION);
+    expect(jobs.map((job) => job.eventType)).toEqual(['topic']);
+    // The thread opens with the post and its sender, so someone else's
+    // answer keeps every agent silent.
+    expect(threadOpens).toEqual([
+      {
+        thread: {
+          teamId: TEAM_A,
+          appId: APP,
+          channelId: CHANNEL,
+          threadTs: MESSAGE_TS,
+        },
+        messageTs: MESSAGE_TS,
+        senderUserId: SENDER,
+      },
+    ]);
+    expect(routeReads).toEqual([]);
+    expect(linkedReads).toEqual([]);
+    expect(matchedLogs()).toEqual([
+      expect.objectContaining({ profiles: 2, matched: 1, candidates: 1 }),
+    ]);
+    expect(outcomes()).toEqual(['published']);
+  });
+
+  it('a post that matches nobody stores no row and reaches no computer', async () => {
+    scoped();
+    interestImpl = () => Promise.resolve([AARON_PROFILE, BEA_PROFILE]);
+    await send(slackRequest(post({ text: 'lunch at noon anyone?' })));
+    expect(events.rows).toEqual([]);
+    expect(jobs).toEqual([]);
+    expect(threadOpens).toEqual([]);
+    expect(memberReads).toEqual([]);
+    expect(outcomes()).toEqual(['ignored:no_topic']);
+  });
+
+  it('weights an id 1.0, a name 0.6 and a phrase 0.3, and needs a sum of 1.0', async () => {
+    scoped();
+    interestImpl = () =>
+      Promise.resolve([
+        // A name and a phrase: 0.9, not a candidate.
+        profile(BEA, [
+          { text: 'canopy', kind: 'name' },
+          { text: 'is red on main', kind: 'phrase' },
+        ]),
+        // Two names: 1.2.
+        profile(DEE, [
+          { text: 'canopy', kind: 'name' },
+          { text: 'main', kind: 'name' },
+        ]),
+        // A phrase shorter than four characters never counts, and a name
+        // repeated in the post counts once: 0.6.
+        profile(EVE, [
+          { text: 'red', kind: 'phrase' },
+          { text: 'again', kind: 'name' },
+        ]),
+        // The pull request as a link counts as its number: 1.0.
+        profile(FAY, [{ text: PULL_REQUEST, kind: 'id' }]),
+      ]);
+    await send(
+      slackRequest(
+        post({
+          text: 'canopy is red on main, again and again: <https://github.com/o/r/pull/12544|link>',
+        }),
+      ),
+    );
+    expect(events.rows[0]).toMatchObject({
+      ownerCandidates: [DEE, FAY],
+      ownerCandidateWeights: [1.2, 1],
+      owner: { userId: DEE, teamId: TEAM_A },
+    });
+  });
+
+  it('ranks a post matching five people by match sum, and a fresh member list narrows them', async () => {
+    scoped();
+    const idOnly = (person: string): SlackInterestProfileForMatch =>
+      profile(person, [{ text: PULL_REQUEST, kind: 'id' }]);
+    interestImpl = () =>
+      Promise.resolve([
+        idOnly(BEA),
+        profile(AARON, [
+          { text: PULL_REQUEST, kind: 'id' },
+          { text: 'main', kind: 'name' },
+        ]),
+        idOnly(DEE),
+        idOnly(EVE),
+        idOnly(FAY),
+      ]);
+    memberReadImpl = () =>
+      Promise.resolve({
+        kind: 'fresh',
+        members: new Set([AARON, DEE, EVE, FAY]),
+      });
+    await send(slackRequest(post()));
+    expect(memberReads).toHaveLength(1);
+    expect(memberReads[0]?.ref).toEqual({
+      teamId: TEAM_A,
+      appId: APP,
+      channelId: CHANNEL,
+    });
+    expect(memberReads[0]?.userIds[0]).toBe(AARON);
+    expect([...(memberReads[0]?.userIds ?? [])].sort()).toEqual(
+      [AARON, BEA, DEE, EVE, FAY].sort(),
+    );
+    // Highest sum first; equal sums in an order that differs per post, so
+    // the same people don't carry every tie. Bea isn't a member.
+    expect(events.rows[0]).toMatchObject({
+      ownerCandidateWeights: [1.6, 1, 1, 1],
+    });
+    expect(events.rows[0]?.ownerCandidates?.[0]).toBe(AARON);
+    expect([...(events.rows[0]?.ownerCandidates ?? [])].sort()).toEqual(
+      [AARON, DEE, EVE, FAY].sort(),
+    );
+    // The same post orders its ties the same way on a retry.
+    const first = events.rows[0]?.ownerCandidates;
+    events = memoryEventStore();
+    await send(slackRequest(post()));
+    expect(events.rows[0]?.ownerCandidates).toEqual(first);
+    expect(matchedLogs()[0]).toEqual(
+      expect.objectContaining({ profiles: 5, matched: 5, candidates: 4 }),
+    );
+  });
+
+  it('narrows to members before keeping the best 10, so non-members ranked above never crowd out a member', async () => {
+    scoped();
+    const others = Array.from(
+      { length: 10 },
+      (_, index) => `U0OTHER${String(index).padStart(3, '0')}`,
+    );
+    interestImpl = () =>
+      Promise.resolve([
+        ...others.map((person) =>
+          profile(person, [
+            { text: PULL_REQUEST, kind: 'id' },
+            { text: 'main', kind: 'name' },
+          ]),
+        ),
+        profile(AARON, [{ text: PULL_REQUEST, kind: 'id' }]),
+      ]);
+    memberReadImpl = () =>
+      Promise.resolve({ kind: 'fresh', members: new Set([AARON]) });
+    await send(slackRequest(post()));
+    expect(memberReads[0]?.userIds).toHaveLength(11);
+    expect(events.rows[0]).toMatchObject({
+      ownerCandidates: [AARON],
+      ownerCandidateWeights: [1],
+    });
+  });
+
+  it('a stale member list keeps every candidate for the dispatch worker; nobody a member records nothing', async () => {
+    scoped();
+    interestImpl = () => Promise.resolve([AARON_PROFILE]);
+    await send(slackRequest(post()));
+    expect(events.rows[0]?.ownerCandidates).toEqual([AARON]);
+    memberReadImpl = () =>
+      Promise.resolve({ kind: 'fresh', members: new Set([BEA]) });
+    await send(slackRequest(post({}, { event_id: 'Ev0PV52K43' })));
+    expect(events.rows).toHaveLength(1);
+    expect(outcomes()).toEqual(['published', 'ignored:no_topic']);
+  });
+
+  it('never reaches the prefilter in a Slack Connect channel, for an install without the membership scopes, or for a thread reply', async () => {
+    interestImpl = () => Promise.resolve([AARON_PROFILE]);
+    // Before the reinstall: nothing changes.
+    await send(slackRequest(post()));
+    scoped();
+    await send(slackRequest(post({}, { is_ext_shared_channel: true })));
+    await send(slackRequest(post({}, { is_ext_shared_channel: undefined })));
+    expect(interestReads).toEqual([]);
+    // A thread reply follows the thread rules instead.
+    routeImpl = () => Promise.resolve({ kind: 'none' });
+    await send(
+      slackRequest(
+        post({
+          ts: '1763900100.000300',
+          thread_ts: ROOT_TS,
+          event_ts: '1763900100.000300',
+        }),
+      ),
+    );
+    expect(interestReads).toEqual([]);
+    expect(routeReads).toHaveLength(1);
+    expect(events.rows).toEqual([]);
+  });
+
+  it("a post that mentions the bot stays the sender's own, and one that tags someone takes the tagged path", async () => {
+    scoped();
+    interestImpl = () => Promise.resolve([AARON_PROFILE]);
+    await send(slackRequest(post({ text: `<@${BOT_USER}> ${QUESTION}` })));
+    linkedImpl = () => Promise.resolve([]);
+    await send(slackRequest(post({ text: `<@${BEA}> ${QUESTION}` })));
+    expect(interestReads).toEqual([]);
+    expect(events.rows).toEqual([]);
+    expect(outcomes()).toEqual([
+      'ignored:mentions_bot',
+      'ignored:mentions_other',
+    ]);
+  });
+
+  it('a failed profile read drops the post with 200, logging no detail', async () => {
+    scoped();
+    interestImpl = () => Promise.reject(new Error(RAW_ERROR));
+    expect((await send(slackRequest(post()))).status).toBe(200);
+    expect(events.rows).toEqual([]);
+    expect(outcomes()).toEqual(['ignored:no_topic']);
   });
 });
 

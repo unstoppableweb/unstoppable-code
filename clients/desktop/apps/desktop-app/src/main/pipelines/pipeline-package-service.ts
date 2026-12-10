@@ -2283,6 +2283,17 @@ export function packageAnalysisConsentFacts(
     : { ...facts, secretRefusal: analysis.secretRefusal };
 }
 
+/** An analysis's package resources by local id; null once it expired. */
+export function packageAnalysisResources(
+  analysisId: string,
+): PipelinePackageManifestV1['resources'] | null {
+  pruneAnalyses();
+  const analysis = analyses.get(analysisId);
+  if (!analysis || Date.parse(analysis.summary.expiresAt) <= Date.now())
+    return null;
+  return analysis.summary.manifest?.resources ?? [];
+}
+
 /**
  * The consent facts of an analysis summary. `withheld` names both kinds of
  * file left out: a share's asset files and a cloud copy's member files (a

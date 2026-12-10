@@ -10417,7 +10417,11 @@ export class BrowserService {
       throw new Error(invalidUrlMessage);
     }
     await assertPathOutsideSharedContainerReplicas(absolutePath);
-    await openFileInDefaultWebBrowser(url);
+    // Linux binds the page to its canonical source after the E2E capture
+    // check, so the replica guard runs again on that bound path.
+    await openFileInDefaultWebBrowser(url, {
+      authorizeSourcePath: assertPathOutsideSharedContainerReplicas,
+    });
   }
 
   async cleanupRetiredTaskScratch(

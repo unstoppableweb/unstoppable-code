@@ -39,15 +39,17 @@ import {
   SidebarStatisticsMenuItem,
 } from './AccountMenuActivityItem';
 import {
+  currentSidebarContextPage,
   resolveSidebarContextActions,
   type SidebarContextActions,
+  type SidebarContextPage,
 } from './sidebar-context-actions';
 import type { SidebarContextInvitations } from './usePendingOrganizationInvitations';
 import { ROLE_LABEL } from '../../settings/organization/team-role-label';
 
 /**
  * The selected context's actions under the switcher's context list
- * (CAN-4057): Feed, Statistics, Invite your team, the organization's AI
+ * (CAN-4057): Invite teammates, Feed, Statistics, the organization's AI
  * Credits, and Organization settings, after Create an organization at the
  * end of the context list (CAN-4554). Which rows show is decided by
  * {@link resolveSidebarContextActions}, never by which callbacks the host
@@ -71,6 +73,15 @@ export interface SidebarContextOrgScopedActions {
   readonly creditsVisible: boolean;
   /** Organization digests are on for this viewer: an organization gets the Digests row. */
   readonly digestsVisible?: boolean;
+  /** Your own digests are on for this viewer: Personal gets the Digests row. */
+  readonly personalDigestsVisible?: boolean;
+  /**
+   * The host's current page path. While it shows one of these actions'
+   * pages (Timeline, Statistics, Digests) for the selected context, the
+   * trigger is the sidebar's current row and that action is marked current,
+   * since those pages have no other place in the sidebar.
+   */
+  readonly currentPath?: string | null;
   /** Opens a hosted page path; the menu has already closed. */
   readonly onOpenPath: (path: string) => void;
   /**
@@ -372,6 +383,23 @@ export function SidebarContextGlyph({
   );
 }
 
+/** The switcher's actions for a context, by the shared role policy. */
+function contextActions(
+  context: WorkspaceContext,
+  organizations: readonly WorkspaceContextOrganization[],
+  orgScoped: SidebarContextOrgScopedActions,
+): SidebarContextActions {
+  return resolveSidebarContextActions({
+    context,
+    organizations,
+    authenticated: orgScoped.authenticated,
+    personalOrganizationId: orgScoped.personalOrganizationId,
+    creditsVisible: orgScoped.creditsVisible,
+    digestsVisible: orgScoped.digestsVisible,
+    personalDigestsVisible: orgScoped.personalDigestsVisible,
+  });
+}
+
 export function SidebarContextRow({
   context,
   organizations,
@@ -490,6 +518,10 @@ export function SidebarContextRow({
   );
 
   const atTop = placement === 'top';
+  const currentPage = currentSidebarContextPage(
+    contextActions(context, organizations, orgScoped),
+    orgScoped.currentPath,
+  );
 
   return (
     <div className="relative w-full min-w-0">
@@ -506,6 +538,9 @@ export function SidebarContextRow({
           aria-haspopup="menu"
           aria-controls={open ? menuId : undefined}
           aria-label={triggerLabel}
+          // The row stands for the page on screen when it is one of the
+          // context's own pages (Timeline, Statistics, Digests).
+          aria-current={currentPage === null ? undefined : 'page'}
           presentation={
             atTop ? 'sidebar-context-picker-top' : 'sidebar-context-picker-row'
           }
@@ -918,6 +953,10 @@ function ContextOrgScopedItems({
   readonly testIds: SidebarContextRowProps['testIds'];
 }): JSX.Element | null {
   const { onOpenPath, onCreateTeam, onInviteToTeam } = orgScoped;
+  const currentPage: SidebarContextPage | null = currentSidebarContextPage(
+    actions,
+    orgScoped.currentPath,
+  );
   const openPath = (path: string): void => {
     onClose();
     onOpenPath(path);
@@ -953,23 +992,29 @@ function ContextOrgScopedItems({
     <>
       <MenuDivider />
       <ActionMenuRowStyle>
+        {invite && inviteClick ? (
+          <SidebarInviteTeamMenuItem kind={invite.kind} onClick={inviteClick} />
+        ) : null}
         {actions.feedPath !== null ? (
-          <SidebarFeedMenuItem path={actions.feedPath} onOpenPath={openPath} />
+          <SidebarFeedMenuItem
+            path={actions.feedPath}
+            onOpenPath={openPath}
+            current={currentPage === 'feed'}
+          />
         ) : null}
         {actions.statisticsPath !== null ? (
           <SidebarStatisticsMenuItem
             path={actions.statisticsPath}
             onOpenPath={openPath}
+            current={currentPage === 'statistics'}
           />
         ) : null}
         {actions.digestsPath !== null ? (
           <SidebarDigestsMenuItem
             path={actions.digestsPath}
             onOpenPath={openPath}
+            current={currentPage === 'digests'}
           />
-        ) : null}
-        {invite && inviteClick ? (
-          <SidebarInviteTeamMenuItem kind={invite.kind} onClick={inviteClick} />
         ) : null}
         {creditsOrganizationId !== null ? (
           <ContextCreditsMenuItem
@@ -1049,14 +1094,7 @@ export function SidebarContextMenuItems({
       onSelect(next);
     }
   };
-  const actions = resolveSidebarContextActions({
-    context,
-    organizations,
-    authenticated: orgScoped.authenticated,
-    personalOrganizationId: orgScoped.personalOrganizationId,
-    creditsVisible: orgScoped.creditsVisible,
-    digestsVisible: orgScoped.digestsVisible,
-  });
+  const actions = contextActions(context, organizations, orgScoped);
   const createOrganizationPath = actions.createOrganizationPath;
   return (
     <>
@@ -1157,7 +1195,6 @@ export function SidebarContextMenuItems({
         orgScoped.onSignIn !== undefined ? (
         <ActionMenuRowStyle>
           <SidebarCreateOrganizationMenuItem
-            hint="Log in to create one"
             onClick={(): void => {
               onClose();
               orgScoped.onSignIn?.();

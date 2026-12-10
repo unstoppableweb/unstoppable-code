@@ -1,6 +1,10 @@
 import { useEffect, useMemo } from 'react';
 import { useShallow } from 'zustand/shallow';
-import { costScopeHasContent, useCostScopeStore } from '@canopy/ui-app/cost';
+import {
+  costScopeHasContent,
+  useCostScopeStore,
+  useCostScopeTotalText,
+} from '@canopy/ui-app/cost';
 import type { CostScopeRef } from '@canopy/protocol/cost-view';
 import { desktopCostClient } from '@/lib/cost/ipc-cost-client';
 import type { CostActivityScopeValue } from './CostActivityScopeContext';
@@ -32,9 +36,10 @@ export function CostActivityScopeSource({
   );
   const hasContent =
     value !== null && problem === null && costScopeHasContent(value);
+  const totalText = useCostScopeTotalText(store);
   const contextValue = useMemo(
-    () => ({ scope, store, value, hasContent }),
-    [scope, store, value, hasContent],
+    () => ({ scope, store, value, hasContent, totalText }),
+    [scope, store, value, hasContent, totalText],
   );
 
   useEffect(() => {

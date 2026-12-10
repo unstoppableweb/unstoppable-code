@@ -200,6 +200,7 @@
     "./settings": "./src/settings/index.ts",
     "./settings/account": "./src/settings/account.ts",
     "./settings/account-delegation": "./src/settings/account-delegation.ts",
+    "./settings/account-send-while-running": "./src/settings/account-send-while-running.ts",
     "./settings/account-slack-link": "./src/settings/account-slack-link.ts",
     "./settings/account-discord-link": "./src/settings/account-discord-link.ts",
     "./settings/account-telegram-link": "./src/settings/account-telegram-link.ts",
@@ -247,6 +248,7 @@
     "./remote-control": "./src/remote-control/index.ts",
     "./remote-control/channels": "./src/remote-control/channels.ts",
     "./remote-control/bot-archive": "./src/remote-control/bot-archive.ts",
+    "./remote-control/slack-interest-terms": "./src/remote-control/slack-interest-terms.ts",
     "./remote-control/attachment-preview": "./src/remote-control/attachment-preview.ts",
     "./remote-control/delegation-reads": "./src/remote-control/delegation-reads.ts",
     "./remote-control/workflow-run-reply": "./src/remote-control/workflow-run-reply.ts",
@@ -255,6 +257,7 @@
     "./bot-glyph": "./src/bot-glyph.ts",
     "./bots": "./src/bots/index.ts",
     "./bot-liveness": "./src/bot-liveness.ts",
+    "./bot-wake-check": "./src/bot-wake-check.ts",
     "./usage-analytics-optout": "./src/usage-analytics-optout/index.ts"
   },
   "dependencies": {

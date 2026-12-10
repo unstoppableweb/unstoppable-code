@@ -1545,6 +1545,10 @@ describe('chat state service', () => {
       cleanupSession: async () => undefined,
       // Fixture commands must not start the host's observability disk writer.
       recordDiagnostic: jest.fn(),
+      // Nor reach the real watcher service, which reads turn state from the
+      // host's lazily built chat state service on the shared Jest data dir.
+      // Cases that check the delivery pass `notifyTurnTerminal: undefined`.
+      notifyTurnTerminal: async () => undefined,
       ...overrides,
     });
     return { target, repository };
@@ -8006,6 +8010,10 @@ describe('chat state service', () => {
           await expect(
             f.target.command(act('local-internal')),
           ).resolves.toMatchObject({ outcome: localOutcome });
+          // A cancel frees the queue, which sends the next row: let that send
+          // finish here, so no queue work outlives this case's chat state.
+          if (action.type === 'chat.cancel_queued_message')
+            await until(() => turn.dispatchedTexts.includes('Second queued'));
         } finally {
           f.queue.resetForTests();
         }
@@ -12580,7 +12588,14 @@ describe('chat state service', () => {
     const routed = routedFixture.target;
     setChatStateCommandPort(routed);
     try {
-      const dispatcher = createDesktopRuntime();
+      // Archive bookkeeping is not compared here, and its debounced search
+      // index read would reach the host's chat state service after this case.
+      const dispatcher = createDesktopRuntime({
+        chatArchiveEffects: {
+          archived: async () => undefined,
+          restored: async () => undefined,
+        },
+      });
       const instruction = jest.spyOn(dispatcher, 'instruction');
       const options = createChatCommandDispatchOptions(routed, dispatcher, {
         principalId: 'local-desktop-user',
@@ -12941,6 +12956,8 @@ describe('chat state service', () => {
       ]);
 
       getChatQueueService().resetForTests();
+      // As at startup, recovery hydrates the row and no drain sends it.
+      getChatQueueService().holdDrainsForStartup();
       const hydratePersistedInput = jest.spyOn(
         getChatQueueService(),
         'hydratePersistedInput',
@@ -14081,6 +14098,8 @@ describe('chat state service', () => {
 
   it('persists a dequeued host row as starting before its dispatch dependency runs', async () => {
     const target = service();
+    // The dequeue reads the chat's committed plugins through the singleton.
+    chatStateServiceModule.resetChatStateServiceForTests(target);
     await createChat(target);
     await markRuntimeCompleted(target, 'completed-turn');
     let observedStatus: ChatRuntimeState['status'] | undefined;
@@ -14197,6 +14216,8 @@ describe('chat state service', () => {
 
   it('restores a refused host dispatch from starting to queued', async () => {
     const target = service();
+    // The dequeue reads the chat's committed plugins through the singleton.
+    chatStateServiceModule.resetChatStateServiceForTests(target);
     await createChat(target);
     await markRuntimeCompleted(target, 'completed-before-refusal');
     let observedStatus: ChatRuntimeState['status'] | undefined;
@@ -14457,6 +14478,8 @@ describe('chat state service', () => {
     mockedGetChatQueueService.mockReturnValue(recoveryQueue);
     const { target: restarted, repository: restartedRepository } =
       serviceWithRepository({}, copyDurableFilesAtBoundary());
+    // The restarted host's singleton: its dequeues read committed plugins.
+    chatStateServiceModule.resetChatStateServiceForTests(restarted);
     Object.defineProperty(restarted, 'reconcileHostRuntime', { value: true });
     const recoveredSnapshot = await restarted.getState(scope);
     // Recovery dispatches asynchronously; wait for it within a bound rather
@@ -14560,6 +14583,8 @@ describe('chat state service', () => {
     });
 
     getChatQueueService().resetForTests();
+    // As at startup, recovery hydrates the rows and no drain sends them.
+    getChatQueueService().holdDrainsForStartup();
     const hydratePersistedInput = jest.spyOn(
       getChatQueueService(),
       'hydratePersistedInput',
@@ -14676,6 +14701,8 @@ describe('chat state service', () => {
     ]);
 
     getChatQueueService().resetForTests();
+    // As at startup, recovery hydrates the row and no drain sends it.
+    getChatQueueService().holdDrainsForStartup();
     const hydratePersistedInput = jest.spyOn(
       getChatQueueService(),
       'hydratePersistedInput',
@@ -14769,6 +14796,8 @@ describe('chat state service', () => {
       { inputSession: async () => undefined },
       copyDurableFilesAtBoundary(),
     ).target;
+    // The restarted host's singleton: its dequeues read committed plugins.
+    chatStateServiceModule.resetChatStateServiceForTests(restarted);
     Object.defineProperty(restarted, 'reconcileHostRuntime', { value: true });
 
     const dispatchedRequests: ChatSendMessageRequest[] = [];
@@ -14986,6 +15015,8 @@ describe('chat state service', () => {
     expect(queued?.agentSent).toEqual(agentSent);
 
     getChatQueueService().resetForTests();
+    // As at startup, recovery hydrates the row and no drain sends it.
+    getChatQueueService().holdDrainsForStartup();
     const hydratePersistedInput = jest.spyOn(
       getChatQueueService(),
       'hydratePersistedInput',
@@ -30836,6 +30867,9 @@ describe('chat state service', () => {
         ...options.overrides,
       });
       service.target = target;
+      // The queue's dequeues read the chat's committed plugins through the
+      // singleton.
+      chatStateServiceModule.resetChatStateServiceForTests(target);
       return {
         target,
         repository,
@@ -34671,6 +34705,8 @@ describe('chat state service', () => {
 
     try {
       getChatQueueService().resetForTests();
+      // As at startup, recovery hydrates the row and no drain sends it.
+      getChatQueueService().holdDrainsForStartup();
       const hydratePersistedInput = jest.spyOn(
         getChatQueueService(),
         'hydratePersistedInput',
@@ -35146,6 +35182,8 @@ describe('chat state service', () => {
     'defers a live-turn send with %s runtime into the durable queue until prompt dispatch',
     async (status) => {
       const f = admissionFixture();
+      // Its dequeue reads the chat's committed plugins through the singleton.
+      chatStateServiceModule.resetChatStateServiceForTests(f.target);
       await createChat(f.target);
       await f.repository.transact(
         SCOPE,
@@ -35305,6 +35343,8 @@ describe('chat state service', () => {
 
   it('keeps a dequeued send durable until its prompt commits, then removes it atomically', async () => {
     const f = admissionFixture();
+    // Its dequeue reads the chat's committed plugins through the singleton.
+    chatStateServiceModule.resetChatStateServiceForTests(f.target);
     await createChat(f.target);
     f.setLiveTurn(true);
     await f.target.command(
@@ -38162,6 +38202,8 @@ describe('chat state service', () => {
       let idle = false;
       const dispatched: string[] = [];
       const target = serviceWithRepository().target;
+      // Its dequeue reads the chat's committed plugins through the singleton.
+      chatStateServiceModule.resetChatStateServiceForTests(target);
       await createChat(target);
       const queue = stateBackedQueue(
         target,

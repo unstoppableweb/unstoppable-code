@@ -1409,14 +1409,15 @@ function ShellLabel({
 }
 
 function MutedSnippet({ children }: { children: ReactNode }): JSX.Element {
-  // Chat detail `detailed`: shrinks in the badge line and ends in "…".
+  // The step row's detail spacing (6px), so a snippet in a label sits where
+  // a row's own detail would. In the badge line it shrinks and ends in "…".
   const badges = useStepBadges();
   return (
     <span
       className={
         badges
-          ? `pl-1 min-w-0 truncate ${CLEAN_DETAIL_CLASS}`
-          : `pl-1 ${CLEAN_DETAIL_CLASS}`
+          ? `pl-1.5 min-w-0 truncate ${CLEAN_DETAIL_CLASS}`
+          : `pl-1.5 ${CLEAN_DETAIL_CLASS}`
       }
     >
       {children}
@@ -3584,6 +3585,43 @@ export function readableToolInput(toolName: string, input: string): string {
         `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`,
     )
     .join('\n');
+}
+
+/**
+ * The longest one-line command a shell row is taken to show whole, even in a
+ * 320px panel. Longer commands may be cut short by the row's ellipsis, so the
+ * opened row repeats them.
+ */
+const ROW_COMMAND_MAX_LENGTH = 32;
+
+/**
+ * Whether a tool's row already shows its whole input, so its opened body
+ * need not repeat it: a short one-line shell command with no description.
+ * A described command sits after its description and is often cut short, so
+ * its opened body keeps it.
+ */
+export function toolRowShowsWholeInput(
+  toolName: string,
+  input: string,
+): boolean {
+  const { toolName: canonical } = normalizeCloudToolDisplay(toolName, input);
+  if (
+    canonical !== 'Bash' &&
+    canonical !== 'PowerShell' &&
+    canonical !== 'command'
+  ) {
+    return false;
+  }
+  let parsed: ParsedInput = {};
+  try {
+    const parsedInput: unknown = JSON.parse(input);
+    if (isParsedInput(parsedInput)) parsed = parsedInput;
+  } catch {
+    // input may be a bare command rather than JSON
+  }
+  if (asString(parsed.description).trim() !== '') return false;
+  const command = readableToolInput(toolName, input);
+  return !command.includes('\n') && command.length <= ROW_COMMAND_MAX_LENGTH;
 }
 
 // ---------------------------------------------------------------------------

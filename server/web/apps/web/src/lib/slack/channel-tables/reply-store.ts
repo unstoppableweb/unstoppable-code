@@ -12,6 +12,10 @@
 import 'server-only';
 import { z } from 'zod';
 import { Prisma } from '../../../../generated/client';
+import type {
+  ChannelAmbientLimits,
+  ChannelAmbientReservation,
+} from '@/lib/messaging-channels/core/ports';
 import { slackDispatchSourceOf } from '../dispatch-store';
 import type { SlackEventKey } from '../event-store';
 import {
@@ -32,7 +36,13 @@ import {
   type SlackUpdateClaim,
   type SlackUpdateReservation,
 } from '../reply-store';
+import { tsNumeric } from './filters';
 import { SLACK_CHANNEL, slackChannelEventKey, slackEventKeyOf } from './keys';
+import {
+  humanAnsweredAfter,
+  THREAD_HUMAN_COLUMNS,
+  ThreadHumanFields,
+} from './thread-humans';
 import { inSlackWrite, type SlackTx } from './write';
 
 const where = slackChannelEventKey;
@@ -191,6 +201,7 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
         finalPostedAt: true,
         finalMessageRef: true,
         approvalReservedAt: true,
+        pendingMarkedAt: true,
         approvalPostedAt: true,
         resultExpectedAt: true,
         resultMessageId: true,
@@ -206,7 +217,15 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
         trackingCheckedAt: true,
         trackingCardEditedAt: true,
         trackingPostCount: true,
-        channelEvent: { select: { senderRealm: true, enterpriseId: true } },
+        channelEvent: {
+          select: {
+            senderRealm: true,
+            enterpriseId: true,
+            ownerId: true,
+            ownerRealm: true,
+            eventTime: true,
+          },
+        },
       },
     });
     if (row === null) return null;
@@ -234,6 +253,7 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
       finalPostedAt: row.finalPostedAt,
       finalMessageTs: row.finalMessageRef,
       approvalReservedAt: row.approvalReservedAt,
+      pendingMarkedAt: row.pendingMarkedAt,
       approvalPostedAt: row.approvalPostedAt,
       resultExpectedAt: row.resultExpectedAt,
       resultMessageId: row.resultMessageId,
@@ -246,6 +266,14 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
       replyCompletedAt: row.replyCompletedAt,
       senderTeamId: row.channelEvent.senderRealm,
       enterpriseId: row.channelEvent.enterpriseId,
+      owner:
+        row.channelEvent.ownerId === null
+          ? null
+          : {
+              userId: row.channelEvent.ownerId,
+              teamId: row.channelEvent.ownerRealm,
+            },
+      eventTime: row.channelEvent.eventTime,
       trackingState: trackingStateOf(row.trackingState),
       trackingStartedAt: row.trackingStartedAt,
       trackingCheckedAt: row.trackingCheckedAt,
@@ -293,6 +321,7 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
     }),
   reserveFinal: (key, token, kind, now) =>
     inSlackWrite(async (prisma): Promise<SlackReplyFinalReservation> => {
+      await lockChannelOfIn(prisma, key);
       const { count } = await prisma.channelDispatch.updateMany({
         where: { ...where(key), replyClaimToken: token, finalKind: null },
         data: { finalKind: kind, finalReservedAt: now },
@@ -318,6 +347,10 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
         postedAt: row.finalPostedAt,
       };
     }),
+  reserveAmbientFinal: (key, token, limits, now) =>
+    inSlackWrite((prisma) =>
+      reserveAmbientFinalIn(prisma, key, token, limits, now),
+    ),
   restampFinal: (key, token, now) =>
     guardedWrite(
       key,
@@ -366,6 +399,15 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
       { approvalReservedAt: reservedAt, approvalPostedAt: null },
       { approvalReservedAt: null },
     ),
+  reservePendingMark: (key, token, now) =>
+    inSlackWrite(async (prisma): Promise<SlackReplyApprovalReservation> => {
+      const { count } = await prisma.channelDispatch.updateMany({
+        where: { ...where(key), replyClaimToken: token, pendingMarkedAt: null },
+        data: { pendingMarkedAt: now },
+      });
+      if (count === 1) return 'reserved';
+      return (await held(prisma, key, token)) ? 'already' : 'claim_lost';
+    }),
   expectResult: (key, token, now) =>
     guardedWrite(key, token, {}, { resultExpectedAt: now }),
   claimResultMessage: async (key, token, messageId) => {
@@ -412,6 +454,7 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
   },
   reserveResult: (key, token, kind, now) =>
     inSlackWrite(async (prisma): Promise<SlackReplyApprovalReservation> => {
+      await lockChannelOfIn(prisma, key);
       const { count } = await prisma.channelDispatch.updateMany({
         where: { ...where(key), replyClaimToken: token, resultKind: null },
         data: { resultKind: kind, resultReservedAt: now },
@@ -598,6 +641,7 @@ export const CHANNEL_SLACK_REPLY_STORE: SlackReplyStore = {
   },
   reserveUpdate: (key, token, updateId, now, anyState = false) =>
     inSlackWrite(async (prisma): Promise<SlackUpdateReservation> => {
+      await lockChannelOfIn(prisma, key);
       const { count } = await prisma.channelDispatchUpdate.updateMany({
         where: {
           id: updateId,
@@ -798,3 +842,184 @@ export const CHANNEL_SLACK_TRACKING_WAKE_STORE: SlackTrackingWakeStore = {
       });
     }),
 };
+
+const AmbientGateRowsSchema = z.array(
+  z.object({
+    stopped: z.boolean(),
+    agent_posted: z.boolean(),
+    ...ThreadHumanFields,
+    conversation_count: z.number(),
+    owner_count: z.number(),
+  }),
+);
+
+/**
+ * Takes the reply lock of the channel `key`'s message is in (CAN-9801)
+ * before a final, result or update reservation, so no agent post in that
+ * channel is reserved while an ambient reservation reads the thread, and an
+ * ambient reply never follows another agent post. The cost is one indexed
+ * read and a lock held for the reservation's short transaction: posts in one
+ * channel reserve one at a time, while the Slack calls run outside it. Don't
+ * drop it without moving the ambient one-post-in-a-row check.
+ */
+async function lockChannelOfIn(
+  prisma: SlackTx,
+  key: SlackEventKey,
+): Promise<void> {
+  const target = await prisma.channelDispatch.findUnique({
+    where: keyed(key),
+    select: { realm: true, conversationId: true },
+  });
+  if (target !== null) {
+    await lockAmbientChannelIn(prisma, target.realm, target.conversationId);
+  }
+}
+
+/** How long a reservation waits for its channel's reply lock. */
+const CHANNEL_REPLY_LOCK_TIMEOUT = '5s';
+
+/**
+ * One Slack channel's reply lock, held to the end of the transaction. The
+ * wait is bounded: past `CHANNEL_REPLY_LOCK_TIMEOUT` Postgres raises
+ * `lock_not_available`, the reservation rolls back unreserved, so nothing is
+ * posted, and the reply job fails and is retried like any failed write.
+ */
+async function lockAmbientChannelIn(
+  prisma: SlackTx,
+  realm: string,
+  conversationId: string,
+): Promise<void> {
+  await prisma.$executeRaw(
+    Prisma.sql`SELECT set_config('lock_timeout', ${CHANNEL_REPLY_LOCK_TIMEOUT}, true)`,
+  );
+  await prisma.$executeRaw(
+    Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended(${`slack-ambient:${realm}:${conversationId}`}, 0))`,
+  );
+}
+
+/**
+ * The ambient reservation (CAN-9801), under one advisory lock per Slack
+ * channel so two agents' replies never both pass the limits or the
+ * one-post-in-a-row check. The limits count reservations, so a reply whose
+ * send later failed still counts: a failing channel goes quiet sooner, never
+ * later. Whether a person answered is the shared rule (`thread-humans.ts`):
+ * the message's own sender writing again never counts (CAN-9835).
+ */
+async function reserveAmbientFinalIn(
+  prisma: SlackTx,
+  key: SlackEventKey,
+  token: string,
+  limits: ChannelAmbientLimits,
+  now: Date,
+): Promise<ChannelAmbientReservation> {
+  // The lock comes first, so everything below reads the row as it stands
+  // under it.
+  await lockChannelOfIn(prisma, key);
+  const row = await prisma.channelDispatch.findUnique({
+    where: keyed(key),
+    select: {
+      id: true,
+      realm: true,
+      conversationId: true,
+      threadId: true,
+      messageId: true,
+      senderId: true,
+      ownerId: true,
+      source: true,
+      replyClaimToken: true,
+      finalKind: true,
+      channelEvent: { select: { eventTime: true } },
+    },
+  });
+  if (row === null || row.replyClaimToken !== token) return 'claim_lost';
+  if (row.finalKind !== null) return 'already';
+  // Only an ambient row is held to the ambient gates.
+  // An ambient reservation of a mention's row is a wiring fault; refusing
+  // it keeps the row unposted.
+  if (row.source !== 'ambient') return 'claim_lost';
+  const owner = row.ownerId ?? row.senderId;
+  const since = new Date(now.getTime() - limits.windowMs);
+  // Slack's `event_time` is whole seconds; the message's own second counts
+  // as after it, so a post in that second keeps this reply silent. Here it
+  // meets reservation times on the database clock, so skew between the two
+  // clocks moves the line by the skew. Confirmed posts are also compared by
+  // their own Slack ts below, so only a post reserved within the skew and
+  // not yet confirmed could be missed.
+  const after = row.channelEvent.eventTime;
+  const thread = Prisma.sql`s."channel" = ${SLACK_CHANNEL}
+    AND s."realm" = ${row.realm}
+    AND s."conversation_id" = ${row.conversationId}
+    AND s."thread_id" = ${row.threadId}`;
+  const gate = AmbientGateRowsSchema.parse(
+    await prisma.$queryRaw(Prisma.sql`
+      SELECT
+        COALESCE(t."ambient_stopped_at" IS NOT NULL, FALSE) AS "stopped",
+        ${THREAD_HUMAN_COLUMNS},
+        (
+          EXISTS (
+            SELECT 1 FROM "channel_dispatches" s
+             WHERE ${thread}
+               AND s."id" <> ${row.id}
+               AND (s."final_reserved_at" >= ${after}
+                    OR s."result_reserved_at" >= ${after}
+                    OR ${tsNumeric('s."final_message_ref"')}
+                       > ${row.messageId}::numeric
+                    OR ${tsNumeric('s."result_message_ref"')}
+                       > ${row.messageId}::numeric)
+          )
+          OR EXISTS (
+            SELECT 1 FROM "channel_dispatch_updates" u
+              JOIN "channel_dispatches" s ON s."id" = u."channel_dispatch_id"
+             WHERE ${thread}
+               AND (u."reserved_at" >= ${after}
+                    OR ${tsNumeric('u."message_ref"')}
+                       > ${row.messageId}::numeric)
+          )
+        ) AS "agent_posted",
+        (SELECT count(*)::int FROM "channel_dispatches" s
+          WHERE s."channel" = ${SLACK_CHANNEL}
+            AND s."realm" = ${row.realm}
+            AND s."conversation_id" = ${row.conversationId}
+            AND s."source" = 'ambient'
+            AND s."final_kind" = 'reply'
+            AND s."final_reserved_at" > ${since}) AS "conversation_count",
+        (SELECT count(*)::int FROM "channel_dispatches" s
+          WHERE s."channel" = ${SLACK_CHANNEL}
+            AND s."realm" = ${row.realm}
+            AND s."conversation_id" = ${row.conversationId}
+            AND s."source" = 'ambient'
+            AND COALESCE(s."owner_id", s."sender_id") = ${owner}
+            AND s."final_kind" = 'reply'
+            AND s."final_reserved_at" > ${since}) AS "owner_count"
+        FROM (SELECT 1) AS one
+        LEFT JOIN "channel_threads" t
+          ON t."channel" = ${SLACK_CHANNEL}
+         AND t."realm" = ${row.realm}
+         AND t."conversation_id" = ${row.conversationId}
+         AND t."thread_id" = ${row.threadId}
+    `),
+  );
+  const read = gate[0];
+  if (read === undefined) return 'claim_lost';
+  if (read.stopped) return 'stopped';
+  if (
+    read.agent_posted ||
+    humanAnsweredAfter(read, {
+      messageTs: row.messageId,
+      senderUserId: row.senderId,
+    })
+  ) {
+    return 'superseded';
+  }
+  if (
+    read.conversation_count >= limits.perConversation ||
+    read.owner_count >= limits.perOwner
+  ) {
+    return 'limited';
+  }
+  const { count } = await prisma.channelDispatch.updateMany({
+    where: { ...where(key), replyClaimToken: token, finalKind: null },
+    data: { finalKind: 'reply', finalReservedAt: now },
+  });
+  return count === 1 ? 'reserved' : 'claim_lost';
+}

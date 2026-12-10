@@ -24,6 +24,7 @@ import {
   Disclosure,
   ErrorBanner,
   Notice,
+  NoticeButton,
   type ShareTarget,
 } from '@canopy/ui-shared/components';
 import { UnshareIcon } from '@canopy/ui-shared/icons/AppIcons';
@@ -185,6 +186,13 @@ export interface ShareResourceShareInput {
   readonly assertAllowed?: () => void;
   /** Keep a locked owner's legacy link until the author explicitly removes it. */
   readonly preservePublicLink?: boolean;
+  /**
+   * Publish update of the existing share (rule U′: an update never
+   * creates). The host updates only the share it last reviewed and refuses
+   * when it has none, so a share stopped elsewhere is never shared again
+   * without the panel's own confirmation.
+   */
+  readonly update?: true;
 }
 
 /**
@@ -196,6 +204,19 @@ export class ShareConflictError extends Error {
   constructor(message = 'The shared copy changed since it was last shared.') {
     super(message);
     this.name = 'ShareConflictError';
+  }
+}
+
+/**
+ * Thrown by a host's `retryPublicLink()` when the cloud refused the public
+ * link for good, so another retry can't help. The panel keeps the refusal
+ * with the partial result and drops Retry; the share itself stays, with
+ * Stop sharing.
+ */
+export class SharePublicLinkRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SharePublicLinkRefusedError';
   }
 }
 
@@ -226,6 +247,11 @@ function isShareCompletionRolledBackError(
 
 /** The resource's current share, when re-sharing updates it in place. */
 export interface ShareResourceExistingShare {
+  /**
+   * `private`: a copy saved in the cloud that nobody else sees. The dialog
+   * shows it as not shared (no Publish update) but keeps the host's Stop
+   * sharing.
+   */
   readonly audience: ShareAudience;
   readonly target?: ShareTarget;
   /**
@@ -266,7 +292,17 @@ export type ShareResourcePreflightResult =
   | { readonly status: 'ready' }
   | {
       readonly status: 'blocked';
-      readonly body: ReactNode;
+      /** What stops sharing, and what to do about it. */
+      readonly message: string;
+      /**
+       * `error` (the default): a check or load failed. `info`: a known
+       * state that isn't a failure, e.g. another account's share or a share
+       * the cloud couldn't confirm. Every blocked state renders the same
+       * way under General access, in this tone.
+       */
+      readonly tone?: 'error' | 'info';
+      /** Records a destructive notice under this source (`error` only). */
+      readonly errorSource?: string;
       readonly action?:
         | {
             readonly label: string;
@@ -288,17 +324,11 @@ export function existingShareLoadFailure(
   const refusal = resourceContextRefusalMessage(error);
   return {
     status: 'blocked',
-    body: (
-      <ErrorBanner
-        errorSource="existing-share-load-failure"
-        className=""
-        error={
-          refusal === null
-            ? `The existing ${resourceNoun} share could not be loaded.`
-            : shareFailureMessage(resourceNoun, refusal)
-        }
-      />
-    ),
+    errorSource: 'existing-share-load-failure',
+    message:
+      refusal === null
+        ? `The existing ${resourceNoun} share could not be loaded.`
+        : shareFailureMessage(resourceNoun, refusal),
     action: { label: 'Try again', retry: true },
   };
 }
@@ -473,6 +503,33 @@ export interface ShareResourceDialogProps {
    * as appearing in public discovery and search.
    */
   readonly landing?: ShareLanding;
+  /**
+   * The share is a copy the author publishes updates to, without a
+   * Customize landing: an edited resource shows Changes not published and
+   * Publish update. `landing` and `marketplace` already imply it.
+   */
+  readonly publishesUpdates?: boolean;
+  /**
+   * Identifies the content a share or Publish update would send now, e.g.
+   * its content hash. A share or update this panel made counts only while
+   * this stays the same: a newer preview shows the host's own answer again
+   * (Changes not published, Publish update). Absent: never changes.
+   */
+  readonly contentRevision?: string;
+  /**
+   * What the person reviews before sharing: the preview and the shared
+   * copy's revision. A public confirmation counts only for the review it
+   * opened on; when this changes it closes, and the person confirms again
+   * after the refreshed review. Absent: never changes.
+   */
+  readonly reviewRevision?: string;
+  /**
+   * The account the host's review is under (its `id`, or null when none is
+   * signed in). The audience options are tied to the account they loaded
+   * under: while that is another account, nothing is shared and the
+   * options load again for this one. Absent: the options' own account.
+   */
+  readonly accountId?: string | null;
   /** Blocks every access change while a host precondition is unmet. */
   readonly shareDisabled?: boolean;
   /** Why `shareDisabled`, and how to fix it, shown under General access. */
@@ -483,6 +540,12 @@ export interface ShareResourceDialogProps {
     | ((context: ShareResourceExtraOptionsContext) => ReactNode);
   /** Overrides the collapsed Includes summary. */
   readonly includesSummary?: string;
+  /**
+   * The host's Includes rows hold something the person should see before
+   * sharing or publishing an update, such as a screening warning: Includes
+   * stays open, as for a dependency problem, even on an existing share.
+   */
+  readonly includesNeedAttention?: boolean;
   /** The dependency review. Absent on hosts that cannot analyze locally. */
   readonly capabilityPackage?: ShareResourceCapabilityPackage;
   /** The resource's current share, when it has one. */
@@ -648,10 +711,15 @@ export function ShareResourceDialog({
   notes,
   audienceAvailability,
   landing,
+  publishesUpdates = false,
+  contentRevision,
+  reviewRevision,
+  accountId,
   shareDisabled = false,
   shareDisabledReason,
   extraOptions,
   includesSummary,
+  includesNeedAttention = false,
   capabilityPackage,
   existingShare: rawExistingShare,
   audienceLocked,
@@ -697,14 +765,31 @@ export function ShareResourceDialog({
     [scopes],
   );
 
-  // The latest committed access and link, until the host reports its own.
-  const [committed, setCommitted] = useState<{
+  // The latest committed access and link, until the host reports its own,
+  // for the content revision it was made from.
+  const [committedState, setCommitted] = useState<{
     readonly access: ShareAccess;
     readonly link: string | null;
+    readonly revision: string | undefined;
   } | null>(null);
+  const contentRevisionRef = useRef(contentRevision);
+  contentRevisionRef.current = contentRevision;
+  // A newer preview than the one shared or published: the host's answer
+  // (Changes not published, Publish update) applies again.
+  const committed =
+    committedState !== null && committedState.revision === contentRevision
+      ? committedState
+      : null;
   const [partial, setPartial] = useState<{
     readonly message: string;
     readonly retryError: string | null;
+    /**
+     * The content revision the share sent, which its public link pins: a
+     * link-only Retry is recorded against it, not a newer preview.
+     */
+    readonly revision: string | undefined;
+    /** The cloud refused the link for good: no Retry. */
+    readonly final?: true;
   } | null>(null);
   const [retryingPublic, setRetryingPublic] = useState(false);
   const [lastError, setLastError] = useState<ShareErrorState | null>(null);
@@ -712,7 +797,12 @@ export function ShareResourceDialog({
   const [retryingCompletion, setRetryingCompletion] = useState(false);
   const [publishing, setPublishing] = useState(false);
   const [publishError, setPublishError] = useState<string | null>(null);
-  const [published, setPublished] = useState(false);
+  // The revision this panel last published, while it is still current.
+  const [publishedState, setPublished] = useState<{
+    readonly revision: string | undefined;
+  } | null>(null);
+  const published =
+    publishedState !== null && publishedState.revision === contentRevision;
   const [confirmingRemovePublic, setConfirmingRemovePublic] = useState(false);
   const [removingPublic, setRemovingPublic] = useState(false);
   const [removePublicError, setRemovePublicError] = useState<string | null>(
@@ -845,7 +935,18 @@ export function ShareResourceDialog({
     setAccount(loadedAccount);
   }, [loadedAccount]);
   const accountReady = options.status === 'ready' || locked !== undefined;
+  const optionsFailed = options.status === 'failed';
   const accountKey = loadedAccount?.id ?? null;
+  // Rule N (c′): options loaded under another account than the host's
+  // review are never shared from. They load again for the host's account,
+  // and every access change waits until they have.
+  const optionsAccountStale =
+    accountId !== undefined &&
+    options.status === 'ready' &&
+    accountKey !== accountId;
+  useEffect(() => {
+    if (optionsAccountStale) setReloadKey((key) => key + 1);
+  }, [accountId, optionsAccountStale]);
 
   // A share bound to one account never applies to the next one.
   const epoch = useRef(0);
@@ -864,7 +965,10 @@ export function ShareResourceDialog({
   }, []);
 
   useEffect(() => {
-    if (!preflight || !accountReady) return undefined;
+    // The host also reads its share when the account's teams and
+    // organizations can't load (e.g. offline), so a known link still shows;
+    // its blocked state shows only once the account is ready.
+    if (!preflight || !(accountReady || optionsFailed)) return undefined;
     let cancelled = false;
     setPreflightState({ status: 'checking' });
     const isCurrent = captureEpoch();
@@ -878,13 +982,8 @@ export function ShareResourceDialog({
         if (cancelled) return;
         setPreflightState({
           status: 'blocked',
-          body: (
-            <ErrorBanner
-              errorSource="share-resource-dialog"
-              className=""
-              error={shareFailureMessage(resourceNoun, describeError(error))}
-            />
-          ),
+          errorSource: 'share-resource-dialog',
+          message: shareFailureMessage(resourceNoun, describeError(error)),
         });
       });
     return (): void => {
@@ -895,6 +994,7 @@ export function ShareResourceDialog({
     accountReady,
     captureEpoch,
     describeError,
+    optionsFailed,
     preflight,
     preflightAttempt,
     resourceNoun,
@@ -1009,6 +1109,7 @@ export function ShareResourceDialog({
   // General access applies only once the contents are valid.
   const contentsReason = ((): ReactNode => {
     if (!accountReady || !preflightReady) return null;
+    if (optionsAccountStale) return SHARE_RESOURCE_COPY.notReady(resourceNoun);
     if (shareDisabled)
       return shareDisabledReason ?? SHARE_RESOURCE_COPY.notReady(resourceNoun);
     if (!pkg.active) return null;
@@ -1067,6 +1168,10 @@ export function ShareResourceDialog({
       next: ShareAccessChoice,
       { publish = false }: { readonly publish?: boolean } = {},
     ): Promise<{ readonly link: string | null }> => {
+      // Rule U′: Publish update only after a successful check of the share
+      // it updates (`contentsReason` is null while that check isn't ready).
+      if (publish && !(accountReady && preflightReady))
+        throw new Error(SHARE_RESOURCE_COPY.notReady(resourceNoun));
       if (contentsReason !== null)
         throw new Error(
           typeof contentsReason === 'string'
@@ -1095,8 +1200,9 @@ export function ShareResourceDialog({
       let selection = packageActive ? pkg.selection() : undefined;
       setLastError(null);
       setPartial(null);
-      setPublished(false);
+      setPublished(null);
       setRemovePublicError(null);
+      const revision = contentRevisionRef.current;
       pkg.resetProgress();
       if (publish) setPublishing(true);
       else setSharing(true);
@@ -1166,6 +1272,7 @@ export function ShareResourceDialog({
       try {
         outcome = await share({
           ...shareInputFor(next),
+          ...(publish ? { update: true } : {}),
           ...(publicOwnerLockedRef.current &&
           rawExistingShare?.audience === 'public'
             ? { preservePublicLink: true }
@@ -1244,6 +1351,7 @@ export function ShareResourceDialog({
         setPartial({
           message: outcome.message ?? publicShareDegradedLabel(resourceNoun),
           retryError: null,
+          revision,
         });
         return { link: null };
       }
@@ -1257,14 +1365,15 @@ export function ShareResourceDialog({
       }
       const landed = outcome.shareUrl ?? null;
       if (mounted.current) {
-        setCommitted({ access: next, link: landed });
-        if (publish) setPublished(true);
+        setCommitted({ access: next, link: landed, revision });
+        if (publish) setPublished({ revision });
       }
       return { link: landed };
     },
     [
       access,
       accountKey,
+      accountReady,
       capabilityPackage,
       captureEpoch,
       complete,
@@ -1279,6 +1388,7 @@ export function ShareResourceDialog({
       onShareSucceeded,
       packageActive,
       pkg,
+      preflightReady,
       rawExistingShare?.audience,
       resourceNoun,
       share,
@@ -1303,6 +1413,8 @@ export function ShareResourceDialog({
       return;
     }
     const isCurrent = captureEpoch();
+    // The link pins the version the share sent, not a newer preview.
+    const pinned = partial?.revision;
     setRetryingPublic(true);
     retryPublicLink((): void => {
       if (!isCurrent()) throw new Error(CONTEXT_CHANGED_MESSAGE);
@@ -1314,6 +1426,7 @@ export function ShareResourceDialog({
           setPartial({
             message: outcome.message ?? publicShareDegradedLabel(resourceNoun),
             retryError: null,
+            revision: pinned,
           });
           return;
         }
@@ -1323,6 +1436,7 @@ export function ShareResourceDialog({
         setCommitted({
           access: { kind: 'public' },
           link: outcome.shareUrl ?? null,
+          revision: pinned,
         });
         if (outcome.shareUrl !== undefined) void copyText(outcome.shareUrl);
       })
@@ -1331,7 +1445,13 @@ export function ShareResourceDialog({
         setPartial((current) =>
           current === null
             ? current
-            : { ...current, retryError: describeError(error) },
+            : {
+                ...current,
+                retryError: describeError(error),
+                ...(error instanceof SharePublicLinkRefusedError
+                  ? { final: true as const }
+                  : {}),
+              },
         );
       })
       .finally(() => {
@@ -1343,6 +1463,7 @@ export function ShareResourceDialog({
     copy.publicLockedHint,
     copyText,
     describeError,
+    partial?.revision,
     resourceNoun,
     retryPublicLink,
     retryingPublic,
@@ -1395,8 +1516,12 @@ export function ShareResourceDialog({
   const publicLinkHasOwner =
     existingPublicLink &&
     existingShareOwnerAudience(rawExistingShare) !== undefined;
+  // A copy saved in the cloud that nobody else sees (a public link removed
+  // elsewhere) isn't shared, but the host's Stop sharing still removes it.
+  const savedPrivateCopy = rawExistingShare?.audience === 'private';
   const panelStopSharing = useMemo((): SharePanelStopSharing | undefined => {
-    if (!shared) return undefined;
+    if (!shared && !(savedPrivateCopy && stopSharing !== undefined))
+      return undefined;
     if (stopSharing !== undefined) return stopSharing;
     if (
       revokePublicLink !== undefined &&
@@ -1417,6 +1542,7 @@ export function ShareResourceDialog({
     removePublicLink,
     resourceNoun,
     revokePublicLink,
+    savedPrivateCopy,
     shared,
     stopSharing,
   ]);
@@ -1519,29 +1645,46 @@ export function ShareResourceDialog({
           {copy.preflightLoading}
         </p>
       );
-    if (preflightState.status === 'blocked')
-      return (
-        <div className="flex flex-col items-start gap-2">
-          {preflightState.body}
-          {preflightState.action && (
-            <Button
-              type="button"
-              variant="secondary"
-              size="compact"
-              data-testid={`${p}-unavailable-action`}
-              onClick={(): void => {
-                if (preflightState.action?.retry === true) {
-                  setPreflightAttempt((attempt) => attempt + 1);
-                  return;
-                }
-                preflightState.action?.onClick?.();
-              }}
-            >
-              {preflightState.action.label}
-            </Button>
-          )}
-        </div>
+    if (preflightState.status === 'blocked') {
+      // One rendering for every blocked state: a full-width notice under
+      // General access, its action in the notice's own actions slot.
+      const { action, message, tone = 'error' } = preflightState;
+      const actionButton =
+        action === undefined ? undefined : (
+          <NoticeButton
+            data-testid={`${p}-unavailable-action`}
+            onClick={(): void => {
+              if (action.retry === true) {
+                setPreflightAttempt((attempt) => attempt + 1);
+                return;
+              }
+              action.onClick();
+            }}
+          >
+            {action.label}
+          </NoticeButton>
+        );
+      return tone === 'info' ? (
+        <Notice
+          intent="neutral"
+          className="w-full"
+          data-testid={`${p}-blocked-notice`}
+          {...(actionButton === undefined ? {} : { actions: actionButton })}
+        >
+          {message}
+        </Notice>
+      ) : (
+        <ErrorBanner
+          className="w-full"
+          testId={`${p}-blocked-notice`}
+          errorSource={preflightState.errorSource ?? 'share-resource-dialog'}
+          error={message}
+          {...(actionButton === undefined
+            ? {}
+            : { primaryAction: actionButton })}
+        />
       );
+    }
     return undefined;
   })();
 
@@ -1626,12 +1769,12 @@ export function ShareResourceDialog({
   const hasIncludes =
     capabilityPackage !== undefined || extraOptions !== undefined;
   // Open on the first share, a one-line summary after; a problem that
-  // blocks sharing always shows.
+  // blocks sharing, or a warning the host flags, always shows.
   // Hosts usually learn about an existing share in preflight, after mount,
   // so the default follows the share until the person toggles it.
   const [includesToggled, setIncludesToggled] = useState<boolean | null>(null);
   const includesOpen = includesToggled ?? !shared;
-  const includesForcedOpen = packageNeedsAttention;
+  const includesForcedOpen = packageNeedsAttention || includesNeedAttention;
   const resourceCount =
     (manifest?.resources.length ?? 0) +
     (pkg.analysis?.packagedPipelines?.length ?? 0);
@@ -1659,7 +1802,8 @@ export function ShareResourceDialog({
 
   // Copies: an edited resource shows Changes not published and Publish
   // update, with the version the audience has.
-  const copiesShare = landing !== undefined || marketplace !== undefined;
+  const copiesShare =
+    publishesUpdates || landing !== undefined || marketplace !== undefined;
   const publicStale =
     access.kind === 'public' && rawExistingShare?.publicLinkStale === true;
   // Once this panel published, the host's earlier answer is out of date.
@@ -1684,8 +1828,13 @@ export function ShareResourceDialog({
     rawExistingShare !== undefined &&
     rawExistingShare.unpublishedChanges !== false &&
     !(access.kind === 'public' && publicOwnerLocked);
+  // A blocked state says why nothing can change: no Changes not published
+  // or Publish update beside it.
   const publication =
-    copiesShare && shared && rawExistingShare !== undefined ? (
+    copiesShare &&
+    shared &&
+    rawExistingShare !== undefined &&
+    blocked === undefined ? (
       <div
         className="flex items-center gap-3"
         data-testid={`${p}-publication`}
@@ -1711,7 +1860,13 @@ export function ShareResourceDialog({
             size="compact"
             loading={publishing}
             loadingLabel={SHARE_RESOURCE_COPY.publishing}
-            disabled={busy || contentsReason !== null}
+            // Rule U′: only after a successful check of the share.
+            disabled={
+              busy ||
+              !accountReady ||
+              !preflightReady ||
+              contentsReason !== null
+            }
             data-testid={`${p}-publish-update`}
             onClick={handlePublishUpdate}
           >
@@ -1727,7 +1882,7 @@ export function ShareResourceDialog({
         <Notice
           intent="attention"
           data-testid={`${p}-public-link-failed`}
-          {...(retryPublicLink
+          {...(retryPublicLink && partial.final !== true
             ? {
                 actions: (
                   <Button
@@ -1922,6 +2077,7 @@ export function ShareResourceDialog({
       {...(openLink === undefined ? {} : { openLink })}
       notify={notify}
       resolveErrorMessage={describeError}
+      {...(reviewRevision === undefined ? {} : { reviewRevision })}
       onClose={onClose}
     />
   );

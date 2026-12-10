@@ -70,6 +70,7 @@ import {
   savePipelinePluginCollectionPreferences,
 } from '@canopy/execution-engine/node/pipelines/plugin-collection-store';
 import { readPreferencesFile } from '../../lib/preferences-store';
+import { workflowAuthorForAgentChat } from '../../lib/workflow-provenance-author';
 import {
   getTriggerInputDefs,
   setTriggerInputDefs,
@@ -158,6 +159,7 @@ import {
   workflowScheduleNextRun,
   workflowScheduleStop,
 } from '@canopy/desktop-shared/lib/workflow-schedule-destination';
+import { MAX_AUTOMATION_IF_COMMAND_CHARS } from '@canopy/desktop-shared/lib/automations';
 import {
   createDesktopRuntime,
   type DesktopCanopyDispatcher,
@@ -4402,6 +4404,297 @@ describe('workflow schedules (CAN-5782)', () => {
       for (const record of store.snapshot())
         if (
           (record.botId === limited.botId || record.botId === other.botId) &&
+          record.deletedAt === null
+        )
+          await store.delete(record.botId, record.revision);
+      mockBotsExperiment = undefined;
+      if (pipelineId && getStoredPipeline(pipelineId).success)
+        deleteStoredPipeline(pipelineId);
+    }
+  });
+
+  // CAN-9816: a Bot's wake check reaches a routine only through the
+  // person's accept, which re-reads the routine inside the routine store's
+  // write queue: still the Bot's, its definition and check as proposed. An
+  // agent's own automation.update still can't set a check, even the Bot's.
+  it("writes a Bot's wake check only over the routine as proposed, never from an agent", async () => {
+    const BOT_YAML = [
+      'pipeline:',
+      '  name: Golden wake check workflow',
+      '  scope: global',
+      '  on:',
+      '    dispatch:',
+      '      inputs:',
+      '        bot_id:',
+      '          type: string',
+      '  jobs:',
+      '    run:',
+      '      steps:',
+      '        - uses: builtin/create-bot-entry',
+      '          with:',
+      '            bot_id: ${{ inputs.bot_id }}',
+      '            title: Golden wake check entry',
+      '',
+    ].join('\n');
+    const content = parsePipelineText(BOT_YAML);
+    const saved = (await invokeIpc(PIPELINE_CHANNELS.SAVE, {
+      name: content.name,
+      description: '',
+      icon: '',
+      content,
+    })) as { data?: { id?: string } };
+    const pipelineId = saved.data?.id ?? '';
+    const store = getBotRegistryStore();
+    mockBotsExperiment = true;
+    const owner = await store.create({ name: 'Golden wake check Bot' });
+    const other = await store.create({ name: 'Golden other wake Bot' });
+    const service = getAutomationsService();
+    let routineId = '';
+    try {
+      expect(pipelineId).not.toBe('');
+      if (!isBotId(owner.botId)) throw new Error('Not a Bot ID');
+      // A routine the person made that runs the Bot: the Bot's own.
+      const created = (await invokeIpc(IPC_CHANNELS.automationsCreate, {
+        name: 'Golden wake check routine',
+        schedule: {
+          kind: 'cron',
+          expression: '0 9 * * 1-5',
+          timezone: 'local',
+        },
+        action: {
+          type: 'worktree_pipeline',
+          target: { kind: 'global' },
+          pipelineId,
+          pipelineSource: 'user',
+          pipelineName: 'Golden wake check workflow',
+          inputs: { bot_id: owner.botId },
+        },
+        enabled: false,
+        executionContext: 'personal',
+      })) as { activity?: { id?: string } };
+      routineId = created.activity?.id ?? '';
+      expect(routineId).not.toBe('');
+      const read = await service.readBotWakeCheckRoutine(
+        routineId,
+        owner.botId,
+      );
+      expect(read).toMatchObject({
+        ownedByBot: true,
+        local: true,
+        ifCommand: null,
+      });
+      expect(
+        (await service.readBotWakeCheckRoutine(routineId, other.botId))
+          ?.ownedByBot,
+      ).toBe(false);
+      if (read === null) throw new Error('Routine not read');
+      const digest = (command: string): string =>
+        createHash('sha256').update(command).digest('hex');
+      const base = {
+        ifCommandSha256: null,
+        definitionSha256: read.definitionSha256,
+      };
+      let admissions = 0;
+      const admitted = (): Promise<void> => {
+        admissions += 1;
+        return Promise.resolve();
+      };
+      const write = (
+        bot: typeof owner,
+        ifCommand: string | null,
+        from: {
+          ifCommandSha256: string | null;
+          definitionSha256: string;
+        } = base,
+        admit: () => Promise<void> = admitted,
+      ): ReturnType<typeof service.writeBotWakeCheck> =>
+        service.writeBotWakeCheck(
+          {
+            automationId: routineId,
+            botId: bot.botId,
+            ifCommand,
+            base: from,
+          },
+          admit,
+        );
+      const gate = async (): Promise<string | undefined> =>
+        (await service.findActivityForBackgroundAuthorization(routineId))
+          ?.ifCommand;
+      // The Bot's own agent can't set the check directly.
+      const direct = (await dispatchAgentAction(
+        {
+          type: 'automation.update',
+          id: routineId,
+          patch: { ifCommand: 'test -s inbox.txt' },
+        },
+        goldenWorktreeActionRuntime(world.worktreePath, {
+          projectId: projectIdForBotId(owner.botId),
+          chatId: 'wake-check-direct',
+        }),
+      )) as { result?: { ok?: boolean; error?: { message?: string } } };
+      expect(direct.result?.ok).toBe(false);
+      expect(direct.result?.error?.message).toContain(
+        'If Command gates cannot be configured',
+      );
+      expect(await gate()).toBeUndefined();
+      // Another Bot's accept writes nothing.
+      expect(await write(other, 'test -s inbox.txt')).toBe('not_own_routine');
+      expect(await gate()).toBeUndefined();
+      // Rule A: the queue admits first; its refusal writes nothing and is
+      // the write's own error.
+      const refusal = new Error('the Bot is gone');
+      await expect(
+        write(owner, 'test -s inbox.txt', base, () => Promise.reject(refusal)),
+      ).rejects.toBe(refusal);
+      expect(await gate()).toBeUndefined();
+      admissions = 0;
+      // The accept writes once; a lost reply's retry finds it written.
+      expect(await write(owner, 'test -s inbox.txt')).toBe('applied');
+      expect(await gate()).toBe('test -s inbox.txt');
+      expect(await write(owner, 'test -s inbox.txt')).toBe('already_applied');
+      // Admitted on each attempt, the retry included.
+      expect(admissions).toBe(2);
+      // A proposal read before that write is stale now: its check moved.
+      expect(await write(owner, 'test -s other.txt')).toBe('routine_changed');
+      // The person renames the routine: a proposal over the old
+      // definition is refused, and the check stays as it is.
+      const renamed = (await invokeIpc(IPC_CHANNELS.automationsUpdate, {
+        id: routineId,
+        name: 'Golden wake check routine renamed',
+      })) as { ok?: boolean };
+      expect(renamed.ok).toBe(true);
+      expect(
+        await write(owner, null, {
+          ifCommandSha256: digest('test -s inbox.txt'),
+          definitionSha256: base.definitionSha256,
+        }),
+      ).toBe('routine_changed');
+      expect(await gate()).toBe('test -s inbox.txt');
+      // Rule W: every attempt screens the command again, inside the queue.
+      // A stored command the current screen refuses is never written, even
+      // over the routine exactly as proposed.
+      const current = await service.readBotWakeCheckRoutine(
+        routineId,
+        owner.botId,
+      );
+      if (current === null) throw new Error('Routine not read');
+      const now = {
+        ifCommandSha256: digest('test -s inbox.txt'),
+        definitionSha256: current.definitionSha256,
+      };
+      const refused = "PASSWORD='literal-secret' test -s inbox.txt";
+      expect(await write(owner, refused, now)).toBe('wake_check_secret');
+      expect(await write(owner, 'test -s inbox.txt\u202E', now)).toBe(
+        'wake_check_invisible',
+      );
+      expect(await gate()).toBe('test -s inbox.txt');
+      // Rule V′: a blank proposal is not a removal; the gate stays.
+      expect(await write(owner, ' \t ', now)).toBe('wake_check_blank');
+      expect(await gate()).toBe('test -s inbox.txt');
+      // Rule M: the queued write admits first, on every path. An overlong
+      // command is its own refusal, never a missing routine.
+      admissions = 0;
+      expect(
+        await write(
+          owner,
+          'x'.repeat(MAX_AUTOMATION_IF_COMMAND_CHARS + 1),
+          now,
+        ),
+      ).toBe('wake_check_too_long');
+      expect(admissions).toBe(1);
+      expect(await gate()).toBe('test -s inbox.txt');
+      // One that already landed (the person set it by hand) still finishes.
+      const byHand = (await invokeIpc(IPC_CHANNELS.automationsUpdate, {
+        id: routineId,
+        ifCommand: refused,
+      })) as { ok?: boolean };
+      expect(byHand.ok).toBe(true);
+      expect(await write(owner, refused, now)).toBe('already_applied');
+      expect(await gate()).toBe(refused);
+      // A routine the Bot made that runs another Bot is still the Bot's:
+      // the guarded recheck reads the stored routine, its maker included.
+      const made = await service.create(
+        {
+          name: 'Golden wake check routine the Bot made',
+          schedule: {
+            kind: 'cron',
+            expression: '0 9 * * 1-5',
+            timezone: 'local',
+          },
+          action: {
+            type: 'worktree_pipeline',
+            target: { kind: 'global' },
+            pipelineId,
+            pipelineSource: 'user',
+            pipelineName: 'Golden wake check workflow',
+            inputs: { bot_id: other.botId },
+          },
+          enabled: false,
+          executionContext: 'personal',
+        },
+        {
+          provenance: workflowAuthorForAgentChat({
+            projectId: projectIdForBotId(owner.botId),
+            worktreeId: 'home',
+            chatId: 'wake-check-maker',
+          }),
+        },
+      );
+      const madeId = made.ok ? (made.activity?.id ?? '') : '';
+      try {
+        expect(madeId).not.toBe('');
+        const madeRead = await service.readBotWakeCheckRoutine(
+          madeId,
+          owner.botId,
+        );
+        expect(madeRead?.ownedByBot).toBe(true);
+        if (madeRead === null) throw new Error('Routine not read');
+        expect(
+          await service.writeBotWakeCheck(
+            {
+              automationId: madeId,
+              botId: owner.botId,
+              ifCommand: 'test -s inbox.txt',
+              base: {
+                ifCommandSha256: null,
+                definitionSha256: madeRead.definitionSha256,
+              },
+            },
+            admitted,
+          ),
+        ).toBe('applied');
+        expect(
+          (await service.findActivityForBackgroundAuthorization(madeId))
+            ?.ifCommand,
+        ).toBe('test -s inbox.txt');
+      } finally {
+        if (madeId !== '')
+          await invokeIpc(IPC_CHANNELS.automationsDelete, { id: madeId });
+      }
+      // Deleted: nothing to change, and still admitted first; a refused
+      // admission is the write's error there too.
+      await invokeIpc(IPC_CHANNELS.automationsDelete, { id: routineId });
+      routineId = '';
+      const gone = {
+        automationId: created.activity?.id ?? '',
+        botId: owner.botId,
+        ifCommand: null,
+        base,
+      };
+      admissions = 0;
+      expect(await service.writeBotWakeCheck(gone, admitted)).toBe(
+        'unknown_routine',
+      );
+      expect(admissions).toBe(1);
+      await expect(
+        service.writeBotWakeCheck(gone, () => Promise.reject(refusal)),
+      ).rejects.toBe(refusal);
+    } finally {
+      if (routineId !== '')
+        await invokeIpc(IPC_CHANNELS.automationsDelete, { id: routineId });
+      for (const record of store.snapshot())
+        if (
+          (record.botId === owner.botId || record.botId === other.botId) &&
           record.deletedAt === null
         )
           await store.delete(record.botId, record.revision);

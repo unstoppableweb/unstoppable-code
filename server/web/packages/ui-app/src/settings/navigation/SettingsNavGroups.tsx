@@ -2,6 +2,7 @@
 
 import type { JSX, MouseEvent } from 'react';
 import {
+  Button,
   Skeleton,
   sidebarNavIconClassName,
   sidebarNavItemClassName,
@@ -9,11 +10,22 @@ import {
 import { AttentionDot } from '@canopy/ui-shared/components/settings/AttentionDot';
 import { SidebarPageNavGroup } from '../../sidebar';
 import type { SettingsLinkComponent } from '../host';
+import type { OrganizationSettingsNavModel } from '@canopy/protocol/settings';
+import {
+  canEditOrg,
+  visibleOrganizationSettingsSubtabs,
+} from '@canopy/protocol/settings/organization-permissions';
 import {
   organizationNavGroups,
   type SettingsNavGroup,
+  type SettingsNavNoteAction,
   type SettingsNavRow,
 } from './settings-nav-model';
+
+const NOTE_ACTION_LABEL: Record<SettingsNavNoteAction, string> = {
+  retry: 'Try again',
+  signIn: 'Log in',
+};
 
 const ROW_CLASSNAME_SUFFIX = 'text-left pointer-coarse:min-h-11';
 
@@ -115,18 +127,91 @@ export interface SettingsNavGroupsProps {
    * uses `settings-nav-`.
    */
   readonly testIdPrefix: string;
+  /**
+   * What the host can do for a group's note (see `noteAction`). A note whose
+   * action the host leaves out shows its sentence alone.
+   */
+  readonly noteActions?: Partial<Record<SettingsNavNoteAction, () => void>>;
   /** The groups' rows are still loading: sample rows stand in for them. */
   readonly loading?: boolean;
+  /**
+   * The loading organization's stand-in, so the sample has about as many
+   * rows as the real ones and the rail below barely moves when they arrive.
+   */
+  readonly loadingOrganization?: Pick<
+    OrganizationSettingsNavModel,
+    'viewerRole' | 'isPersonal'
+  > | null;
 }
 
-/** Plain rows of an organization's shape, measured while its rows load. */
-const LOADING_SAMPLE_GROUPS = organizationNavGroups({
-  id: 'loading',
-  name: '',
-  visibleTabs: ['members', 'groups', 'projects', 'memory'],
-  disabledTabs: [],
-  billingNeedsAttention: false,
-});
+/**
+ * Sample rows for an organization whose rows are loading, shaped by the
+ * viewer's role as the server shapes the real ones (see
+ * `buildOrganizationSettingsNavModel`). Flags the rail can't see yet assume
+ * the common case: projects and memory on, transcripts and billing off.
+ */
+function loadingSampleGroups(
+  organization: SettingsNavGroupsProps['loadingOrganization'],
+): SettingsNavGroup[] {
+  const personal = organization?.isPersonal === true;
+  const viewerRole = organization?.viewerRole ?? 'MEMBER';
+  const admin = canEditOrg(viewerRole);
+  const settingsSubtabs = visibleOrganizationSettingsSubtabs({
+    viewerRole,
+    personal,
+    lapsed: false,
+    billingEnabled: false,
+    canViewUsageStats: admin,
+    externalAgentsPolicy: false,
+  });
+  const tabs: OrganizationSettingsNavModel['visibleTabs'] = personal
+    ? []
+    : admin
+      ? ['members', 'groups', 'projects', 'memory']
+      : ['members', 'groups', 'projects'];
+  return organizationNavGroups({
+    id: 'loading',
+    name: '',
+    // The Settings pages draw only under the Settings tab, as in the real rail.
+    visibleTabs: settingsSubtabs.length > 0 ? [...tabs, 'settings'] : tabs,
+    disabledTabs: [],
+    billingNeedsAttention: false,
+    settingsSubtabs,
+  });
+}
+
+/** A group's muted line, with its way out beside it when the host has one. */
+function GroupNote({
+  group,
+  onAction,
+  testIdPrefix,
+}: {
+  readonly group: SettingsNavGroup<string>;
+  readonly onAction: (() => void) | undefined;
+  readonly testIdPrefix: string;
+}): JSX.Element {
+  return (
+    <p
+      className="px-2 pt-1 text-xs text-pretty fg-tertiary"
+      data-testid={`${testIdPrefix}group-${group.id}-note`}
+    >
+      {group.note}
+      {group.noteAction === undefined || onAction === undefined ? null : (
+        <>
+          {' '}
+          <Button
+            variant="link"
+            data-settings-control="link"
+            data-testid={`${testIdPrefix}group-${group.id}-note-action`}
+            onClick={onAction}
+          >
+            {NOTE_ACTION_LABEL[group.noteAction]}
+          </Button>
+        </>
+      )}
+    </p>
+  );
+}
 
 /**
  * Hosted settings rail groups: the account's pages or an organization's
@@ -140,13 +225,15 @@ export function SettingsNavGroups({
   LinkComponent,
   onNavigate,
   testIdPrefix,
+  noteActions,
   loading = false,
+  loadingOrganization = null,
 }: SettingsNavGroupsProps): JSX.Element {
   if (loading)
     return (
       <Skeleton loading label="Loading settings">
         <SettingsNavGroups
-          groups={LOADING_SAMPLE_GROUPS}
+          groups={loadingSampleGroups(loadingOrganization)}
           currentKey={null}
           LinkComponent={LinkComponent}
           testIdPrefix={`${testIdPrefix}loading-`}
@@ -173,9 +260,15 @@ export function SettingsNavGroups({
             />
           ))}
           {group.note === undefined ? null : (
-            <p className="px-2 pt-1 text-xs text-pretty fg-tertiary">
-              {group.note}
-            </p>
+            <GroupNote
+              group={group}
+              onAction={
+                group.noteAction === undefined
+                  ? undefined
+                  : noteActions?.[group.noteAction]
+              }
+              testIdPrefix={testIdPrefix}
+            />
           )}
         </SidebarPageNavGroup>
       ))}

@@ -22,7 +22,6 @@ import {
   PickerOptionContent,
   PickerOptionLabel,
   PickerSearchList,
-  Skeleton,
 } from '@canopy/ui-shared/components';
 import {
   SETTINGS_CARD_ROW_CLASS,
@@ -38,6 +37,13 @@ import {
   type SettingsFailure,
 } from '../../errors';
 import { MaskedNameList } from './shared-connection-display';
+import {
+  ADD_RECOMMENDED_CONNECTOR_LABEL,
+  ADD_RECOMMENDED_CONNECTOR_NOTE,
+  RECOMMENDED_CONNECTORS_TITLE,
+  RecommendedConnectorsSkeleton,
+  recommendedConnectorsSubtitle,
+} from './recommended-connectors-skeleton';
 import { RecommendedConnectorProjectsDialog } from './recommended-connector-projects-dialog';
 import {
   loadAllOrganizationRecommendedConnectors,
@@ -230,15 +236,12 @@ export function OrganizationRecommendedConnectorsCard({
 
   if (selfManaged && unavailable) return unavailableFallback ?? null;
 
-  const subtitle =
-    !canEdit && !scopeKnown
-      ? 'Each person connects their own account. These connectors are recommended by default across the organization.'
-      : 'Each person connects their own account. Recommend a connector for every project or only the ones you choose.';
+  const subtitle = recommendedConnectorsSubtitle(canEdit || scopeKnown);
 
   if (selfManaged && items === null) {
     return (
       <SettingsCard
-        title="Recommended connectors"
+        title={RECOMMENDED_CONNECTORS_TITLE}
         subtitle={subtitle}
         testId={testId}
       >
@@ -257,7 +260,7 @@ export function OrganizationRecommendedConnectorsCard({
             />
           </div>
         ) : (
-          <RecommendedConnectorsSkeleton />
+          <RecommendedConnectorsSkeleton canEdit={canEdit} />
         )}
       </SettingsCard>
     );
@@ -330,7 +333,7 @@ export function OrganizationRecommendedConnectorsCard({
   return (
     <>
       <SettingsCard
-        title="Recommended connectors"
+        title={RECOMMENDED_CONNECTORS_TITLE}
         subtitle={subtitle}
         testId={testId}
       >
@@ -447,26 +450,6 @@ export function OrganizationRecommendedConnectorsCard({
         />
       )}
     </>
-  );
-}
-
-function RecommendedConnectorsSkeleton(): JSX.Element {
-  return (
-    <Skeleton
-      loading
-      label="Loading recommended connectors"
-      testId="organization-recommended-connectors-loading"
-      className="w-full"
-    >
-      <div className={SETTINGS_CARD_ROW_CLASS}>
-        <div className="flex flex-col gap-1">
-          <p className="text-s font-medium fg-primary">Sample connector</p>
-          <p className="text-xs fg-secondary">
-            Recommended for every project, including new ones.
-          </p>
-        </div>
-      </div>
-    </Skeleton>
   );
 }
 
@@ -720,7 +703,7 @@ function AddRecommendedConnectorRow({
         className="text-xs text-pretty fg-secondary"
         data-testid="organization-recommended-connectors-add-note"
       >
-        Pick a connector, then choose which projects see the recommendation.
+        {ADD_RECOMMENDED_CONNECTOR_NOTE}
       </p>
       <Button
         ref={anchorRef}
@@ -737,7 +720,7 @@ function AddRecommendedConnectorRow({
         }}
         data-testid="organization-recommended-connectors-add"
       >
-        Recommend connector
+        {ADD_RECOMMENDED_CONNECTOR_LABEL}
       </Button>
       <Picker
         open={open}

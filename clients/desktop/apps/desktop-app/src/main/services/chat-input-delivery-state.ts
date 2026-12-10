@@ -3,6 +3,8 @@ import type {
   ChatInputDeliveryEvent,
   ChatInputDeliveryLedger,
   ChatInputDeliveryRow,
+  ChatSteerBlockedReason,
+  ChatSteeringCapabilities,
 } from '@canopy/protocol/remote-control/shell';
 import type { ChatSendMessageRequest } from '@canopy/desktop-shared/types';
 import {
@@ -602,4 +604,20 @@ export function settleInputExecution(
     return rowChanged ? { ...row, revision: row.revision + 1, attempts } : row;
   });
   return changed ? { ...ledger, rows } : ledger;
+}
+
+/**
+ * The runtime's steering capabilities with only the steer block reason set
+ * (CAN-7356). Settings that block steering now do not mean the harness can't
+ * steer, so `steer` stays as the turn published it and a queued row keeps its
+ * disabled Steer control and tooltip. Undefined when nothing would change.
+ */
+export function withSteerBlockedReason(
+  published: ChatSteeringCapabilities | undefined,
+  reason: ChatSteerBlockedReason | undefined,
+): ChatSteeringCapabilities | undefined {
+  if (!published || published.steerBlockedReason === reason) return undefined;
+  const { steerBlockedReason: _shown, ...rest } = published;
+  void _shown;
+  return reason === undefined ? rest : { ...rest, steerBlockedReason: reason };
 }

@@ -7,7 +7,8 @@ import { readCanopyCloudAccountChangeReason } from '@/lib/canopyCloudAccountChan
 
 export type CanopyCloudSessionExpiry = 'none' | 'hosted' | 'manual';
 
-function expiryOf(
+/** How to fix a rejected credential, from one account read. */
+export function sessionExpiryOf(
   account: CanopyCloudAccountPublicState,
 ): CanopyCloudSessionExpiry {
   if (
@@ -47,7 +48,7 @@ export function useCanopyCloudSessionExpired(): CanopyCloudSessionExpiry {
           if (!isConclusiveAccountRead(account)) {
             settleUnread();
           } else if (active && generation === readGeneration) {
-            setExpiry(expiryOf(account));
+            setExpiry(sessionExpiryOf(account));
           }
         })
         .catch(settleUnread);

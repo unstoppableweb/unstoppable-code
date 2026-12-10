@@ -48,6 +48,7 @@ import { usePipelineRunsBridge } from '@/hooks/usePipelineRunsBridge';
 import { appAdvisorWindowSenderOpener } from '@/lib/agent-sent-sender-opener';
 import { APP_ADVISOR_AI_CREDITS_SCOPE } from '@/lib/aiCreditsScope';
 import { requestBrowserUrlFocus } from '@/lib/browserUrlFocus';
+import { installChatDraftInbox } from '@/lib/chatDraftInbox';
 import {
   flushChatInterest,
   getChatInterest,
@@ -230,6 +231,9 @@ export function AppAdvisorWindowApp(): JSX.Element {
   // A custom Bot's chats load when its page opens, often after the focus
   // broadcast: read them too, so its next reply alerts (CAN-8640).
   useShownBotReadWhileFocused();
+  // This renderer owns the Bots' composers, so a draft another window posts
+  // for one of their chats lands here (CAN-9556 Rule D).
+  useEffect(() => installChatDraftInbox(), []);
 
   // Bridge managed Claude Code terminal runtime transitions into chat-tab
   // status for this window's stores. Without it, terminal/auto-mode turns

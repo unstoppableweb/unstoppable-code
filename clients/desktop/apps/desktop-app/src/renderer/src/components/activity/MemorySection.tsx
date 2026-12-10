@@ -1,6 +1,7 @@
 import { useMemo, useState, type JSX } from 'react';
 import { botIdForProjectId } from '@canopy/protocol/chat-targets';
 import { CognitionIcon } from '@canopy/ui-shared/icons/AppIcons';
+import { useInActivityCard } from '@canopy/ui-shared/components';
 import {
   MemoryPanel,
   useMemoryScopeBotsState,
@@ -36,6 +37,8 @@ export function MemorySection({
   onEmptyChange?: (empty: boolean) => void;
 }): JSX.Element {
   const chrome = useActivitySectionChrome();
+  // The card lists a few rows and grows with Show more; it scrolls as a whole.
+  const inCard = useInActivityCard();
   const client = useDesktopLocalMemoryClient();
   const [syncView, setSyncView] = useState<MemorySyncPanelUiState | null>(null);
   useCurrentUiStateReporter(
@@ -73,9 +76,11 @@ export function MemorySection({
       <div
         data-testid="workspace-memory-section"
         className={
-          chrome === 'frameless'
-            ? 'flex min-h-0 flex-1 flex-col'
-            : 'flex max-h-120 flex-col'
+          inCard
+            ? 'flex flex-col'
+            : chrome === 'frameless'
+              ? 'flex min-h-0 flex-1 flex-col'
+              : 'flex max-h-120 flex-col'
         }
       >
         <MemoryPanel

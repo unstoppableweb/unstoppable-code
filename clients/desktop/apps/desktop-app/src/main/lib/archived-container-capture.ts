@@ -49,6 +49,7 @@ export async function captureWorkEntryArchivedContainer(options: {
     {
       allowDuringScopeDeletion: true,
       expectedCreatedAt: options.entryCreatedAt,
+      appendToCommittedCapture: true,
     },
   );
   try {

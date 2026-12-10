@@ -1,3 +1,5 @@
+import type { ChatInputDeliveryView } from '@canopy/protocol/remote-control/shell';
+import { chatInputRefusal } from '@canopy/protocol/remote-control/shell/input-delivery';
 import type { QueuedChatMessage } from '@/stores/chatStore';
 import type { ScheduledQueuedMessage } from '@/lib/worktreeSessionPromptAutomations';
 import type { DisplayMessage } from '../chat/types';
@@ -256,6 +258,83 @@ export const QUEUED_BUBBLE_STATES: QueuedGalleryState[] = [
     },
     scheduled: true,
     scheduledWorkflow: true,
+  },
+];
+
+export interface SteerDeliveryGalleryState {
+  id: string;
+  title: string;
+  description: string;
+  row: ChatInputDeliveryView;
+}
+
+function steerRow(
+  id: string,
+  row: Pick<ChatInputDeliveryView, 'state' | 'canWithdraw'> &
+    Partial<ChatInputDeliveryView>,
+): ChatInputDeliveryView {
+  return {
+    id,
+    revision: 1,
+    text: 'Also run the migration tests before you push.',
+    attachmentCount: 0,
+    ...row,
+  };
+}
+
+/** A steer sent into a running turn, from send to settle (CAN-7354). */
+export const STEER_DELIVERY_STATES: SteerDeliveryGalleryState[] = [
+  {
+    id: 'steer-claude-pending',
+    title: 'Steering (Claude)',
+    description:
+      'A steer the running turn has not taken yet: gray bubble and Steering…. Claude can still withdraw it, so Edit and Cancel stay on the bubble.',
+    row: steerRow('gallery-steer-claude', {
+      state: 'pending',
+      canWithdraw: true,
+    }),
+  },
+  {
+    id: 'steer-codex-pending',
+    title: 'Steering (Codex)',
+    description:
+      'The same steer on Codex, which cannot withdraw it: gray bubble and Steering…, with no Edit or Cancel.',
+    row: steerRow('gallery-steer-codex', {
+      state: 'pending',
+      canWithdraw: false,
+    }),
+  },
+  {
+    id: 'steer-cancelling',
+    title: 'Cancelling a steer',
+    description:
+      'Cancel pressed on a Claude steer: it stays gray until the provider confirms the withdrawal.',
+    row: steerRow('gallery-steer-cancelling', {
+      state: 'cancelling',
+      canWithdraw: true,
+    }),
+  },
+  {
+    id: 'steer-not-delivered',
+    title: 'Steer not delivered',
+    description:
+      'A steer that never reached the agent reads as an ordinary message again, with the reason and Resend or Queue.',
+    row: steerRow('gallery-steer-not-delivered', {
+      state: 'cancelled',
+      canWithdraw: false,
+      notDelivered: true,
+      reason: chatInputRefusal('not-steerable').summary,
+    }),
+  },
+  {
+    id: 'steer-uncertain',
+    title: 'Steer delivery uncertain',
+    description:
+      'The provider never confirmed the steer: ordinary bubble, Delivery uncertain, and a Resend that warns it may arrive twice.',
+    row: steerRow('gallery-steer-uncertain', {
+      state: 'uncertain',
+      canWithdraw: false,
+    }),
   },
 ];
 

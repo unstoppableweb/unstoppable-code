@@ -148,21 +148,29 @@ export const WEB_CORE_CAPABILITY_SETUP_HANDLERS: Readonly<
     ORGANIZATION_DEFAULTS_UPDATE,
     organizationDefaultsUpdateDefinition,
     ({ session, params }) =>
-      keyedWrite(
-        session,
-        {
-          name: ORGANIZATION_DEFAULTS_UPDATE,
-          result: organizationDefaultsUpdateDefinition.result,
-        },
-        params._meta.idempotencyKey,
-        params,
-        (store, setup) =>
-          setup.updateOrganizationCapabilityDefaults(
-            store,
-            userId(session),
+      // The key stores a receipt without Bot details (CAN-9817); each answer,
+      // fresh or replayed, describes the suggested Bots from a live read.
+      withStore(async (store, setup) =>
+        setup.organizationDefaultsUpdateResult(
+          store,
+          userId(session),
+          await keyedWrite(
+            session,
+            {
+              name: ORGANIZATION_DEFAULTS_UPDATE,
+              result: setup.OrganizationDefaultsUpdateReceiptSchema,
+            },
+            params._meta.idempotencyKey,
             params,
-            session.brandId,
+            (txStore, txSetup) =>
+              txSetup.updateOrganizationCapabilityDefaults(
+                txStore,
+                userId(session),
+                params,
+                session.brandId,
+              ),
           ),
+        ),
       ),
     signedIn,
   ),

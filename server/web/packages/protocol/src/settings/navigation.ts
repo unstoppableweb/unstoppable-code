@@ -7,9 +7,9 @@ export interface AccountSettingsNavFlags {
   /**
    * The host's `providerApiKeys` capability (`CanopyCapabilities`), resolved
    * where the page is served: the person may keep their own Claude and
-   * ChatGPT API keys for cloud chats, so the Model providers page shows.
-   * Web sets it from the server-only provider-keys flag; desktop keeps no
-   * cloud provider keys and leaves it unset, which hides the item.
+   * ChatGPT API keys for cloud chats, so Cloud chats shows its API keys
+   * section. Web sets it from the server-only provider-keys flag; desktop
+   * reads the same answer from the settings bootstrap.
    */
   providerApiKeys?: boolean;
   billingEnabled: boolean;

@@ -1,4 +1,4 @@
-import { type JSX, useCallback, useMemo, useState } from 'react';
+import { type JSX, useCallback, useMemo } from 'react';
 import { useCustomizeDiscoveryEnabled } from '@canopy/ui-app/capability';
 import {
   entryHasInstalledStatus,
@@ -14,17 +14,12 @@ import type {
 } from '@canopy/protocol/installed-items';
 import { useDesktopInstalledItemStatuses } from '@/hooks/useDesktopInstalledItemStatuses';
 import {
-  batchCopiesFor,
   batchOutcome,
   batchPendingKeys,
   batchRemovalScope,
   batchStatusTargets,
-  batchUninstallTargets,
-  carriedCopyMembers,
   collectCopyMembers,
   installedBatch,
-  uninstallBatch,
-  type InstalledBatchMember,
 } from './installedEntryBatch';
 
 /**
@@ -32,10 +27,12 @@ import {
  * picker, provider notices and Uninstall. Renders nothing for browse-only
  * entries and kinds without an installed status.
  *
- * With New Customize on, a plugin's one tile speaks for every installed copy
- * its Add brought along (`alsoAvailableFrom` entries marked `addedWithItem`):
- * the row shows the primary's status, and a status change or an uninstall runs
- * on all of them together (CAN-7547). With it off, only the primary.
+ * A plugin's status change also runs on the installed copies its saved links
+ * name (`alsoAvailableFrom` entries marked `addedWithItem`, CAN-7547). The
+ * uninstall confirmation names only the item, and the item's uninstall
+ * removes only the item (`UNINSTALL_REMOVES_COMPANIONS` off). With
+ * `WORKS_WITH_SHOWS_LINKED_COMPANIONS` off no copy is marked, and the row
+ * covers only the primary.
  */
 export function InstalledEntryStatusSection({
   entry,
@@ -81,22 +78,16 @@ export function InstalledEntryStatusSection({
         : null,
     [enabled, entry.ref, entry.integration, controller.state],
   );
-  // The copies the last batch uninstall failed on. A retry reaches them until
-  // their cleanup is done, even once their listings leave the catalog.
-  const [carried, setCarried] = useState<readonly InstalledBatchMember[]>([]);
   const batch = useMemo(
     () =>
       installedBatch(
         state,
         enabled && discoveryEnabled
-          ? [
-              ...collectCopyMembers(
-                entry.ref,
-                entry.alsoAvailableFrom,
-                controller.state,
-              ),
-              ...carriedCopyMembers(carried, controller.state),
-            ]
+          ? collectCopyMembers(
+              entry.ref,
+              entry.alsoAvailableFrom,
+              controller.state,
+            )
           : [],
       ),
     [
@@ -106,7 +97,6 @@ export function InstalledEntryStatusSection({
       entry.ref,
       entry.alsoAvailableFrom,
       controller.state,
-      carried,
     ],
   );
   const removalScope = useMemo(
@@ -134,24 +124,14 @@ export function InstalledEntryStatusSection({
     },
     [batch, setStatus],
   );
+  // Only the item's own uninstall is sent. Linked copies stay installed
+  // while `UNINSTALL_REMOVES_COMPANIONS` is off (CAN-9832 turns it on, with
+  // main removing them by `companionKeysLinkedElsewhere`).
   const onUninstall = useCallback(
-    async (
+    (
       target: InstalledItemUninstallTarget,
-    ): Promise<InstalledItemMutationOutcome> => {
-      if (batch.length < 2) return uninstall(target);
-      const failed: InstalledBatchMember[] = [];
-      const outcome = await uninstallBatch(
-        batchUninstallTargets(batch, target),
-        async (each) => {
-          const result = await uninstall(each);
-          if (!result.ok) failed.push(...batchCopiesFor(batch, each));
-          return result;
-        },
-      );
-      setCarried(failed);
-      return outcome;
-    },
-    [batch, uninstall],
+    ): Promise<InstalledItemMutationOutcome> => uninstall(target),
+    [uninstall],
   );
   if (!state || !entryHasInstalledStatus(entry, controller.state)) return null;
   return (

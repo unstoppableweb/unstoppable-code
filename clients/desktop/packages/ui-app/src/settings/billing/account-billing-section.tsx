@@ -11,7 +11,6 @@ import {
   SettingsRowsGroup,
   SettingsRowsRow,
   SettingsRowsSection,
-  Skeleton,
 } from '@canopy/ui-shared/components';
 import { AutoTopUpRowLayout, WalletAutoTopUp } from './auto-top-up-summary';
 import {
@@ -50,6 +49,11 @@ import {
   BillingCreditHistory,
   BillingInvoicesSection,
 } from './billing-history';
+import {
+  AutoTopUpRowSkeleton,
+  BalanceRowSkeleton,
+  PaymentMethodRowSkeleton,
+} from './account-billing-skeleton';
 
 /** The personal wallet: account billing never pays for an organization. */
 const PERSONAL_OWNER: SettingsPaymentOwner = { kind: 'personal' };
@@ -314,38 +318,40 @@ function AiCreditsSection({
       >
         {/* The balance leads the section on the page itself, like the
             Account page's header; the settings follow in their box. */}
-        <BalanceSurface
-          density="row"
-          frame="settings"
-          summary={status === 'ready' ? summary : null}
-          owner={PERSONAL_BALANCE_OWNER}
-          purchase={purchase}
-          history={<BillingCreditHistory reloadSignal={reloadSignal} />}
-          testId="billing-balance-row"
-          pending={
-            status === 'loading' ? (
-              <DelayedLoadingPlaceholder>
-                <Skeleton loading label="Loading your balance">
-                  <span>1,000 credits. 100 credits used.</span>
-                </Skeleton>
-              </DelayedLoadingPlaceholder>
-            ) : undefined
-          }
-        >
-          {status === 'error' ? (
-            <ErrorBanner
-              errorSource="ai-credits-card"
-              className=""
-              error={error?.copy ?? SETTINGS_LOAD_ERROR_COPY}
-              details={error?.details}
-              onRetry={() => {
-                setStatus('loading');
-                void load();
-              }}
-            />
-          ) : null}
-        </BalanceSurface>
+        {status === 'loading' ? (
+          <DelayedLoadingPlaceholder>
+            <BalanceRowSkeleton />
+          </DelayedLoadingPlaceholder>
+        ) : (
+          <BalanceSurface
+            density="row"
+            frame="settings"
+            summary={status === 'ready' ? summary : null}
+            owner={PERSONAL_BALANCE_OWNER}
+            purchase={purchase}
+            history={<BillingCreditHistory reloadSignal={reloadSignal} />}
+            testId="billing-balance-row"
+          >
+            {status === 'error' ? (
+              <ErrorBanner
+                errorSource="ai-credits-card"
+                className=""
+                error={error?.copy ?? SETTINGS_LOAD_ERROR_COPY}
+                details={error?.details}
+                onRetry={() => {
+                  setStatus('loading');
+                  void load();
+                }}
+              />
+            ) : null}
+          </BalanceSurface>
+        )}
         <SettingsRowsGroup>
+          {summary === null && status === 'loading' ? (
+            <DelayedLoadingPlaceholder>
+              <AutoTopUpRowSkeleton />
+            </DelayedLoadingPlaceholder>
+          ) : null}
           {summary !== null ? (
             <AutoTopUpRowLayout>
               <WalletAutoTopUp
@@ -419,18 +425,7 @@ function PaymentMethodsSection({
         <SettingsRowsGroup>
           {status === 'loading' ? (
             <DelayedLoadingPlaceholder>
-              <Skeleton loading label="Loading your payment method">
-                <SettingsRowsRow
-                  label={
-                    <SettingsMarkLabel
-                      mark={<CardBrandIcon brand="visa" />}
-                      markFit="wide"
-                      title="Visa ····4242"
-                      subtitle="Expires 12/30"
-                    />
-                  }
-                />
-              </Skeleton>
+              <PaymentMethodRowSkeleton />
             </DelayedLoadingPlaceholder>
           ) : (
             <SettingsRowsRow

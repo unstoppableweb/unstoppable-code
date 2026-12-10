@@ -1,4 +1,5 @@
 import 'server-only';
+import { cache } from 'react';
 import {
   CANOPY_COMPATIBILITY_VERSION,
   isPluginMemberInventory,
@@ -338,16 +339,25 @@ function publicMarketplaceWhere(
   };
 }
 
+/**
+ * The public marketplace rows, read once per server render: the plugins
+ * layout's Related catalog and the Marketplace list both list them
+ * (CAN-9812). Outside a React server render `cache` does not memoize.
+ */
+const publicMarketplaceRows = cache((brandExternalId: string) =>
+  prisma.pluginMarketplace.findMany({
+    where: publicMarketplaceWhere(brandExternalId),
+    select: PUBLIC_SELECT,
+    orderBy: { systemKey: 'asc' },
+  }),
+);
+
 /** Public allowlist: no owner IDs, source configuration, or sync error details. */
 export async function listSystemMarketplaceCatalog(
   brandExternalId: string,
 ): Promise<SystemMarketplaceCatalog[]> {
   if (!(await isCloudPluginMarketplacesEnabled())) return [];
-  const rows = await prisma.pluginMarketplace.findMany({
-    where: publicMarketplaceWhere(brandExternalId),
-    select: PUBLIC_SELECT,
-    orderBy: { systemKey: 'asc' },
-  });
+  const rows = await publicMarketplaceRows(brandExternalId);
   return rows.flatMap((row) => {
     const catalog = project(row);
     return catalog ? [catalog] : [];

@@ -1,7 +1,6 @@
 'use client';
 
 import type { ItemHarnessInstalls } from '@canopy/protocol/plugins';
-import { useCustomizeDiscoveryEnabled } from './CustomizeDiscoveryProvider';
 import type { PluginMcpNavigationTarget } from '@canopy/ui-shared/components';
 import {
   linkRecordedError,
@@ -38,8 +37,6 @@ import {
   ErrorBanner,
   CenteredLoadingSpinner,
   DelayedLoadingPlaceholder,
-  Fact,
-  FactList,
   LoadingSpinner,
   McpSignInPendingActions,
   McpSignInPendingStatus,
@@ -272,7 +269,6 @@ export interface PluginDetailHostProps {
   needsInstall?: boolean;
   brandName?: string;
   compatibilityError?: string;
-  formatDate?: (value: string) => string;
 }
 
 /** The plugin's source link; nothing when the source names no URL. */
@@ -541,14 +537,10 @@ export function PluginDetailHost({
   needsInstall = false,
   brandName = 'the app',
   compatibilityError = '',
-  formatDate = (value): string => new Date(value).toLocaleDateString(),
 }: PluginDetailHostProps): JSX.Element {
-  const discoveryEnabled = useCustomizeDiscoveryEnabled();
   const Title = titleAs;
   const [installing, setInstalling] = useState(false);
   const [installError, setInstallError] = useState('');
-  // Main already recorded the failure `installError` shows.
-  const [installErrorRecorded, setInstallErrorRecorded] = useState(false);
   const [compatError, setCompatError] = useState('');
   const [compatBusy, setCompatBusy] = useState(false);
   const builtIn = useBuiltInInstall(plugin, onInstall, onPluginUpdated);
@@ -615,7 +607,6 @@ export function PluginDetailHost({
     } catch (installFailure) {
       // Main recorded it; the banner records nothing but links it to this session.
       linkRecordedError(installFailure, 'plugin-detail-host-install');
-      setInstallErrorRecorded(recordedErrorOf(installFailure) !== undefined);
       setInstallError(errorMessage(installFailure));
     } finally {
       setInstalling(false);
@@ -629,7 +620,7 @@ export function PluginDetailHost({
   // A copy built for a harness this one can't run on sits on that harness's
   // Not supported row. Other copies keep the Other versions row.
   const usedAlternatives = new Set<string>();
-  // New Customize (Sergii's QA): the table reads the same harness rows a
+  // Customize (Sergii's QA): the table reads the same harness rows a
   // tile's chips do; a harness another copy serves names that copy. A host
   // that sends no per-copy rows (an older paired desktop) keeps the earlier
   // table, with its links to the other copies.
@@ -637,7 +628,7 @@ export function PluginDetailHost({
     (alternatives ?? []).length === 0 ||
     (alternatives ?? []).some((copy) => copy.harnessRows !== undefined);
   const discoveryTable =
-    discoveryEnabled && harnessRows && copiesHaveRows
+    harnessRows && copiesHaveRows
       ? customizeHarnessTableRows(
           harnessRows,
           alternatives,
@@ -745,18 +736,30 @@ export function PluginDetailHost({
         dataTestId="plugin-detail-codex-compat-disable-toggle"
       />
     ) : undefined;
-  // New Customize: the toggle and its failure sit on the Codex row of Works
-  // with; the footer keeps them only when the table has no Codex row.
+  // The one place a Codex compatibility failure becomes text (CAN-9842). The
+  // main process's message can be an internal diagnostic ("Refusing … symlinked
+  // source path"), so it is never shown: the row and the footer show fixed copy.
+  // The row stands beside the Codex name; the footer banner names Codex.
+  const codexCompatFailure = compatError
+    ? 'Couldn’t change Codex compatibility mode'
+    : compatibilityError
+      ? 'Couldn’t install'
+      : '';
+  const codexCompatFooterFailure =
+    !compatError && compatibilityError
+      ? 'Couldn’t install for Codex'
+      : codexCompatFailure;
+  // The toggle and its failure sit on the Codex row of Works with; the
+  // footer keeps them only when the table has no Codex row.
   const codexRowTakesCompat =
-    discoveryEnabled &&
-    (linkedHarnessRows?.some((row) => row.id === 'codex') ?? false);
+    linkedHarnessRows?.some((row) => row.id === 'codex') ?? false;
   const metadataFooter = codexRowTakesCompat ? undefined : (
     <>
       <div className="pt-2 empty:hidden">
         <ErrorBanner
           errorSource="plugin-detail-host-compat"
           className=""
-          error={compatError || compatibilityError}
+          error={codexCompatFooterFailure}
         />
       </div>
       {compatToggle && (
@@ -785,10 +788,6 @@ export function PluginDetailHost({
   const showInstallPrompt = canInstall && needsInstall;
   const builtInPanel = plugin.builtIn === true || plugin.curated === true;
   const installToProviders = (): void => {
-    if (!discoveryEnabled) {
-      void builtIn.install(builtIn.installable);
-      return;
-    }
     if (
       !canInstall ||
       builtIn.installable.length === 0 ||
@@ -801,12 +800,7 @@ export function PluginDetailHost({
       providerAddInFlight.current = false;
     });
   };
-  if (
-    discoveryEnabled &&
-    renderProviderCatalog &&
-    builtInPanel &&
-    !showInstallPrompt
-  )
+  if (renderProviderCatalog && builtInPanel && !showInstallPrompt)
     return renderProviderCatalog({
       onInstall: installToProviders,
       busy: builtIn.installing !== null,
@@ -896,69 +890,9 @@ export function PluginDetailHost({
     />
   );
 
-  const hasInstallActions =
-    (canInstall && builtInPanel) ||
-    (!!plugin.externalSource && !discoveryEnabled) ||
-    (showInstallPrompt && !discoveryEnabled) ||
-    installing;
+  const hasInstallActions = (canInstall && builtInPanel) || installing;
   const installActions = hasInstallActions ? (
     <>
-      {canInstall && builtInPanel && !discoveryEnabled && (
-        <BuiltInInstallMessage state={builtIn} />
-      )}
-      {plugin.externalSource && !discoveryEnabled && (
-        <Surface variant="subtle" className="min-w-0">
-          <div className="px-4 py-3">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="min-w-0 flex-1">
-                <FactList
-                  columnGap="2"
-                  rowGap="1"
-                  labelTone="secondary"
-                  valueTone="secondary"
-                >
-                  <Fact label="Source" fit="truncate">
-                    <ExternalSourceLink source={plugin.externalSource} />
-                  </Fact>
-                  {plugin.cachedAt && (
-                    <Fact label="Last fetched">
-                      {formatDate(plugin.cachedAt)}
-                    </Fact>
-                  )}
-                </FactList>
-              </div>
-            </div>
-          </div>
-        </Surface>
-      )}
-      {!showInstallPrompt &&
-        !installing &&
-        installError &&
-        !discoveryEnabled && (
-          // Update runs from the ⋯ menu, which closes on select, so its failure
-          // shows here.
-          <ErrorBanner
-            errorSource="plugin-detail-update-error"
-            errorRecordingDisabled={installErrorRecorded}
-            className=""
-            error={installError}
-            testId="plugin-detail-update-error"
-          />
-        )}
-      {showInstallPrompt && !installing && !discoveryEnabled && (
-        <div className="flex flex-col items-center justify-center py-12 text-center gap-4">
-          <p className="text-s fg-secondary">
-            This plugin&rsquo;s content is hosted externally and needs to be
-            installed.
-          </p>
-          <ErrorBanner
-            errorSource="plugin-detail-host-install"
-            errorRecordingDisabled={installErrorRecorded}
-            className=""
-            error={installError}
-          />
-        </div>
-      )}
       {installing && (
         <div className="flex flex-col items-center justify-center py-12 text-center gap-3">
           <LoadingSpinner tone="accent" />
@@ -987,17 +921,39 @@ export function PluginDetailHost({
       </section>
     ) : undefined);
 
+  // A Codex row never reads Installed while preparing its compatible copy
+  // failed (CAN-9842). A row another copy serves, or one already not
+  // installed or unsupported, keeps its own status, and a recorded failure's
+  // "Couldn't install" isn't repeated.
+  const withCodexCompat = <Row extends PluginHarnessConnectionRow>(
+    plain: Row,
+  ): Row & { readonly control?: ReactNode; readonly error?: string } => {
+    const servedByCopy = 'support' in plain && plain.support === 'copy';
+    const prepareFailed = compatibilityError !== '' && !servedByCopy;
+    const status =
+      prepareFailed && plain.installation === 'Installed'
+        ? { installation: 'Not installed' as const }
+        : {};
+    // A toggle failure always shows; a prepare failure only on a row it
+    // leaves not installed (never beside Not supported) and that doesn't
+    // already say "Couldn't install".
+    const showsPrepareFailure =
+      prepareFailed &&
+      (plain.installation === 'Installed' ||
+        plain.installation === 'Not installed') &&
+      plain.failureDetail === undefined;
+    return {
+      ...plain,
+      ...status,
+      control: compatToggle,
+      error:
+        compatError || showsPrepareFailure ? codexCompatFailure : undefined,
+    };
+  };
   // The Works with table is where a provider install starts, so the built-in
   // install lives on its row rather than in a second table.
   const harnessRowsWithActions = linkedHarnessRows?.map((plain) => {
-    const row =
-      codexRowTakesCompat && plain.id === 'codex'
-        ? {
-            ...plain,
-            control: compatToggle,
-            error: compatError || compatibilityError || undefined,
-          }
-        : plain;
+    const row = plain.id === 'codex' ? withCodexCompat(plain) : plain;
     // A host that owns installation (the Portal's install panel) installs
     // there, so the rows offer no built-in install of their own.
     if (!canInstall || !builtInPanel || installContent) return row;
@@ -1032,12 +988,10 @@ export function PluginDetailHost({
       },
     };
   });
-  // New Customize: a harness install's result sits with Works with, where it
-  // started; a failure for one harness on that harness's row.
+  // A harness install's result sits with Works with, where it started; a
+  // failure for one harness on that harness's row.
   const rowInstallError =
-    discoveryEnabled &&
-    builtIn.message?.tone === 'error' &&
-    builtIn.message.provider !== undefined
+    builtIn.message?.tone === 'error' && builtIn.message.provider !== undefined
       ? builtIn.message
       : undefined;
   const shownHarnessRows = rowInstallError
@@ -1053,11 +1007,7 @@ export function PluginDetailHost({
       (row) => row.id === (rowInstallError.harness ?? rowInstallError.provider),
     );
   const shownWorksWithNotice =
-    discoveryEnabled &&
-    canInstall &&
-    builtInPanel &&
-    builtIn.message &&
-    !rowTakesError ? (
+    canInstall && builtInPanel && builtIn.message && !rowTakesError ? (
       <>
         {worksWithNotice}
         <BuiltInInstallMessage state={builtIn} />
@@ -1067,41 +1017,42 @@ export function PluginDetailHost({
     );
   const updating: DetailVersionUpdate | undefined =
     installing && !showInstallPrompt ? { state: 'applying' } : undefined;
-  // New Customize's fact rows, in the shared order.
-  const discoveryFacts = discoveryEnabled
-    ? {
-        source: marketplaceFact,
-        otherVersions: otherVersionsFacts,
-        // Unknown until the host says more (a changed shared source is an
-        // available update): a plugin has no check of its own. The host's
-        // version wins only when it has one, so a share without a version
-        // still shows the installed one. An installed external plugin's own
-        // Update says it is applying while its install call is pending.
-        version: (
-          <DetailVersionUpdateFact
-            update={{
-              state: versionUpdate ? 'available' : 'unknown',
-              ...versionUpdate,
-              ...updating,
-              version: versionUpdate?.version ?? plugin.version,
-              versionReplay: 'block',
-            }}
+  // Customize's fact rows, in the shared order.
+  const discoveryFacts = {
+    source: marketplaceFact,
+    otherVersions: otherVersionsFacts,
+    // Unknown until the host says more (a changed shared source is an
+    // available update): a plugin has no check of its own. The host's
+    // version wins only when it has one, so a share without a version
+    // still shows the installed one. An installed external plugin's own
+    // Update says it is applying while its install call is pending.
+    version: (
+      <DetailVersionUpdateFact
+        update={{
+          state: versionUpdate ? 'available' : 'unknown',
+          ...versionUpdate,
+          ...updating,
+          version: versionUpdate?.version ?? plugin.version,
+          versionReplay: 'block',
+        }}
+      />
+    ),
+    entity: plugin.externalSource ? (
+      // Update re-fetches the repository; its failure stays on this row.
+      <DetailFact label="Repository" testId="plugin-detail-repository">
+        <ExternalSourceLink source={plugin.externalSource} />
+        {/* The failure text can carry Git output (local paths, the
+            account name), so it shows under replay's block. */}
+        {!showInstallPrompt && !installing && installError && (
+          <DetailFactError
+            error="Couldn’t update"
+            detail={installError}
+            testId="plugin-detail-update-error"
           />
-        ),
-        entity: plugin.externalSource ? (
-          // Update re-fetches the repository; its failure stays on this row.
-          <DetailFact label="Repository" testId="plugin-detail-repository">
-            <ExternalSourceLink source={plugin.externalSource} />
-            {!showInstallPrompt && !installing && installError && (
-              <DetailFactError
-                error={installError}
-                testId="plugin-detail-update-error"
-              />
-            )}
-          </DetailFact>
-        ) : undefined,
-      }
-    : undefined;
+        )}
+      </DetailFact>
+    ) : undefined,
+  };
   return (
     <div data-testid="plugin-detail-host">
       {truncated && (
@@ -1134,15 +1085,13 @@ export function PluginDetailHost({
         publisher={publisher}
         facts={discoveryFacts}
         worksWithNotice={
-          // New Customize: Add's failure on the section it would fill.
-          discoveryEnabled &&
-          showInstallPrompt &&
-          !installing &&
-          installError ? (
+          // Add's failure on the section it would fill.
+          showInstallPrompt && !installing && installError ? (
             <>
               {shownWorksWithNotice}
               <DetailFactError
-                error={installError}
+                error="Couldn’t install"
+                detail={installError}
                 testId="plugin-detail-host-install-error"
               />
             </>
@@ -1190,11 +1139,7 @@ export function PluginDetailHost({
         {...(mcpServerHealth
           ? {
               renderMcpServerStatus: (server: PluginMcpServerInfo) =>
-                renderMcpServerHealth(
-                  mcpServerHealth,
-                  server,
-                  discoveryEnabled,
-                ),
+                renderMcpServerHealth(mcpServerHealth, server, true),
             }
           : {})}
       />

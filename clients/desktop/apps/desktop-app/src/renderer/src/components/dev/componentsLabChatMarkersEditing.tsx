@@ -302,7 +302,6 @@ export function VoiceModeControlsSheet(): JSX.Element {
       percent={percent}
       liveText={liveText}
       readLevel={level}
-      onInterrupt={noop}
       onMutedChange={noop}
       onStop={noop}
     />
@@ -346,9 +345,7 @@ export function VoiceModeControlsSheet(): JSX.Element {
           )}
         </SpecimenCell>
         <SpecimenCell label="Row, thinking">{row('thinking')}</SpecimenCell>
-        <SpecimenCell label="Row, speaking (Stop talking)">
-          {row('speaking')}
-        </SpecimenCell>
+        <SpecimenCell label="Row, speaking">{row('speaking')}</SpecimenCell>
         <SpecimenCell label="Row, muted">{row('muted')}</SpecimenCell>
       </SpecimenGrid>
     </SpecimenPanel>

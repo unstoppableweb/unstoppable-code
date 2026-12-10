@@ -8,7 +8,6 @@ import {
   Activity,
   BarChart4BarsIcon,
   Bot,
-  CustomizeIcon,
   ExperimentIcon,
   HistoryIcon,
   SidebarIcon,
@@ -32,7 +31,6 @@ type LabsExperimentMarkId =
   | typeof BOTS_EXPERIMENT_ID
   | 'statistics-page'
   | 'audit-trail-page'
-  | 'customize-discovery'
   | 'steer-by-default';
 
 /**
@@ -47,7 +45,6 @@ const LABS_EXPERIMENT_MARKS: Readonly<Record<LabsExperimentMarkId, AppIcon>> = {
   [BOTS_EXPERIMENT_ID]: Bot,
   'statistics-page': BarChart4BarsIcon,
   'audit-trail-page': HistoryIcon,
-  'customize-discovery': CustomizeIcon,
   'steer-by-default': SteerIcon,
 };
 

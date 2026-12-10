@@ -14,8 +14,12 @@ import { BOT_SHARE_COPY } from '../bots-copy';
 
 export interface BotShareExclusionRow {
   readonly kind: 'plugin' | 'routine';
+  /** For a routine: its schedule's id, which keys its row. */
+  readonly id?: string;
   readonly label: string;
   readonly reason: keyof typeof BOT_SHARE_COPY.exclusionReason;
+  /** Shown instead of the reason when it says more. */
+  readonly detail?: string;
 }
 
 export interface BotShareIncludedListProps {
@@ -23,6 +27,9 @@ export interface BotShareIncludedListProps {
   readonly pluginCount: number;
   readonly includePlugins: boolean;
   readonly onIncludePluginsChange: (next: boolean) => void;
+  readonly routineCount: number;
+  readonly includeRoutines: boolean;
+  readonly onIncludeRoutinesChange: (next: boolean) => void;
   readonly excluded: readonly BotShareExclusionRow[];
   readonly blocked: readonly BotContentFinding[];
   readonly warnings: readonly BotContentFinding[];
@@ -30,6 +37,16 @@ export interface BotShareIncludedListProps {
 }
 
 const PREVIEW_LINES = 8;
+
+/**
+ * A routine row by its schedule's id, since two routines may share a name
+ * and reason; a plugin notice by what it says.
+ */
+function exclusionRowKey(row: BotShareExclusionRow): string {
+  return row.kind === 'routine' && row.id !== undefined
+    ? `routine-${row.id}-${row.reason}`
+    : `${row.kind}-${row.label}-${row.reason}-${row.detail ?? ''}`;
+}
 
 /** Instructions lines with a finding, by kind; secrets win over warnings. */
 function instructionFindings(
@@ -55,14 +72,17 @@ function fieldLabel(
 
 /**
  * What a shared Bot carries (CAN-9525): its instructions (always, with any
- * line the share check flagged), its plugins (optional) and, later, its
- * routines, then what stays behind and why.
+ * line the share check flagged), its plugins and its chat routines (each
+ * optional), then what stays behind and why.
  */
 export function BotShareIncludedList({
   instructions,
   pluginCount,
   includePlugins,
   onIncludePluginsChange,
+  routineCount,
+  includeRoutines,
+  onIncludeRoutinesChange,
   excluded,
   blocked,
   warnings,
@@ -156,13 +176,15 @@ export function BotShareIncludedList({
         label={BOT_SHARE_COPY.plugins}
         description={BOT_SHARE_COPY.pluginCount(pluginCount)}
       />
-      {/* CAN-9528 shares routines; remove this row's lock there. */}
       <ChoiceField
-        checked={false}
-        disabled
+        checked={includeRoutines}
+        disabled={disabled}
+        onChange={(event): void =>
+          onIncludeRoutinesChange(event.currentTarget.checked)
+        }
         data-testid="bot-share-include-routines"
         label={BOT_SHARE_COPY.routines}
-        description={BOT_SHARE_COPY.comingSoon}
+        description={BOT_SHARE_COPY.routineCount(routineCount)}
       />
       {excluded.length > 0 && (
         <div className="flex flex-col gap-1" data-testid="bot-share-excluded">
@@ -172,17 +194,28 @@ export function BotShareIncludedList({
           <ul className="flex flex-col gap-0.5">
             {excluded.map((row) => (
               <li
-                key={`${row.kind}-${row.label}-${row.reason}`}
+                key={exclusionRowKey(row)}
                 className="flex min-w-0 items-baseline gap-2 fg-tertiary"
+                data-testid="bot-share-excluded-row"
+                data-kind={row.kind}
+                data-reason={row.reason}
               >
-                {/* Local skill, plugin and server names: masked in session
-                    replay; the reason stays readable. */}
+                {/* Local skill, plugin, server and routine names: masked in
+                    session replay; the reason stays readable. */}
                 <span className={`truncate ${REPLAY_MASK_CLASS}`}>
                   {row.label}
                 </span>
-                <span className="text-xs">
-                  {BOT_SHARE_COPY.exclusionReason[row.reason]}
-                </span>
+                {/* The install gate's detail can quote the routine: never
+                    recorded. */}
+                {row.detail === undefined ? (
+                  <span className="text-xs">
+                    {BOT_SHARE_COPY.exclusionReason[row.reason]}
+                  </span>
+                ) : (
+                  <span className={`${REPLAY_BLOCK_CLASS} text-xs`}>
+                    {row.detail}
+                  </span>
+                )}
               </li>
             ))}
           </ul>

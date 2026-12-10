@@ -19,6 +19,7 @@ import {
   type ReactNode,
 } from 'react';
 import {
+  decideRunningTurnSend,
   useCanopyClient,
   useChatStore,
   useRetainChatThread,
@@ -31,11 +32,13 @@ import type {
   RemoteControlChatMessage,
   RemoteControlChatThinkingLevel,
   RemoteControlQueuedMessage,
+  SendWhileRunning,
 } from '@canopy/protocol/remote-control/shell';
 import type { ModelCatalogThinkingLevel } from '@canopy/protocol/models';
 import {
   MESSAGE_NO_LONGER_EDITABLE_NOTICE,
   MessageEditNotice,
+  runningTurnPlaceholder,
   QueuedMessageBubble,
   queuedMessageForceKind,
   queuedMessageHeldElsewhereReason,
@@ -297,6 +300,8 @@ export interface ChatComposerHostControls {
   readonly onStop?: () => void;
   /** True while the thread is streaming. */
   readonly isStreaming: boolean;
+  /** What a send does while a turn runs: steer it, or wait in the queue. */
+  readonly runningTurnSendMode: SendWhileRunning;
   /** Current plan-mode from the shared store. */
   readonly planMode: boolean;
   /** Toggle plan-mode in the shared store. */
@@ -401,6 +406,19 @@ export function ChatPanel({
   const planMode = thread?.planMode ?? false;
   const thinkingLevel = thread?.thinkingLevel;
   const queuedMessages = thread?.queuedMessages ?? EMPTY_QUEUED_MESSAGES;
+  // A send while a turn runs queues here: this panel's hosts send no steer
+  // request yet (no "When a turn is running" choice or running turn id on
+  // the web, and Remote Control has not announced the steer fields), so the
+  // shared decision says queue and the composer says so (CAN-7353).
+  const runningTurnSendMode = decideRunningTurnSend({
+    steerByDefaultEnabled: false,
+    preference: undefined,
+    hostAcceptsSteerIntent: false,
+    steeringCapabilities: thread?.steeringCapabilities,
+    runningTurnId: undefined,
+    typedSteerChat: false,
+    otherRowsWaiting: queuedMessages.length > 0,
+  }).mode;
   const compactQueuePreference = useCompactQueue();
   const compactQueue = composerWorkDrawer || compactQueuePreference;
   // A row the host is delivering to an idle agent reads as sent, in the
@@ -1331,6 +1349,7 @@ export function ChatPanel({
                   onSend: handleSend,
                   onStop,
                   isStreaming: status === 'streaming',
+                  runningTurnSendMode,
                   planMode,
                   onTogglePlanMode: () => setPlanMode(chatId, !planMode),
                   thinkingLevel,
@@ -1344,6 +1363,11 @@ export function ChatPanel({
                   onSend={handleSend}
                   onStop={onStop}
                   isStreaming={status === 'streaming'}
+                  placeholder={
+                    status === 'streaming'
+                      ? runningTurnPlaceholder(runningTurnSendMode)
+                      : undefined
+                  }
                   planMode={planMode}
                   onTogglePlanMode={() => setPlanMode(chatId, !planMode)}
                   draftKey={chatId}

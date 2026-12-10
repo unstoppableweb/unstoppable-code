@@ -75,6 +75,7 @@ import {
   SkillServiceError,
   updateSharedSkill,
 } from '../skill-service';
+import { hashRawSkill } from '../skill-parser';
 
 const USER = {
   id: 7,
@@ -317,5 +318,66 @@ describe('a create names the audience it was consented for (CAN-7037)', () => {
         expectedAudience: 'everyone',
       }),
     ).rejects.toThrow(/expectedAudience/);
+  });
+});
+
+describe('a cloud copy update names the package it expects to replace (CAN-7733)', () => {
+  const OURS = `pp:v1:${'a'.repeat(43)}`;
+  const THEIRS = `pp:v1:${'b'.repeat(43)}`;
+  // Stored at OLD_SKILL's real hash, so resending OLD_SKILL takes the
+  // package-only relink branch and NEW_SKILL the content branch.
+  const stored = (overrides: Record = {}): Record =>
+    skill({ contentHash: hashRawSkill(OLD_SKILL), ...overrides });
+  const linkedTo = (digest: string): Record =>
+    stored({
+      packageLink: { packageId: 9, package: { digest, manifest: null } },
+    });
+
+  it.each([
+    ['unchanged', OLD_SKILL],
+    ['new', NEW_SKILL],
+  ])(
+    'refuses %s SKILL.md under the row lock when another package was attached after the first read',
+    async (_case, rawSkill) => {
+      // The unlocked read still sees the package the desktop read; the
+      // locked one sees the package another publish attached in between.
+      db.reads = [linkedTo(OURS)];
+      db.current = linkedTo(THEIRS);
+      await expect(
+        update({ rawSkill, expectedCurrentPackageDigest: OURS }),
+      ).rejects.toMatchObject({
+        status: 409,
+        message: 'Skill has changed since it was loaded',
+      });
+      expect(db.locks).toBe(1);
+      expect(db.writes).toEqual([]);
+      expect(db.attached).toBe(0);
+    },
+  );
+
+  it('refuses a copy expected to hold no package once one was attached', async () => {
+    db.reads = [stored()];
+    db.current = linkedTo(THEIRS);
+    await expect(
+      update({ rawSkill: NEW_SKILL, expectedCurrentPackageDigest: null }),
+    ).rejects.toMatchObject({ status: 409 });
+    expect(db.writes).toEqual([]);
+    expect(db.attached).toBe(0);
+  });
+
+  it('goes ahead while the package is the one named, and keeps the old behaviour for a client that names none', async () => {
+    await expect(
+      update({ rawSkill: NEW_SKILL, expectedCurrentPackageDigest: null }),
+    ).resolves.toBeDefined();
+    db.reads = [stored(), linkedTo(THEIRS)];
+    await expect(update({ rawSkill: NEW_SKILL })).resolves.toBeDefined();
+    expect(db.writes).toHaveLength(2);
+  });
+
+  it('rejects a value that is not a package digest', async () => {
+    await expect(
+      update({ rawSkill: NEW_SKILL, expectedCurrentPackageDigest: 'old' }),
+    ).rejects.toThrow(/expectedCurrentPackageDigest/);
+    expect(db.writes).toEqual([]);
   });
 });

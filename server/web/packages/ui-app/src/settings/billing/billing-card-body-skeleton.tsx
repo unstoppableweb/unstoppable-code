@@ -3,10 +3,14 @@ import {
   AI_CREDITS_PURCHASE_LABEL,
   BillingHistoryTable,
   Button,
+  CreditLedgerTable,
   DelayedLoadingPlaceholder,
   Skeleton,
   type BillingHistoryCharge,
 } from '@canopy/ui-shared/components';
+import { SettingsCard } from '@canopy/ui-shared/components/settings/SettingsCard';
+import type { AiCreditsLedgerEntry } from '@canopy/protocol';
+import { BillingTogglePanel } from './billing-toggle-panel';
 
 /**
  * Loading states for the billing cards whose titles are already on screen
@@ -22,11 +26,6 @@ import {
 const noop = (): void => undefined;
 
 const sampleDate = (iso: string): string => iso.slice(0, 10);
-
-const SAMPLE_CREDITS = {
-  balance: '1,250 credits',
-  used: '300 credits used this month',
-} as const;
 
 const SAMPLE_CHARGES: BillingHistoryCharge[] = [
   {
@@ -51,36 +50,99 @@ const SAMPLE_CHARGES: BillingHistoryCharge[] = [
   },
 ];
 
-function SampleBody(): JSX.Element {
+const SAMPLE_LEDGER: AiCreditsLedgerEntry[] = [
+  {
+    id: 'sample-entry-1',
+    createdAt: '2027-01-02T00:00:00.000Z',
+    credits: -40,
+    description: 'Usage',
+  },
+  {
+    id: 'sample-entry-2',
+    createdAt: '2027-01-01T00:00:00.000Z',
+    credits: 1000,
+    description: 'Purchase',
+  },
+];
+
+export const AI_CREDIT_POOL_TITLE = 'AI Credits pool';
+/**
+ * The pool's subtitle. A turn spends the member's own wallet first and then
+ * the pool of the organization that owns the work (CAN-3463).
+ */
+export const AI_CREDIT_POOL_SUBTITLE =
+  "Shared AI Credits for this organization's work, used after a member's own run out.";
+
+/**
+ * A funded pool as the loaded card lays it out (`BalanceSurface`'s card):
+ * the balance beside its top-up button, the month's usage, the automatic
+ * top-up panel where the host shows one, then the Activity ledger.
+ */
+function SampleBody({ autoTopUp }: { autoTopUp: boolean }): JSX.Element {
   return (
-    <div className="flex flex-col gap-3">
+    <>
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <p className="text-lg font-semibold fg-primary">
-            {SAMPLE_CREDITS.balance}
-          </p>
+          <p className="text-lg font-semibold fg-primary">1,250 credits</p>
         </div>
         <Button size="compact" variant="secondary" onClick={noop}>
           {AI_CREDITS_PURCHASE_LABEL}
         </Button>
       </div>
-      <p className="text-xs fg-secondary">{SAMPLE_CREDITS.used}</p>
-    </div>
+      <p className="pt-3 text-xs fg-secondary">300 credits used this month</p>
+      {autoTopUp ? (
+        <BillingTogglePanel
+          testId="sample-auto-top-up"
+          toggleTestId="sample-auto-top-up-toggle"
+          title="Automatic top-up"
+          description="Automatically buy credits to keep your team going when you run low."
+          checked={false}
+          ariaLabel="Toggle automatic credit top-up"
+          disabled
+          onToggle={noop}
+          error={null}
+        />
+      ) : null}
+      <div className="pt-4">
+        <p className="text-s font-medium fg-primary">Activity</p>
+        <div className="pt-2">
+          <CreditLedgerTable entries={SAMPLE_LEDGER} formatDate={sampleDate} />
+        </div>
+      </div>
+    </>
   );
 }
 
 /**
- * The body of a billing card while its figures load: the credits balance, its
- * top-up button and the usage line. Announces "Loading" to assistive
- * technology only, and shows only after the shared delay.
+ * The body of the AI Credits pool card while its figures load. Announces
+ * "Loading" to assistive technology only. `autoTopUp`: the host shows the
+ * automatic top-up panel (`WalletAutoTopUp` renders one).
  */
-export function BillingCardBodySkeleton(): JSX.Element {
+export function BillingCardBodySkeleton({
+  autoTopUp,
+}: {
+  readonly autoTopUp: boolean;
+}): JSX.Element {
   return (
-    <DelayedLoadingPlaceholder>
-      <Skeleton loading testId="settings-skeleton-card-body">
-        <SampleBody />
-      </Skeleton>
-    </DelayedLoadingPlaceholder>
+    <Skeleton loading testId="settings-skeleton-card-body">
+      <SampleBody autoTopUp={autoTopUp} />
+    </Skeleton>
+  );
+}
+
+/** The whole AI Credits pool card before the page loads. */
+export function AiCreditPoolCardSkeleton({
+  autoTopUp,
+}: {
+  readonly autoTopUp: boolean;
+}): JSX.Element {
+  return (
+    <SettingsCard
+      title={AI_CREDIT_POOL_TITLE}
+      subtitle={AI_CREDIT_POOL_SUBTITLE}
+    >
+      <BillingCardBodySkeleton autoTopUp={autoTopUp} />
+    </SettingsCard>
   );
 }
 

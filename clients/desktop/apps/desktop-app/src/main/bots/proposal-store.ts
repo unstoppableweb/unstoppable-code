@@ -7,6 +7,8 @@ import {
   botInstructionsEditSchema,
   botProposalDraftSchema,
   botProposalPatchSchema,
+  botWakeCheckAutomationIdSchema,
+  botWakeCheckCommandSchema,
 } from '@canopy/agent-actions/families/bots/actions';
 import {
   BOT_PROPOSAL_REFUSAL_REASONS,
@@ -20,6 +22,13 @@ import { writeFileAtomically } from '../lib/atomic-file';
  * registry, written atomically by this store alone, serialized in process.
  */
 const PROPOSALS_VERSION = 1;
+/**
+ * Rule V (CAN-9816): a file holding a kind of change older builds don't
+ * know (a wake check) is written under this version, so those builds take
+ * their newer-version path and keep the file intact instead of setting it
+ * aside. Both versions are read; a file without such a change stays at 1.
+ */
+const PROPOSALS_WAKE_CHECK_VERSION = 2;
 /** Closed proposals are kept this long, for idempotent answers. */
 const CLOSED_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_CLOSED_PROPOSALS = 200;
@@ -56,6 +65,30 @@ const BotProposerSchema = z.strictObject({
   chatId: z.string().min(1),
 });
 
+/**
+ * CAN-9816: a wake check (the routine's If Command) a Bot proposed for one
+ * of its own routines, as stored and as the person approves it. `ifCommand`
+ * is the proposed check verbatim, null to remove it; it passed the secret
+ * screen (rule S). `base` is the routine as the host read it when the
+ * proposal was made, never from the agent: a digest of its check then (null
+ * when it had none), never the check itself, and a digest of its definition
+ * without the check. The accept writes only while both still hold.
+ * Exported for shared Bots, which carry and re-screen the same shape.
+ */
+export const BotWakeCheckChangeSchema = z.strictObject({
+  kind: z.literal('wake_check'),
+  botId: BotIdSchema,
+  automationId: botWakeCheckAutomationIdSchema,
+  ifCommand: botWakeCheckCommandSchema.nullable(),
+  base: z.strictObject({
+    ifCommandSha256: hex64.nullable(),
+    definitionSha256: hex64,
+  }),
+});
+export type BotWakeCheckChange = z.output<typeof BotWakeCheckChangeSchema>;
+/** A wake check as proposed, before the host reads the routine's base. */
+export type BotWakeCheckRequest = Omit<BotWakeCheckChange, 'base'>;
+
 const BotProposalChangeSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('create'), draft: botProposalDraftSchema }),
   z.strictObject({
@@ -70,6 +103,7 @@ const BotProposalChangeSchema = z.discriminatedUnion('kind', [
     botId: BotIdSchema,
     edit: botInstructionsEditSchema,
   }),
+  BotWakeCheckChangeSchema,
 ]);
 
 const BotProposalRecordSchema = z.strictObject({
@@ -162,7 +196,10 @@ const BotProposalAutoApplySchema = z.strictObject({
 });
 
 const BotProposalFileSchema = z.strictObject({
-  version: z.literal(PROPOSALS_VERSION),
+  version: z.union([
+    z.literal(PROPOSALS_VERSION),
+    z.literal(PROPOSALS_WAKE_CHECK_VERSION),
+  ]),
   proposals: z.array(BotProposalRecordSchema),
   /** Optional: files written before CAN-8702 still parse. */
   autoApply: z
@@ -181,6 +218,13 @@ export function parseBotProposalChange(
 
 export type BotProposer = z.output<typeof BotProposerSchema>;
 export type BotProposalChange = z.output<typeof BotProposalChangeSchema>;
+/**
+ * A change as an agent proposes it: a wake check before the host adds the
+ * routine's base (CAN-9816); every other kind as it is stored.
+ */
+export type BotProposalChangeRequest =
+  | Exclude<BotProposalChange, { kind: 'wake_check' }>
+  | BotWakeCheckRequest;
 export type BotProposalRecord = z.output<typeof BotProposalRecordSchema>;
 export type BotProposalAutoApply = z.output<typeof BotProposalAutoApplySchema>;
 export type BotProposalNotice = NonNullable<
@@ -205,6 +249,16 @@ export type BotProposalFailure =
   | 'revision_conflict'
   | 'instructions_changed'
   | 'instructions_too_long'
+  | 'unknown_routine'
+  | 'not_own_routine'
+  | 'routine_changed'
+  | 'wake_check_secret'
+  /** Rule D: invisible or bidirectional characters in the command. */
+  | 'wake_check_invisible'
+  /** Rule V′: empty or only whitespace; only null removes a check. */
+  | 'wake_check_blank'
+  | 'wake_check_too_long'
+  | 'wake_check_unchanged'
   | 'storage_failed';
 
 export class BotProposalError extends Error {
@@ -364,7 +418,7 @@ export function createBotProposalStore(
       typeof decoded === 'object' && decoded !== null && 'version' in decoded
         ? decoded.version
         : undefined;
-    if (typeof version === 'number' && version > PROPOSALS_VERSION) {
+    if (typeof version === 'number' && version > PROPOSALS_WAKE_CHECK_VERSION) {
       records = [];
       autoApply = [];
       readOnly = 'permanent';
@@ -424,7 +478,11 @@ export function createBotProposalStore(
               throw new BotProposalError('quota_exceeded');
             const contents = `${JSON.stringify(
               {
-                version: PROPOSALS_VERSION,
+                version: next.some(
+                  (record) => record.change.kind === 'wake_check',
+                )
+                  ? PROPOSALS_WAKE_CHECK_VERSION
+                  : PROPOSALS_VERSION,
                 proposals: next,
                 ...(keptAutoApply.length > 0
                   ? { autoApply: keptAutoApply }

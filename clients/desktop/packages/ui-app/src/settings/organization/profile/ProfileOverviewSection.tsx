@@ -1,6 +1,5 @@
 'use client';
 
-import { SettingsChartLoading } from '../../pages/loading-skeletons';
 import { type JSX } from 'react';
 import {
   DelayedLoadingPlaceholder,
@@ -8,11 +7,13 @@ import {
   Heading,
 } from '@canopy/ui-shared/components';
 import type { OrganizationMember } from '@canopy/protocol/settings';
-import { HeadlineCards } from '../statistics/HeadlineCards';
+import {
+  HeadlineCards,
+  HeadlineCardsSkeleton,
+} from '../statistics/HeadlineCards';
+import { ProfileUsageHeading } from './member-profile-parts';
 import { useMemberUsage } from './useMemberUsage';
-import { UsageRangeSelect } from './UsageRangeSelect';
 import { ProfileActivitySection } from './ProfileActivitySection';
-import { useSettingsPrivacy } from '../../host';
 import { Surface } from '@canopy/ui-shared/components';
 
 interface ProfileOverviewSectionProps {
@@ -44,7 +45,6 @@ export function ProfileOverviewSection({
   memberName,
   subject,
 }: ProfileOverviewSectionProps): JSX.Element {
-  const { blockClassName } = useSettingsPrivacy();
   const { usage, loading, error, rangeMs, setRangeMs, retry } = useMemberUsage(
     orgId,
     userId,
@@ -58,20 +58,11 @@ export function ProfileOverviewSection({
           className="flex flex-col gap-5"
           data-testid="profile-overview-stats"
         >
-          <div className="flex items-end justify-between gap-3">
-            <Heading level={2} variant="title">
-              <span
-                className={blockClassName === '' ? undefined : blockClassName}
-              >
-                Usage for {memberName}
-              </span>
-            </Heading>
-            <UsageRangeSelect
-              rangeMs={rangeMs}
-              onChange={setRangeMs}
-              testId="profile-overview-range"
-            />
-          </div>
+          <ProfileUsageHeading
+            memberName={memberName}
+            rangeMs={rangeMs}
+            onRangeChange={setRangeMs}
+          />
 
           <ErrorBanner
             errorSource="profile-overview-section"
@@ -83,7 +74,7 @@ export function ProfileOverviewSection({
           {loading && !usage ? (
             <div data-testid="profile-overview-loading">
               <DelayedLoadingPlaceholder>
-                <SettingsChartLoading />
+                <HeadlineCardsSkeleton />
               </DelayedLoadingPlaceholder>
             </div>
           ) : error ? null : !usage ? (

@@ -18,7 +18,9 @@ import type {
   ChatTabPluginSelections,
   PreferencesData,
 } from '@canopy/desktop-shared/types';
+import type { SharedBotSource } from '@canopy/desktop-shared/lib/bot-share';
 import { normalizeSettings } from '../lib/app-advisor-workspace';
+import { writeFileAtomically } from '../lib/atomic-file';
 import { getCustomBotSettingsFilePath } from '../lib/paths';
 import { isErrnoException, isRecord } from '../lib/type-guards';
 import {
@@ -61,6 +63,29 @@ export interface BotSettingsFile {
    * computer. Instance state: a Bot Template never copies it.
    */
   readonly share: BotShareRecord | null;
+  /**
+   * CAN-9527: where this Bot was added from, when it is a copy of a shared
+   * Bot. Instance state: a Bot Template never copies it.
+   */
+  readonly installedFrom: BotInstalledFrom | null;
+}
+
+/** A shared Bot copy's provenance; S7 compares it to find updates. */
+export interface BotInstalledFrom {
+  readonly source: SharedBotSource;
+  /** sha256 of `serializeSharedBotForHash` of the version added. */
+  readonly installedContentHash: string;
+  readonly installedName: string;
+  /** sha256 of each `serializeSharedBotParts` part of the version added. */
+  readonly partHashes: {
+    readonly identity: string;
+    readonly instructions: string;
+    readonly plugins: string;
+    readonly routines: Readonly<Record<string, string>>;
+  };
+  readonly installedAt: string;
+  /** The update the person chose Not now for (CAN-9529). */
+  readonly dismissedContentHash: string | null;
 }
 
 export type BotShareAudience = 'team' | 'organization' | 'public';
@@ -76,6 +101,8 @@ export interface BotShareRecord {
   readonly publishedAt: string;
   /** Whether the last published version carried the Bot's plugins. */
   readonly includePlugins: boolean;
+  /** Whether it carried the Bot's routines (CAN-9528). */
+  readonly includeRoutines: boolean;
   /**
    * The cloud account that published it. Only that account can change or
    * stop the share, and only its 404 proves the share is gone. Null for a
@@ -90,6 +117,15 @@ export interface BotShareRecord {
    */
   readonly pendingAudience: BotShareAudience | null;
   /**
+   * CAN-9528: the include choice an update was sent with, and the content
+   * hash of the version it sent. Saved with the pending mark before the
+   * update; the cloud's answer clears it, and a definite refusal restores
+   * the record as it was. It stays only when the outcome is unknown (a lost
+   * reply): a share read whose cloud copy has this hash shows this choice,
+   * not `includePlugins` and `includeRoutines`.
+   */
+  readonly pendingInclude: BotSharePendingInclude | null;
+  /**
    * CAN-9525 rule Q: a create whose outcome isn't known yet. Saved before
    * the create is sent, with `sharedBotId` set to the id the keyed create
    * gives it, and cleared by the record of the share the cloud answered
@@ -100,6 +136,12 @@ export interface BotShareRecord {
    * key.
    */
   readonly pendingCreate: BotSharePendingCreate | null;
+}
+
+export interface BotSharePendingInclude {
+  readonly plugins: boolean;
+  readonly routines: boolean;
+  readonly contentHash: string;
 }
 
 export interface BotSharePendingCreate {
@@ -123,7 +165,7 @@ export type BotShareCleanupRead =
 export type BotSettingsPatch = Partial<
   Pick<
     BotSettingsFile,
-    'archiveRetentionDays' | 'autoArchiveDays' | 'share'
+    'archiveRetentionDays' | 'autoArchiveDays' | 'share' | 'installedFrom'
   > & {
     readonly pluginSelections: ChatTabPluginSelections;
   }
@@ -194,9 +236,33 @@ function normalizeBotShare(value: unknown): BotShareRecord | null {
     externalId: audience === 'public' ? externalId : null,
     publishedAt: value.publishedAt,
     includePlugins: value.includePlugins !== false,
+    // A share published before CAN-9528 carried no routines.
+    includeRoutines: value.includeRoutines === true,
     accountId,
     pendingAudience,
+    pendingInclude: normalizePendingInclude(value.pendingInclude),
     pendingCreate,
+  };
+}
+
+/**
+ * A stored pending include, or null when absent or damaged: the read then
+ * shows the last confirmed choice, as before the update.
+ */
+function normalizePendingInclude(
+  value: unknown,
+): BotSharePendingInclude | null {
+  if (
+    !isRecord(value) ||
+    typeof value.plugins !== 'boolean' ||
+    typeof value.routines !== 'boolean' ||
+    !nonEmptyString(value.contentHash)
+  )
+    return null;
+  return {
+    plugins: value.plugins,
+    routines: value.routines,
+    contentHash: value.contentHash,
   };
 }
 
@@ -228,6 +294,61 @@ function normalizePendingCreate(
       ...(typeof teamId === 'string' ? { teamId } : {}),
       ...(typeof organizationId === 'string' ? { organizationId } : {}),
     },
+  };
+}
+
+function normalizeSharedBotSource(value: unknown): SharedBotSource | null {
+  if (!isRecord(value)) return null;
+  if (value.kind === 'public' && nonEmptyString(value.externalId))
+    return { kind: 'public', externalId: value.externalId };
+  if (value.kind === 'shared' && nonEmptyString(value.sharedBotId))
+    return { kind: 'shared', sharedBotId: value.sharedBotId };
+  return null;
+}
+
+function normalizeRoutineHashes(
+  value: unknown,
+): Readonly<Record<string, string>> | null {
+  if (!isRecord(value)) return null;
+  const hashes: Record<string, string> = {};
+  for (const [routineId, hash] of Object.entries(value)) {
+    if (!nonEmptyString(hash)) return null;
+    hashes[routineId] = hash;
+  }
+  return hashes;
+}
+
+/** Stored provenance, or null when absent or unreadable (a plain Bot). */
+function normalizeBotInstalledFrom(value: unknown): BotInstalledFrom | null {
+  if (!isRecord(value) || !isRecord(value.partHashes)) return null;
+  const source = normalizeSharedBotSource(value.source);
+  const parts = value.partHashes;
+  const routines = normalizeRoutineHashes(parts.routines);
+  if (
+    source === null ||
+    routines === null ||
+    !nonEmptyString(value.installedContentHash) ||
+    !nonEmptyString(value.installedName) ||
+    !nonEmptyString(value.installedAt) ||
+    !nonEmptyString(parts.identity) ||
+    !nonEmptyString(parts.instructions) ||
+    !nonEmptyString(parts.plugins)
+  )
+    return null;
+  return {
+    source,
+    installedContentHash: value.installedContentHash,
+    installedName: value.installedName,
+    partHashes: {
+      identity: parts.identity,
+      instructions: parts.instructions,
+      plugins: parts.plugins,
+      routines,
+    },
+    installedAt: value.installedAt,
+    dismissedContentHash: nonEmptyString(value.dismissedContentHash)
+      ? value.dismissedContentHash
+      : null,
   };
 }
 
@@ -285,6 +406,9 @@ export function normalizeBotSettings(value: unknown): BotSettingsFile {
       pluginSelections: normalizePluginSelections(definition.pluginSelections),
     },
     share: normalizeBotShare(isRecord(value) ? value.share : undefined),
+    installedFrom: normalizeBotInstalledFrom(
+      isRecord(value) ? value.installedFrom : undefined,
+    ),
   };
 }
 
@@ -298,9 +422,22 @@ async function readSettingsText(botId: BotId): Promise<string | null> {
   }
 }
 
+/**
+ * `strict`: an unparseable file rejects instead of reading as defaults.
+ * `strictProvenance`: a present `installedFrom` that fails validation
+ * rejects too; only the shared Bot copy scan asks for it (CAN-9527).
+ */
+interface StoredBotSettingsRead {
+  readonly strict: boolean;
+  readonly strictProvenance: boolean;
+}
+
 async function readStoredBotSettings(
   botId: BotId,
-  strict = false,
+  { strict, strictProvenance }: StoredBotSettingsRead = {
+    strict: false,
+    strictProvenance: false,
+  },
 ): Promise<BotSettingsFile> {
   const raw = await readSettingsText(botId);
   if (raw === null) return normalizeBotSettings(undefined);
@@ -309,10 +446,24 @@ async function readStoredBotSettings(
     parsed = JSON.parse(raw);
   } catch (error) {
     // As the Orchestrator's settings: an unreadable file reads as defaults,
-    // except for a strict read (the purge of a deleted Bot).
+    // except for a strict read (the purge of a deleted Bot, the shared Bot
+    // copy scan).
     if (strict) throw error;
     parsed = undefined;
   }
+  // The copy scan also refuses provenance it can't read, rather than taking
+  // it as none: it must not miss a copy (CAN-9527). A settings root that
+  // isn't an object (`null`, an array) can't be read either. A missing file,
+  // or a missing or null `installedFrom`, is no provenance. The purge
+  // doesn't ask: provenance doesn't stop a deleted Bot's removal.
+  if (
+    strictProvenance &&
+    (!isRecord(parsed) ||
+      (parsed.installedFrom !== undefined &&
+        parsed.installedFrom !== null &&
+        normalizeBotInstalledFrom(parsed.installedFrom) === null))
+  )
+    throw new BotSettingsUnreadableError();
   return normalizeBotSettings(parsed);
 }
 
@@ -329,14 +480,30 @@ export async function readBotSettings(botId: BotId): Promise<BotSettingsFile> {
  */
 export async function readBotSettingsForArchive(
   botId: BotId,
-  options?: { readonly strictRead?: boolean },
+  options?: {
+    readonly strictRead?: boolean;
+    /** The shared Bot copy scan only (CAN-9527). */
+    readonly strictProvenance?: boolean;
+  },
 ): Promise<BotSettingsFile> {
   await guardCustomBotStorage(projectIdForBotId(botId), [
     getCustomBotSettingsFilePath(botId),
   ]);
   return customHomeQueue(botId)(() =>
-    readStoredBotSettings(botId, options?.strictRead === true),
+    readStoredBotSettings(botId, {
+      strict: options?.strictRead === true,
+      strictProvenance: options?.strictProvenance === true,
+    }),
   );
+}
+
+export interface BotSettingsWriteOptions extends BotHomeAvailabilityOptions {
+  /**
+   * Resolve only once the file and its folder are synced to disk, and
+   * reject when that is unconfirmed (CAN-9527: a shared Bot's provenance
+   * outlives its pending import only when it is on disk first).
+   */
+  readonly durable?: boolean;
 }
 
 /**
@@ -424,6 +591,10 @@ export function botSettingsForWrite(
         patch.pluginSelections ?? current.definition.pluginSelections,
     },
     share: patch.share !== undefined ? patch.share : current.share,
+    installedFrom:
+      patch.installedFrom !== undefined
+        ? patch.installedFrom
+        : current.installedFrom,
   });
   const written =
     patch.share === undefined &&
@@ -442,10 +613,13 @@ export function botSettingsForWrite(
 export async function updateBotSettings(
   botId: BotId,
   patch: BotSettingsPatch,
-  options?: BotHomeAvailabilityOptions,
+  options?: BotSettingsWriteOptions,
 ): Promise<BotSettingsFile> {
-  return writeBotSettings(botId, patch, () =>
-    assertCustomBotHomeAvailable(botId, options),
+  return writeBotSettings(
+    botId,
+    patch,
+    () => assertCustomBotHomeAvailable(botId, options),
+    options?.durable === true,
   );
 }
 
@@ -471,6 +645,7 @@ async function writeBotSettings(
   botId: BotId,
   patch: BotSettingsPatch,
   assertAvailable: () => Promise<unknown>,
+  durable = false,
 ): Promise<BotSettingsFile> {
   return customHomeQueue(botId)(async () => {
     await assertAvailable();
@@ -485,6 +660,14 @@ async function writeBotSettings(
     await mkdir(dirname(filePath), { recursive: true });
     // The folder may have been created just now: check it again before writing.
     await assertAvailable();
+    if (durable) {
+      // A failed folder flush rejects: the write may not survive power loss.
+      await writeFileAtomically(filePath, text, {
+        encoding: 'utf8',
+        durable: true,
+      });
+      return settings;
+    }
     const tempPath = join(dirname(filePath), `.settings-${randomUUID()}.tmp`);
     try {
       await writeFile(tempPath, text, { encoding: 'utf8', flag: 'wx' });

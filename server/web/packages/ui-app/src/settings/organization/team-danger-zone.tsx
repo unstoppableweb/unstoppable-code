@@ -1,15 +1,13 @@
 'use client';
 
 import { useState, type JSX } from 'react';
-import { Button, ErrorBanner } from '@canopy/ui-shared/components';
-import {
-  SETTINGS_CARD_GROUP_CLASS,
-  SETTINGS_CARD_ROW_CLASS,
-} from '@canopy/ui-shared/components/settings/SettingsCard';
+import { ErrorBanner } from '@canopy/ui-shared/components';
+import { SETTINGS_CARD_GROUP_CLASS } from '@canopy/ui-shared/components/settings/SettingsCard';
 import type { OrganizationDetail } from '@canopy/protocol/settings/organization';
 import { SettingsConfirmDialog, useSettingsClient } from '../host';
 import { useSettingsErrorCopy, type KnownSettingsError } from '../errors';
 import { deleteOrganization } from './team-api';
+import { DeleteOrganizationRow } from './team-danger-zone-row';
 import type { SettingsFailure } from '../errors';
 
 /** Failures of `organization.delete` that have their own copy. */
@@ -52,6 +50,10 @@ export function TeamDangerZone({
       setDeleting(true);
       setError(null);
       await deleteOrganization(client, detail.id);
+      // Closed here, not by leaving the page: desktop keeps a page it
+      // leaves mounted, so its dialog would stay on "Deleting…".
+      setConfirmingDelete(false);
+      setDeleting(false);
       onDeleted();
     } catch (err) {
       setError(
@@ -74,26 +76,7 @@ export function TeamDangerZone({
       aria-label="Delete organization"
       data-testid="team-danger-zone"
     >
-      <div className={SETTINGS_CARD_ROW_CLASS}>
-        <div className="min-w-0">
-          <div className="text-s font-medium fg-primary">
-            Delete organization
-          </div>
-          <p className="text-xs text-pretty fg-secondary">
-            {/* One line; the rest (what is kept, what moves) is in the
-                confirmation, and a live subscription has its own error. */}
-            Removes it for everyone, with its teams, invites and settings.
-          </p>
-        </div>
-        <Button
-          size="compact"
-          variant="ghost-destructive"
-          onClick={() => setConfirmingDelete(true)}
-          data-testid="team-delete"
-        >
-          Delete…
-        </Button>
-      </div>
+      <DeleteOrganizationRow onDelete={() => setConfirmingDelete(true)} />
       {error ? (
         <div className="pb-3">
           <ErrorBanner

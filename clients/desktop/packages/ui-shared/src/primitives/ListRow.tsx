@@ -76,6 +76,12 @@ export interface ListRowProps
   /** Keep the 44px hit area in a touch layout even with a fine pointer. */
   readonly touchTarget?: boolean;
   /**
+   * Off, hovering draws no fill: a heading row (the Activity card's section
+   * titles) answers hover with its own ink instead, so it does not read as
+   * one of the rows under it.
+   */
+  readonly hoverFill?: boolean;
+  /**
    * Draw the focus ring inside the row, for a row in a container that clips
    * (`overflow-hidden`, a scroll viewport), where the outside ring is cut off.
    */
@@ -344,6 +350,7 @@ export const ListRow = forwardRef<HTMLButtonElement, ListRowProps>(
       rowProps,
       excludeFromAutocapture,
       touchTarget = false,
+      hoverFill = true,
       focusInset = false,
       className = '',
       type = 'button',
@@ -360,7 +367,7 @@ export const ListRow = forwardRef<HTMLButtonElement, ListRowProps>(
       buttonProps['aria-disabled'] === 'true';
     const inactive = disabled || softDisabled;
     const wrapped = hasContent(actions) || rowProps !== undefined;
-    const fill = fillClassName(selected, true);
+    const fill = fillClassName(selected, hoverFill);
     const press = (
       <button
         {...buttonProps}

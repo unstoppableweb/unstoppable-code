@@ -1813,7 +1813,8 @@ describe('keeping a cloud copy in step stops when a consented supporting file no
             withheld: consented?.withheld ?? [],
             audience: 'private',
           }),
-        linkedCopyAudience: () => Promise.resolve('private'),
+        linkedCopy: () => Promise.reject(new Error('not reached')),
+        analysisResources: () => Promise.reject(new Error('not reached')),
         commitPackage: (pkg) => {
           commits.push(pkg);
           return Promise.resolve({

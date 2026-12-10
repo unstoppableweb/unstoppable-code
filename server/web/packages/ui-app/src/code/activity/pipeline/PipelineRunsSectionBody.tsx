@@ -2,7 +2,8 @@
 
 import { useEffect, useRef, type JSX, type ReactNode } from 'react';
 import { OverlayScrollArea } from '@canopy/ui-shared';
-import { Disclosure } from '@canopy/ui-shared/components';
+import { Disclosure, useInActivityCard } from '@canopy/ui-shared/components';
+import { PipelineRunsCardBody } from './PipelineRunsCardBody';
 import {
   FailedPendingExecutionCard,
   FailedQueuedHookPipelineCard,
@@ -53,7 +54,18 @@ export interface PipelineRunsSectionBodyProps {
   readonly runRowProps: Omit<PipelineRunTreeRowProps, 'node'>;
 }
 
-export function PipelineRunsSectionBody({
+export function PipelineRunsSectionBody(
+  props: PipelineRunsSectionBodyProps,
+): JSX.Element | null {
+  // The Activity card lists runs as plain rows; the panel keeps its cards.
+  return useInActivityCard() ? (
+    <PipelineRunsCardBody {...props} />
+  ) : (
+    <PipelineRunsStackBody {...props} />
+  );
+}
+
+function PipelineRunsStackBody({
   layout,
   actionFeedback,
   queuedExecutions = NO_QUEUE_ENTRIES,

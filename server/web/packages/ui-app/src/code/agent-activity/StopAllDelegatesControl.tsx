@@ -41,7 +41,7 @@ export function StopAllDelegatesControl({
       accessibleLabel={AGENT_ACTIVITY_STOP_ALL_LABEL}
       prompt={agentActivityStopAllPrompt}
       appearance={appearance}
-      message="This stops the delegates and any tasks they started."
+      message="This stops the helper agents and any tasks they started."
       testId={testId}
     />
   );

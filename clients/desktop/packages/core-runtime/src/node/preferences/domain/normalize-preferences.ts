@@ -52,6 +52,7 @@ import { normalizeGlobalInstructionsConfig } from '@canopy/protocol/global-instr
 import { normalizeSuggestionsState } from '@canopy/protocol/suggestions';
 import { normalizeMessagingChannelListening } from '@canopy/protocol/messaging-channels';
 import { normalizeOnboardingTipDismissals } from '@canopy/protocol/onboarding-tips';
+import { isSendWhileRunning } from '@canopy/protocol/remote-control/shell';
 import {
   isClaudeModAdmission,
   isClaudeModPluginId,
@@ -953,6 +954,10 @@ function normalizeDomainPreferenceFields(
     rendererCodeCacheSchemeEnabled:
       data?.rendererCodeCacheSchemeEnabled === true,
     chatDetail: normalizeChatDetailPreference(data),
+    // Unset until the person picks one, so the default can follow Labs.
+    ...(isSendWhileRunning(data?.sendWhileRunning)
+      ? { sendWhileRunning: data.sendWhileRunning }
+      : {}),
     ollamaServerPort:
       typeof data?.ollamaServerPort === 'number' &&
       Number.isFinite(data.ollamaServerPort) &&

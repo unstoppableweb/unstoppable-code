@@ -1261,8 +1261,10 @@ body {
     filter calc(var(--canopy-morph-out) * 0.6) var(--canopy-morph-ink);
 }
 
-/* Open (the default for a part shown when narrow). */
-.canopy-morph[data-morph-show='narrow'] {
+/* Open (the default for a part shown when narrow, and a part a measured top
+   bar latched open: `data-morph-state`, see `MorphLabel`). */
+.canopy-morph[data-morph-show='narrow'],
+.canopy-morph[data-morph-state='open'] {
   grid-template-columns: 1fr;
   visibility: visible;
   transition:
@@ -1270,7 +1272,8 @@ body {
     visibility 0s;
 }
 
-.canopy-morph[data-morph-show='narrow'] .canopy-morph-ink {
+.canopy-morph[data-morph-show='narrow'] .canopy-morph-ink,
+.canopy-morph[data-morph-state='open'] .canopy-morph-ink {
   opacity: 1;
   scale: 1;
   filter: none;
@@ -1291,6 +1294,11 @@ body {
   align-items: center;
   padding-inline: 7px;
   transition: padding-inline var(--canopy-morph-out) var(--canopy-morph-shape);
+}
+
+.canopy-morph-pad[data-morph-state='open'] {
+  padding-inline: 12px;
+  transition: padding-inline var(--canopy-morph-in) var(--canopy-morph-shape);
 }
 
 @container topbar (width >= 640px) {
@@ -1381,13 +1389,16 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .canopy-morph,
   .canopy-morph[data-morph-show],
+  .canopy-morph[data-morph-state],
   .canopy-morph-pad,
-  .canopy-morph-pad[data-morph-at] {
+  .canopy-morph-pad[data-morph-at],
+  .canopy-morph-pad[data-morph-state] {
     transition: none;
   }
 
   .canopy-morph .canopy-morph-ink,
-  .canopy-morph[data-morph-show] .canopy-morph-ink {
+  .canopy-morph[data-morph-show] .canopy-morph-ink,
+  .canopy-morph[data-morph-state] .canopy-morph-ink {
     scale: 1;
     filter: none;
     transition: opacity 120ms ease-out;
@@ -2049,22 +2060,6 @@ body {
 .markdown-code-copy-host:focus-within > .markdown-code-copy-control {
   pointer-events: auto;
   opacity: 1;
-}
-
-.markdown-code-copy-button::before {
-  display: block;
-  width: 14px;
-  height: 14px;
-  background-color: currentColor;
-  content: '';
-  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='9' y='9' width='13' height='13' rx='2' ry='2'/%3E%3Cpath d='M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1'/%3E%3C/svg%3E");
-  mask-position: center;
-  mask-repeat: no-repeat;
-  mask-size: 14px 14px;
-}
-
-.markdown-code-copy-button[data-copied='true']::before {
-  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E");
 }
 
 /* Reduced motion support */

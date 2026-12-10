@@ -489,6 +489,7 @@ jest.mock('../../agents/ai-credits-routing', () => ({
   getAiCreditsRoutingContextWithStatus: (): Promise<unknown> =>
     mockCreditsContext(),
   hasUserSuppliedProviderCredential: (): boolean => false,
+  subscribeAiCreditsRoutingModeChanges: (): (() => void) => () => undefined,
 }));
 
 jest.mock('../../agents/work-owner', () => ({

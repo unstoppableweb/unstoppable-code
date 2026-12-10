@@ -1,24 +1,23 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, type JSX } from 'react';
-import {
-  BarChart3,
-  Bot,
-  FileText,
-  Newspaper,
-  Workflow,
-} from '@canopy/ui-shared/icons/AppIcons';
-import { TabBar, Heading } from '@canopy/ui-shared/components';
 import type { MemberProfileHeader } from '@canopy/protocol/team';
 import type { OrganizationMember } from '@canopy/protocol/settings';
 import {
-  SettingsLink,
   useSettingsPathname,
   useSettingsRouter,
   useSettingsSearchParams,
 } from '../../host';
 import { useViewerDataSharing } from '../use-viewer-data-sharing';
 import { OrganizationDataSharingOptIn } from '../web-data-sharing-opt-in';
+import {
+  isProfileTab,
+  ProfileBackLink,
+  ProfilePlansTab,
+  ProfileSessionsTab,
+  ProfileTabBar,
+  type ProfileTab,
+} from './member-profile-parts';
 import { ProfileHeader } from './ProfileHeader';
 import type { ProfileEditTarget } from './use-profile-editor';
 import { ProfileOverviewSection } from './ProfileOverviewSection';
@@ -29,34 +28,6 @@ import { ProfileSharedRunsSection } from './ProfileSharedRunsSection';
 import { ProfilePipelinesSection } from './ProfilePipelinesSection';
 import { SettingsPageColumn } from '../../layout/SettingsPageColumn';
 import { ProfileDigestsSection } from './ProfileDigestsSection';
-
-// The `sessions` tab keeps the historical key `runs` so existing `?tab=runs`
-// deep links (this tab predates the rename) keep resolving; only its label and
-// contents changed — it now stacks the member's shared sessions above the
-// most-expensive-sessions cost breakdown.
-type ProfileTab = 'overview' | 'digests' | 'runs' | 'plans' | 'pipelines';
-
-const PROFILE_TABS: ReadonlyArray<{
-  key: ProfileTab;
-  label: string;
-  icon: typeof BarChart3;
-}> = [
-  { key: 'overview', label: 'Overview', icon: BarChart3 },
-  { key: 'digests', label: 'Digests', icon: Newspaper },
-  { key: 'runs', label: 'Sessions', icon: Bot },
-  { key: 'plans', label: 'Plans', icon: FileText },
-  { key: 'pipelines', label: 'Workflows', icon: Workflow },
-];
-
-function isProfileTab(value: string | null): value is ProfileTab {
-  return (
-    value === 'overview' ||
-    value === 'digests' ||
-    value === 'runs' ||
-    value === 'plans' ||
-    value === 'pipelines'
-  );
-}
 
 export interface MemberProfilePageProps {
   org: { id: string; name: string };
@@ -120,9 +91,6 @@ export function MemberProfilePage({
   // shared deep link outliving the feature is a normal case, not an edge one.
   const activeTab: ProfileTab =
     requestedTab === 'digests' && !showDigestsTab ? 'overview' : requestedTab;
-  const visibleTabs = PROFILE_TABS.filter(
-    (tab) => tab.key !== 'digests' || showDigestsTab,
-  );
 
   // Converge the URL on what was actually rendered. Without this the address
   // bar keeps `?tab=digests` while Overview is showing, so `aria-current`
@@ -170,13 +138,7 @@ export function MemberProfilePage({
     // activity charts; the back link leads the page in place of a header.
     <SettingsPageColumn width="wide">
       <div className="flex flex-col gap-6" data-testid="member-profile-page">
-        <SettingsLink
-          href={`/organization/${org.id}/members`}
-          data-testid="member-profile-back"
-          className="text-s font-medium fg-secondary transition-colors hover:fg-primary"
-        >
-          ← Back to {org.name}
-        </SettingsLink>
+        <ProfileBackLink orgId={org.id} orgName={org.name} />
 
         <ProfileHeader member={member} editContext={editContext} />
 
@@ -190,23 +152,10 @@ export function MemberProfilePage({
               sharing={viewerSharing}
             />
           )}
-          {/* Digests makes this five icon-and-label tabs, past what a
-                390px viewport fits, so the strip scrolls sideways. */}
-          <TabBar
-            items={visibleTabs.map((tab) => {
-              const Icon = tab.icon;
-              return {
-                id: tab.key,
-                label: tab.label,
-                icon: <Icon size="sm" />,
-                dataTestId: `profile-tab-${tab.key}`,
-              };
-            })}
+          <ProfileTabBar
+            showDigestsTab={showDigestsTab}
             value={activeTab}
-            onChange={(next): void => selectTab(next)}
-            label="Member profile views"
-            scrollable
-            dataTestId="profile-tabs"
+            onChange={selectTab}
           />
 
           {activeTab === 'overview' && (
@@ -227,55 +176,44 @@ export function MemberProfilePage({
             />
           )}
           {activeTab === 'runs' && (
-            <div
-              className="flex flex-col gap-8"
-              data-testid="profile-sessions-tab"
-            >
-              <section className="flex flex-col gap-3">
-                <Heading level={2} variant="title">
-                  Shared sessions
-                </Heading>
+            <ProfileSessionsTab
+              testId="profile-sessions-tab"
+              sharedSessions={
                 <ProfileSharedRunsSection
                   orgId={org.id}
                   userId={member.id}
                   memberName={member.name}
                 />
-              </section>
-              <ProfileRunsSection
-                orgId={org.id}
-                userId={member.id}
-                viewerCanViewStats={viewerCanViewStats}
-                viewerCanViewTranscripts={viewerCanViewTranscripts}
-                memberName={member.name}
-              />
-            </div>
+              }
+              expensiveSessions={
+                <ProfileRunsSection
+                  orgId={org.id}
+                  userId={member.id}
+                  viewerCanViewStats={viewerCanViewStats}
+                  viewerCanViewTranscripts={viewerCanViewTranscripts}
+                  memberName={member.name}
+                />
+              }
+            />
           )}
           {activeTab === 'plans' && (
-            <div
-              className="flex flex-col gap-8"
-              data-testid="profile-plans-tab"
-            >
-              <section className="flex flex-col gap-3">
-                <Heading level={2} variant="title">
-                  Shared plans
-                </Heading>
+            <ProfilePlansTab
+              testId="profile-plans-tab"
+              sharedPlans={
                 <ProfilePlansSection
                   orgId={org.id}
                   userId={member.id}
                   memberName={member.name}
                 />
-              </section>
-              <section className="flex flex-col gap-3">
-                <Heading level={2} variant="title">
-                  Implemented plans
-                </Heading>
+              }
+              implementedPlans={
                 <ProfileApprovedPlansSection
                   orgId={org.id}
                   userId={member.id}
                   memberName={member.name}
                 />
-              </section>
-            </div>
+              }
+            />
           )}
           {activeTab === 'pipelines' && (
             <ProfilePipelinesSection

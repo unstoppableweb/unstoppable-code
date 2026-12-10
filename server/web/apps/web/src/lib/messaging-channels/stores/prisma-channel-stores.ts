@@ -80,7 +80,14 @@ function channelIdOf(value: string): ChannelId | null {
 }
 
 function kindOf(value: string): ChannelMessageKind {
-  if (value === 'follow_up' || value === 'direct_message') return value;
+  // An ambient row (CAN-9801) reads as itself, so it is never handled, or
+  // posted to, as a mention.
+  if (
+    value === 'follow_up' ||
+    value === 'ambient' ||
+    value === 'direct_message'
+  )
+    return value;
   return 'mention';
 }
 
@@ -667,6 +674,7 @@ const REPLY_ROW_SELECT = {
   finalPostedAt: true,
   finalMessageRef: true,
   approvalReservedAt: true,
+  pendingMarkedAt: true,
   resultExpectedAt: true,
   resultMessageId: true,
   resultKind: true,
@@ -739,6 +747,7 @@ export const PRISMA_CHANNEL_REPLY_STORE: ChannelReplyStore<
       finalPostedAt: row.finalPostedAt,
       finalMessageRef: row.finalMessageRef,
       approvalReservedAt: row.approvalReservedAt,
+      pendingMarkedAt: row.pendingMarkedAt,
       resultExpectedAt: row.resultExpectedAt,
       resultMessageId: row.resultMessageId,
       resultKind: resultKindOf(row.resultKind),
@@ -877,6 +886,19 @@ export const PRISMA_CHANNEL_REPLY_STORE: ChannelReplyStore<
       { approvalReservedAt: reservedAt, approvalPostedAt: null },
       { approvalReservedAt: null },
     ),
+  reservePendingMark: async (key, token, now) => {
+    const { prisma } = await import('@/lib/prisma');
+    const { count } = await prisma.channelDispatch.updateMany({
+      where: {
+        ...keyWhere(key),
+        replyClaimToken: token,
+        pendingMarkedAt: null,
+      },
+      data: { pendingMarkedAt: now },
+    });
+    if (count === 1) return 'reserved';
+    return (await replyHeld(key, token)) ? 'already' : 'claim_lost';
+  },
   expectResult: (key, token, now) =>
     guardedWrite(key, token, {}, { resultExpectedAt: now }),
   claimResultMessage: async (key, token, messageId) => {

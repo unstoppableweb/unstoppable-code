@@ -6,7 +6,7 @@ import {
 } from './turn-outcome-label';
 
 /**
- * "· 1 blocked · 2 errors · 1 interrupted": how a run of steps went, the one
+ * "· 1 blocked · 2 failed · 1 interrupted": how a run of steps went, the one
  * rendering behind a step group's line and a finished turn's header. Plain
  * inline words in the surrounding size and ink, so a narrow step row can
  * truncate them. Renders no counts for all zeros; callers check first.

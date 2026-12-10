@@ -101,6 +101,7 @@ import { renderTurnOnInChatLabel } from './TurnOnInChatLabel';
 import { useChatStore } from '@/stores/chatStore';
 import { worktreeKey } from '@/stores/chat/utils';
 import { SharedContainerLinkLandingModal } from '@/components/shared-containers/SharedContainerLinkLandingModal';
+import { InstallSharedBotModal } from '@/components/bots/share/InstallSharedBotModal';
 
 /**
  * The install review for every shared resource (CAN-3710): a share deep link
@@ -1233,6 +1234,18 @@ export function ShareInstallModalHost(): JSX.Element | null {
     return (
       <SharedContainerLinkLandingModal
         token={link.externalId}
+        onClose={handleClose}
+      />
+    );
+  }
+  // CAN-9527: a shared Bot has its own review over main's importer, with
+  // the shared Bot preview; it never goes through the public-share resolve.
+  if (link.entity === 'bot') {
+    return (
+      <InstallSharedBotModal
+        key={shareLandingInstanceKey(pending)}
+        link={link}
+        origin={origin}
         onClose={handleClose}
       />
     );

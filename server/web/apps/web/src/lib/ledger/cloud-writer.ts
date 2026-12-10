@@ -859,6 +859,7 @@ export async function updateCloudLedgerEntry(
       if (plan.kind === 'refuse')
         throw refuse('OPEN_CHILDREN', {
           openChildEntryIds: [...plan.openChildEntryIds],
+          ...(plan.limit === undefined ? {} : { limit: plan.limit }),
         });
       const at = now().toISOString();
       const revise = (

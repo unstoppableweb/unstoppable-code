@@ -13,23 +13,9 @@ import {
 import {
   MenuSurface,
   OverlayScrollArea,
-  TabContextMenu,
   TitlebarIconButton,
-  type TabContextMenuItem,
 } from '@canopy/ui-shared';
-import {
-  BulletListIcon,
-  ChatIcon,
-  SidebarHiddenRightWideIcon,
-} from '@canopy/ui-shared/icons/AppIcons';
-import {
-  closeActivityTab,
-  isActivityInPopOut,
-  isActivityTabShown,
-  openActivityInSidePanel,
-  openActivitySectionInSidePanel,
-} from '@/lib/panels/activity-section-panel-open';
-import { useWorkspaceLayoutModeStore } from '@/stores/workspaceLayoutModeStore';
+import { BulletListIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { useChatStore } from '@/stores/chatStore';
 import { activeChatSelection } from '@/stores/chat/active-chat-selection';
 import {
@@ -42,18 +28,19 @@ import {
   isActivityCardOpen,
   useActivityCardStore,
 } from '@/stores/activityCardStore';
-import { placeActivity } from './activity-placement';
 import { usePanelPlacement } from '@/lib/panels/panel-placement-context';
+import { isSharedContainerViewerLayout } from '@/lib/panels/shared-container-viewer-layout';
 import { SharedActivityPanelAdapter } from './SharedActivityPanelAdapter';
 
 /**
  * The chat tab id of the chat that hosts the card (see
- * {@link activityCardHost}) when it is the tab `activePanelId` names, else
- * `null`. A string, not the layout, so other layout changes don't re-render.
+ * {@link activityCardHost}), else `null`; with `activePanelId`, only when the
+ * host is that tab. A string, not the layout, so other layout changes don't
+ * re-render.
  */
 function useHostedChatTabId(
   worktreeKey: string | null,
-  activePanelId: string | null,
+  activePanelId?: string | null,
 ): string | null {
   const focusedPanelId = useActivityCardStore((state) =>
     worktreeKey === null ? undefined : state.focusedChatPanels[worktreeKey],
@@ -61,48 +48,28 @@ function useHostedChatTabId(
   return usePanelLayoutStore((state) => {
     if (worktreeKey === null) return null;
     const host = activityCardHost(state.layouts[worktreeKey], focusedPanelId);
-    return host !== null && host.panelId === activePanelId
+    return host !== null &&
+      (activePanelId === undefined || host.panelId === activePanelId)
       ? host.chatTabId
       : null;
   });
 }
 
 /**
- * Whether Activity shows as a Side Panel tab instead of the card: the
- * person chose the Side Panel, and the layout is Minimal. Advanced has no
- * Side Panel, so it always uses the card.
- */
-function useActivityInSidePanel(worktreeKey: string | null): boolean {
-  const minimal = useWorkspaceLayoutModeStore(
-    (state) =>
-      worktreeKey !== null && state.entries[worktreeKey]?.mode === 'minimal',
-  );
-  const placement = useActivityCardStore((state) => state.placement);
-  return minimal && placement === 'side-panel';
-}
-
-/**
- * The button that shows or hides Activity, at the right end of the title row
- * of the group whose chat hosts the card. It is a toggle, not a popover
- * trigger: the card stays put while the user works and closes only from
- * here. With Activity placed in the Side Panel (Minimal only), it shows and
- * hides the Activity tab there instead. Its right-click menu picks the
- * placement; one choice for every chat, like the card's shown state.
+ * The button that shows or hides Activity, in the top bar before the panel
+ * toggles. It is a toggle, not a popover trigger: the card stays put while
+ * the user works and closes only from here. One choice for every chat.
  *
- * Renders only where the card can show: the selected worktree's grid, in the
- * group whose shown chat hosts the card (`ActivityCardChatLayout` hosts the
- * card inside the chat). Pop-out windows render no title-row accessories, so
- * it stays in the main window.
+ * Renders only while the card can show: the window shows this worktree and
+ * one of its on-screen chats hosts the card (`ActivityCardChatLayout` hosts
+ * the card inside the chat).
  */
 export function ActivityCardToggle({
   projectId,
   worktreeId,
-  activePanelId,
 }: {
   readonly projectId: string;
   readonly worktreeId: string;
-  /** The tab the group shows, or `null` for an empty group. */
-  readonly activePanelId: string | null;
 }): JSX.Element | null {
   // The task the window shows, a task on another computer included
   // (CAN-7777): its Activity reads only what its scope serves.
@@ -111,118 +78,32 @@ export function ActivityCardToggle({
     return shown?.projectId === projectId && shown.worktreeId === worktreeId;
   });
   const worktreeKey = makeWorktreePanelKey(projectId, worktreeId);
-  const hostedChatTabId = useHostedChatTabId(
-    selected ? worktreeKey : null,
-    activePanelId,
-  );
-  const minimal = useWorkspaceLayoutModeStore(
-    (state) => state.entries[worktreeKey]?.mode === 'minimal',
-  );
-  const inSidePanel = useActivityInSidePanel(worktreeKey);
-  const cardOpen = useActivityCardStore((state) =>
+  const hostedChatTabId = useHostedChatTabId(selected ? worktreeKey : null);
+  const open = useActivityCardStore((state) =>
     isActivityCardOpen(state, worktreeKey),
   );
-  // A pop-out window shows Activity whatever the Side Panel shows.
-  const sidePanelOpen = usePanelLayoutStore(
-    (state) =>
-      isActivityTabShown(state.layouts[worktreeKey]) ||
-      isActivityInPopOut(state.layouts, worktreeKey),
-  );
   const setCardShown = useActivityCardStore((state) => state.setCardShown);
-  const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
-  if (hostedChatTabId === null) return null;
-  const open = inSidePanel ? sidePanelOpen : cardOpen;
-  const toggle = (): void => {
-    if (!inSidePanel) {
-      setCardShown(!cardOpen);
-    } else if (sidePanelOpen) {
-      closeActivityTab(worktreeKey);
-    } else {
-      openActivityInSidePanel(worktreeKey);
-    }
-  };
-  const menuItems: readonly TabContextMenuItem[] = [
-    {
-      key: 'chat',
-      label: 'In chat',
-      icon: <ChatIcon aria-hidden="true" />,
-      role: 'menuitemradio',
-      checked: !inSidePanel,
-      sectionLabel: 'Show activity',
-      testId: 'worktree-activity-placement-chat',
-      onSelect: (): void => placeActivity(worktreeKey, 'chat'),
-    },
-    {
-      key: 'side-panel',
-      label: 'In side panel',
-      icon: <SidebarHiddenRightWideIcon aria-hidden="true" />,
-      role: 'menuitemradio',
-      checked: inSidePanel,
-      testId: 'worktree-activity-placement-side-panel',
-      onSelect: (): void => placeActivity(worktreeKey, 'side-panel'),
-    },
-  ];
+  // A shared container's viewer keeps the stacked Activity panel instead.
+  if (hostedChatTabId === null || isSharedContainerViewerLayout(worktreeKey)) {
+    return null;
+  }
   return (
-    // Centered on the 36px title row, like the tabs and `+`, which leaves 4px
-    // above it; as the row's last control it keeps the same 4px from the
-    // card's right edge, matching the first tab's 4px on the left. The 4px
-    // before it is the row's gap between controls (after the `+`).
-    <span
-      className="pl-1 inline-flex self-center last:pr-1"
-      // Only Minimal has a Side Panel to choose.
-      onContextMenu={
-        minimal
-          ? (event): void => {
-              // The menu portals out, but React still bubbles its events here.
-              const { target } = event;
-              if (
-                !(target instanceof Node) ||
-                !event.currentTarget.contains(target)
-              ) {
-                return;
-              }
-              event.preventDefault();
-              // The context-menu key and Shift+F10 report no pointer
-              // position; open under the button instead.
-              const rect = event.currentTarget.getBoundingClientRect();
-              const fromKeyboard = event.clientX === 0 && event.clientY === 0;
-              setMenuAt(
-                fromKeyboard
-                  ? { x: rect.left, y: rect.bottom }
-                  : { x: event.clientX, y: event.clientY },
-              );
-            }
-          : undefined
-      }
-    >
-      {/* While Activity shows the button keeps the hover look (subtle
-          surface, primary ink), like the top bar's Side Panel toggle while
+    // The top bar's 4px gap between controls follows it, whether or not the
+    // panel toggles after it are revealed.
+    <span className="inline-flex pr-1">
+      {/* While Activity shows the button keeps the hover look (muted
+          surface, primary ink), like the Side Panel toggle beside it while
           its panel shows. */}
       <TitlebarIconButton
         holdHoverWhenExpanded
-        // A tab row chrome control: the row's nested corner radius.
-        surface="panelChrome"
         data-testid="worktree-activity-card-toggle"
-        data-placement={inSidePanel ? 'side-panel' : 'chat'}
         icon={BulletListIcon}
-        onClick={toggle}
+        onClick={(): void => setCardShown(!open)}
         aria-expanded={open}
-        aria-controls={
-          open && !inSidePanel ? ACTIVITY_CARD_ELEMENT_ID : undefined
-        }
+        aria-controls={open ? ACTIVITY_CARD_ELEMENT_ID : undefined}
         aria-label={open ? 'Hide activity' : 'Show activity'}
         title={open ? 'Hide activity' : 'Show activity'}
       />
-      {menuAt !== null ? (
-        <TabContextMenu
-          x={menuAt.x}
-          y={menuAt.y}
-          focusOnOpen
-          dataTestId="worktree-activity-placement-menu"
-          onClose={(): void => setMenuAt(null)}
-          items={menuItems}
-        />
-      ) : null}
     </span>
   );
 }
@@ -282,28 +163,12 @@ const ActivityCard = memo(function ActivityCard({
     () => ({ projectId, worktreeId }),
     [projectId, worktreeId],
   );
-  const worktreeKey = makeWorktreePanelKey(projectId, worktreeId);
-  // Only Minimal has a Side Panel to move Activity into.
-  const minimal = useWorkspaceLayoutModeStore(
-    (state) => state.entries[worktreeKey]?.mode === 'minimal',
-  );
   const content = (
     <OverlayScrollArea className="pointer-events-auto min-h-0 min-w-0 flex-1">
       <SharedActivityPanelAdapter
         key={`${projectId}/${worktreeId}`}
         worktreeSelection={selection}
         layout="card"
-        // A row opens its section as a Side Panel tab, so the card stays a
-        // short list.
-        onOpenCardSection={(sectionId): boolean =>
-          openActivitySectionInSidePanel(worktreeKey, sectionId)
-        }
-        {...(minimal
-          ? {
-              onMoveCardToSidePanel: (): void =>
-                placeActivity(worktreeKey, 'side-panel'),
-            }
-          : {})}
       />
     </OverlayScrollArea>
   );
@@ -484,11 +349,7 @@ export function ActivityCardChatLayout({
   const open = useActivityCardStore((state) =>
     isActivityCardOpen(state, worktreeKey),
   );
-  // With Activity in the Side Panel, no chat hosts the card, so it is not
-  // rendered ahead of time either.
-  const inSidePanel = useActivityInSidePanel(worktreeKey);
   const hostsCard =
-    !inSidePanel &&
     chatTabId !== undefined &&
     panelVisible &&
     hostPanelId === panelId &&

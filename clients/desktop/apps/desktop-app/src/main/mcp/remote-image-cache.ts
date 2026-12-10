@@ -1,6 +1,13 @@
 import { createHash } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { join } from 'node:path';
 import {
@@ -88,8 +95,80 @@ function isThrottleResponse(response: Response): boolean {
  */
 let diskCacheDir: string | undefined;
 
+/**
+ * Limits on the disk cache. Any caller can ask for a URL, so the number of
+ * distinct entries is not bounded by the catalog: past either limit the
+ * oldest-written entries are removed. Logos are a few KB, so the entry limit
+ * is reached first in practice; the byte limit covers 1 MB images.
+ */
+export const MAX_DISK_CACHE_ENTRIES = 2048;
+export const MAX_DISK_CACHE_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Pruning runs off the response path, one scan at a time: the writes that
+ * land during a scan share one follow-up scan, and two scans never evict
+ * from the same listing.
+ */
+let diskCachePruneRunning = false;
+let diskCachePruneWanted: string | undefined;
+
+function scheduleDiskCachePrune(dir: string): void {
+  diskCachePruneWanted = dir;
+  if (diskCachePruneRunning) return;
+  diskCachePruneRunning = true;
+  void (async (): Promise<void> => {
+    while (diskCachePruneWanted !== undefined) {
+      const next = diskCachePruneWanted;
+      diskCachePruneWanted = undefined;
+      // A failed prune only leaves the cache larger until the next write.
+      await pruneDiskCache(next).catch(() => undefined);
+    }
+    diskCachePruneRunning = false;
+  })();
+}
+
+/**
+ * Sets the disk cache directory and prunes it in the background, so a cache
+ * left over the limits by an earlier unbounded version shrinks without
+ * waiting for the next successful write.
+ */
 export function configureRemoteImageDiskCache(dir: string): void {
   diskCacheDir = dir;
+  scheduleDiskCachePrune(dir);
+}
+
+async function pruneDiskCache(dir: string): Promise<void> {
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch {
+    return;
+  }
+  const entries: { file: string; size: number; mtimeMs: number }[] = [];
+  for (const name of names) {
+    if (!name.endsWith('.txt')) continue;
+    const file = join(dir, name);
+    try {
+      const { size, mtimeMs } = await stat(file);
+      entries.push({ file, size, mtimeMs });
+    } catch {
+      // Removed meanwhile.
+    }
+  }
+  let count = entries.length;
+  let bytes = entries.reduce((total, entry) => total + entry.size, 0);
+  if (count <= MAX_DISK_CACHE_ENTRIES && bytes <= MAX_DISK_CACHE_BYTES) return;
+  entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+  for (const entry of entries) {
+    if (count <= MAX_DISK_CACHE_ENTRIES && bytes <= MAX_DISK_CACHE_BYTES) break;
+    try {
+      await rm(entry.file, { force: true });
+    } catch {
+      continue;
+    }
+    count -= 1;
+    bytes -= entry.size;
+  }
 }
 
 function diskCachePath(rawUrl: string): string | undefined {
@@ -133,7 +212,10 @@ async function writeDiskCache(
     await writeFile(file, value ?? (throttled ? THROTTLED_MARKER : ''), 'utf8');
   } catch {
     // A logo that cannot be cached is still shown this session.
+    return;
   }
+  // The image is returned at once; the prune catches up behind it.
+  scheduleDiskCachePrune(diskCacheDir);
 }
 
 async function resolvePublicTarget(
@@ -308,6 +390,21 @@ async function fetchPageHead(
         await response.body?.cancel().catch(() => undefined);
         return null;
       }
+      // Only an HTML page is read; anything else answered that it has no
+      // icon links.
+      const contentType = response.headers
+        .get('content-type')
+        ?.split(';', 1)[0]
+        ?.trim()
+        .toLowerCase();
+      if (
+        contentType !== 'text/html' &&
+        contentType !== 'application/xhtml+xml'
+      ) {
+        answeredMissUrls.add(rawUrl);
+        await response.body.cancel().catch(() => undefined);
+        return null;
+      }
       const reader = response.body.getReader();
       const chunks: Uint8Array[] = [];
       let total = 0;
@@ -333,37 +430,290 @@ async function fetchPageHead(
   }
 }
 
-/** Icon hrefs a page declares, apple-touch-icon first. */
-function pageIconHrefs(html: string, base: URL): string[] {
-  const links = html.match(/<link\b[^>]*>/gi) ?? [];
-  const found: { href: string; touch: boolean }[] = [];
-  for (const link of links) {
-    const rel = /\brel\s*=\s*["']([^"']+)["']/i.exec(link)?.[1]?.toLowerCase();
-    const href = /\bhref\s*=\s*["']([^"']+)["']/i.exec(link)?.[1];
-    if (!rel || !href || !/\bicon\b|apple-touch-icon/.test(rel)) continue;
-    // `data:` icons (`href="data:,"` declares none) are never fetched or kept.
-    if (/^\s*data:/i.test(href)) continue;
-    if (/\.svg(?:$|[?#])/i.test(href)) continue;
-    try {
-      found.push({
-        href: new URL(href, base).toString(),
-        touch: rel.includes('apple-touch-icon'),
-      });
-    } catch {
-      // A malformed href is skipped.
+/** How long one page head scan runs before it keeps what it found. */
+const HEAD_SCAN_BUDGET_MS = 20;
+/** `<link>` tags read from one page head. */
+const MAX_ICON_LINK_TAGS = 64;
+/** Icon hrefs a page head contributes; the caller tries them in order. */
+const MAX_PAGE_ICON_HREFS = 4;
+const TOUCH_ICON_RELS = new Set([
+  'apple-touch-icon',
+  'apple-touch-icon-precomposed',
+]);
+/**
+ * The elements a page head holds. Any other start tag means the body has
+ * begun, whether or not the page wrote `<body>`, so the scan ends there.
+ */
+const HEAD_ELEMENTS = new Set([
+  'html',
+  'head',
+  'meta',
+  'link',
+  'base',
+  'script',
+  'style',
+  'title',
+  'noscript',
+  'template',
+]);
+/**
+ * Head elements whose content is text up to their own end tag. A `<link>`
+ * inside one is not a link.
+ */
+const RAW_TEXT_ELEMENTS = new Set([
+  'script',
+  'style',
+  'title',
+  'noscript',
+  'template',
+]);
+
+function isHtmlSpace(code: number): boolean {
+  return (
+    code === 0x20 ||
+    code === 0x09 ||
+    code === 0x0a ||
+    code === 0x0c ||
+    code === 0x0d
+  );
+}
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 0x61 && code <= 0x7a) || (code >= 0x41 && code <= 0x5a);
+}
+
+/**
+ * Lowercases A-Z only, so every offset matches the original text. A plain
+ * loop: no regular expression runs over the page.
+ */
+function asciiLowercase(text: string): string {
+  let lower = '';
+  let copiedTo = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code >= 0x41 && code <= 0x5a) {
+      lower += text.slice(copiedTo, index) + String.fromCharCode(code + 32);
+      copiedTo = index + 1;
     }
   }
-  return [
-    ...found.filter((icon) => icon.touch),
-    ...found.filter((icon) => !icon.touch),
-  ].map((icon) => icon.href);
+  return lower + text.slice(copiedTo);
+}
+
+/** Whether a tag name ends at `index`: a space, `/`, `>` or the text's end. */
+function endsTagName(lower: string, index: number): boolean {
+  if (index >= lower.length) return true;
+  const code = lower.charCodeAt(index);
+  return isHtmlSpace(code) || code === 0x2f || code === 0x3e;
+}
+
+/** The end of the tag name that starts at `from`. */
+function tagNameEnd(lower: string, from: number): number {
+  let index = from;
+  while (index < lower.length) {
+    const code = lower.charCodeAt(index);
+    if (isHtmlSpace(code) || code === 0x2f || code === 0x3e) break;
+    index += 1;
+  }
+  return index;
+}
+
+/**
+ * Reads a start tag's attributes from `from` (just past its name) to its
+ * `>`, in one forward pass; quoted values may hold `>`. Keeps the first value
+ * of each attribute named in `wanted`, taken from the original text. Returns
+ * undefined when the tag never closes.
+ */
+function readStartTag(
+  text: string,
+  lower: string,
+  from: number,
+  wanted: ReadonlySet<string> | undefined,
+): { end: number; attributes: Map<string, string> } | undefined {
+  const attributes = new Map<string, string>();
+  let index = from;
+  while (index < lower.length) {
+    let code = lower.charCodeAt(index);
+    if (isHtmlSpace(code) || code === 0x2f) {
+      index += 1;
+      continue;
+    }
+    if (code === 0x3e) return { end: index, attributes };
+    const nameStart = index;
+    // A leading `=` belongs to the name, so every step consumes a character.
+    index += 1;
+    while (index < lower.length) {
+      code = lower.charCodeAt(index);
+      if (isHtmlSpace(code) || code === 0x2f || code === 0x3e || code === 0x3d)
+        break;
+      index += 1;
+    }
+    const name = lower.slice(nameStart, index);
+    while (index < lower.length && isHtmlSpace(lower.charCodeAt(index)))
+      index += 1;
+    let value = '';
+    if (lower.charCodeAt(index) === 0x3d) {
+      index += 1;
+      while (index < lower.length && isHtmlSpace(lower.charCodeAt(index)))
+        index += 1;
+      const quote = lower[index];
+      if (quote === '"' || quote === "'") {
+        const close = lower.indexOf(quote, index + 1);
+        if (close === -1) return undefined;
+        value = text.slice(index + 1, close);
+        index = close + 1;
+      } else {
+        const valueStart = index;
+        while (index < lower.length) {
+          code = lower.charCodeAt(index);
+          if (isHtmlSpace(code) || code === 0x3e) break;
+          index += 1;
+        }
+        value = text.slice(valueStart, index);
+      }
+    }
+    if (wanted?.has(name) === true && !attributes.has(name))
+      attributes.set(name, value);
+  }
+  return undefined;
+}
+
+const ICON_LINK_ATTRIBUTES: ReadonlySet<string> = new Set([
+  'rel',
+  'href',
+  'type',
+]);
+
+/** A `<link>` tag's raster icon href, resolved, or undefined. */
+function iconLinkHref(
+  attributes: ReadonlyMap<string, string>,
+  base: URL,
+): { href: string; touch: boolean } | undefined {
+  const rels = (attributes.get('rel') ?? '')
+    .toLowerCase()
+    .split(/[\t\n\f\r ]+/);
+  const touch = rels.some((rel) => TOUCH_ICON_RELS.has(rel));
+  if (!touch && !rels.includes('icon')) return undefined;
+  if ((attributes.get('type') ?? '').trim().toLowerCase() === 'image/svg+xml')
+    return undefined;
+  const raw = (attributes.get('href') ?? '').trim().split('&amp;').join('&');
+  // `data:` icons (`href="data:,"` declares none) are never fetched or kept.
+  if (raw === '' || raw.slice(0, 5).toLowerCase() === 'data:') return undefined;
+  let url: URL;
+  try {
+    url = new URL(raw, base);
+  } catch {
+    return undefined;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined;
+  if (url.pathname.toLowerCase().endsWith('.svg')) return undefined;
+  return { href: url.toString(), touch };
+}
+
+/**
+ * The raster icon hrefs a page's head declares, apple-touch-icon first.
+ *
+ * The page is untrusted, so this is the only code that reads it (CAN-9832):
+ * one forward pass over at most `MAX_PAGE_BYTES` characters, with no regular
+ * expression over the page, so its cost is linear whatever the input. It
+ * stops at the end of the head, at the first tag, comment or quoted value
+ * that never closes, after `MAX_ICON_LINK_TAGS` links, and when
+ * `HEAD_SCAN_BUDGET_MS` has passed (checked between tags), keeping what it
+ * found.
+ */
+function scanHeadIconLinks(html: string, base: URL): string[] {
+  const text =
+    html.length > MAX_PAGE_BYTES ? html.slice(0, MAX_PAGE_BYTES) : html;
+  const lower = asciiLowercase(text);
+  const deadline = performance.now() + HEAD_SCAN_BUDGET_MS;
+  const touch: string[] = [];
+  const other: string[] = [];
+  let linkTags = 0;
+  let index = 0;
+  while (
+    index < lower.length &&
+    linkTags < MAX_ICON_LINK_TAGS &&
+    touch.length < MAX_PAGE_ICON_HREFS &&
+    performance.now() <= deadline
+  ) {
+    const open = lower.indexOf('<', index);
+    if (open === -1) break;
+    if (lower.startsWith('<!--', open)) {
+      // `<!-->` and `<!--->` are complete, empty comments.
+      if (lower.startsWith('>', open + 4)) {
+        index = open + 5;
+        continue;
+      }
+      if (lower.startsWith('->', open + 4)) {
+        index = open + 6;
+        continue;
+      }
+      const close = lower.indexOf('-->', open + 4);
+      if (close === -1) break;
+      index = close + 3;
+      continue;
+    }
+    const next = lower.charCodeAt(open + 1);
+    if (next === 0x2f || next === 0x21 || next === 0x3f) {
+      // An end tag, a doctype or a processing instruction.
+      if (next === 0x2f) {
+        const name = lower.slice(open + 2, tagNameEnd(lower, open + 2));
+        if (name === 'head' || name === 'body' || name === 'html') break;
+      }
+      const close = lower.indexOf('>', open + 2);
+      if (close === -1) break;
+      index = close + 1;
+      continue;
+    }
+    if (!isAsciiLetter(next)) {
+      // A `<` in text.
+      index = open + 1;
+      continue;
+    }
+    const nameEnd = tagNameEnd(lower, open + 1);
+    const name = lower.slice(open + 1, nameEnd);
+    if (!HEAD_ELEMENTS.has(name)) break;
+    const isLink = name === 'link';
+    const tag = readStartTag(
+      text,
+      lower,
+      nameEnd,
+      isLink ? ICON_LINK_ATTRIBUTES : undefined,
+    );
+    if (!tag) break;
+    index = tag.end + 1;
+    if (isLink) {
+      linkTags += 1;
+      const icon = iconLinkHref(tag.attributes, base);
+      // Each list holds at most four hrefs, so the repeat check is cheap.
+      const list = icon?.touch === true ? touch : other;
+      if (
+        icon &&
+        list.length < MAX_PAGE_ICON_HREFS &&
+        !list.includes(icon.href)
+      )
+        list.push(icon.href);
+      continue;
+    }
+    if (RAW_TEXT_ELEMENTS.has(name)) {
+      // Only `</name` followed by a space, `/` or `>` closes it; each search
+      // starts past the last, so the skip stays linear.
+      const end = `</${name}`;
+      let close = lower.indexOf(end, index);
+      while (close !== -1 && !endsTagName(lower, close + end.length))
+        close = lower.indexOf(end, close + end.length);
+      if (close === -1) break;
+      index = close;
+    }
+  }
+  return [...touch, ...other].slice(0, MAX_PAGE_ICON_HREFS);
 }
 
 /**
  * A site's icon (Sergii's Customize QA, logo step 4): a request for a site's
- * `/favicon.ico` tries its apple-touch-icon first, then the favicon, then the
- * raster icons its home page declares. Every fetch goes through the same
- * public-address and size checks; any failure is quiet.
+ * `/favicon.ico` tries its apple-touch-icon first, then the favicon, then
+ * the raster icons its home page's head declares (`scanHeadIconLinks`).
+ * Every fetch goes through the same public-address and size checks; any
+ * failure is quiet.
  */
 async function fetchSiteIcon(rawUrl: string): Promise<string | null> {
   let url: URL;
@@ -391,8 +741,9 @@ async function fetchSiteIcon(rawUrl: string): Promise<string | null> {
     const fetched = await fetchPageHead(page);
     if (!fetched) return null;
     pageAnswered = true;
-    const hrefs = pageIconHrefs(fetched.html, fetched.url).slice(0, 4);
-    for (const href of hrefs) {
+    for (const href of scanHeadIconLinks(fetched.html, fetched.url)) {
+      // The page may declare an icon this lookup already tried.
+      if (tried.includes(href)) continue;
       const image = await attempt(href);
       if (image) return image;
     }
@@ -427,9 +778,8 @@ function isSiteIconRequest(rawUrl: string): boolean {
 }
 
 /**
- * New Customize's resolution (the customize-discovery Labs experiment): a
- * disk cache across launches and site icons. With it off, a logo resolves
- * exactly as before: one fetch, kept in memory for the session.
+ * Customize's resolution: a disk cache across launches and site icons.
+ * Without it, a logo resolves with one fetch, kept in memory for the session.
  */
 async function resolveUncached(
   rawUrl: string,
@@ -459,39 +809,22 @@ async function resolveUncached(
   return image;
 }
 
-async function enhancedResolution(): Promise<boolean> {
-  try {
-    const { isCustomizeDiscoveryEnabledInMain } =
-      await import('../lib/customize-discovery-enabled');
-    return await isCustomizeDiscoveryEnabledInMain();
-  } catch {
-    return false;
-  }
-}
-
 /** Resolve and cache an untrusted remote image as a renderer-safe data URL. */
 export function resolveRemoteImageDataUrl(
   rawUrl: unknown,
-  /**
-   * The caller asked for New Customize's resolution. Used only while the
-   * experiment is on here too, so a result is never computed in a mode the
-   * caller didn't ask for.
-   */
+  /** The caller asked for Customize's resolution (disk cache, site icons). */
   requestedEnhanced = false,
 ): Promise<string | null> {
   if (typeof rawUrl !== 'string' || !rawUrl) return Promise.resolve(null);
-  if (!requestedEnhanced) return resolveCached(rawUrl, false);
-  return enhancedResolution().then((enhanced) =>
-    resolveCached(rawUrl, enhanced),
-  );
+  return resolveCached(rawUrl, requestedEnhanced);
 }
 
 function resolveCached(
   rawUrl: string,
   enhanced: boolean,
 ): Promise<string | null> {
-  // Each mode keeps its own entries, so turning New Customize off never
-  // serves a result only its resolution found.
+  // Each mode keeps its own entries, so a plain request never serves a
+  // result only Customize's resolution found.
   const key = `${enhanced ? 'e' : 'p'}:${rawUrl}`;
   const existing = cache.get(key);
   if (existing) {
@@ -509,7 +842,7 @@ function resolveCached(
   }
   const pending = resolveUncached(rawUrl, enhanced);
   cache.set(key, pending);
-  // New Customize keeps no miss in memory: the next request reads the disk
+  // Customize's resolution keeps no miss in memory: the next request reads the disk
   // entry, whose retry deadline then applies within a long session too.
   if (enhanced)
     void pending.then((image) => {

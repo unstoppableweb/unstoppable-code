@@ -263,6 +263,11 @@ export async function restoreArchivedContainerWorkspaceRootFiles(
  * committed manifest, managed payloads are recreated from scratch while staged
  * executions and workspace-root files are preserved: cleanup may already have
  * removed their live copies before a manifest commit failed.
+ *
+ * With `appendToCommittedCapture` (CAN-9637), a committed manifest for the
+ * same incarnation marks that live cleanup may have started: the retry only
+ * appends to the published chat capture and adds missing payload files, so
+ * it can finish without replacing anything the archive already holds.
  */
 export async function beginArchivedContainerCapture(
   projectId: string,
@@ -272,6 +277,7 @@ export async function beginArchivedContainerCapture(
     managedRepoIds?: readonly string[];
     allowDuringScopeDeletion?: boolean;
     expectedCreatedAt?: string;
+    appendToCommittedCapture?: boolean;
     /**
      * The worktree captured, when its container is not named by its ID: an
      * archive a build before UUID IDs began sits under the row's old name.
@@ -314,16 +320,22 @@ export async function beginArchivedContainerCapture(
     // pre-flush would reject retries after source deletion, even when a durable
     // capture already holds the complete transcript.
     return await withWorkspaceMutationLock(projectId, async () => {
-      let hasCommittedManifest = true;
+      let committed: ArchivedContainerManifest | undefined;
       try {
-        await readManifestFile(projectId, containerId);
+        committed = await readManifestFile(projectId, containerId);
       } catch (error) {
         if (!isErrnoException(error) || error.code !== 'ENOENT') throw error;
-        hasCommittedManifest = false;
       }
-      if (!hasCommittedManifest) {
+      if (!committed) {
         await resetIncompleteCapture(projectId, containerId, expectedCreatedAt);
       }
+      // Only this incarnation's unrestored archive is appended to; any other
+      // committed capture keeps failing closed on a conflict.
+      const append =
+        options?.appendToCommittedCapture === true &&
+        committed !== undefined &&
+        committed.createdAt === expectedCreatedAt &&
+        committed.restoredTo === undefined;
       await mkdir(directory, { recursive: true });
 
       const captured = archivedChatStorage(projectId, containerId);
@@ -346,6 +358,7 @@ export async function beginArchivedContainerCapture(
             },
           });
         },
+        append,
       );
       const capturedState = await new ChatStateV2Backend(captured).state();
 
@@ -390,6 +403,7 @@ export async function beginArchivedContainerCapture(
                 containerId,
               ),
               missingSource: 'ignore',
+              keepExisting: append,
             },
             {
               kind: 'file',
@@ -399,6 +413,7 @@ export async function beginArchivedContainerCapture(
                 containerId,
               ),
               missingSource: 'ignore',
+              keepExisting: append,
             },
             {
               kind: 'directory',
@@ -408,6 +423,7 @@ export async function beginArchivedContainerCapture(
                 containerId,
               ),
               missingSource: 'ignore',
+              keepExisting: append,
             },
           ],
         },
@@ -435,6 +451,7 @@ export async function beginArchivedContainerCapture(
                   containerId,
                 ),
                 missingSource: 'ignore',
+                keepExisting: append,
               },
             ],
           },

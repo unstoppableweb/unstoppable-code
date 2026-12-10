@@ -12,10 +12,27 @@
 // - `app_mention`: records the mention once per team, app and event id, with
 //   its text encrypted, and publishes an IDs-only dispatch job for the worker
 //   (CAN-7607), only while the Slack flag is on for the workspace;
-// - `message` (`message.channels`, `message.groups`, CAN-7832): records a
-//   thread reply the same way, only when it is a follow-up in the sender's
-//   own live conversation with the bot (`follow-up-store.ts`) and mentions
-//   nobody; every other message is dropped before anything is stored;
+// - `message` (`message.channels`, `message.groups`, CAN-7832): notes a
+//   thread reply as its thread's latest human message (CAN-9801), then
+//   records it the same way only when it mentions nobody and is a follow-up
+//   in the sender's own live conversation, or an ambient message for the
+//   owner of the latest other agent's post in the thread (CAN-9801,
+//   `follow-up-store.ts`; never in a Slack Connect channel); each recorded
+//   message claims its Slack message once. A thread reply or a top-level
+//   post that tags people (CAN-9802) is recorded as `tagged` for the tagged
+//   people with a link, in the message's order, when the install granted
+//   the membership scopes and the channel isn't a Slack Connect channel; the
+//   dispatch worker gives it to the first one who is a member of the
+//   channel. An untagged top-level post (CAN-9803) is matched against linked
+//   people's interest profiles under the same scope and Slack Connect rules,
+//   and recorded as `topic` only when someone's work matches; the dispatch
+//   worker gives it to the matched computer that scores it most relevant,
+//   or to nobody. Every other message is dropped before anything is stored,
+//   and a top-level post without text before the install read;
+// - `member_joined_channel`, `member_left_channel` (CAN-9802): add the person
+//   to, or remove them from, the channel's cached member list when one
+//   exists (`channel-members.ts`), whatever the flag says, so a list is never
+//   staler than its own age when the flag turns back on; nothing else;
 // - `message` in a DM with the bot (`message.im`, CAN-8124): records it as a
 //   `direct_message` row, with no mention needed, only while the flag is on,
 //   and publishes it like a mention. A top-level DM is the root of its own
@@ -23,7 +40,9 @@
 //   an `app_mention` in a `D` channel is dropped too, so the DM path is the
 //   only way a DM is recorded;
 // - `reaction_added` (CAN-7832): the asker's ✋ on one of the bot's replies
-//   stops follow-ups in that conversation; nothing is stored or published.
+//   stops follow-ups in that conversation, and anyone's ✋ on any of the
+//   bot's posts stops ambient replies in its thread (CAN-9801); nothing is
+//   stored or published.
 //
 // The DM privacy guard (CAN-8124): the install grants the user scope
 // `im:history` too, so a user-scope `message.im` subscription would deliver
@@ -105,12 +124,35 @@ import {
 } from './event-forward';
 import { publishAndStamp, type PublishSlackDispatchJob } from './event-publish';
 import {
+  SLACK_MEMBER_FILL_COOLDOWN_MS,
+  SLACK_MEMBER_LIST_MAX_AGE_MS,
+  type SlackMemberDispatchStore,
+  type SlackMemberIngressStore,
+} from './channel-members';
+import {
+  CHANNEL_SLACK_INTEREST_PROFILE_READER,
+  type SlackInterestProfileReader,
+} from './interest-profiles';
+import {
+  preparePost,
+  rankInterestCandidates,
+} from '@/lib/messaging-channels/core/interest-match';
+import { CHANNEL_SLACK_MEMBER_STORE } from './channel-tables/member-store';
+import {
   CHANNEL_SLACK_EVENT_STORE,
   CHANNEL_SLACK_FOLLOW_UP_STORE,
 } from './channel-tables/message-stores';
-import { encryptSlackEventText, type SlackEventStore } from './event-store';
-import type { SlackFollowUpIngressStore } from './follow-up-store';
+import {
+  encryptSlackEventText,
+  type SlackEventRecord,
+  type SlackEventStore,
+} from './event-store';
+import type {
+  SlackFollowUpIngressStore,
+  SlackThreadReplyRoute,
+} from './follow-up-store';
 import { errorLogFields } from './response';
+import { hasSlackMembershipScopes } from './scopes';
 
 /** Slack's limit on a request's age, either way, in seconds. */
 export const SLACK_SIGNATURE_MAX_AGE_SECONDS = 300;
@@ -137,6 +179,7 @@ type Outcome =
   | `ignored:${IgnoredReason}`
   | `install_disabled:${'app_uninstalled' | 'tokens_revoked'}`
   | `reaction:${SlackReactionAction}`
+  | `member:${'joined' | 'left'}`
   | 'unavailable'
   | 'too_large'
   | 'unreadable'
@@ -162,6 +205,7 @@ type IgnoredReason =
   | 'mentions_bot'
   | 'mentions_other'
   | 'not_follow_up'
+  | 'no_topic'
   | 'reaction'
   | 'forward_loop'
   | 'forward_off'
@@ -184,8 +228,19 @@ export interface SlackEventDeps {
   readonly events: SlackEventStore;
   readonly installs: SlackBotInstallStore;
   readonly publish: PublishSlackDispatchJob;
-  /** Follow-up eligibility and the ✋ stop (CAN-7832). */
+  /**
+   * Thread reply routing, human-message notes and the ✋ stop (CAN-7832,
+   * CAN-9801).
+   */
   readonly followUps: SlackFollowUpIngressStore;
+  /**
+   * Channel member lists, kept current by membership events (CAN-9802), and
+   * read by the topic prefilter while fresh (CAN-9803).
+   */
+  readonly members: SlackMemberIngressStore &
+    Pick<SlackMemberDispatchStore, 'readMembers'>;
+  /** Linked people's interest profiles, for the topic prefilter (CAN-9803). */
+  readonly interests: SlackInterestProfileReader;
   readonly isMentionIngressEnabled: (teamId: string) => Promise<boolean>;
   readonly signingSecret: () => string | null;
   readonly now: () => Date;
@@ -302,6 +357,9 @@ const EventCallbackSchema = z.object({
   // Read only for a DM (CAN-8124), with its own schema, so a malformed value
   // never fails the envelope.
   authorizations: z.unknown().optional(),
+  // Slack Connect (CAN-9801): only `false` lets a message reach someone
+  // else's agent; a missing or malformed value never does.
+  is_ext_shared_channel: z.unknown().optional(),
   event: z.object({
     type: z.string(),
     user: z.unknown().optional(),
@@ -454,6 +512,8 @@ function defaultDeps(): SlackEventDeps {
       return publishSlackDispatchJob(job);
     },
     followUps: CHANNEL_SLACK_FOLLOW_UP_STORE,
+    members: CHANNEL_SLACK_MEMBER_STORE,
+    interests: CHANNEL_SLACK_INTEREST_PROFILE_READER,
     isMentionIngressEnabled: async (teamId) => {
       const { isSlackMentionIngressEnabled } =
         await import('@/lib/feature-flags/slack-mentions');
@@ -615,6 +675,10 @@ export async function receiveSlackEvent(
     }
     case 'app_mention':
       return receiveMention(deps, ids, envelope, install);
+    case 'member_joined_channel':
+      return receiveMembership(deps, ids, envelope, install, 'joined');
+    case 'member_left_channel':
+      return receiveMembership(deps, ids, envelope, install, 'left');
     default:
       return finish(200, 'ignored:event_type', ids);
   }
@@ -779,9 +843,15 @@ interface FollowUpMessage {
   readonly user: string;
   readonly channel: string;
   readonly ts: string;
+  /** The thread's root; a top-level post's own `ts`. */
   readonly threadTs: string;
   readonly text: string;
   readonly eventTime: number;
+  /**
+   * A top-level post, which only a tag can make count (CAN-9802); a DM's
+   * top-level message is the root of its own thread, never this.
+   */
+  readonly topLevel: boolean;
 }
 
 /** A reaction that passed the structural checks (CAN-7832). */
@@ -833,9 +903,18 @@ function messageIntake(envelope: SlackEventCallback): StructuralIntake {
   if (event.channel_type === 'im') return directMessageIntake(envelope);
   const ts = optionalString(event.ts);
   const threadTs = optionalString(event.thread_ts);
-  // A reply, not the thread root. Nested edits carry `thread_ts` inside
+  // A reply, not the thread root, or a top-level post: one that tags
+  // someone (CAN-9802), or an untagged one the topic prefilter reads
+  // (CAN-9803). A top-level post without text is dropped here, before any
+  // database read. Nested edits carry `thread_ts` and `text` inside
   // `message`, so they may drop here before the edit check.
-  if (
+  const topLevel = threadTs === undefined;
+  if (topLevel) {
+    const text = optionalString(event.text);
+    if (typeof text !== 'string' || text.trim() === '') {
+      return drop('not_thread');
+    }
+  } else if (
     typeof threadTs !== 'string' ||
     !MESSAGE_TS_PATTERN.test(threadTs) ||
     threadTs === ts
@@ -866,7 +945,15 @@ function messageIntake(envelope: SlackEventCallback): StructuralIntake {
   if (typeof text !== 'string' || text.trim() === '') return drop('empty');
   return {
     kind: 'message',
-    message: { user, channel, ts, threadTs, text, eventTime },
+    message: {
+      user,
+      channel,
+      ts,
+      threadTs: typeof threadTs === 'string' ? threadTs : ts,
+      text,
+      eventTime,
+      topLevel,
+    },
   };
 }
 
@@ -930,6 +1017,7 @@ function directMessageIntake(envelope: SlackEventCallback): StructuralIntake {
       threadTs: threadTs ?? ts,
       text: text ?? '',
       eventTime,
+      topLevel: false,
     },
   };
 }
@@ -995,6 +1083,38 @@ function escapeRegExp(value: string): string {
 }
 
 const OTHER_USER_MENTION = /<@[UW][A-Z0-9]+(?:\|[^>]*)?>/;
+const USER_MENTIONS = /<@([UW][A-Z0-9]+)(?:\|[^>]*)?>/g;
+
+/** The most tagged people one message is checked for (CAN-9802). */
+export const SLACK_TAGGED_PEOPLE_MAX = 10;
+
+/**
+ * The people a message tags, in its order, once each (CAN-9802): never the
+ * bot, which has its own path, and never the sender, whose own post never
+ * wakes their agent uninvited.
+ */
+export function slackTaggedPeopleOf(
+  text: string,
+  botUserId: string,
+  senderUserId: string,
+): readonly string[] {
+  const tagged: string[] = [];
+  for (const match of text.matchAll(USER_MENTIONS)) {
+    const userId = match[1];
+    if (
+      userId === undefined ||
+      !isSlackId(userId) ||
+      userId === botUserId ||
+      userId === senderUserId ||
+      tagged.includes(userId)
+    ) {
+      continue;
+    }
+    tagged.push(userId);
+    if (tagged.length === SLACK_TAGGED_PEOPLE_MAX) break;
+  }
+  return tagged;
+}
 const BROADCAST_MENTION =
   /<!(?:here|channel|everyone|subteam\^[A-Z0-9]+)(?:\|[^>]*)?>/;
 
@@ -1023,7 +1143,15 @@ async function isIngressEnabled(
   );
 }
 
-/** A thread reply: recorded only as an eligible follow-up (CAN-7832). */
+/**
+ * A thread reply (CAN-7832, CAN-9801): noted as the thread's latest human
+ * message, then recorded only when it mentions nobody and either continues
+ * the sender's own conversation (a follow-up) or reaches the agent of
+ * someone else whose post in the thread is the latest (an ambient message
+ * for that owner), or when it tags a linked person (CAN-9802). A top-level
+ * post reaches here only with a tag, and counts only as a tagged message.
+ * Every other message is dropped before anything is stored.
+ */
 async function receiveFollowUp(
   deps: SlackEventDeps,
   ids: RequestIds,
@@ -1034,35 +1162,289 @@ async function receiveFollowUp(
   if (message.user === install.botUserId) {
     return finish(200, 'ignored:bot', ids);
   }
-  const filtered = followUpTextFilter(message.text, install.botUserId);
-  if (filtered !== null) return finish(200, `ignored:${filtered}`, ids);
-
-  // The flag stays ahead of the eligibility read, so the kill switch also
-  // stops the query.
+  // The flag stays ahead of every read and write, so the kill switch also
+  // stops them.
   if (!(await isIngressEnabled(deps, envelope.team_id))) {
     return finish(200, 'ignored:flag_off', ids);
   }
 
+  const thread = {
+    teamId: envelope.team_id,
+    appId: envelope.api_app_id,
+    channelId: message.channel,
+    threadTs: message.threadTs,
+  };
+  // A reply that names someone is still a person answering in the thread:
+  // it keeps an ambient reply to an earlier message silent. Best effort: a
+  // failed note is logged and the reply is still dropped with 200, so a
+  // database outage doesn't turn every such reply into a Slack retry. The
+  // reply reservation also checks the agents' own posts.
+  const filtered = followUpTextFilter(message.text, install.botUserId);
+  if (filtered !== null || message.topLevel) {
+    // A top-level post starts its own thread, which no agent is in yet.
+    if (!message.topLevel) {
+      try {
+        await deps.followUps.noteHumanMessage(thread, message.ts, message.user);
+      } catch (error) {
+        log.warn('Slack human-message note failed', {
+          ...ids,
+          ...errorLogFields(error),
+        });
+      }
+    }
+    // A message that also mentions the bot stays the sender's own: it
+    // arrives as `app_mention` too.
+    const tagged =
+      filtered === 'mentions_other'
+        ? slackTaggedPeopleOf(message.text, install.botUserId, message.user)
+        : [];
+    if (tagged.length > 0) {
+      return receiveTagged(deps, ids, envelope, install, message, tagged);
+    }
+    // An untagged top-level post, a broadcast's included, may concern
+    // someone's work (CAN-9803); one that mentions the bot stays the
+    // sender's own.
+    if (
+      message.topLevel &&
+      filtered !== 'mentions_bot' &&
+      !OTHER_USER_MENTION.test(message.text)
+    ) {
+      return receiveTopic(deps, ids, envelope, install, message);
+    }
+    return finish(200, `ignored:${filtered ?? 'not_thread'}`, ids);
+  }
+
   const eventTime = new Date(message.eventTime * 1000);
-  let eligible: boolean;
+  let route: SlackThreadReplyRoute;
   try {
-    eligible = await deps.followUps.isEligible(
-      {
-        teamId: envelope.team_id,
-        appId: envelope.api_app_id,
-        channelId: message.channel,
-        threadTs: message.threadTs,
-        senderUserId: message.user,
-      },
-      { messageTs: message.ts, eventTime },
-    );
+    route = await deps.followUps.routeThreadReply({
+      ...thread,
+      senderUserId: message.user,
+      messageTs: message.ts,
+      eventTime,
+      ambientAllowed: envelope.is_ext_shared_channel === false,
+    });
   } catch (error) {
     return finish(500, 'error', ids, error);
   }
   // One outcome for every reason: the log never says which threads have a
   // live conversation.
-  if (!eligible) return finish(200, 'ignored:not_follow_up', ids);
+  if (route.kind === 'none') return finish(200, 'ignored:not_follow_up', ids);
 
+  return recordChannelMessage(deps, ids, envelope, message, {
+    eventType: route.kind === 'ambient' ? 'ambient' : 'message',
+    ...(route.kind === 'ambient' ? { owner: route.owner } : {}),
+    claim: route.kind,
+  });
+}
+
+/**
+ * A message that tags people (CAN-9802): recorded for the tagged people
+ * with a link, in the message's order, as a `tagged` message the dispatch
+ * worker gives to the first one who is a member of the channel. Only for an
+ * install that granted the membership scopes (until it reinstalls, a tag
+ * reaches nobody, as before), and never in a channel shared with another
+ * organization (Slack Connect) or one whose envelope doesn't say. The owner
+ * comes from our own link records; the message only names who it tags.
+ * Every drop logs the same outcome, so the logs can't show who is linked.
+ */
+async function receiveTagged(
+  deps: SlackEventDeps,
+  ids: RequestIds,
+  envelope: SlackEventCallback,
+  install: SlackBotInstallRow,
+  message: FollowUpMessage,
+  tagged: readonly string[],
+): Promise<Response> {
+  if (
+    envelope.is_ext_shared_channel !== false ||
+    !hasSlackMembershipScopes(install.scopes)
+  ) {
+    return finish(200, 'ignored:mentions_other', ids);
+  }
+  let linked: readonly string[];
+  try {
+    linked = await deps.followUps.linkedPeople({
+      teamId: envelope.team_id,
+      appId: envelope.api_app_id,
+      userIds: tagged,
+    });
+  } catch (error) {
+    return finish(500, 'error', ids, error);
+  }
+  const first = linked[0];
+  if (first === undefined) return finish(200, 'ignored:mentions_other', ids);
+  // A person answering in the thread before the agent does keeps it silent;
+  // the thread has no dispatch row yet, so its state is opened here.
+  try {
+    await deps.followUps.openThread(
+      {
+        teamId: envelope.team_id,
+        appId: envelope.api_app_id,
+        channelId: message.channel,
+        threadTs: message.threadTs,
+      },
+      message.ts,
+      message.user,
+    );
+  } catch (error) {
+    return finish(500, 'error', ids, error);
+  }
+  return recordChannelMessage(deps, ids, envelope, message, {
+    eventType: 'tagged',
+    // The first candidate until the worker checks who is a member; a tag
+    // names a user of the install's own team.
+    owner: { userId: first, teamId: envelope.team_id },
+    ownerCandidates: linked,
+    claim: 'ambient',
+  });
+}
+
+/** The most candidates a topic post records for the dispatch worker. */
+export const SLACK_TOPIC_CANDIDATES_MAX = 10;
+
+/**
+ * An untagged top-level post (CAN-9803): matched, inside the ack, against
+ * the interest profiles of the people linked to the install's team (never
+ * the sender), and narrowed to the channel's members when its cached list is
+ * fresh. A post that matches nobody stores nothing and reaches no computer.
+ * A match is recorded as a `topic` message with the candidates ranked by
+ * their match sum; after the ack, the dispatch worker settles membership,
+ * asks the best-matched online computers how relevant the post is, and
+ * gives it to one of them, or to nobody. Only for an install that granted
+ * the membership scopes, and never in a channel shared with another
+ * organization (Slack Connect) or one whose envelope doesn't say. Logs
+ * carry counts and timings only. A failed read drops the post: an outage
+ * must not turn every channel post into a Slack retry.
+ */
+async function receiveTopic(
+  deps: SlackEventDeps,
+  ids: RequestIds,
+  envelope: SlackEventCallback,
+  install: SlackBotInstallRow,
+  message: FollowUpMessage,
+): Promise<Response> {
+  if (
+    envelope.is_ext_shared_channel !== false ||
+    !hasSlackMembershipScopes(install.scopes)
+  ) {
+    return finish(200, 'ignored:no_topic', ids);
+  }
+  const startedAt = deps.now().getTime();
+  const ref = {
+    teamId: envelope.team_id,
+    appId: envelope.api_app_id,
+    channelId: message.channel,
+  };
+  let profiles: Awaited<
+    ReturnType<SlackInterestProfileReader['linkedProfiles']>
+  >;
+  try {
+    profiles = await deps.interests.linkedProfiles({
+      teamId: ref.teamId,
+      appId: ref.appId,
+      exceptSlackUserId: message.user,
+    });
+  } catch (error) {
+    log.warn('slack.topic.profiles_unavailable', {
+      ...ids,
+      ...errorLogFields(error),
+    });
+    // Dropped, not retried: an untagged post asked nobody, so missing one
+    // costs nothing anyone waits for, and a redelivery storm on a profile
+    // outage would cost every post of every team. Contrast `openThread`
+    // below, which fails only after a match, for a post worth a retry.
+    return finish(200, 'ignored:no_topic', ids);
+  }
+  // Equal sums keep this order: one that differs per post, so the same
+  // people don't carry every tie.
+  const tieOrder = (slackUserId: string): string =>
+    createHash('sha256')
+      .update(`${envelope.event_id}\u0000${slackUserId}`)
+      .digest('hex');
+  let candidates = rankInterestCandidates(
+    preparePost(message.text),
+    profiles
+      .map((profile) => ({
+        person: profile.slackUserId,
+        terms: profile.terms,
+        tie: tieOrder(profile.slackUserId),
+      }))
+      .sort((a, b) => (a.tie < b.tie ? -1 : a.tie > b.tie ? 1 : 0)),
+    profiles.length,
+  );
+  const matched = candidates.length;
+  if (candidates.length > 0) {
+    try {
+      const read = await deps.members.readMembers(
+        ref,
+        candidates.map((candidate) => candidate.person),
+        SLACK_MEMBER_LIST_MAX_AGE_MS,
+        SLACK_MEMBER_FILL_COOLDOWN_MS,
+      );
+      // A stale or missing list is settled by the dispatch worker.
+      if (read.kind === 'fresh') {
+        candidates = candidates.filter((candidate) =>
+          read.members.has(candidate.person),
+        );
+      }
+    } catch (error) {
+      log.warn('slack.topic.members_unavailable', {
+        ...ids,
+        ...errorLogFields(error),
+      });
+    }
+  }
+  // Cut after the member filter, so a fresh list never loses a member to
+  // non-members ranked above them.
+  candidates = candidates.slice(0, SLACK_TOPIC_CANDIDATES_MAX);
+  log.info('slack.topic.matched', {
+    ...ids,
+    profiles: profiles.length,
+    matched,
+    candidates: candidates.length,
+    matchMs: deps.now().getTime() - startedAt,
+  });
+  const first = candidates[0];
+  if (first === undefined) return finish(200, 'ignored:no_topic', ids);
+  // A person answering in the thread before an agent does keeps it silent;
+  // the post's thread has no dispatch row yet, so its state is opened here.
+  try {
+    await deps.followUps.openThread(
+      { ...ref, threadTs: message.threadTs },
+      message.ts,
+      message.user,
+    );
+  } catch (error) {
+    // A matched post is worth Slack's retry, unlike a failed profile read.
+    return finish(500, 'error', ids, error);
+  }
+  return recordChannelMessage(deps, ids, envelope, message, {
+    eventType: 'topic',
+    // The best match until the worker picks; a profile belongs to a person
+    // linked under the install's own team.
+    owner: { userId: first.person, teamId: envelope.team_id },
+    ownerCandidates: candidates.map((candidate) => candidate.person),
+    ownerCandidateWeights: candidates.map((candidate) => candidate.sum),
+    claim: 'ambient',
+  });
+}
+
+/** Records a channel message for the dispatch worker, and publishes it. */
+async function recordChannelMessage(
+  deps: SlackEventDeps,
+  ids: RequestIds,
+  envelope: SlackEventCallback,
+  message: FollowUpMessage,
+  record: Pick<
+    SlackEventRecord,
+    | 'eventType'
+    | 'owner'
+    | 'ownerCandidates'
+    | 'ownerCandidateWeights'
+    | 'claim'
+  >,
+): Promise<Response> {
   const key = {
     teamId: envelope.team_id,
     appId: envelope.api_app_id,
@@ -1073,8 +1455,8 @@ async function receiveFollowUp(
     const encrypted = encryptSlackEventText(key, message.text);
     inserted = await deps.events.insert({
       ...key,
-      eventType: 'message',
-      eventTime,
+      ...record,
+      eventTime: new Date(message.eventTime * 1000),
       channelId: message.channel,
       senderUserId: message.user,
       senderTeamId: optionalSlackId(envelope.event.user_team),
@@ -1088,12 +1470,13 @@ async function receiveFollowUp(
   } catch (error) {
     return finish(500, 'error', ids, error);
   }
+  // A Slack retry, or a message another path already claimed.
   if (inserted === 'duplicate') return finish(200, 'duplicate', ids);
 
   const published = await publishAndStamp(
     deps.events,
     deps.publish,
-    { ...key, eventType: 'message' },
+    { ...key, eventType: record.eventType },
     SLACK_DISPATCH_PUBLISH_TIMEOUT_MS,
     deps.now,
   );
@@ -1102,6 +1485,49 @@ async function receiveFollowUp(
     published === 'deferred' ? 'publish_deferred' : 'published',
     ids,
   );
+}
+
+/**
+ * A membership event (CAN-9802): keeps the channel's cached member list
+ * current when one exists, in Slack's event order per person, so a late
+ * older join never undoes a newer leave. The bot's own join or leave
+ * invalidates the list instead: it heard no events while it was out.
+ * Idempotent, so Slack's retry after a 500 is safe. Whatever the flag says:
+ * a leave must never be missed.
+ */
+async function receiveMembership(
+  deps: SlackEventDeps,
+  ids: RequestIds,
+  envelope: SlackEventCallback,
+  install: SlackBotInstallRow,
+  change: 'joined' | 'left',
+): Promise<Response> {
+  const user = optionalString(envelope.event.user);
+  const channel = optionalString(envelope.event.channel);
+  const eventTime = envelope.event_time;
+  if (
+    typeof user !== 'string' ||
+    !isSlackId(user) ||
+    typeof channel !== 'string' ||
+    !isSlackId(channel) ||
+    !isEventTime(eventTime)
+  ) {
+    return finish(200, 'ignored:malformed', ids);
+  }
+  const ref = {
+    teamId: envelope.team_id,
+    appId: envelope.api_app_id,
+    channelId: channel,
+  };
+  const at = new Date(eventTime * 1000);
+  try {
+    if (user === install.botUserId) await deps.members.invalidate(ref);
+    else if (change === 'joined') await deps.members.noteJoined(ref, user, at);
+    else await deps.members.noteLeft(ref, user, at);
+  } catch (error) {
+    return finish(500, 'error', ids, error);
+  }
+  return finish(200, `member:${change}`, ids);
 }
 
 /** A DM with the bot (CAN-8124): recorded like a mention, no mention needed. */
@@ -1268,6 +1694,8 @@ async function receiveMention(
       ...encrypted,
       fileCount: fileCountOf(event),
       createdAt: deps.now(),
+      // A mention takes its message's claim from any untagged path.
+      claim: 'mention',
     });
   } catch (error) {
     return finish(500, 'error', ids, error);

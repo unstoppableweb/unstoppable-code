@@ -68,10 +68,17 @@ export interface ConversationAddress {
 
 /**
  * Which kind of message a row is. `mention` addresses the bot in a group,
- * `follow_up` continues a live conversation without a mention, and
- * `direct_message` is a one-on-one conversation with the bot.
+ * `follow_up` continues a live conversation without a mention, `ambient` is
+ * someone else's message in a thread an owner's agent is in, handled by
+ * that owner's agent with restricted tools and posting nothing but a useful
+ * reply (CAN-9801), and `direct_message` is a one-on-one conversation with
+ * the bot.
  */
-export type ChannelMessageKind = 'mention' | 'follow_up' | 'direct_message';
+export type ChannelMessageKind =
+  | 'mention'
+  | 'follow_up'
+  | 'ambient'
+  | 'direct_message';
 
 /** Where the sender reads what the core posts for a message. */
 export type ChannelSurface = 'thread' | 'dm';
@@ -125,8 +132,9 @@ export interface ChannelReplyTarget {
 }
 
 /**
- * The agent a visible post speaks for (CAN-9800). The core names the
- * Orchestrator today; a named Bot carries its own name.
+ * The agent a visible post speaks for (CAN-9800): the Orchestrator, or the
+ * named Bot the owner's computer routed the message to, with its own name
+ * (CAN-9804).
  */
 export type ChannelPostAgent =
   | { readonly kind: 'orchestrator' }
@@ -267,6 +275,15 @@ export interface ChannelReplyEgress<C> {
     ref: string,
     text: string,
     author: ChannelPostAuthor,
+  ): Promise<ChannelCallResult>;
+  /**
+   * Adds the "seen" mark to a follow-up once its turn decided to reply
+   * (CAN-9846); a mark already there reads as success. A channel without it
+   * never shows a follow-up's mark.
+   */
+  markPending?(
+    credential: C,
+    target: ChannelReplyTarget,
   ): Promise<ChannelCallResult>;
   /** Removes the "seen" mark; a missing mark reads as success. */
   clearPending(

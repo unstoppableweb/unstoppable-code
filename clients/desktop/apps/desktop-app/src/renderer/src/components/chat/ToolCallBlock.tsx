@@ -1,4 +1,3 @@
-import { CodeBlock } from '@canopy/ui-shared/primitives/CodeBlock';
 import { TranscriptSearchRevealContext } from './transcript-search-reveal';
 import { useContext, memo, useMemo, type JSX, type ReactNode } from 'react';
 import {
@@ -12,8 +11,8 @@ import { SHOW_VISUAL_TOOL_ALIASES } from '@/lib/canopy-tool-aliases';
 import {
   agentSecretToolRowLabel,
   getToolRowInput,
+  ToolCallBody,
   ToolCallCard,
-  ToolCallResultSection,
   interruptedToolCallResult,
   toolCallResultFrom,
   type ToolCallStatus,
@@ -37,35 +36,12 @@ import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import { WorkStartToolCard } from './WorkStartToolCard';
 import { readWorkCardStart } from './work-card-stack';
 
-function toUnknown(value: unknown): unknown {
-  return value;
-}
-
-function parseJsonObject(input: string): object | null {
-  try {
-    const parsed = toUnknown(JSON.parse(input));
-    return parsed !== null && typeof parsed === 'object' ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function getJsonStringField(input: string, field: string): string | undefined {
-  const parsed = parseJsonObject(input);
-  if (!parsed) {
-    return undefined;
-  }
-  const value = toUnknown(Reflect.get(parsed, field));
-  return typeof value === 'string' ? value : undefined;
-}
-
 /**
  * Desktop wrapper that composes the shared `ToolCallCard` primitive. The
- * shared card owns the visual chrome (icon dispatch, expand/collapse,
- * pending spinner shell), while this wrapper supplies the desktop's
- * existing rich label from `getToolDisplayInfo` and the runtime pending
- * spinner. `WebFetch` continues to render its parsed `prompt` block via an
- * `expandedSlot` override so the desktop-only behaviour stays here.
+ * shared card owns the visual chrome (icon dispatch, expand/collapse, the
+ * opened input and output), while this wrapper supplies the desktop's rich
+ * label from `getToolDisplayInfo` and, for a large result, the full-output
+ * viewer in the output box's place.
  */
 export const ToolCallBlock = memo(function ToolCallBlock({
   toolName,
@@ -168,11 +144,11 @@ export const ToolCallBlock = memo(function ToolCallBlock({
   const displayIcon =
     isAppActionToolName(toolName, toolDisplayScope) &&
     !isCodeGraphToolName(toolName, toolDisplayScope) ? (
-      <BrandLogo width={14} height={14} aria-hidden />
+      <BrandLogo size={16} aria-hidden />
     ) : (
       icon
     );
-  const appIcon = <BrandLogo width={14} height={14} aria-hidden />;
+  const appIcon = <BrandLogo size={16} aria-hidden />;
 
   const toolResult = result
     ? toolCallResultFrom({
@@ -211,7 +187,17 @@ export const ToolCallBlock = memo(function ToolCallBlock({
           toolUseId: result.toolUseId,
         }
       : undefined);
-  if (result && (fullOutputRef || outputIdentity)) {
+  const authRecoveryCard =
+    authRecoveryFailures.length > 0 ? (
+      <AuthRecoveryCard
+        failures={authRecoveryFailures}
+        originChatTabId={originChatTabId}
+        sourceMessageId={result?.messageId ?? originMessageId}
+      />
+    ) : null;
+  if (result && toolResult && outputIdentity) {
+    // A large result: the same opened body, with the full-output viewer in
+    // the output box's place.
     return (
       <>
         <ToolCallCard
@@ -226,49 +212,21 @@ export const ToolCallBlock = memo(function ToolCallBlock({
           status={status}
           result={toolResult}
           expandedSlot={
-            <>
-              <CodeBlock
-                variant="row"
-                size="xs"
-                wrap="all"
-                tone="secondary"
-                replay="block"
-                className="max-h-50"
-              >
-                {displayInput}
-              </CodeBlock>
-              {authRecoveryFailures.length > 0 && (
-                <AuthRecoveryCard
-                  failures={authRecoveryFailures}
-                  originChatTabId={originChatTabId}
-                  sourceMessageId={result?.messageId ?? originMessageId}
+            <ToolCallBody
+              toolName={toolName}
+              input={displayInput}
+              result={toolResult}
+              output={
+                <DeferredToolOutput
+                  identity={outputIdentity}
+                  preview={toolResult.content}
+                  isError={result.isError}
                 />
-              )}
-              {toolResult && (
-                <ToolCallResultSection result={toolResult}>
-                  {outputIdentity ? (
-                    <DeferredToolOutput
-                      identity={outputIdentity}
-                      preview={toolResult.content}
-                      isError={result.isError}
-                    />
-                  ) : (
-                    <CodeBlock
-                      variant="row"
-                      size="xs"
-                      wrap="all"
-                      tone="secondary"
-                      replay="block"
-                      className="max-h-50"
-                    >
-                      {toolResult.content}
-                    </CodeBlock>
-                  )}
-                </ToolCallResultSection>
-              )}
-            </>
+              }
+            />
           }
         />
+        {authRecoveryCard}
         {botProposalCard}
       </>
     );
@@ -287,85 +245,6 @@ export const ToolCallBlock = memo(function ToolCallBlock({
         label={displayLabel}
         status={status}
         result={toolResult}
-      />
-    );
-  }
-
-  // WebFetch keeps its "Prompt" pre-section so the call body shows the parsed
-  // prompt rather than the raw stringified input. Composed through the
-  // expanded slot so the shared card's expand/collapse state still drives
-  // visibility.
-  if (toolName === 'WebFetch') {
-    const prompt = getJsonStringField(input, 'prompt') ?? input;
-    return (
-      <ToolCallCard
-        forceExpanded={forceExpanded}
-        dataTestId="chat-tool-call"
-        toolUseId={toolUseId}
-        toolFamily={family}
-        toolName={toolName}
-        icon={displayIcon}
-        appIcon={appIcon}
-        label={displayLabel}
-        status={status}
-        result={toolResult}
-        expandedSlot={
-          <>
-            <div className="px-2.5 py-1 text-3xs font-medium fg-secondary">
-              Prompt
-            </div>
-            <CodeBlock
-              variant="row"
-              size="xs"
-              wrap="all"
-              tone="secondary"
-              replay="block"
-              className="max-h-50"
-            >
-              {prompt}
-            </CodeBlock>
-            {toolResult && <ToolCallResultSection result={toolResult} />}
-          </>
-        }
-      />
-    );
-  }
-
-  // SendMessage surfaces the parsed `message` body (the payload delivered to
-  // the recipient agent) rather than the raw `{ to, summary, message }` JSON,
-  // mirroring the WebFetch "Prompt" treatment above.
-  if (toolName === 'SendMessage') {
-    const message = getJsonStringField(input, 'message') ?? input;
-    return (
-      <ToolCallCard
-        forceExpanded={forceExpanded}
-        dataTestId="chat-tool-call"
-        toolUseId={toolUseId}
-        toolFamily={family}
-        toolName={toolName}
-        icon={displayIcon}
-        appIcon={appIcon}
-        label={displayLabel}
-        status={status}
-        result={toolResult}
-        expandedSlot={
-          <>
-            <div className="px-2.5 py-1 text-3xs font-medium fg-secondary">
-              Message
-            </div>
-            <CodeBlock
-              variant="row"
-              size="xs"
-              wrap="all"
-              tone="secondary"
-              replay="block"
-              className="max-h-75"
-            >
-              {message}
-            </CodeBlock>
-            {toolResult && <ToolCallResultSection result={toolResult} />}
-          </>
-        }
       />
     );
   }
@@ -391,13 +270,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({
           ) : undefined
         }
       />
-      {authRecoveryFailures.length > 0 ? (
-        <AuthRecoveryCard
-          failures={authRecoveryFailures}
-          originChatTabId={originChatTabId}
-          sourceMessageId={result?.messageId ?? originMessageId}
-        />
-      ) : null}
+      {authRecoveryCard}
       {botProposalCard}
     </>
   );

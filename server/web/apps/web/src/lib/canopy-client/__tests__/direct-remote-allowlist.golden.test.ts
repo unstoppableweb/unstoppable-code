@@ -483,6 +483,9 @@ function directComposite(
     chatWorkflowAgentTranscriptsSupported: () => true,
     // ...and voice calls from this browser, for voice mode (CAN-8620).
     voiceCallsSupported: () => true,
+    // ...and its agents' Slack interest terms, for their Slack tabs
+    // (CAN-9847).
+    slackInterestTermsSupported: () => true,
     ...(deliveryEditTokensSupported ? { deliveryEditTokensSupported } : {}),
     subscribeConnectionStatus: (handler) => {
       handler({ status: 'active', occurredAt: NOW });
@@ -1364,6 +1367,17 @@ async function runEverything(): Promise<Recorder> {
     'wf_demo',
     'agent-1',
   );
+  // An agent's Slack tab (CAN-9847): the Orchestrator's and a Bot's terms,
+  // and the removal of a listed one, by the agent and the term's text only.
+  recorder.current = 'slackInterestTerms';
+  if (!composite.slackInterestTerms?.supports())
+    throw new Error('missing slackInterestTerms');
+  await composite.slackInterestTerms.list({ kind: 'orchestrator' });
+  await composite.slackInterestTerms.list({
+    kind: 'bot',
+    botId: 'bot_01jabcdefghjkmnpqrstvwxyz0',
+  });
+  await composite.slackInterestTerms.remove({ kind: 'orchestrator' }, '#12544');
   // Voice mode, as a chat's composer starts, mutes and stops it (CAN-8620):
   // the call's signaling and the computer's events on the call channels.
   recorder.current = 'voiceCalls';

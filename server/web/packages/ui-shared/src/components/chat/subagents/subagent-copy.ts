@@ -299,14 +299,14 @@ export const SUBAGENTS_EMPTY_TITLE = "This chat hasn't started subagents";
 
 /** Empty state body. */
 export const SUBAGENTS_EMPTY_BODY =
-  'When its agent delegates a task, the task and anything it starts appear here. Pick another chat to see its subagents.';
+  'When its agent hands a task to a helper agent, the helper and anything it starts appear here. Pick another chat to see its helper agents.';
 
 /** Shown when no open chat in this place has started subagents. */
 export const SUBAGENTS_NO_ROOTS_TITLE = 'No chats have started subagents';
 
 /** Body for the no-roots state. */
 export const SUBAGENTS_NO_ROOTS_BODY =
-  'When an agent delegates a task, its chat appears here.';
+  'When an agent hands a task to a helper agent, its chat appears here.';
 
 /** Empty filter result: nothing in the tree matches Active. */
 export const SUBAGENTS_FILTER_EMPTY_ACTIVE = 'No subagents are active';
@@ -373,7 +373,7 @@ export const SUBAGENTS_INSPECTOR_STARTED_NONE = 'None';
 export const SUBAGENTS_INSPECTOR_STARTED_NONE_CLASSIC = 'No subagents';
 
 /** Inspector notice when Stop failed: reuses the card's wording. */
-export const SUBAGENTS_STOP_FAILED_LABEL = "Couldn't stop the delegation.";
+export const SUBAGENTS_STOP_FAILED_LABEL = "Couldn't stop the helper agent.";
 
 /** Stop's reason when the host cannot stop delegations. */
 export const SUBAGENTS_STOP_UNAVAILABLE_LABEL =

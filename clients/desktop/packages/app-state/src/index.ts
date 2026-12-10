@@ -40,6 +40,13 @@ export {
 } from './chat/optimistic';
 export { detectSentPrompt, type SentPromptSummary } from './chat/sent-prompt';
 export {
+  decideRunningTurnSend,
+  steerIntentForLiveTurn,
+  type RunningTurnSendDecision,
+  type RunningTurnSendInput,
+  type RunningTurnSteerIntent,
+} from './chat/running-turn-send';
+export {
   isTranscriptPageForCurrentWindow,
   type TranscriptWindowIdentity,
 } from './chat/transcript-window';
@@ -302,4 +309,5 @@ export * from './work-entry-auto-delete/create-work-entry-auto-delete-store';
 export { useWorkflowsPanelFeed } from './useWorkflowsPanelFeed';
 export * from './orchestrator/use-orchestrator-settings-draft';
 export * from './orchestrator/use-orchestrator-remote-settings';
+export * from './orchestrator/use-slack-interest-terms';
 export * from './model-fallbacks';

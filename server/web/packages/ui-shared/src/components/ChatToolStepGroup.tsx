@@ -47,6 +47,7 @@ export const TurnFooterStatusLineContext = createContext(false);
 export const ChatToolStepGroup = memo(function ChatToolStepGroup({
   summary,
   forceExpanded = false,
+  forceExpandedFor,
   openRequest,
   liveSteps,
   hiddenSteps,
@@ -63,8 +64,16 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
 }: {
   /** Plain-words summary of every step in the run. */
   summary: string;
-  /** Opens the group without changing its saved state (search reveal). */
+  /**
+   * Opens the group without changing its saved state (search reveal). A
+   * click still wins: the person can close a group a search opened.
+   */
   forceExpanded?: boolean;
+  /**
+   * Which hit forced the group open. A new hit opens a group the person
+   * closed during an earlier one, even when both hits sit in this group.
+   */
+  forceExpandedFor?: string;
   /**
    * Opens the group as saved state once per new object, so a host can reveal
    * a step and the person can still close the group.
@@ -89,12 +98,12 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
   failedCount?: number;
   /**
    * Clean chat look: how many steps an approval rule or the person stopped
-   * before they ran, said before the errors ("· 2 blocked · 1 error").
+   * before they ran, said before the failures ("· 2 blocked · 1 failed").
    */
   blockedCount?: number;
   /**
    * Clean chat look: how many steps were cut off without a result, said
-   * after the errors ("· 1 error · 1 interrupted").
+   * after the failures ("· 1 failed · 1 interrupted").
    */
   interruptedCount?: number;
   /**
@@ -131,6 +140,12 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
   useLayoutEffect(() => {
     if (openRequest) setOpen(true);
   }, [openRequest]);
+  // A new forced open (another search hit, here or in another group) opens
+  // a group the person closed during an earlier one.
+  useLayoutEffect(() => {
+    if (forceExpanded)
+      setOpen((current) => (current === false ? null : current));
+  }, [forceExpanded, forceExpandedFor]);
 
   if (collapsedStepCount !== undefined && collapsedStepCount < 2) {
     return (
@@ -144,6 +159,8 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
         {trailingActivity == null && live?.showWhenUngrouped && (
           <div className={`flex min-w-0 max-w-full${inset ? ' px-3' : ''}`}>
             <StepRow
+              prioritizeDetail
+              step
               label={live.label}
               icon={live.icon}
               running
@@ -154,7 +171,9 @@ export const ChatToolStepGroup = memo(function ChatToolStepGroup({
       </div>
     );
   }
-  const isOpen = forceExpanded || open === true;
+  // The person's own click outranks a forced open, so the toggle always
+  // does what it says and `aria-expanded` matches what shows.
+  const isOpen = open ?? forceExpanded;
   const expandable = children !== undefined && children !== null;
   const waiting = live?.waiting === true;
   return (

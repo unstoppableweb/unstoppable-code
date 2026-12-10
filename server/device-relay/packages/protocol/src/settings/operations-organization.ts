@@ -135,6 +135,8 @@ import {
   CAPABILITY_SETUP_DISMISSED_RECOMMENDATION_LIMIT,
   CAPABILITY_SETUP_ITEM_LIMIT,
   CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_LIMIT,
+  CAPABILITY_SETUP_SUGGESTED_BOT_LIMIT,
+  CapabilitySetupSuggestedBotRefSchema,
   CapabilitySetupConnectorRefSchema,
   CapabilitySetupItemRefSchema,
   CapabilitySetupRecommendedConnectorRefSchema,
@@ -1561,6 +1563,14 @@ export const ORGANIZATION_SETTINGS_OPERATIONS = {
       recommendedConnectors: z
         .array(CapabilitySetupRecommendedConnectorRefSchema)
         .max(CAPABILITY_SETUP_RECOMMENDED_CONNECTOR_LIMIT)
+        .optional(),
+      /**
+       * The Bots suggested to every member (CAN-9817); absent leaves them
+       * unchanged.
+       */
+      suggestedBots: z
+        .array(CapabilitySetupSuggestedBotRefSchema)
+        .max(CAPABILITY_SETUP_SUGGESTED_BOT_LIMIT)
         .optional(),
       idempotencyKey: z.string().min(1).max(512),
     }),

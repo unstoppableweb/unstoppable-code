@@ -902,6 +902,8 @@
     "skills:update",
     "skills:update-progress",
     "skills:write-raw",
+    "slack-interest:list-terms",
+    "slack-interest:remove-term",
     "space-notifications:changed",
     "space-notifications:get-snapshot",
     "space-notifications:refresh",

@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, type JSX, type ReactNode } from 'react';
+import type { SlackInterestAgent } from '@canopy/protocol/remote-control/slack-interest-terms';
 import type {
   BotsSnapshot,
   BotsWriteFailureReason,
@@ -125,6 +126,15 @@ export interface BotDeleteStopSharing {
    * Delete anyway forgets the share on this computer and deletes.
    */
   readonly forgetOffered?: boolean;
+}
+
+/** The Bot whose Slack interest terms its Slack tab lists (CAN-9847). */
+function botSlackAgent(
+  dialog: BotSettingsDialogControls,
+): SlackInterestAgent | undefined {
+  return dialog.bot === null
+    ? undefined
+    : { kind: 'bot', botId: dialog.bot.botId };
 }
 
 function IdentityFields({
@@ -290,6 +300,7 @@ function EditableBotSettings({
     (error: unknown): BotsWriteFailureReason =>
       error instanceof BotsWriteRefusedError ? error.reason : 'storage_failed',
   );
+  const slackAgent = botSlackAgent(dialog);
   const busy = dialog.saving || draft.saving;
   const failed = dialog.failure !== null || draft.saveError !== null;
   const dirty = dialog.dirty || draft.isDirty;
@@ -299,6 +310,7 @@ function EditableBotSettings({
       title={title}
       defaultsLabel={BOT_SETTINGS_COPY.generalTab}
       testIdPrefix={PREFIX}
+      slackAgent={slackAgent}
       formLayout="stack"
       defaults={
         <Stack gap="item">
@@ -384,9 +396,12 @@ export function BotSettingsDialog(
     <OrchestratorSettingsModal
       onClose={onClose}
       title={title}
-      sections={['defaults']}
+      // Read-only identity; the Slack tab still lists and removes the Bot's
+      // terms, a removal the computer serves to this controller (CAN-9847).
+      sections={['defaults', 'slack']}
       defaultsLabel={BOT_SETTINGS_COPY.generalTab}
       testIdPrefix={PREFIX}
+      slackAgent={botSlackAgent(dialog)}
       formLayout="stack"
       defaults={
         <Stack gap="item">

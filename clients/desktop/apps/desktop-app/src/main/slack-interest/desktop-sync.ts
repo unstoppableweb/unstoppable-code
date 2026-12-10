@@ -23,13 +23,17 @@ import { desktopWebCoreBindingOptions } from '../ipc/cloud-chats';
 import { logMainProcessInfo } from '../lib/main-process-logging';
 import { readPreferencesFile } from '../lib/preferences-store';
 import { messagingChannelEnabled } from '../remote-control/messaging-channel-enabled';
-import { readSlackInterestBlockList } from './block-list';
+import {
+  blockSlackInterestTerm,
+  readSlackInterestBlockList,
+} from './block-list';
 import { DESKTOP_SLACK_INTEREST_SOURCES } from './desktop-sources';
 import {
   buildSlackInterestTerms,
   type LocalSlackInterestTerm,
   type SlackInterestTermsBuild,
 } from './interest-terms';
+import type { SlackInterestTabDeps } from './terms-tab';
 import {
   createSlackInterestSync,
   type SlackInterestListening,
@@ -137,6 +141,27 @@ export function currentSlackInterestTerms():
   | null {
   return sync === null ? null : sync.currentTerms();
 }
+
+/**
+ * The latest profile built, for an agent's Slack tab (CAN-9847): the
+ * running sync's, after a sync when it has none yet, or one built here when
+ * the sync hasn't started or built none (signed out).
+ */
+async function slackInterestTermsForTab(): Promise<
+  readonly LocalSlackInterestTerm[]
+> {
+  const built = sync === null ? null : await sync.builtTerms();
+  if (built !== null) return built;
+  return (await buildDesktopTerms())?.terms ?? [];
+}
+
+/** An agent's Slack tab over this computer's sync and block list. */
+export const DESKTOP_SLACK_INTEREST_TAB: SlackInterestTabDeps = {
+  listening: slackListeningOn,
+  readBlockList: readSlackInterestBlockList,
+  terms: slackInterestTermsForTab,
+  block: blockSlackInterestTerm,
+};
 
 /** The signed-in account's id, or null when signed out. */
 async function signedInAccount(): Promise<string | null> {

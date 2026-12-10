@@ -354,14 +354,13 @@ export function ComposerStatusLabPage(): JSX.Element {
     voice.state === 'connecting' || voice.state === 'listening';
   // The waveform reads a stand-in level: the scripted provider has no audio.
   const readFakeLevel = useFakeSpeechLevel();
-  const voiceButton = (primary: boolean): JSX.Element => (
+  const voiceButton = (): JSX.Element => (
     <VoiceInputButton
       state={voice.state}
       error={null}
       onStart={(): void => void voice.start()}
       onStop={(): void => void voice.stop()}
       capsule
-      primary={primary}
       shortcut={DICTATION_SHORTCUT_LABEL}
     />
   );
@@ -910,7 +909,7 @@ export function ComposerStatusLabPage(): JSX.Element {
                         trailingSlot={
                           streaming ? (
                             <>
-                              {voiceButton(false)}
+                              {voiceButton()}
                               <ComposerSendButton
                                 kind="stop"
                                 onStop={(): void => setStreaming(false)}
@@ -920,9 +919,9 @@ export function ComposerStatusLabPage(): JSX.Element {
                                 dataTestId="chat-stop-generation"
                               />
                             </>
-                          ) : hasDraftText ? (
+                          ) : (
                             <>
-                              {voiceButton(false)}
+                              {voiceButton()}
                               <ComposerSendButton
                                 kind="send"
                                 onSend={(): void => {
@@ -931,12 +930,10 @@ export function ComposerStatusLabPage(): JSX.Element {
                                   );
                                   setStreaming(true);
                                 }}
-                                disabled={false}
+                                disabled={!hasDraftText}
                                 pending={false}
                               />
                             </>
-                          ) : (
-                            voiceButton(true)
                           )
                         }
                       />

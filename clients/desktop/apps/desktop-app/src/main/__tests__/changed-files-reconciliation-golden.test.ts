@@ -10,9 +10,15 @@ jest.mock('@canopy/ui-shared/primitives/Skeleton', () => ({
 }));
 import {
   chmodSync,
+  closeSync,
+  constants as fsConstants,
+  existsSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -21,22 +27,32 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
+import * as childProcess from 'node:child_process';
 import type * as FsPromises from 'node:fs/promises';
 import type * as ReaderModule from '../lib/task-output-reader';
-import { isAbsolute, join, relative } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
 import { qualifyId } from '@canopy/protocol/authority-qualified-id';
 import type { BackgroundProcess } from '@canopy/desktop-shared/types/activity-panel';
 import type * as LiveTasksModule from '../../renderer/src/stores/liveBackgroundTaskStore';
 import type * as PairedTeardownModule from '../../renderer/src/lib/paired-teardown';
 import {
+  buildCodeReviewScopeKey,
+  CODE_REVIEW_CHAT_PROJECT_ID,
   IPC_CHANNELS,
+  STANDALONE_CHAT_PROJECT_ID,
+  WORKSPACE_ROOT_REPO_ID,
+  type WorkspaceType,
   type ActivityChangedFilesRequest,
   type ActivityChangedFilesResponse,
 } from '@canopy/desktop-shared/types';
 import {
   createDiffGoldenFixture,
+  describeError,
   diffGoldenWorktreeUuid,
+  git,
+  MULTI_WS,
+  POSIX,
   SINGLE_WS,
   WORKTREE as WORKTREE_NAME,
   type DiffGoldenFixture,
@@ -57,6 +73,70 @@ import {
   requestChangedFilesRefresh,
   clearWorktreeActivity,
 } from '../../renderer/src/stores/changedFilesRefreshRuntime';
+// CAN-9488: the activity-diff rows below (activity-diff-ipc-golden, #12066).
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createHash } from 'node:crypto';
+import type { IpcMainInvokeEvent } from 'electron';
+import { toAppError } from '@canopy/protocol/app-errors';
+import { connectCanopyClient } from '@canopy/core-client/node';
+import { CanopyOperationError } from '@canopy/core-runtime';
+import { getDesktopInstrumentationConfig } from '@canopy/desktop-instrumentation';
+import {
+  deriveLocalAuthorityIdentity,
+  hostLocalAuthorityObservation,
+} from '@canopy/core-platform';
+import { toIpcRejection } from '../ipc/app-error-rejection';
+import { createDesktopRuntime } from '../canopy-runtime/desktop-runtime';
+import {
+  createDaemonGitRoute,
+  type DaemonGitQueryClient,
+  type DaemonGitRoute,
+} from '../canopy-runtime/daemon-git-route';
+import { createReachableDaemonGitRoute } from '../canopy-runtime/daemon-git-reachability';
+import { createElectronDaemonCallerLifetime } from '../canopy-runtime/electron-daemon-caller-lifetime';
+import {
+  createDesktopDaemonGitRoute,
+  type DesktopDaemonGitRouteHost,
+} from '../canopy-runtime/electron-daemon-git-access';
+import {
+  ELECTRON_DAEMON_DEFINITIONS,
+  type ElectronDaemonClient,
+} from '../canopy-runtime/electron-daemon-host';
+import { resolveRepository } from '../canopy-runtime/worker-git-adapter';
+import { FakeSender } from '../canopy-runtime/__tests__/daemon-files-route-harness';
+import { resolveWorktreeTargetIds } from '../lib/resolve-worktree';
+import {
+  getCodeReviewRegistryFilePath,
+  getCoworkWorkspaceRootDir,
+} from '../lib/paths';
+import { registerCodeReviewTarget } from '../lib/code-review-registry';
+import {
+  getWorkspaceType,
+  listRegisteredWorkspaceIds,
+  registerWorkspaceTypes,
+} from '../lib/workspace-registry';
+import { diffScopeAdmitted } from '../lib/worktree-health';
+import {
+  gitChangeSetReads,
+  listUntrackedFilesStrict,
+  moveWorktree,
+  removeWorktree,
+  workingTreeIgnoreState,
+  WORKTREE_GIT_TIMEOUT_MS,
+} from '../lib/git';
+import { getWorktreeDeleteTimeoutMs } from '../lib/worktree-delete-config';
+import {
+  startCanopyDaemon,
+  type RunningCanopyDaemon,
+} from '../../../../core-daemon/src/daemon';
 
 // Real Git reads on a loaded CI runner (a large shard of git-heavy goldens)
 // can take over Jest's default 5s. The explicit-refresh tests also await their
@@ -135,6 +215,22 @@ jest.mock('node:fs/promises', () => {
     return handle;
   };
   return { ...actual, realpath, open };
+});
+
+// CAN-8378 (CAN-9488): a pass-through, so the 'cancelled Git reads' rows can
+// see and stub Git's helper listing. The promisify hook is the real one, so
+// promisified callers are unchanged; only that describe stubs execFile, and it
+// restores the real one after each row.
+jest.mock('node:child_process', () => {
+  const actual = jest.requireActual<typeof childProcess>('node:child_process');
+  const custom = Symbol.for('nodejs.util.promisify.custom');
+  const promisified: unknown = Reflect.get(actual.execFile, custom);
+  return {
+    ...actual,
+    execFile: Object.assign(jest.fn(actual.execFile), {
+      [custom]: promisified,
+    }),
+  };
 });
 
 let fixture: DiffGoldenFixture;
@@ -3148,3 +3244,1443 @@ describe("shows a paired chat's delegate cards (CAN-9185)", () => {
     });
   });
 });
+
+type Outcome = { result: unknown } | { error: Record<string, unknown> };
+
+const localEvent: Partial<IpcMainInvokeEvent> = {};
+
+async function ipc(
+  channel: string,
+  request: unknown,
+  event: unknown = localEvent,
+): Promise<Outcome> {
+  const handler = mockHandlers.get(channel);
+  if (!handler) throw new Error(`${channel} was not registered`);
+  try {
+    return { result: await handler(event, request) };
+  } catch (error) {
+    return { error: describeError(error, fixture.scrub) };
+  }
+}
+
+const changedFiles = (request: unknown, event?: unknown): Promise<Outcome> =>
+  ipc(IPC_CHANNELS.activityChangedFiles, request, event);
+const fileDiff = (request: unknown): Promise<Outcome> =>
+  ipc(IPC_CHANNELS.activityFileDiff, request);
+
+it('classifies refused start-polling and full-read requests as input.not_accepted', async () => {
+  const start = mockHandlers.get(IPC_CHANNELS.activityStartOutputPolling);
+  const readFull = mockHandlers.get(IPC_CHANNELS.activityReadFullOutput);
+  if (!start || !readFull)
+    throw new Error('Output handlers were not registered');
+  const ids = { projectId: 'project', worktreeId: 'worktree', chatId: 'chat' };
+  const refused = (run: () => Promise<unknown>): Promise<unknown> =>
+    Promise.resolve()
+      .then(run)
+      .then(
+        () => undefined,
+        (thrown: unknown) => toAppError(thrown),
+      );
+
+  expect(
+    await refused(() =>
+      start({}, { ...ids, taskId: '../x', outputFile: '/tmp/x.output' }),
+    ),
+  ).toMatchObject({ code: 'input.not_accepted' });
+  expect(
+    await refused(() =>
+      start({}, { ...ids, taskId: '1', outputFile: '/etc/hosts' }),
+    ),
+  ).toMatchObject({ code: 'input.not_accepted' });
+  expect(
+    await refused(() => readFull({}, { outputFile: '/etc/hosts' })),
+  ).toMatchObject({ code: 'input.not_accepted' });
+});
+
+// CAN-9488: restored from activity-diff-ipc-golden (#12066).
+// CAN-8378: cancelling a Git read with a signal also ends what Git started.
+(POSIX ? describe : describe.skip)('cancelled Git reads (CAN-8378)', () => {
+  const alive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  /** SIGKILLs `pid` only while its command line is still one this fixture started. */
+  const killOwn = (pid: number, command: RegExp): void => {
+    if (pid <= 0 || !alive(pid)) return;
+    try {
+      const line = childProcess.execFileSync(
+        '/bin/ps',
+        ['-o', 'command=', '-p', `${pid}`],
+        { encoding: 'utf8' },
+      );
+      if (command.test(line)) process.kill(pid, 'SIGKILL');
+    } catch {
+      /* It exited. */
+    }
+  };
+  const waitUntil = async (done: () => boolean, ms: number): Promise<void> => {
+    for (let waited = 0; waited < ms && !done(); waited += 50) await delay(50);
+  };
+  const nameStatus = {
+    kind: 'diff-name-status',
+    range: { kind: 'worktree', base: 'HEAD' },
+  } as const;
+  const { execFile: realExecFile } =
+    jest.requireActual<typeof childProcess>('node:child_process');
+  const settlesWithin = (
+    reading: Promise<unknown>,
+    ms: number,
+  ): Promise<boolean> =>
+    Promise.race([
+      reading.then(
+        () => true,
+        () => true,
+      ),
+      delay(ms).then(() => false),
+    ]);
+  // A stub a row queued but never reached must not leak into the next row.
+  afterEach(() =>
+    jest
+      .mocked(childProcess.execFile)
+      .mockReset()
+      .mockImplementation(realExecFile),
+  );
+  afterAll(() =>
+    jest
+      .mocked(childProcess.execFile)
+      .mockReset()
+      .mockImplementation(realExecFile),
+  );
+  /** `stray`: the hook first leaves a reparented `sleep 30` holding Git's stderr. */
+  type Hook = { ignoreTerm?: boolean; ms?: number; stray?: boolean };
+  /** A committed checkout; a `hook` records its pid and blocks Git for `ms` (30 s). */
+  async function checkout(hook?: Hook & { pidFile: string }): Promise<string> {
+    const repo = await mkdtemp(join(tmpdir(), 'git-cancel-'));
+    git(repo, ['init', '-q']);
+    // Absolute worktree links whatever the developer's Git config says; the relative-pointer rows opt in.
+    git(repo, ['config', 'worktree.useRelativePaths', 'false']);
+    await writeFile(join(repo, 'a.txt'), 'a\n');
+    git(repo, ['add', '.']);
+    git(repo, [
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@t',
+      'commit',
+      '-qm',
+      'a',
+    ]);
+    if (hook !== undefined) {
+      const path = join(repo, '.git', 'fsmonitor-hook');
+      const script = `${hook.ignoreTerm ? "process.on('SIGTERM', () => {}); " : ''}require('fs').writeFileSync(process.argv[1], String(process.pid)); setTimeout(() => {}, ${hook.ms ?? 30_000})`;
+      await writeFile(
+        path,
+        `#!/bin/sh\n${hook.stray ? `(/bin/sleep 30 </dev/null >/dev/null & echo $! > ${JSON.stringify(`${hook.pidFile}.stray`)})\n` : ''}exec ${JSON.stringify(process.execPath)} -e ${JSON.stringify(script)} ${JSON.stringify(hook.pidFile)}\n`,
+        { mode: 0o755 },
+      );
+      git(repo, ['config', 'core.fsmonitor', path]);
+    }
+    return repo;
+  }
+  /** Starts a read (the change-set read by default) blocked by the hook, then runs `body` once the hook is up. */
+  async function whileHookRuns(
+    body: (run: {
+      controller: AbortController;
+      reading: Promise<unknown>;
+      hookPid: number;
+    }) => Promise<void>,
+    hook: Hook = {},
+    start: (repo: string, signal: AbortSignal) => Promise<unknown> = (
+      repo,
+      signal,
+    ) => gitChangeSetReads(repo, signal).read(nameStatus),
+  ): Promise<void> {
+    const scratch = await mkdtemp(join(tmpdir(), 'git-cancel-hook-'));
+    const pidFile = join(scratch, 'hook.pid');
+    const repo = await checkout({ ...hook, pidFile });
+    const controller = new AbortController();
+    const reading = start(repo, controller.signal);
+    reading.catch(() => undefined);
+    let hookPid = 0;
+    try {
+      await waitUntil(() => {
+        hookPid = Number(
+          readFileSync(pidFile, { encoding: 'utf8', flag: 'a+' }) || 0,
+        );
+        return hookPid > 0;
+      }, 10_000);
+      expect(hookPid).toBeGreaterThan(0);
+      await body({ controller, reading, hookPid });
+    } finally {
+      controller.abort();
+      killOwn(hookPid, /node/);
+      killOwn(
+        Number(
+          readFileSync(`${pidFile}.stray`, { encoding: 'utf8', flag: 'a+' }) ||
+            0,
+        ),
+        /sleep/,
+      );
+      await rm(scratch, { recursive: true, force: true });
+      await rm(repo, { recursive: true, force: true });
+    }
+  }
+  it('signals nothing when Git exited before its helper listing returned (a reused root PID)', async () => {
+    const bystander = realExecFile('/bin/sleep', ['30'], () => undefined);
+    const bystanderPid = bystander.pid ?? 0;
+    const kill = jest.spyOn(process, 'kill');
+    try {
+      await whileHookRuns(
+        async ({ controller, reading, hookPid }) => {
+          const gitPid = Number(
+            childProcess.execFileSync(
+              '/bin/ps',
+              ['-o', 'ppid=', '-p', `${hookPid}`],
+              { encoding: 'utf8' },
+            ),
+          );
+          let delivered = (): void => undefined;
+          const listed = new Promise<void>((resolve) => {
+            delivered = resolve;
+          });
+          // The listing returns after Git exited and names a bystander as Git's child, as a reused PID would.
+          jest
+            .mocked(childProcess.execFile)
+            .mockImplementationOnce((_file, _args, _options, callback) =>
+              realExecFile('/bin/sleep', ['3'], () => {
+                callback?.(
+                  null,
+                  `${bystanderPid} ${gitPid} Thu Jan  1 00:00:00 1970\n`,
+                  '',
+                );
+                delivered();
+              }),
+            );
+          controller.abort();
+          await listed;
+          expect(kill).not.toHaveBeenCalledWith(
+            bystanderPid,
+            expect.anything(),
+          );
+          expect(alive(bystanderPid)).toBe(true);
+          await expect(reading).rejects.toThrow();
+        },
+        { ms: 1_500 },
+      );
+    } finally {
+      kill.mockRestore();
+      bystander.kill();
+    }
+  }, 30_000);
+
+  /** A strict read (runGitUntrimmedBuffer): `ls-files --others` runs the hook. */
+  const strictRead =
+    (timeoutMs: number) =>
+    (repo: string, signal: AbortSignal): Promise<unknown> =>
+      listUntrackedFilesStrict(repo, { timeoutMs, signal });
+  const timedOut = { killed: true, signal: 'SIGTERM' };
+
+  it('rejects a timed-out read that Git finished while its helpers were listed, never a success', async () => {
+    let listing: childProcess.ChildProcess | undefined;
+    let started = 0;
+    let settled = 0;
+    try {
+      await whileHookRuns(
+        async ({ reading }) => {
+          // Only this read's helper listing is held, so Git ends on its own: the hook exits after 3 s and Git exits 0.
+          // An earlier row's `ps -p` re-read, still pending from its grace, passes through.
+          jest
+            .mocked(childProcess.execFile)
+            .mockImplementation((file, args, options, callback) => {
+              if (file !== '/bin/ps' || Array.from(args ?? [])[0] !== '-A')
+                return realExecFile(file, args, options, callback);
+              listing = realExecFile('/bin/sleep', ['10'], () =>
+                callback?.(null, '', ''),
+              );
+              return listing;
+            });
+          expect(await settlesWithin(reading, 8_000)).toBe(true);
+          expect(listing?.exitCode).toBeNull();
+          // Git outlived the 1.5 s timeout until the hook's 3 s: it was not ended at the timeout.
+          expect(settled - started).toBeGreaterThanOrEqual(3_000);
+          await expect(reading).rejects.toMatchObject({
+            ...timedOut,
+            code: null,
+          });
+        },
+        { ms: 3_000 },
+        (repo, signal) => {
+          started = Date.now();
+          const reading = strictRead(1_500)(repo, signal);
+          const stamp = (): void => {
+            settled = Date.now();
+          };
+          void reading.then(stamp, stamp);
+          return reading;
+        },
+      );
+    } finally {
+      listing?.kill();
+    }
+  }, 30_000);
+
+  /**
+   * Cuts the next `ms` timer to `afterMs` (0: a microtask right after it is
+   * armed, so before Git can exec), then holds the first `/bin/ps -A` listing
+   * the timeout's walk starts, so Git can finish while the call has already
+   * timed out.
+   */
+  function holdWalkAfterTimer(
+    ms: number,
+    afterMs: number,
+  ): { held: () => boolean; release: () => void } {
+    const realSetTimeout = globalThis.setTimeout;
+    let fired = false;
+    let listing: childProcess.ChildProcess | undefined;
+    const fire = (callback: () => void): void => {
+      fired = true;
+      callback();
+    };
+    const timer = jest
+      .spyOn(globalThis, 'setTimeout')
+      .mockImplementation((callback: () => void, delayMs?: number) => {
+        if (delayMs !== ms) return realSetTimeout(callback, delayMs);
+        timer.mockRestore();
+        if (afterMs > 0) return realSetTimeout(() => fire(callback), afterMs);
+        queueMicrotask(() => fire(callback));
+        return realSetTimeout(() => undefined, 0);
+      });
+    jest
+      .mocked(childProcess.execFile)
+      .mockImplementation((file, args, options, callback) => {
+        if (
+          !fired ||
+          listing !== undefined ||
+          file !== '/bin/ps' ||
+          Array.from(args ?? [])[0] !== '-A'
+        )
+          return realExecFile(file, args, options, callback);
+        listing = realExecFile('/bin/sleep', ['10'], () =>
+          callback?.(null, '', ''),
+        );
+        return listing;
+      });
+    return {
+      held: () => listing !== undefined,
+      release: () => {
+        timer.mockRestore();
+        listing?.kill();
+      },
+    };
+  }
+
+  /** Whether the admin entry `checkout/.git` names points back at `checkout`, i.e. Git registers it there. */
+  const registeredAt = (checkout: string): boolean => {
+    try {
+      // A relative pointer is relative to the checkout, a relative backlink to the admin entry, as Git reads them.
+      const admin = resolve(
+        checkout,
+        readFileSync(join(checkout, '.git'), 'utf8')
+          .slice('gitdir: '.length)
+          .replace(/\n$/, ''),
+      );
+      const backlink = resolve(
+        admin,
+        readFileSync(join(admin, 'gitdir'), 'utf8').replace(/\n$/, ''),
+      );
+      return realpathSync(backlink) === realpathSync(join(checkout, '.git'));
+    } catch {
+      return false;
+    }
+  };
+
+  /**
+   * Whether `checkout/.git` and its admin entry's backlink are both relative,
+   * as `worktree.useRelativePaths` writes them (Git 2.48 and later).
+   * CAN-9488: strengthened (R2), so the relative-pointer rows can't pass on
+   * absolute pointers.
+   */
+  const relativeLinks = (checkout: string): boolean => {
+    const pointer = readFileSync(join(checkout, '.git'), 'utf8')
+      .slice('gitdir: '.length)
+      .replace(/\n$/, '');
+    const backlink = readFileSync(
+      join(resolve(checkout, pointer), 'gitdir'),
+      'utf8',
+    ).replace(/\n$/, '');
+    if (isAbsolute(pointer) || isAbsolute(backlink))
+      throw new Error(
+        `${checkout}: Git wrote absolute worktree links; these rows need Git 2.48 or later (worktree.useRelativePaths).`,
+      );
+    return true;
+  };
+
+  /** A destination reached through a symlink one level deeper than the repository, which Git's relative links resolve physically. */
+  const symlinkedDestination = async (repo: string): Promise<string> => {
+    await mkdir(`${repo}-real/a`, { recursive: true });
+    await symlink(`${repo}-real/a`, `${repo}-link`);
+    return join(`${repo}-link`, 'to');
+  };
+
+  it('keeps a relative-pointer move into a symlinked destination that Git finished during the timeout walk', async () => {
+    const repo = await checkout();
+    git(repo, ['config', 'worktree.useRelativePaths', 'true']);
+    const from = `${repo}-from`;
+    const to = await symlinkedDestination(repo);
+    git(repo, ['worktree', 'add', '-q', from, '-b', 'moving']);
+    expect(relativeLinks(from)).toBe(true);
+    await writeFile(join(from, 'uncommitted.txt'), 'keep\n');
+    const hook = join(repo, '.git', 'slow-fsmonitor');
+    await writeFile(hook, '#!/bin/sh\n/bin/sleep 1\nexit 1\n', { mode: 0o755 });
+    git(repo, ['config', 'core.fsmonitor', hook]);
+    const walk = holdWalkAfterTimer(WORKTREE_GIT_TIMEOUT_MS, 200);
+    const moving = moveWorktree(repo, from, to);
+    moving.catch(() => undefined);
+    try {
+      await waitUntil(() => !existsSync(from) && existsSync(to), 15_000);
+      // Git renames the checkout and writes its relative links from real paths; only then is the timeout reported.
+      const realTo = realpathSync(to);
+      await waitUntil(() => registeredAt(realTo), 15_000);
+      expect(registeredAt(realTo)).toBe(true);
+      expect(relativeLinks(realTo)).toBe(true);
+      expect(walk.held()).toBe(true);
+      walk.release();
+      await expect(moving).resolves.toBeUndefined();
+      expect(await readFile(join(to, 'uncommitted.txt'), 'utf8')).toBe(
+        'keep\n',
+      );
+      expect(git(to, ['status', '--porcelain'])).toContain('uncommitted.txt');
+    } finally {
+      walk.release();
+      await moving.catch(() => undefined);
+      for (const path of [`${repo}-link`, `${repo}-real`, from, repo])
+        await rm(path, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('relinks a relative-pointer move into a symlinked destination so Git can follow it', async () => {
+    const repo = await checkout();
+    git(repo, ['config', 'worktree.useRelativePaths', 'true']);
+    const from = `${repo}-from`;
+    const to = await symlinkedDestination(repo);
+    git(repo, ['worktree', 'add', '-q', from, '-b', 'relinked']);
+    expect(relativeLinks(from)).toBe(true);
+    await writeFile(join(from, 'uncommitted.txt'), 'keep\n');
+    // The hook renames the checkout first, so Git fails with both relative links stale and the recovery writes them.
+    const hook = join(repo, '.git', 'renaming-fsmonitor');
+    await writeFile(
+      hook,
+      `#!/bin/sh\n[ -d ${JSON.stringify(from)} ] && /bin/mv ${JSON.stringify(from)} ${JSON.stringify(to)}\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    git(repo, ['config', 'core.fsmonitor', hook]);
+    try {
+      await expect(moveWorktree(repo, from, to)).resolves.toBeUndefined();
+      expect(git(to, ['status', '--porcelain'])).toContain('uncommitted.txt');
+    } finally {
+      for (const path of [`${repo}-link`, `${repo}-real`, from, repo])
+        await rm(path, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('relinks by replacing a symlinked backlink file, never writing through it', async () => {
+    const repo = await checkout();
+    const from = `${repo}-from`;
+    const to = `${repo}-to`;
+    const sentinel = `${repo}-sentinel`;
+    git(repo, ['worktree', 'add', '-q', from, '-b', 'guarded']);
+    const admin = resolve(
+      from,
+      readFileSync(join(from, '.git'), 'utf8').slice('gitdir: '.length).trim(),
+    );
+    await writeFile(sentinel, 'sentinel\n');
+    // Once Git has started, the hook renames the checkout and turns the backlink into a symlink to the sentinel.
+    const hook = join(repo, '.git', 'planting-fsmonitor');
+    await writeFile(
+      hook,
+      `#!/bin/sh\n[ -d ${JSON.stringify(from)} ] && /bin/mv ${JSON.stringify(from)} ${JSON.stringify(to)} && /bin/ln -sf ${JSON.stringify(sentinel)} ${JSON.stringify(join(admin, 'gitdir'))}\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    git(repo, ['config', 'core.fsmonitor', hook]);
+    try {
+      await expect(moveWorktree(repo, from, to)).resolves.toBeUndefined();
+      expect(await readFile(sentinel, 'utf8')).toBe('sentinel\n');
+      expect(registeredAt(to)).toBe(true);
+      // No temp from the link-file rewrite is left to show up in the checkout or the admin entry.
+      expect(
+        [...readdirSync(to), ...readdirSync(admin)].filter((name) =>
+          name.includes('.canopy-'),
+        ),
+      ).toEqual([]);
+    } finally {
+      for (const path of [to, from, sentinel, repo])
+        await rm(path, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('refuses a failed move whose renamed checkout names another worktree, repairing nothing', async () => {
+    const repo = await checkout();
+    const from = `${repo}-from`;
+    const to = `${repo}-to`;
+    const other = `${repo}-other`;
+    git(repo, ['worktree', 'add', '-q', from, '-b', 'moving']);
+    git(repo, ['worktree', 'add', '-q', other, '-b', 'other']);
+    await writeFile(join(from, 'uncommitted.txt'), 'keep\n');
+    // The hook renames the checkout and points it at the other worktree's entry, then Git fails.
+    const hook = join(repo, '.git', 'swapping-fsmonitor');
+    await writeFile(
+      hook,
+      `#!/bin/sh\n[ -d ${JSON.stringify(from)} ] && /bin/mv ${JSON.stringify(from)} ${JSON.stringify(to)} && /bin/cp ${JSON.stringify(join(other, '.git'))} ${JSON.stringify(join(to, '.git'))}\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    git(repo, ['config', 'core.fsmonitor', hook]);
+    try {
+      await expect(moveWorktree(repo, from, to)).rejects.toThrow();
+      // Nothing was deleted or relinked: the other worktree is still registered where it is.
+      expect(await readFile(join(to, 'uncommitted.txt'), 'utf8')).toBe(
+        'keep\n',
+      );
+      expect(registeredAt(other)).toBe(true);
+    } finally {
+      for (const path of [to, from, other, repo])
+        await rm(path, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("relinks only the moved checkout: another repository's checkout at a stale registration's path is untouched", async () => {
+    const repo = await checkout();
+    const other = await checkout();
+    const from = `${repo}-from`;
+    const to = `${repo}-to`;
+    const shared = `${repo}-shared`;
+    git(repo, ['worktree', 'add', '-q', from, '-b', 'moving']);
+    // A registration of this repository whose folder is gone, now holding the other repository's checkout.
+    git(repo, ['worktree', 'add', '-q', shared, '-b', 'stale']);
+    await rm(shared, { recursive: true, force: true });
+    git(other, ['worktree', 'add', '-q', shared, '-b', 'theirs']);
+    const theirs = readFileSync(join(shared, '.git'));
+    await writeFile(join(from, 'uncommitted.txt'), 'keep\n');
+    // The hook renames the checkout first, so Git fails with both links stale and the recovery relinks them.
+    const hook = join(repo, '.git', 'renaming-fsmonitor');
+    await writeFile(
+      hook,
+      `#!/bin/sh\n[ -d ${JSON.stringify(from)} ] && /bin/mv ${JSON.stringify(from)} ${JSON.stringify(to)}\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    git(repo, ['config', 'core.fsmonitor', hook]);
+    try {
+      await expect(moveWorktree(repo, from, to)).resolves.toBeUndefined();
+      expect(registeredAt(to)).toBe(true);
+      expect(readFileSync(join(shared, '.git'))).toEqual(theirs);
+      expect(registeredAt(shared)).toBe(true);
+    } finally {
+      for (const path of [to, from, shared, other, repo])
+        await rm(path, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('never adopts a destination that existed before the move, even one naming the moved entry', async () => {
+    const repo = await checkout();
+    const from = `${repo}-from`;
+    const to = `${repo}-to`;
+    const elsewhere = `${repo}-elsewhere`;
+    git(repo, ['worktree', 'add', '-q', from, '-b', 'copied']);
+    await writeFile(join(from, 'uncommitted.txt'), 'keep\n');
+    // A copy already at the destination names the same admin entry; Git would move into it, as to/<name>.
+    childProcess.execFileSync('/bin/cp', ['-R', from, to]);
+    // The hook takes the real checkout elsewhere, so Git fails with the old path gone.
+    const hook = join(repo, '.git', 'removing-fsmonitor');
+    await writeFile(
+      hook,
+      `#!/bin/sh\n[ -d ${JSON.stringify(from)} ] && /bin/mv ${JSON.stringify(from)} ${JSON.stringify(elsewhere)}\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    git(repo, ['config', 'core.fsmonitor', hook]);
+    try {
+      await expect(moveWorktree(repo, from, to)).rejects.toThrow();
+      // Not adopted, not relinked: Git's entry still names the old path.
+      expect(registeredAt(to)).toBe(false);
+      expect(await readFile(join(elsewhere, 'uncommitted.txt'), 'utf8')).toBe(
+        'keep\n',
+      );
+    } finally {
+      for (const path of [to, from, elsewhere, repo])
+        await rm(path, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  /** Opens a FIFO for writing and closes it, so a reader blocked on it gets EOF. */
+  const unblockFifo = (path: string): void => {
+    try {
+      closeSync(openSync(path, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK));
+    } catch {
+      /* No reader is waiting. */
+    }
+  };
+
+  it.each([
+    ['missing', (): void => undefined],
+    [
+      'a file that is not a gitdir pointer',
+      (dotGit: string): void => writeFileSync(dotGit, 'not a pointer\n'),
+    ],
+    [
+      'a FIFO',
+      (dotGit: string): void => {
+        childProcess.execFileSync('mkfifo', [dotGit]);
+      },
+    ],
+  ])(
+    'refuses a move whose .git is %s before Git runs: it never adopts or hangs, and moves nothing',
+    async (_label, makeDotGit) => {
+      const repo = await checkout();
+      const from = `${repo}-not-a-checkout`;
+      const to = `${repo}-to`;
+      await mkdir(from);
+      makeDotGit(join(from, '.git'));
+      const moving = moveWorktree(repo, from, to);
+      moving.catch(() => undefined);
+      try {
+        // A FIFO with no writer must not block the pointer read.
+        expect(await settlesWithin(moving, 5_000)).toBe(true);
+        await expect(moving).rejects.toThrow('.git pointer could not be read');
+        expect(existsSync(from)).toBe(true);
+        expect(existsSync(to)).toBe(false);
+      } finally {
+        unblockFifo(join(from, '.git'));
+        await moving.catch(() => undefined);
+        for (const path of [to, from, repo])
+          await rm(path, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
+
+  it('settles a removal whose .git is not a readable pointer file (a FIFO) long before its deadline: it never hangs', async () => {
+    const repo = await checkout();
+    const checkoutPath = `${repo}-fifo`;
+    await mkdir(checkoutPath);
+    const dotGit = join(checkoutPath, '.git');
+    childProcess.execFileSync('mkfifo', [dotGit]);
+    const removing = removeWorktree(repo, checkoutPath);
+    removing.catch(() => undefined);
+    try {
+      // The pointer read runs before Git's deadline starts, so a FIFO with no writer must not block it.
+      expect(await settlesWithin(removing, 10_000)).toBe(true);
+      await expect(removing).rejects.toThrow();
+      expect(existsSync(checkoutPath)).toBe(true);
+    } finally {
+      unblockFifo(dotGit);
+      await removing.catch(() => undefined);
+      for (const path of [checkoutPath, repo])
+        await rm(path, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it('keeps reporting a timed-out removal whose admin entry Git could not delete', async () => {
+    const repo = await checkout();
+    // A newline, so the newline-split `worktree list` parse would miss the leftover registration.
+    const checkoutPath = `${repo}-removed\nnewline`;
+    git(repo, ['worktree', 'add', '-q', checkoutPath, '-b', 'stuck']);
+    const admin = resolve(
+      checkoutPath,
+      readFileSync(join(checkoutPath, '.git'), 'utf8')
+        .slice('gitdir: '.length)
+        .trim(),
+    );
+    // Git deletes the checkout, then fails on the read-only admin entry, so the worktree stays registered.
+    chmodSync(admin, 0o555);
+    const walk = holdWalkAfterTimer(getWorktreeDeleteTimeoutMs(), 0);
+    const removing = removeWorktree(repo, checkoutPath);
+    removing.catch(() => undefined);
+    try {
+      await waitUntil(() => !existsSync(checkoutPath), 15_000);
+      // Git deleted the checkout, so only the admin-entry check keeps this removal reported as failed.
+      expect(existsSync(checkoutPath)).toBe(false);
+      await delay(1_000);
+      expect(walk.held()).toBe(true);
+      walk.release();
+      await expect(removing).rejects.toMatchObject({ killed: true });
+      expect(existsSync(admin)).toBe(true);
+      expect(
+        git(repo, ['worktree', 'list', '--porcelain', '-z'])
+          .split('\0')
+          .some((field) => field.endsWith('-removed\nnewline')),
+      ).toBe(true);
+    } finally {
+      walk.release();
+      await removing.catch(() => undefined);
+      chmodSync(admin, 0o755);
+      for (const path of [checkoutPath, repo])
+        await rm(path, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
+
+describe('activity:file-diff', () => {
+  // A remote controller never gets a git-ignored file (CAN-8685); this
+  // computer's own windows still do.
+  it('refuses a git-ignored file to a remote caller only', async () => {
+    const worktree = fixture.worktreePath(SINGLE_WS);
+    const exclude = resolve(
+      worktree,
+      git(worktree, ['rev-parse', '--git-path', 'info/exclude']),
+    );
+    const excluded = await readFile(exclude, 'utf8').catch(() => '');
+    // `.env` is ignored, `.env/` (the folder form) is not: a check of the
+    // raw `.env/` would see the folder rule while the reader opens the file.
+    await writeFile(exclude, `${excluded}\n/.env\n!/.env/\n`);
+    await writeFile(join(worktree, '.env'), 'API_KEY=local-only\n');
+    const request = {
+      projectId: SINGLE_WS,
+      worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+      filePath: '.env',
+      source: 'uncommitted',
+    };
+    try {
+      expect(await fileDiff(request)).toMatchObject({
+        result: { newValue: 'API_KEY=local-only\n' },
+      });
+      expect(
+        await ipc(IPC_CHANNELS.activityFileDiff, request, remoteEvent),
+      ).toMatchObject({
+        error: { message: 'This file is not shown remotely' },
+      });
+      // An untracked ignored file isn't one Changed Files lists, so the
+      // listed-path gate (CAN-8720) refuses it first; the ignore check
+      // itself still withholds it.
+      expect(await workingTreeIgnoreState(worktree, '.env')).toBe('withheld');
+      // Other spellings the reader opens as `.env` are refused too, so the
+      // check and the reader can't normalize differently (review 2).
+      for (const filePath of [
+        '.env/',
+        './.env',
+        // Spellings Git and the reader resolve differently (review 3).
+        '.env/.',
+        '.env/./',
+        './.env/.',
+        ...(process.platform === 'win32' ? ['.env\\'] : []),
+      ])
+        expect(
+          await ipc(
+            IPC_CHANNELS.activityFileDiff,
+            { ...request, filePath },
+            remoteEvent,
+          ),
+        ).toMatchObject({
+          error: { message: 'This file is not shown remotely' },
+        });
+      // On POSIX `.env\` names another, absent file, which isn't listed.
+      if (process.platform !== 'win32')
+        expect(
+          await ipc(
+            IPC_CHANNELS.activityFileDiff,
+            { ...request, filePath: '.env\\' },
+            remoteEvent,
+          ),
+        ).toMatchObject({
+          error: { message: 'This file is not shown remotely' },
+        });
+      // The listed-path gate's refusal reaches the remote caller as
+      // input.not_accepted; the ignored-file code is pinned below, where
+      // the ignore check fires (CAN-8746 tracks this one's copy).
+      const handler = mockHandlers.get(IPC_CHANNELS.activityFileDiff);
+      if (!handler) throw new Error('activity:file-diff was not registered');
+      const thrown: unknown = await Promise.resolve()
+        .then(() => handler(remoteEvent, request))
+        .then(
+          () => undefined,
+          (refused: unknown) => refused,
+        );
+      const converted: unknown = JSON.parse(
+        toIpcRejection(IPC_CHANNELS.activityFileDiff, thrown).message,
+      );
+      expect(converted).toHaveProperty('appError.code', 'input.not_accepted');
+      // A committed diff of it is refused too: it isn't in the committed
+      // change set (CAN-7777), though it would read only Git's history.
+      expect(
+        await ipc(
+          IPC_CHANNELS.activityFileDiff,
+          { ...request, source: 'committed' },
+          remoteEvent,
+        ),
+      ).toMatchObject({
+        error: { message: 'This file is not shown remotely' },
+      });
+      // A file Git doesn't ignore still reads remotely.
+      expect(
+        await ipc(
+          IPC_CHANNELS.activityFileDiff,
+          { ...request, filePath: 'untracked.txt' },
+          remoteEvent,
+        ),
+      ).toEqual(await fileDiff({ ...request, filePath: 'untracked.txt' }));
+      // So does a canonical nested path: the rule doesn't over-refuse
+      // (review 3).
+      await mkdir(join(worktree, 'nested', 'src'), { recursive: true });
+      await writeFile(join(worktree, 'nested', 'src', 'a.ts'), 'export {};\n');
+      const nested = { ...request, filePath: 'nested/src/a.ts' };
+      expect(
+        await ipc(IPC_CHANNELS.activityFileDiff, nested, remoteEvent),
+      ).toEqual(await fileDiff(nested));
+      expect(await fileDiff(nested)).toMatchObject({
+        result: { newValue: 'export {};\n' },
+      });
+      // A listed path whose working-tree file is untracked and ignored is
+      // refused by the ignore check, past the listed-path gate: a staged
+      // deletion recreated in place, and a committed file removed from the
+      // index with an ignore rule (CAN-8685 after CAN-8720). CAN-9488:
+      // strengthened (R1), from the deleted source's 'reads remotely what
+      // the ignore check must not refuse'.
+      await writeFile(join(worktree, 'keep.txt'), 'API_KEY=recreated\n');
+      await writeFile(exclude, `${excluded}\n/keep.txt\n/edit.txt\n`);
+      git(worktree, ['rm', '--cached', '-q', 'edit.txt']);
+      const recreated = { ...request, filePath: 'keep.txt' };
+      const unindexed = { ...request, filePath: 'edit.txt' };
+      expect({
+        recreated: await ipc(
+          IPC_CHANNELS.activityFileDiff,
+          recreated,
+          remoteEvent,
+        ),
+        unindexed: await ipc(
+          IPC_CHANNELS.activityFileDiff,
+          unindexed,
+          remoteEvent,
+        ),
+      }).toMatchObject({
+        recreated: {
+          error: { message: 'Ignored files are not shown remotely' },
+        },
+        unindexed: {
+          error: { message: 'Ignored files are not shown remotely' },
+        },
+      });
+      // That refusal reaches the remote caller, after the IPC conversion, as
+      // its own code with fixed copy.
+      const ignored: unknown = await Promise.resolve()
+        .then(() => handler(remoteEvent, unindexed))
+        .then(
+          () => undefined,
+          (refused: unknown) => refused,
+        );
+      const ignoredConverted: unknown = JSON.parse(
+        toIpcRejection(IPC_CHANNELS.activityFileDiff, ignored).message,
+      );
+      expect(ignoredConverted).toHaveProperty(
+        'appError.code',
+        'input.remote_ignored_file_refused',
+      );
+      expect(ignoredConverted).toHaveProperty(
+        'appError.copy.title',
+        "This file isn't shown on another computer.",
+      );
+    } finally {
+      await rm(join(worktree, '.env'), { force: true });
+      await rm(join(worktree, 'nested'), { recursive: true, force: true });
+      await rm(join(worktree, 'keep.txt'), { force: true });
+      git(worktree, ['reset', '-q', '--', 'edit.txt']);
+      await writeFile(exclude, excluded);
+    }
+  });
+
+  // Glob characters in a name must not match another, tracked file in the
+  // ignore check (review 4).
+  it('refuses an ignored file whose name holds glob characters matching a tracked file', async () => {
+    const worktree = fixture.worktreePath(SINGLE_WS);
+    const exclude = resolve(
+      worktree,
+      git(worktree, ['rev-parse', '--git-path', 'info/exclude']),
+    );
+    const excluded = await readFile(exclude, 'utf8').catch(() => '');
+    await writeFile(exclude, `${excluded}\n/secret\\[1\\].env\n`);
+    await writeFile(join(worktree, 'secret1.env'), 'tracked\n');
+    git(worktree, ['add', 'secret1.env']);
+    await writeFile(join(worktree, 'secret[1].env'), 'API_KEY=glob\n');
+    await mkdir(join(worktree, 'app', '[id]'), { recursive: true });
+    await writeFile(join(worktree, 'app', '[id]', 'page.tsx'), 'page\n');
+    const request = {
+      projectId: SINGLE_WS,
+      worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+      filePath: 'secret[1].env',
+      source: 'uncommitted',
+    };
+    const head = git(worktree, ['rev-parse', 'HEAD']);
+    let committed = false;
+    try {
+      expect(
+        await ipc(IPC_CHANNELS.activityFileDiff, request, remoteEvent),
+      ).toMatchObject({
+        error: { message: 'This file is not shown remotely' },
+      });
+      expect(await workingTreeIgnoreState(worktree, 'secret[1].env')).toBe(
+        'withheld',
+      );
+      // A name with brackets that Git doesn't ignore still diffs remotely.
+      const page = { ...request, filePath: 'app/[id]/page.tsx' };
+      expect(
+        await ipc(IPC_CHANNELS.activityFileDiff, page, remoteEvent),
+      ).toEqual(await fileDiff(page));
+      expect(await fileDiff(page)).toMatchObject({
+        result: { newValue: 'page\n' },
+      });
+      // CAN-9488: strengthened (R2). Listed, the bracketed name reaches the
+      // ignore check past the listed-path gate, as the plain name does: a
+      // committed file removed from the index under a rule for its literal
+      // name, with the tracked secret1.env beside it.
+      const literal = (...args: string[]): string =>
+        git(worktree, ['--literal-pathspecs', ...args]);
+      // Not secret1.env's text, or Git pairs the two as a rename and lists
+      // only secret1.env.
+      await writeFile(join(worktree, 'secret[1].env'), 'bracketed\n');
+      literal('add', '-f', '--', 'secret[1].env');
+      literal(
+        'commit',
+        '-q',
+        '-m',
+        'bracketed',
+        '--only',
+        '--',
+        'secret[1].env',
+      );
+      committed = true;
+      literal('rm', '--cached', '-q', '--', 'secret[1].env');
+      await writeFile(join(worktree, 'secret[1].env'), 'API_KEY=glob\n');
+      expect(
+        await ipc(IPC_CHANNELS.activityFileDiff, request, remoteEvent),
+      ).toMatchObject({
+        error: { message: 'Ignored files are not shown remotely' },
+      });
+      const handler = mockHandlers.get(IPC_CHANNELS.activityFileDiff);
+      if (!handler) throw new Error('activity:file-diff was not registered');
+      const ignored: unknown = await Promise.resolve()
+        .then(() => handler(remoteEvent, request))
+        .then(
+          () => undefined,
+          (refused: unknown) => refused,
+        );
+      expect(
+        JSON.parse(
+          toIpcRejection(IPC_CHANNELS.activityFileDiff, ignored).message,
+        ),
+      ).toHaveProperty('appError.code', 'input.remote_ignored_file_refused');
+    } finally {
+      if (committed) git(worktree, ['reset', '-q', '--soft', head]);
+      git(worktree, ['rm', '--cached', '-q', 'secret1.env']);
+      await rm(join(worktree, 'secret1.env'), { force: true });
+      await rm(join(worktree, 'secret[1].env'), { force: true });
+      await rm(join(worktree, 'app'), { recursive: true, force: true });
+      await writeFile(exclude, excluded);
+    }
+  });
+});
+
+// Revision 2 and a recorded base are the web core's (CAN-6093): the desktop
+// dispatcher advertises no schema revision and records no base, so it refuses
+// both before reading anything; the daemon serves the same handler.
+it('refuses worker.git.diff.get revision 2 and an omitted base as capability_unavailable', async () => {
+  const runtime = createDesktopRuntime();
+  const caller = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'electron-web-contents:1',
+    authorityId: 'local-desktop',
+    interfaceKind: 'desktop',
+    grants: ['worker.git.read'],
+  } as const;
+  const diff = (extra: Record<string, unknown>): Promise<unknown> =>
+    runtime.query(
+      'worker.git.diff.get',
+      {
+        scope: {
+          workspaceId: SINGLE_WS,
+          worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+        },
+        repoId: WORKSPACE_ROOT_REPO_ID,
+        head: 'WORKTREE',
+        ...extra,
+      },
+      { caller: { ...caller, grants: [...caller.grants] } },
+    );
+  try {
+    expect(await diff({ base: 'HEAD' })).toMatchObject({ truncated: false });
+    await expect(diff({ base: 'HEAD', revision: 2 })).rejects.toMatchObject({
+      payload: {
+        kind: 'capability_unavailable',
+        details: { unsupported: ['revision'], reason: 'unserved' },
+      },
+    });
+    await expect(diff({})).rejects.toMatchObject({
+      payload: { kind: 'capability_unavailable' },
+    });
+  } finally {
+    await runtime.shutdown();
+  }
+});
+
+// CAN-4729: on macOS and Linux the lists come from the bundled daemon's
+// revision-3 reads over its socket, rebuilt in main exactly as from main's own
+// reads. Every routed case must ask the daemon, so equality is not in-process
+// twice; every unadmitted case must not.
+(POSIX ? describe : describe.skip)(
+  'activity:changed-files through the bundled daemon (CAN-4729)',
+  () => {
+    let daemon: RunningCanopyDaemon | undefined;
+    let client: ElectronDaemonClient | undefined;
+    let routed: ReturnType<typeof registerActivityGoldenHandlers> | undefined;
+    let authority = '';
+    const lifetime = createElectronDaemonCallerLifetime();
+    const record = jest.fn();
+    const noteFallback = jest.fn();
+    let inProcess: (request: unknown) => Promise<Outcome>;
+    const event = { sender: new FakeSender(1) };
+    /**
+     * Daemon diff and merge-base reads of one member repository, whose id the
+     * diff read sends beside its scope and the merge-base read inside it.
+     * CAN-9488: strengthened (R3).
+     */
+    const memberReads = (spy: jest.SpyInstance, repoId: string): number =>
+      spy.mock.calls.filter(
+        ([name, params]: unknown[]) =>
+          (name === 'worker.git.diff.get' ||
+            name === 'worker.git.mergeBase.get') &&
+          [params, Reflect.get(Object(params), 'scope')].some(
+            (holder) => Reflect.get(Object(holder), 'repoId') === repoId,
+          ),
+      ).length;
+    const connected = (): ElectronDaemonClient => {
+      if (!client) throw new Error('The daemon did not start.');
+      return client;
+    };
+    const host: DesktopDaemonGitRouteHost = {
+      hostContext: (): Promise<{ authorityId: string }> =>
+        Promise.resolve({ authorityId: authority }),
+      connections: () => ({
+        get: (): Promise<{ client: ElectronDaemonClient }> =>
+          Promise.resolve({ client: connected() }),
+      }),
+      reachability: { isLatched: (): boolean => false, noteFallback },
+      lifetime,
+      record,
+    };
+    // Production's route (electron-daemon-git-access.ts) over the test daemon.
+    const routeFor = (): DaemonGitRoute => createDesktopDaemonGitRoute(host);
+    // The production inputs on win32, which the host platform cannot select.
+    const windowsRoute = (): DaemonGitRoute =>
+      createReachableDaemonGitRoute({
+        inputs: {
+          hostContext: host.hostContext,
+          connections: host.connections,
+          repositoryPath: resolveRepository,
+        },
+        reachability: host.reachability,
+        createRoute: (inputs) =>
+          createDaemonGitRoute({
+            lifetime,
+            platform: 'win32',
+            workspaceType: getWorkspaceType,
+            resolveWorktreeTargetIds,
+            diffScopeAdmitted,
+            ...inputs,
+          }),
+        record,
+        appVersion: undefined,
+      });
+
+    beforeAll(async () => {
+      const plain = mockHandlers.get(IPC_CHANNELS.activityChangedFiles);
+      if (!plain) throw new Error('activity:changed-files was not registered');
+      inProcess = async (request): Promise<Outcome> => {
+        try {
+          return { result: await plain(localEvent, request) };
+        } catch (error) {
+          return { error: describeError(error, fixture.scrub) };
+        }
+      };
+      // The daemon publishes its runtime files only under a private root.
+      chmodSync(fixture.dataDir, 0o700);
+      daemon = await startCanopyDaemon({
+        dataRoot: fixture.dataDir,
+        runtimeMode: 'dev',
+        buildVersion: 'test',
+        brandId: 'canopy',
+        secureDataRoot: join(fixture.dir, 'secure'),
+        coworkManagedDirName: '.canopy',
+        // Main's own PATH, so both read with the same Git.
+        environment: {
+          HOME: fixture.dir,
+          TMPDIR: tmpdir(),
+          PATH: process.env.PATH ?? '/usr/bin:/bin',
+        },
+      });
+      const { descriptor } = daemon;
+      client = await connectCanopyClient({
+        endpoint: {
+          kind: 'socket',
+          path: descriptor.endpoint.path,
+          auth: {
+            secret: readFileSync(descriptor.tokenRef, 'utf8'),
+            dataRootHash: createHash('sha256')
+              .update(fixture.dataDir)
+              .digest('hex'),
+          },
+        },
+        clientName: 'activity-changed-files',
+        clientVersion: '0',
+        definitions: ELECTRON_DAEMON_DEFINITIONS,
+      });
+      await client.instruction('core.client.lease.acquire', {
+        clientInstanceId: 'activity-changed-files',
+        interfaceKind: 'desktop',
+        label: 'Changed files',
+        interactive: true,
+        foreground: true,
+        renewalIntervalMs: 15_000,
+        _meta: { idempotencyKey: 'activity-changed-files-lease' },
+      });
+      ({ authorityId: authority } = await deriveLocalAuthorityIdentity(
+        { brandId: 'canopy', dataRoot: fixture.dataDir },
+        hostLocalAuthorityObservation(),
+      ));
+      routed = registerActivityGoldenHandlers(routeFor());
+    }, 60_000);
+
+    afterAll(async () => {
+      lifetime.disposeAll();
+      await routed?.shutdown();
+      await client?.close();
+      await daemon?.stop('test');
+    });
+
+    // Golden 3: what the daemon would not resolve to main's checkout, and
+    // what the guard keeps in process, answers as in process with no call.
+    it('keeps unadmitted lists in process, with no daemon call', async () => {
+      const single = {
+        projectId: SINGLE_WS,
+        worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+      };
+      // `name` is a record file under the data root's `workspaces/`.
+      const rewrite =
+        (
+          name: string,
+          edit: (document: Record<string, unknown>) => unknown,
+        ): (() => Promise<() => Promise<void>>) =>
+        async () => {
+          const path = join(fixture.dataDir, 'workspaces', name);
+          const before = await readFile(path, 'utf8');
+          const document: unknown = JSON.parse(before);
+          if (typeof document !== 'object' || document === null)
+            throw new Error(`${name} is not an object`);
+          await writeFile(path, JSON.stringify(edit({ ...document })));
+          return () => writeFile(path, before);
+        };
+      const types = new Map(
+        listRegisteredWorkspaceIds().flatMap(
+          (id): [string, WorkspaceType][] => {
+            const type = getWorkspaceType(id);
+            return type === null ? [] : [[id, type]];
+          },
+        ),
+      );
+      // CAN-9488: strengthened (R1). Each borrowed scope reads a real
+      // checkout with a known change, so the in-process answer isn't empty.
+      const coworkHome = async (): Promise<() => Promise<void>> => {
+        const home = getCoworkWorkspaceRootDir(SINGLE_WS);
+        expect(existsSync(home)).toBe(false);
+        await mkdir(home, { recursive: true });
+        git(home, ['init', '-q', '-b', 'main']);
+        git(home, [
+          ...['-c', 'user.name=Golden', '-c', 'user.email=golden@example.com'],
+          ...['commit', '-q', '--allow-empty', '-m', 'home'],
+        ]);
+        await writeFile(join(home, 'cowork.txt'), 'cowork\n');
+        registerWorkspaceTypes(new Map([...types, [SINGLE_WS, 'cowork']]));
+        return async () => {
+          registerWorkspaceTypes(types);
+          await rm(home, { recursive: true, force: true });
+        };
+      };
+      const reviewKey = buildCodeReviewScopeKey(
+        single.projectId,
+        single.worktreeId,
+      );
+      const reviewTarget = async (): Promise<() => Promise<void>> => {
+        const registry = getCodeReviewRegistryFilePath();
+        const before = await readFile(registry, 'utf8').catch(() => null);
+        await registerCodeReviewTarget(reviewKey, single);
+        return () =>
+          before === null
+            ? rm(registry, { force: true })
+            : writeFile(registry, before);
+      };
+      // The optional fourth entry: the one member that must stay in process;
+      // the fifth: a path the in-process answer must list.
+      const cases: ReadonlyArray<
+        readonly [
+          string,
+          unknown,
+          () => Promise<() => Promise<void>>,
+          string?,
+          string?,
+        ]
+      > = [
+        [
+          'a worktree listed twice',
+          single,
+          rewrite(`${SINGLE_WS}/worktrees.json`, (list) => ({
+            ...list,
+            worktrees: [list.worktrees, list.worktrees].flat(),
+          })),
+        ],
+        [
+          'a workspace indexed twice',
+          single,
+          rewrite('index.json', (index) => ({
+            ...index,
+            workspaces: [
+              index.workspaces,
+              (Array.isArray(index.workspaces) ? index.workspaces : []).filter(
+                (entry: unknown) =>
+                  typeof entry === 'object' &&
+                  entry !== null &&
+                  Reflect.get(entry, 'id') === SINGLE_WS,
+              ),
+            ].flat(),
+          })),
+        ],
+        [
+          'a manifest the daemon refuses',
+          single,
+          rewrite(`${SINGLE_WS}/workspace.json`, (manifest) => ({
+            ...manifest,
+            authorityId: 'another-authority',
+          })),
+        ],
+        [
+          // Listed like `repos/notes`; the daemon's id rule refuses the name.
+          'a member directory the daemon refuses',
+          { projectId: MULTI_WS, worktreeId: diffGoldenWorktreeUuid(MULTI_WS) },
+          async () => {
+            const member = join(
+              fixture.worktreePath(MULTI_WS),
+              'repos',
+              'tools_v2',
+            );
+            await mkdir(member);
+            await writeFile(join(member, 'tool.txt'), 'tool\n');
+            return () => rm(member, { recursive: true, force: true });
+          },
+          'tools_v2',
+        ],
+        ['a cowork workspace', single, coworkHome, undefined, 'cowork.txt'],
+        [
+          'the standalone chat',
+          { projectId: STANDALONE_CHAT_PROJECT_ID, worktreeId: SINGLE_WS },
+          coworkHome,
+          undefined,
+          'cowork.txt',
+        ],
+        [
+          'an app-managed scope',
+          { projectId: CODE_REVIEW_CHAT_PROJECT_ID, worktreeId: reviewKey },
+          reviewTarget,
+          undefined,
+          'uncommitted-edit.txt',
+        ],
+      ];
+      const asked = jest.spyOn(connected(), 'query');
+      try {
+        for (const [label, request, setup, member, listed] of cases) {
+          const restore = await setup();
+          try {
+            asked.mockClear();
+            const expected = await inProcess(request);
+            if (listed !== undefined)
+              expect([label, JSON.stringify(expected)]).toEqual([
+                label,
+                expect.stringContaining(`"${listed}"`),
+              ]);
+            expect([label, await changedFiles(request, event)]).toEqual([
+              label,
+              expected,
+            ]);
+            // CAN-9488: strengthened (R3). A wholly excluded scope asks the
+            // daemon nothing at all, merge-base included; an excluded member
+            // gets no diff or merge-base read of its own.
+            expect([
+              label,
+              member === undefined
+                ? asked.mock.calls.length
+                : memberReads(asked, member),
+            ]).toEqual([label, 0]);
+          } finally {
+            await restore();
+          }
+        }
+        // Windows keeps the in-process read until CAN-4732.
+        asked.mockClear();
+        const windows = registerActivityGoldenHandlers(windowsRoute());
+        try {
+          expect(await changedFiles(single, event)).toEqual(
+            await inProcess(single),
+          );
+          expect(asked).not.toHaveBeenCalled();
+        } finally {
+          await windows.shutdown();
+        }
+      } finally {
+        asked.mockRestore();
+      }
+    });
+
+    // App and daemon both report CANOPY_VERSION, else the root version
+    // (CAN-4729). A daemon stamped by the earlier root-only rule is another
+    // build, as an earlier release candidate's daemon is.
+    const parsedRoot: unknown = JSON.parse(
+      readFileSync(join(__dirname, '../../../../../package.json'), 'utf8'),
+    );
+    const rootVersion =
+      typeof parsedRoot === 'object' && parsedRoot !== null
+        ? String(Reflect.get(parsedRoot, 'version'))
+        : '';
+    /** Changed files from a daemon reporting `buildVersion` that refuses revision 3. */
+    const fromRefusingDaemon = async (
+      buildVersion: string,
+    ): Promise<{
+      outcome: Outcome;
+      /** The handler's own rejection, before the test's error summary. */
+      thrown: unknown;
+      queried: number;
+      /** Each diff read's parameters, as the route sent them. */
+      diffReads: unknown[];
+      recorded: unknown[][];
+    }> => {
+      // CAN-9488: strengthened (R3). Only the diff read is refused; any other
+      // read (merge-base) reaches the real test daemon, so it can't stand in
+      // for the diff read's refusal.
+      const query = jest.fn(
+        (name: unknown, ...rest: unknown[]): Promise<unknown> =>
+          name === 'worker.git.diff.get'
+            ? Promise.reject(
+                new CanopyOperationError({
+                  kind: 'invalid_argument',
+                  message: 'Refused.',
+                  retry: { kind: 'never' },
+                }),
+              )
+            : Promise.resolve<unknown>(
+                Reflect.apply(connected().query.bind(connected()), undefined, [
+                  name,
+                  ...rest,
+                ]),
+              ),
+      );
+      const attached = registerActivityGoldenHandlers(
+        createDesktopDaemonGitRoute({
+          ...host,
+          connections: () => ({
+            get: (): Promise<{ client: DaemonGitQueryClient }> =>
+              Promise.resolve({
+                client: {
+                  signal: new AbortController().signal,
+                  identity: {
+                    runtimeId: 'runtime',
+                    daemonEpoch: `epoch-${buildVersion}`,
+                    buildVersion,
+                  },
+                  query,
+                },
+              }),
+          }),
+        }),
+      );
+      record.mockClear();
+      try {
+        const handler = mockHandlers.get(IPC_CHANNELS.activityChangedFiles);
+        if (!handler)
+          throw new Error('activity:changed-files was not registered');
+        let thrown: unknown;
+        const outcome = await Promise.resolve()
+          .then(() =>
+            handler(event, {
+              projectId: SINGLE_WS,
+              worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+            }),
+          )
+          .then(
+            (result: unknown): Outcome => ({ result }),
+            (error: unknown): Outcome => {
+              thrown = error;
+              return { error: describeError(error, fixture.scrub) };
+            },
+          );
+        return {
+          outcome,
+          thrown,
+          queried: query.mock.calls.length,
+          diffReads: query.mock.calls.flatMap(([name, params]) =>
+            name === 'worker.git.diff.get' ? [params] : [],
+          ),
+          recorded: Array.from(record.mock.calls, (call: unknown[]) => [
+            ...call,
+          ]),
+        };
+      } finally {
+        await attached.shutdown();
+      }
+    };
+
+    it("keeps this build's daemon refusing the revision typed", async () => {
+      const { outcome, thrown, queried, diffReads, recorded } =
+        await fromRefusingDaemon(
+          getDesktopInstrumentationConfig().appVersion ?? '',
+        );
+      expect(outcome).toHaveProperty('error');
+      // CAN-9488: strengthened (R2, R3). The revision-3 diff read reached the
+      // daemon; a merge-base read alone does not count.
+      expect(diffReads).toContainEqual(
+        expect.objectContaining({
+          base: 'HEAD',
+          head: 'WORKTREE',
+          revision: 3,
+        }),
+      );
+      // CAN-9488: strengthened (R1). The daemon's typed refusal reaches the
+      // caller as is, not as a generic error.
+      expect(thrown).toMatchObject({
+        payload: { kind: 'invalid_argument', retry: { kind: 'never' } },
+      });
+      expect(queried).toBeGreaterThan(0);
+      expect(recorded).toContainEqual(['refused']);
+      expect(recorded).not.toContainEqual(['version_skew']);
+    });
+
+    it("lists in process when an earlier build's daemon refuses the revision", async () => {
+      expect(rootVersion).not.toBe(
+        getDesktopInstrumentationConfig().appVersion,
+      );
+      const request = {
+        projectId: SINGLE_WS,
+        worktreeId: diffGoldenWorktreeUuid(SINGLE_WS),
+      };
+      const expected = await inProcess(request);
+      const { outcome, queried, diffReads, recorded } =
+        await fromRefusingDaemon(rootVersion);
+      expect(outcome).toEqual(expected);
+      expect(queried).toBeGreaterThan(0);
+      // CAN-9488: strengthened (R2, R3). The fallback follows the revision-3
+      // diff read's own refusal, not a merge-base read's.
+      expect(diffReads).toContainEqual(
+        expect.objectContaining({
+          base: 'HEAD',
+          head: 'WORKTREE',
+          revision: 3,
+        }),
+      );
+      expect(recorded).toContainEqual(['version_skew']);
+    });
+  },
+);

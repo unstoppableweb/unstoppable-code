@@ -8,6 +8,9 @@ import { WORKER_GIT_GRANTS } from './git';
 
 // A single-use, host-staged binding, never a path or a workspace selector.
 const bindingId = z.string().uuid();
+/** The most paired turn start trees one turn ref may end (CAN-9223). */
+export const WORKER_GIT_TURN_REF_MAX_PAIR_START_TREES = 1_000;
+
 export const WorkerGitFileRevertParamsSchema = z.strictObject({
   bindingId,
   filePath: z.string(),
@@ -41,7 +44,10 @@ export const WorkerGitTurnRefPersistParamsSchema = z.strictObject({
   worktreeId: z.string(),
   treeSha: z.string(),
   /** Start trees of the captured turns this tree ends: a pair ref each (CAN-8806). */
-  pairStartTrees: z.array(z.string()).optional(),
+  pairStartTrees: z
+    .array(z.string())
+    .max(WORKER_GIT_TURN_REF_MAX_PAIR_START_TREES)
+    .optional(),
 });
 export type WorkerGitTurnRefPersistParams = z.output<
   typeof WorkerGitTurnRefPersistParamsSchema

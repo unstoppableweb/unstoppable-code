@@ -8,6 +8,7 @@ import { getRawOpenCodeModelId } from '@canopy/execution-engine/lib/opencode-mod
 import { clearPresentationTurn } from '../canopy-tools/presentation-state';
 import type { AgentInterfacePort } from './agent-interface-port';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
+import type { ChatSteeringCapabilities } from '@canopy/protocol/remote-control/shell';
 import type { ChildToolLiveness } from '@canopy/agent-transcript';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import {
@@ -96,6 +97,7 @@ import { getTelemetrySyncService } from '../services/telemetry-sync-service';
 import {
   isAiCreditsChosenOverAccountProxy,
   resolveAiCreditsRoutingActivation,
+  subscribeAiCreditsRoutingModeChanges,
 } from './ai-credits-routing';
 import {
   billedProviderFor,
@@ -319,6 +321,49 @@ export type SessionRecreateReason =
   | 'bot_instructions'
   | 'unspecified';
 
+/** What changed between a live session and the settings its next turn uses. */
+export interface SessionSteerSettingsCheck {
+  /** The session is still the chat's registered session. */
+  readonly current: boolean;
+  readonly recreateOnNextTurn: boolean;
+  readonly recreateReasons?: ReadonlySet<SessionRecreateReason>;
+  readonly authMatches: boolean;
+  readonly pluginsMatch: boolean;
+  readonly routingMatches: boolean;
+}
+
+/**
+ * A settings, sign-in or routing change may need a new process on the next
+ * ordinary turn, so the old turn never takes a steer. When that change is
+ * the only thing in the way, say so (CAN-7356); a Stop or a replaced session
+ * gives no reason.
+ */
+export function steerCapabilitiesForSessionSettings(
+  capabilities: ChatSteeringCapabilities,
+  check: SessionSteerSettingsCheck,
+): ChatSteeringCapabilities {
+  const recreateForSettings =
+    check.recreateOnNextTurn &&
+    (!check.recreateReasons?.size ||
+      [...check.recreateReasons].some((reason) => reason !== 'stop'));
+  const settingsChanged =
+    recreateForSettings ||
+    !check.authMatches ||
+    !check.pluginsMatch ||
+    !check.routingMatches;
+  if (check.current && !check.recreateOnNextTurn && !settingsChanged) {
+    return capabilities;
+  }
+  if (capabilities.steer && check.current && settingsChanged) {
+    return {
+      ...capabilities,
+      steer: false,
+      steerBlockedReason: 'settings_change',
+    };
+  }
+  return { ...capabilities, steer: false };
+}
+
 export type SessionTurnSettings = Pick<
   ChatSendMessageRequest,
   | 'model'
@@ -525,13 +570,18 @@ const chatSessionActivityListeners = new Set<ChatSessionActivityListener>();
 const liveBackgroundTasksListeners = new Set<LiveBackgroundTasksListener>();
 const SLOW_SESSION_PHASE_MS = 10_000;
 
-// Announce manager-owned identity, recreation, auth, and plugin revisions.
-// Routing-signature inputs have no change event, so those are not announced.
-subscribePluginDefaultsRevision(() => {
+function notifyAllSteeringEligibilityChanged(): void {
   for (const key of Array.from(sessions.keys())) {
     notifySteeringEligibilityChanged(key);
   }
-});
+}
+
+// Announce manager-owned identity, recreation, auth, plugin revisions and
+// the global AI Credits routing mode (CAN-7356). Each chat re-reads its own
+// routing signature, so only the affected ones change. Like the sessions
+// map, both subscriptions live as long as the process.
+subscribePluginDefaultsRevision(notifyAllSteeringEligibilityChanged);
+subscribeAiCreditsRoutingModeChanges(notifyAllSteeringEligibilityChanged);
 
 /**
  * Why chat session activity listeners were told (CAN-6970), with the counter
@@ -1428,22 +1478,33 @@ async function getOrCreateSessionImpl(
       > => {
         const capabilities = readSteeringCapabilities();
         const current = sessions.get(key);
-        // A settings/auth/routing change may require a new process on the next
-        // ordinary turn. Never bypass that boundary by steering the old one.
         // Withdrawal and Interrupt remain available for its already-owned input.
-        const compatible =
-          current?.session === session &&
-          !current.recreateOnNextTurn &&
-          current.authGeneration ===
-            getProviderSessionAuthGeneration(current.providerType) &&
-          current.pluginSelectionsSignature ===
-            pluginSelectionsSignature(effectiveOpts) &&
-          current.aiCreditsRoutingSignature ===
+        if (current?.session !== session) {
+          return steerCapabilitiesForSessionSettings(capabilities, {
+            current: false,
+            recreateOnNextTurn: false,
+            authMatches: true,
+            pluginsMatch: true,
+            routingMatches: true,
+          });
+        }
+        return steerCapabilitiesForSessionSettings(capabilities, {
+          current: true,
+          recreateOnNextTurn: current.recreateOnNextTurn,
+          recreateReasons: current.recreateReasons,
+          authMatches:
+            current.authGeneration ===
+            getProviderSessionAuthGeneration(current.providerType),
+          pluginsMatch:
+            current.pluginSelectionsSignature ===
+            pluginSelectionsSignature(effectiveOpts),
+          routingMatches:
+            current.aiCreditsRoutingSignature ===
             resolveSessionRoutingSignature(
               { ...effectiveOpts, model: current.model },
               current.providerType,
-            );
-        return { ...capabilities, steer: capabilities.steer && compatible };
+            ),
+        });
       };
     }
     notifySteeringEligibilityChanged(key);

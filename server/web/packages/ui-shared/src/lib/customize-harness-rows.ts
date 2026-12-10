@@ -61,16 +61,12 @@ function tooltip(
   return `${name}: not supported`;
 }
 
-function isOfficialCopy(alternative: UnifiedEntryAlternative): boolean {
-  return alternative.official === true;
-}
-
 /**
  * The rows for one plugin: its own harness rows, with a harness it can't
- * serve taken by a matching copy that can (an installed one first, then one
- * the item's one Add brings along), and, once this copy is added, a harness
- * it serves but isn't installed for taken by a matching copy that is
- * installed.
+ * serve taken by an installed copy the item's one Add linked to it, and, once
+ * this copy is added, a harness it serves but isn't installed for taken by
+ * such a copy too. Only saved links count (`addedWithItem`), and only an
+ * installed copy: one Add installs no copies (CAN-9832), so none is promised.
  *
  * `added` is false for a listing not added yet (Sergii's QA B): its Add
  * installs this listing, so another copy being installed never makes its
@@ -81,9 +77,8 @@ export function customizeHarnessRows(
   alternatives: readonly UnifiedEntryAlternative[] = [],
   added = true,
 ): CustomizeHarnessRow[] {
-  // Only a verified copy of the same integration (a provider's official
-  // listing or the same author, `addedWithItem`) serves a harness; a plugin
-  // that only shares the name stays under Other versions.
+  // Only a copy the item's Add linked to it (`addedWithItem`) serves a
+  // harness; any other copy stays under Other versions.
   const copies = alternatives.filter(
     (alternative) => alternative.addedWithItem === true,
   );
@@ -127,27 +122,13 @@ export function customizeHarnessRows(
           undefined,
         ),
       };
-    const serving = copies.flatMap((alternative) => {
-      const theirs = alternative.harnessRows?.find(
-        (candidate) => candidate.id === row.id,
-      );
-      // Only a copy known to serve it: unknown is not support. An unread
-      // listing's unknown harness fills only from an installed copy (spec
-      // 3b), never another uninstalled listing.
-      return theirs !== undefined &&
-        theirs.installation !== 'Not supported' &&
-        theirs.installation !== 'Unknown until added' &&
-        (row.installation !== 'Unknown until added' ||
-          theirs.installation === 'Installed')
-        ? [{ alternative, installed: theirs.installation === 'Installed' }]
-        : [];
-    });
-    // An installed copy first; then official listings first, as the desktop
-    // picks the copy its Add installs.
-    const best =
-      serving.find((candidate) => candidate.installed) ??
-      serving.find(({ alternative }) => isOfficialCopy(alternative)) ??
-      serving[0];
+    // Unknown is not support: only an installed copy whose own row says
+    // Installed serves it.
+    const best = copies.find(
+      (alternative) =>
+        alternative.harnessRows?.find((candidate) => candidate.id === row.id)
+          ?.installation === 'Installed',
+    );
     if (best === undefined)
       return {
         ...row,
@@ -158,14 +139,14 @@ export function customizeHarnessRows(
             ? `${row.name}: unknown until added`
             : tooltip(row.name, 'none', false, undefined),
       };
-    const copy = copyOf(best.alternative);
+    const copy = copyOf(best);
     return {
       id: row.id,
       name: row.name,
-      installation: best.installed ? 'Installed' : 'Not installed',
+      installation: 'Installed',
       support: 'copy',
       copy,
-      tooltip: tooltip(row.name, 'copy', best.installed, copy),
+      tooltip: tooltip(row.name, 'copy', true, copy),
     };
   });
 }

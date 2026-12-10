@@ -24,13 +24,13 @@ When a plan is right, you choose how it becomes code. The agent can build it in 
 
 ## Choose how to implement it
 
-- **Implement** has the agent build the plan in the worktree's chat. It suits smaller, contained changes.
+- **Implement Revision 1**, or the corresponding number, has the agent build that revision in the worktree's chat. If no revision number is known, the action reads **Implement**. It suits smaller, contained changes.
 - **Workflow** runs the plan through a workflow, a saved series of steps that runs as one job while you do other work. It suits bigger changes, and most plans you spent time on.
 - **Copy** copies the plan's Markdown, so you can hand it to another tool or keep it.
 
 ## Act from the chat
 
-When the agent finishes a plan, the composer asks **Implement this plan?**
+When the agent finishes a tracked plan, the composer names the revision, for example **Implement Revision 1?** If no revision number is known, it asks **Implement this plan?**
 
 1. Choose one:
    - **Yes, implement this plan** starts the work in this chat.
@@ -42,12 +42,14 @@ If you closed the prompt, select the **Plan ready** chip beside **+** to bring i
 
 ## Act from the plan
 
-1. Open the plan from the **Plans** card, or in its panel.
-2. Select **Execute**, then choose **Workflow** or **Implement**. To copy the plan, select **Copy** beside **Execute**.
+1. Open the plan from the **Plans** card, or in its panel. In the desktop plan panel, select **Latest** in the revision picker.
+2. Select **Execute**, then choose **Workflow** or the numbered Implement action. To copy the plan, select **Copy** beside **Execute**.
 
 **Workflow** opens the same **Run workflow** dialog. While the agent is revising the plan, **Execute** is turned off.
 
 While the plan is being implemented, and after it succeeds, **Open** takes the place of **Execute** and goes to the chat or run doing the work. To run the plan again, select the three-dot icon (**More actions**), then **Run again as workflow** or **Implement again in chat**. Both are turned off while the plan is being implemented.
+
+In the desktop plan panel, any numbered selection turns off both implementation actions and their retries, even if the number matches **Latest**. Switch back to **Latest** to use them when the plan is ready. **Open** still goes to the existing chat or run when available. Web Remote Control has separate Implement and **Workflow** buttons on the **Plans** card and no revision picker.
 
 ## Built-in workflows for plans
 

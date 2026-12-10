@@ -30,13 +30,17 @@ export {
   type SettingsNavGroup,
   type SettingsNavGroupId,
   type SettingsNavIcon,
+  type SettingsNavNoteAction,
   type SettingsNavRow,
 } from './settings-nav-model';
 export {
+  settingsRailFailure,
+  settingsRailFailureLabel,
   settingsRailGroups,
   settingsRailModel,
   settingsRailTarget,
   useSettingsRailTarget,
+  type SettingsRailFailure,
   type SettingsRailGroups,
   type SettingsRailModel,
   type SettingsRailTarget,

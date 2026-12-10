@@ -130,7 +130,9 @@ const SURFACE_BOUNDARY_CLASS: Readonly<Record<SurfaceBoundary, string>> = {
  * The corner of a {@link SurfaceLevel} box, in pixels: `none`, `8`, `12`
  * (the default), `16`, `20`, `24`, or `pill`. `drawer` is the composer drawer's
  * corner (`--radius-drawer`), for a box that holds drawer rows over a 4px
- * inset, so its corners nest around theirs. Regions are always square.
+ * inset, so its corners nest around theirs. `row` is a list row's corner
+ * (`--radius-row`), for a box drawn behind one row, such as a row lifted
+ * for a drag. Regions are always square.
  */
 export type SurfaceCorner =
   | 'none'
@@ -140,7 +142,8 @@ export type SurfaceCorner =
   | '20'
   | '24'
   | 'pill'
-  | 'drawer';
+  | 'drawer'
+  | 'row';
 
 /** A pane's height comes from its parent or the viewport, never a caller override. */
 export type SurfaceExtent =
@@ -308,6 +311,7 @@ export const SURFACE_CORNER_CLASS: Readonly<Record<SurfaceCorner, string>> = {
   '24': 'rounded-3xl',
   pill: 'rounded-full',
   drawer: 'rounded-drawer',
+  row: 'rounded-row',
 };
 
 /** The corner a level box takes when the caller names none. */
@@ -563,6 +567,20 @@ export function Surface({
 
 export type DividerOrientation = 'horizontal' | 'vertical';
 
+/**
+ * A divider's line color. `base` is the default boundary; `subtle` is the
+ * quietest line role, for dividers between rows inside a small card where
+ * the base line reads too heavy.
+ */
+export type DividerTone = 'base' | 'subtle';
+
+// `!`: the base line color is set by an unlayered `*` rule in
+// canopy-tokens-core.css, which beats any layered color utility.
+const DIVIDER_TONE_CLASS: Record<DividerTone, string> = {
+  base: '',
+  subtle: ' border-line-quaternary!',
+};
+
 const STATUS_ILLUSTRATION_CLASS = {
   confirmation: 'h-16 w-16',
   profile: 'h-12 w-12 fg-accent-strong',
@@ -603,6 +621,8 @@ export function StatusIllustration({
 export interface DividerProps {
   /** `horizontal` (a full-width line) by default. */
   readonly orientation?: DividerOrientation;
+  /** `base` by default. */
+  readonly tone?: DividerTone;
   /**
    * Placement only: inset (`mx-4`), flex participation. The line's weight
    * and color are the divider's own.
@@ -625,13 +645,15 @@ export interface DividerProps {
  */
 export function Divider({
   orientation = 'horizontal',
+  tone = 'base',
   className,
   ...rest
 }: DividerProps): JSX.Element {
-  const line =
+  const line = `${
     orientation === 'horizontal'
       ? 'h-0 shrink-0 border-t'
-      : 'w-0 shrink-0 self-stretch border-l';
+      : 'w-0 shrink-0 self-stretch border-l'
+  }${DIVIDER_TONE_CLASS[tone]}`;
   return (
     <div
       {...rest}

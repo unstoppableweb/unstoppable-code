@@ -2,6 +2,7 @@
 
 import type { JSX, MouseEvent } from 'react';
 import {
+  Button,
   Skeleton,
   sidebarNavIconClassName,
   sidebarNavItemClassName,
@@ -17,8 +18,14 @@ import {
 import {
   organizationNavGroups,
   type SettingsNavGroup,
+  type SettingsNavNoteAction,
   type SettingsNavRow,
 } from './settings-nav-model';
+
+const NOTE_ACTION_LABEL: Record<SettingsNavNoteAction, string> = {
+  retry: 'Try again',
+  signIn: 'Log in',
+};
 
 const ROW_CLASSNAME_SUFFIX = 'text-left pointer-coarse:min-h-11';
 
@@ -120,6 +127,11 @@ export interface SettingsNavGroupsProps {
    * uses `settings-nav-`.
    */
   readonly testIdPrefix: string;
+  /**
+   * What the host can do for a group's note (see `noteAction`). A note whose
+   * action the host leaves out shows its sentence alone.
+   */
+  readonly noteActions?: Partial<Record<SettingsNavNoteAction, () => void>>;
   /** The groups' rows are still loading: sample rows stand in for them. */
   readonly loading?: boolean;
   /**
@@ -168,6 +180,39 @@ function loadingSampleGroups(
   });
 }
 
+/** A group's muted line, with its way out beside it when the host has one. */
+function GroupNote({
+  group,
+  onAction,
+  testIdPrefix,
+}: {
+  readonly group: SettingsNavGroup<string>;
+  readonly onAction: (() => void) | undefined;
+  readonly testIdPrefix: string;
+}): JSX.Element {
+  return (
+    <p
+      className="px-2 pt-1 text-xs text-pretty fg-tertiary"
+      data-testid={`${testIdPrefix}group-${group.id}-note`}
+    >
+      {group.note}
+      {group.noteAction === undefined || onAction === undefined ? null : (
+        <>
+          {' '}
+          <Button
+            variant="link"
+            data-settings-control="link"
+            data-testid={`${testIdPrefix}group-${group.id}-note-action`}
+            onClick={onAction}
+          >
+            {NOTE_ACTION_LABEL[group.noteAction]}
+          </Button>
+        </>
+      )}
+    </p>
+  );
+}
+
 /**
  * Hosted settings rail groups: the account's pages or an organization's
  * (see `settingsRailGroups`). Hosts own the surrounding `SidebarPageNav`,
@@ -180,6 +225,7 @@ export function SettingsNavGroups({
   LinkComponent,
   onNavigate,
   testIdPrefix,
+  noteActions,
   loading = false,
   loadingOrganization = null,
 }: SettingsNavGroupsProps): JSX.Element {
@@ -214,9 +260,15 @@ export function SettingsNavGroups({
             />
           ))}
           {group.note === undefined ? null : (
-            <p className="px-2 pt-1 text-xs text-pretty fg-tertiary">
-              {group.note}
-            </p>
+            <GroupNote
+              group={group}
+              onAction={
+                group.noteAction === undefined
+                  ? undefined
+                  : noteActions?.[group.noteAction]
+              }
+              testIdPrefix={testIdPrefix}
+            />
           )}
         </SidebarPageNavGroup>
       ))}

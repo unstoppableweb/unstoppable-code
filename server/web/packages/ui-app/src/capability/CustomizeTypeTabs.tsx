@@ -9,24 +9,22 @@ import {
 import { marketplaceTypeTabs } from '@canopy/ui-shared/lib';
 import { WorkflowsIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { Button } from '@canopy/ui-shared/primitives/Button';
-import { useCustomizeDiscoveryEnabled } from './CustomizeDiscoveryProvider';
 
 /**
  * Customize's type tabs, shared by desktop and web. Shared with me is a
  * filter pill beside the search (`CustomizeFilterPills`), so the tabs are
  * only the item types.
  *
- * New Customize keeps Workflows out of the item types (CAN-7691): a smaller
+ * Customize keeps Workflows out of the item types (CAN-7691): a smaller
  * link at the row's end opens the same Workflows view, so plugins, MCP
  * servers and skills read as one group.
  */
 export function CustomizeTypeTabs(
   props: MarketplaceTypeTabsProps,
 ): JSX.Element {
-  const discoveryEnabled = useCustomizeDiscoveryEnabled();
   const tabs = props.tabs ?? marketplaceTypeTabs();
   const workflowTab = tabs.find((tab) => tab.id === 'workflow');
-  if (!discoveryEnabled || !workflowTab) {
+  if (!workflowTab) {
     return <MarketplaceTypeTabs {...props} />;
   }
   const current = props.value === 'workflow';

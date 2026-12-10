@@ -18,7 +18,8 @@ const TOKEN_CAPABILITY_PATHS = new Set([
 ]);
 
 /**
- * The two pages Better Auth can bounce a desktop connect flow through. Both
+ * The two pages Better Auth can bounce a desktop connect flow (or a capability
+ * page that needs sign-in) through. Both
  * spellings of each are listed because this runs against raw URLs that have not
  * necessarily been through Next's trailing-slash normalization yet.
  */
@@ -44,19 +45,65 @@ const REDACTED_CAPABILITY = '[redacted]';
  * but Canopy does not actively copy a redeemable credential into its own
  * `canopy_page_path` field. Keep this list narrow: ordinary public share ids and
  * authenticated resource ids are useful path dimensions, not capabilities.
+ *
+ * A shared Bot's page is the exception (CAN-9526): its id is the whole link,
+ * "Anyone with the link" Bots are unlisted, so the id opens the Bot for whoever
+ * holds it.
  */
 export function redactCapabilityPathname(pathname: string): string {
   const segments = pathname.split('/');
-  if (segments[1] === 'share' && segments[2] === 'digests' && segments[3]) {
-    segments[3] = REDACTED_CAPABILITY;
-  } else if (segments[1] === 'share' && segments[2] === 'view' && segments[3]) {
-    segments[3] = REDACTED_CAPABILITY;
-  } else if (segments[1] === 'invite' && segments[2]) {
-    segments[2] = REDACTED_CAPABILITY;
-  } else {
-    return pathname;
-  }
+  const index = capabilitySegmentIndex(segments);
+  if (index === null) return pathname;
+  segments[index] = REDACTED_CAPABILITY;
   return segments.join('/');
+}
+
+/** True when the pathname is one of the capability routes above. */
+export function isCapabilityPathname(pathname: string): boolean {
+  return capabilitySegmentIndex(pathname.split('/')) !== null;
+}
+
+/** The index of the path segment that is a capability, or null. */
+function capabilitySegmentIndex(segments: readonly string[]): number | null {
+  if (segments[1] === 'share' && segments[2] === 'digests' && segments[3]) {
+    return 3;
+  }
+  if (segments[1] === 'share' && segments[2] === 'view' && segments[3]) {
+    return 3;
+  }
+  if (segments[1] === 'invite' && segments[2]) {
+    return 2;
+  }
+  if (
+    segments[1] === 'portal' &&
+    segments[2] === 'plugins' &&
+    segments[3] === 'bots' &&
+    segments[4]
+  ) {
+    return 4;
+  }
+  return null;
+}
+
+/**
+ * True while the page URL holds a capability: a capability route itself, or a
+ * `/login` or `/two-factor` bounce whose same-origin `callbackURL` is one.
+ * Session replay writes the raw page URL into its records, so the web recorder
+ * is paused while this holds (CAN-9526).
+ */
+export function isCapabilityUrl(url: URL): boolean {
+  if (isCapabilityPathname(url.pathname)) return true;
+  if (!DESKTOP_AUTH_REDIRECT_PATHS.has(url.pathname)) return false;
+  const callbackUrl = url.searchParams.get('callbackURL');
+  if (!callbackUrl) return false;
+  try {
+    const callback = new URL(callbackUrl, url.origin);
+    return (
+      callback.origin === url.origin && isCapabilityPathname(callback.pathname)
+    );
+  } catch {
+    return false;
+  }
 }
 
 function isDesktopAuthPath(pathname: string): boolean {

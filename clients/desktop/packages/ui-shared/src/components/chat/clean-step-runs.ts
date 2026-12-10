@@ -1,5 +1,6 @@
 import {
   describeStepCounts,
+  type StepCount,
   type StepKind,
   type PlanWriteStatus,
 } from './step-words';
@@ -94,24 +95,6 @@ export function settledCleanRunSteps(
   return settled.some((step) => step.kind !== 'thinking') ? settled : [];
 }
 
-const RUN_PHRASES: Record<StepKind, (count: number) => string> = {
-  thinking: () => 'thought',
-  search: (count) => `searched ${count === 1 ? 'once' : `${count} times`}`,
-  read: (count) => `read ${count} ${count === 1 ? 'file' : 'files'}`,
-  edit: (count) => `edited ${count} ${count === 1 ? 'file' : 'files'}`,
-  plan: (count) => `wrote plan${count === 1 ? '' : ` ${count} times`}`,
-  command: (count) => `ran ${count} ${count === 1 ? 'command' : 'commands'}`,
-  graph: () => 'checked the code graph',
-  web: () => 'searched the web',
-  tasks: () => 'updated the task list',
-  agent: (count) => `ran ${count} ${count === 1 ? 'agent' : 'agents'}`,
-  question: (count) =>
-    `asked ${count === 1 ? 'a question' : `${count} questions`}`,
-  secrets: (count) =>
-    `requested secrets${count === 1 ? '' : ` ${count} times`}`,
-  other: (count) => `used ${count} ${count === 1 ? 'tool' : 'tools'}`,
-};
-
 /**
  * A finished run's line: what it did, counted, kinds in the order they
  * first appear ("Ran 4 commands, read 2 files"), and how many steps failed,
@@ -150,17 +133,19 @@ export function describeCleanRun(steps: readonly CleanRunStep[]): {
     else if (step.failed === true) failed += 1;
   }
   if (counts.size > 1) counts.delete('thinking');
-  const sentence = Array.from(counts, ([kind, count]) =>
-    kind === 'pending' || kind === 'failed' || kind === 'interrupted'
-      ? describeStepCounts([['plan', count, kind]]).toLowerCase()
-      : RUN_PHRASES[kind](count),
-  ).join(', ');
+  // The one phrase table the turn header's words use too.
+  const sentence = describeStepCounts(
+    Array.from(
+      counts,
+      ([kind, count]): StepCount =>
+        kind === 'pending' || kind === 'failed' || kind === 'interrupted'
+          ? ['plan', count, kind]
+          : [kind, count],
+    ),
+  );
   const first = counts.keys().next().value;
   return {
-    label:
-      sentence === '' && blocked > 0
-        ? 'No tools ran'
-        : sentence.charAt(0).toUpperCase() + sentence.slice(1),
+    label: sentence === '' && blocked > 0 ? 'No tools ran' : sentence,
     failed,
     blocked,
     interrupted,

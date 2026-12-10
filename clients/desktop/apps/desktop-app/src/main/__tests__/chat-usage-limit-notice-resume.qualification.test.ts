@@ -10,8 +10,14 @@
  * The interruption here comes from a watcher wake, as Orchestrator turns
  * often do. A Bot's record is read only under the Bot admission a send from
  * the chat runs (the Bots experiment on, an active Bot, a scope of its own),
- * and the read-only legacy Orchestrator slot offers none. Main refuses to
- * create a scheduled resume for these chats (CAN-8505). The notice's own
+ * and the read-only legacy Orchestrator slot offers none. Main creates only
+ * a usage check bound to the interruption for these chats (CAN-8505); its
+ * run starts the resume now through the same send, or, when the chat is busy,
+ * sends and queues nothing, skips the run and waits again, with one resume
+ * prompt per interruption. The notice's Resume creates that check when a read
+ * doesn't show usage clear, at a known reset too, and reads it back as the
+ * pending check (the renderer's `usageLimitResumeScheduleRequest` and
+ * `findPendingUsageLimitResume`). The notice's own
  * Resume through `usage-limited-chats:resume`
  * (IPC_CHANNELS.resumeUsageLimitedChats) is an ordinary send (CAN-8555): the
  * composer's send for these chats, into the real chat queue, which starts it
@@ -37,14 +43,19 @@
  * captured at the click, with the offer it showed and the composer it was
  * pressed in.
  */
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type {
+  AutomationCreateRequest,
   ChatSendMessageRequest,
   ChatTabsFile,
   PersistedChatTab,
+  ProviderRateLimitSnapshot,
+  ProviderUsageSummary,
   ResumeUsageLimitedChatsRequest,
+  ScheduledActivity,
+  ScheduledActivityRun,
   UsageLimitedChatEntry,
   UsageLimitedChatTarget,
   UsageLimitResumeInterruption,
@@ -53,6 +64,7 @@ import type { ReactElement, ReactNode, RefObject } from 'react';
 import type { CanopyCapabilities } from '@canopy/app-core';
 import { resetResolvedCanopyDataDirForTests } from '@canopy/desktop-shared/canopy-paths';
 import { botIdForProjectId } from '@canopy/protocol/chat-targets';
+import { USAGE_RESUME_FRESHNESS_MS } from '@canopy/desktop-shared/lib/usage-limit-resume-outlook';
 import {
   USAGE_RESUME_INELIGIBLE,
   type UsageResumeCheck,
@@ -62,6 +74,20 @@ import type * as ResumeModule from '../ipc/usage-limited-chats';
 import type * as RegistryModule from '../lib/usage-limited-chats-registry';
 import type * as AutomationsModule from '../automations/service';
 import type * as PathsModule from '../lib/paths';
+import type * as LockModuleNamespace from '../agents/provider-usage-lock';
+import type * as GateModule from '../automations/usage-limit-resume-gate';
+import type {
+  NativeUsageReader,
+  UsageLockProbeResult,
+} from '../agents/provider-usage-lock';
+import type * as LatchModuleNamespace from '../agents/ai-credits-quota-state';
+import type * as NativeAccountModuleNamespace from '../agents/native-account-change';
+import type * as PipelineQuotaLatchModuleNamespace from '../pipelines/pipeline-quota-latch';
+import type { BotRunUsageResumeDeps } from '../pipelines/bot-run-usage-resume';
+import type {
+  ExecutionState,
+  PipelineStatusReason,
+} from '@canopy/execution-engine/types/pipeline';
 import type * as MemorySessionModule from '../bots/memory-session';
 import type * as BannerStoreModule from '../../renderer/src/stores/aiCreditsBannerStore';
 import type * as TabUtilsModule from '../../renderer/src/stores/chat/tab-utils';
@@ -74,6 +100,7 @@ import {
   usageLimitResumeClickReply,
   usageLimitResumeQueuesBehindTurn,
   usageLimitResumeReadReply,
+  usageLimitResumeScheduleRequest,
   type UsageLimitClickDecision,
   type UsageLimitNoticeIdentity,
   type UsageLimitNoticeOffer,
@@ -86,6 +113,12 @@ import {
   queuedRequest,
   type QueueHarness,
 } from '../services/__tests__/helpers/queue-harness';
+import type * as QueueModule from '../services/chat-queue-service';
+import { computeUsageLimitResumePrompt } from '@canopy/execution-engine/lib/usage-limit-resume-prompt';
+import {
+  findPendingUsageLimitResume,
+  isUsageLimitResumeCheck,
+} from '../../renderer/src/lib/scheduledUsageLimitResume';
 
 // The Labs switch and the saved Bot records, read by the Bot admission.
 const mockBots: { experimentOn: boolean; records: Record<string, unknown>[] } =
@@ -124,6 +157,8 @@ const mockChat: {
   duringTabPageRead: (() => Promise<void>) | undefined;
   /** Runs once the composer's send has written to the queue. */
   afterSend: ((request: ChatSendMessageRequest) => Promise<void>) | undefined;
+  /** Chats whose managed Claude Code terminal runs a turn (CAN-8505). */
+  terminalTurns: Set<string>;
   /** Live provider sessions; a turn runs where `turnActive` is set. */
   activeSessions: {
     projectId: string;
@@ -144,11 +179,16 @@ const mockChat: {
   duringUsageRead: undefined,
   duringTabPageRead: undefined,
   afterSend: undefined,
+  terminalTurns: new Set(),
   activeSessions: [],
 };
 // The chat queue the composer's send writes to: the real queue, with the
 // provider turn it starts recorded.
-const mockQueue: { harness: QueueHarness | undefined } = { harness: undefined };
+const mockQueue: {
+  harness: QueueHarness | undefined;
+  /** The harness queue's busy refusal, as one module in production. */
+  busyError: unknown;
+} = { harness: undefined, busyError: undefined };
 
 /** Overrides a few exports and reads every other one lazily, for import cycles. */
 function mockPartially(
@@ -281,6 +321,11 @@ jest.mock('../services/chat-queue-service', () =>
       if (!mockQueue.harness) throw new Error('No chat queue.');
       return mockQueue.harness.service;
     },
+    // The app modules load in isolation; the queue they read is the
+    // harness's, so its refusal class is too (CAN-8505).
+    get ChatTurnBusyError(): unknown {
+      return mockQueue.busyError;
+    },
   }),
 );
 
@@ -296,10 +341,19 @@ jest.mock('../services/chat-service', () =>
       ),
     dispatchLocalWorktreeChatMessage: async (
       request: ChatSendMessageRequest,
+      _canCommit?: unknown,
+      _remoteSend?: boolean,
+      startNowOnly?: true,
     ): Promise<void> => {
       mockChat.composerSends.push({ request });
       if (!mockQueue.harness) throw new Error('No chat queue.');
-      await mockQueue.harness.service.submit(request, 'desktop');
+      // A usage check's send starts now or is refused (CAN-8505).
+      await mockQueue.harness.service.submit(
+        request,
+        'desktop',
+        undefined,
+        startNowOnly ? { startNowOnly } : undefined,
+      );
       await mockChat.afterSend?.(request);
     },
     sendWorktreeChatMessage: (request: {
@@ -321,7 +375,22 @@ jest.mock('../services/chat-service', () =>
   }),
 );
 
+// The live state of a chat's managed Claude Code terminal (CAN-8505).
+jest.mock('../lib/terminal-driven-chat', () =>
+  mockPartially('../lib/terminal-driven-chat', {
+    claudeTerminalTurnStates: (): Promise<
+      (chat: { chatId: string }) => 'running' | undefined
+    > =>
+      Promise.resolve((chat) =>
+        mockChat.terminalTurns.has(chat.chatId) ? 'running' : undefined,
+      ),
+  }),
+);
+
 jest.setTimeout(60_000);
+mockQueue.busyError = jest.requireActual<typeof QueueModule>(
+  '../services/chat-queue-service',
+).ChatTurnBusyError;
 
 // Writable chats: each lives in one of its Bot's Work Entries.
 const ORCHESTRATOR = {
@@ -366,6 +435,7 @@ beforeEach(async () => {
   mockChat.duringUsageRead = undefined;
   mockChat.duringTabPageRead = undefined;
   mockChat.afterSend = undefined;
+  mockChat.terminalTurns = new Set();
   mockChat.activeSessions = [];
   mockQueue.harness = createQueueHarness();
   mockBots.experimentOn = true;
@@ -509,7 +579,7 @@ describe.each([
     });
   });
 
-  it('creates no usage check or timed resume', async () => {
+  it('CAN-8505 creates a usage check bound to the interruption, never a plain timed resume', async () => {
     mockChat.tab = chatTab(target.chatId);
     await inProcess(async ({ resume, registry, automations }) => {
       const entry = limitedEntry(target);
@@ -524,8 +594,8 @@ describe.each([
       const interruption = confirmed?.usageResumeInterruption;
       if (!interruption) throw new Error('No interruption was read.');
 
-      // Neither a usage check bound to the interruption nor a plain timed
-      // resume is created for these chats.
+      // A usage check bound to the interruption is created; a plain timed
+      // resume is not.
       const service = new automations.AutomationsService();
       const action = {
         type: 'worktree_session_prompt',
@@ -551,7 +621,7 @@ describe.each([
             usageResumeInterruption: interruption,
           },
         }),
-      ).toEqual({ ok: false, error: USAGE_RESUME_INELIGIBLE });
+      ).toMatchObject({ ok: true });
       expect(
         await service.create({
           name: 'Resume chat after Claude usage reset',
@@ -559,7 +629,116 @@ describe.each([
           action,
         }),
       ).toEqual({ ok: false, error: USAGE_RESUME_INELIGIBLE });
-      expect(await service.allActivities()).toEqual([]);
+      const activities = await service.allActivities();
+      expect(activities).toHaveLength(1);
+      expect(activities[0]).toMatchObject({
+        enabled: true,
+        action: {
+          resumeWhen: 'provider_usage_clear',
+          usageResumeInterruption: interruption,
+        },
+      });
+    });
+  });
+
+  it('CAN-8505 the notice’s Resume creates that usage check, at a known reset too, once, and shows it as pending', async () => {
+    mockChat.tab = chatTab(target.chatId);
+    await inProcess(async ({ resume, registry, automations }) => {
+      await registry.recordUsageLimitedChat(limitedEntry(target));
+      const interruption = await shownInterruption(resume);
+      const service = new automations.AutomationsService();
+      const now = Date.now();
+      const resetAhead = new Date(now + 2 * 60 * 60_000).toISOString();
+      // A fresh read of the interrupted account, used up until a known reset.
+      const schedule = planUsageLimitResume({
+        interruption,
+        usage: {
+          updatedAt: new Date(now).toISOString(),
+          providers: [
+            {
+              provider: 'claude',
+              authState: 'authenticated',
+              hasRemainingLimits: false,
+              accountEmail: ACCOUNT,
+              rateLimits: [
+                {
+                  limitId: 'five_hour',
+                  primary: { usedPercent: 100, resetsAt: resetAhead },
+                },
+              ],
+              lastUpdatedAt: new Date(now).toISOString(),
+            },
+          ],
+        },
+        refreshFailed: false,
+        bannerResetAt: undefined,
+        now,
+      });
+      expect(schedule).toEqual({ kind: 'schedule', runAt: resetAhead });
+      // A failed usage refresh: usage isn't known clear, so a check plan.
+      const check = planUsageLimitResume({
+        interruption,
+        usage: undefined,
+        refreshFailed: true,
+        bannerResetAt: undefined,
+        now,
+      });
+      if (check.kind !== 'check') throw new Error(`Got ${check.kind}.`);
+      const chatKey = {
+        workspaceId: target.projectId,
+        worktreeId: target.worktreeId,
+        chatId: target.chatId,
+      };
+      if (schedule.kind !== 'schedule') throw new Error('No reset.');
+      for (const plan of [schedule, check]) {
+        // The click goes on to create (no reply), outside the terminal
+        // interface; a terminal-interface chat replies and creates nothing.
+        expect(
+          usageLimitResumeClickReply(target, plan, undefined, now),
+        ).toBeUndefined();
+        expect(
+          usageLimitResumeClickReply(target, plan, undefined, now, true),
+        ).toBeDefined();
+        const request = usageLimitResumeScheduleRequest({
+          target,
+          plan,
+          interruption,
+          providerName: 'Claude',
+          prompt: computeUsageLimitResumePrompt([]),
+          displayFields: { chatTitle: 'Watcher chat' },
+        });
+        const created = await service.create(request);
+        expect(created).toMatchObject({ ok: true, created: true });
+        // A second click, a second window or a retry after a lost reply
+        // finds the same check.
+        expect(await service.create(request)).toMatchObject({
+          ok: true,
+          created: false,
+        });
+        const activities = await service.allActivities();
+        expect(activities).toHaveLength(1);
+        expect(activities[0]).toMatchObject({
+          enabled: true,
+          name: 'Resume chat when Claude is back',
+          schedule: { kind: 'one_time', runAt: plan.runAt },
+          action: {
+            resumeWhen: 'provider_usage_clear',
+            usageResumeInterruption: interruption,
+          },
+        });
+        // The notice's own selection shows it as the pending usage check.
+        const pending = findPendingUsageLimitResume(
+          activities,
+          chatKey,
+          Date.now(),
+        );
+        expect(pending?.id).toBe(activities[0]?.id);
+        expect(pending && isUsageLimitResumeCheck(pending)).toBe(true);
+        const id = activities[0]?.id;
+        if (id === undefined) throw new Error('No check was created.');
+        await service.delete({ id, pendingUsageLimitResumeOnly: true });
+        expect(await service.allActivities()).toEqual([]);
+      }
     });
   });
 
@@ -662,7 +841,7 @@ describe.each([
     });
   });
 
-  it('CAN-8555 refuses an unbound, scheduled, changed, Remote Control or terminal-backed resume and keeps the record', async () => {
+  it('CAN-8555 refuses an unbound, changed, Remote Control or terminal-backed resume and keeps the record', async () => {
     mockChat.tab = chatTab(target.chatId);
     await inProcess(async ({ resume, registry }) => {
       const entry = limitedEntry(target);
@@ -674,18 +853,6 @@ describe.each([
         await resume.handleResumeUsageLimitedChats(
           { targets: [target] },
           () => null,
-        ),
-      ).toEqual(refused);
-      // A scheduled usage check, e.g. one created before this version
-      // (CAN-8505).
-      expect(
-        await resume.handleResumeUsageLimitedChats(
-          { targets: [target] },
-          () => null,
-          {
-            scheduledInputId: 'automation-run-1',
-            gate: { interruption, requireClearUsage: true },
-          },
         ),
       ).toEqual(refused);
       // A click on a notice whose interruption was replaced.
@@ -742,6 +909,313 @@ describe.each([
       expect(mockChat.personMarked).toEqual([]);
       expect(mockChat.bannerClears).toBe(0);
       expect(await registry.readUsageLimitedChats(true)).toEqual([entry]);
+    });
+  });
+
+  // CAN-8505: the usage check bound to the interruption resumes these chats
+  // through the same send, which starts now or reports the chat busy.
+  const scheduledRun = (
+    interruption: UsageLimitResumeInterruption,
+    runId: string,
+  ): {
+    scheduledInputId: string;
+    gate: {
+      interruption: UsageLimitResumeInterruption;
+      requireClearUsage: boolean;
+    };
+  } => ({
+    scheduledInputId: runId,
+    gate: { interruption, requireClearUsage: true },
+  });
+
+  /** The app's scheduler, with no windows. */
+  const scheduler = (
+    automations: App['automations'],
+  ): InstanceType<App['automations']['AutomationsService']> => {
+    const service = new automations.AutomationsService();
+    service.configure({
+      getMainWindow: () => null,
+      ensureAppAdvisorWindow: () =>
+        Promise.reject(new Error('No App Advisor window.')),
+      sendAppAdvisorWindowCommand: () => undefined,
+    });
+    return service;
+  };
+
+  it('CAN-8505 a usage check starts an idle chat’s resume now, as an automation run’s turn, and clears the record', async () => {
+    mockChat.tab = chatTab(target.chatId);
+    await inProcess(async ({ resume, registry }) => {
+      await registry.recordUsageLimitedChat(limitedEntry(target));
+      const interruption = await shownInterruption(resume);
+
+      const result = await resume.handleResumeUsageLimitedChats(
+        { targets: [target] },
+        () => null,
+        scheduledRun(interruption, 'automation-run-1'),
+      );
+      await queue().flush();
+
+      expect(mockChat.composerSends).toHaveLength(1);
+      const sent = mockChat.composerSends[0]?.request;
+      // One prompt per interruption, never the run's own id.
+      expect(sent?.userMessageId).not.toBe('automation-run-1');
+      expect(result).toEqual({
+        resumedCount: 1,
+        failedTargets: [],
+        resumeMessageId: sent?.userMessageId,
+      });
+      expect(sent).toMatchObject({
+        ...target,
+        resumesInterruptedTurn: true,
+        nativeAutomationRunInputId: sent?.userMessageId,
+        autoResume: { resumesUserMessageId: WATCHER_TURN },
+      });
+      expect(queue().dispatches).toEqual([
+        expect.objectContaining({ fromQueue: false }),
+      ]);
+      expect(mockChat.usageReads).toBe(1);
+      expect(await registry.readUsageLimitedChats(true)).toEqual([]);
+    });
+  });
+
+  it.each([
+    ['provider turn runs', 'provider'],
+    ['managed terminal runs a turn', 'terminal'],
+  ] as const)(
+    'CAN-8505 a usage check of a chat whose %s sends and queues nothing, keeps the record, and its retry sends one prompt',
+    async (_label, busy) => {
+      mockChat.tab = chatTab(target.chatId);
+      await inProcess(async ({ resume, registry }) => {
+        const entry = limitedEntry(target);
+        await registry.recordUsageLimitedChat(entry);
+        const interruption = await shownInterruption(resume);
+        if (busy === 'provider') queue().setProviderTurnActive(target, true);
+        else mockChat.terminalTurns.add(target.chatId);
+
+        expect(
+          await resume.handleResumeUsageLimitedChats(
+            { targets: [target] },
+            () => null,
+            scheduledRun(interruption, 'automation-run-1'),
+          ),
+        ).toEqual({
+          resumedCount: 0,
+          failedTargets: [],
+          busyTargets: [target],
+        });
+        await queue().flush();
+        // Nothing started, nothing queued, the record and notice stay.
+        expect(queue().dispatches).toEqual([]);
+        expect(
+          queue()
+            .service.getWorktreeSnapshots(target.projectId, target.worktreeId)
+            .flatMap((snapshot) => snapshot.queue),
+        ).toEqual([]);
+        expect(mockChat.bannerClears).toBe(0);
+        expect(await registry.readUsageLimitedChats(true)).toEqual([entry]);
+
+        // The turn ends: the next run sends the same prompt, once.
+        if (busy === 'provider') {
+          queue().setProviderTurnActive(target, false);
+          queue().finishTurn(target);
+        } else mockChat.terminalTurns.clear();
+        const retry = await resume.handleResumeUsageLimitedChats(
+          { targets: [target] },
+          () => null,
+          scheduledRun(interruption, 'automation-run-2'),
+        );
+        await queue().flush();
+        const ids = new Set(
+          mockChat.composerSends.map(({ request }) => request.userMessageId),
+        );
+        expect(ids.size).toBe(1);
+        expect(retry).toEqual({
+          resumedCount: 1,
+          failedTargets: [],
+          resumeMessageId: [...ids][0],
+        });
+        expect(queue().dispatches).toEqual([
+          expect.objectContaining({ fromQueue: false }),
+        ]);
+        expect(queue().dispatches[0]?.request.userMessageId).toBe([...ids][0]);
+        expect(await registry.readUsageLimitedChats(true)).toEqual([]);
+      });
+    },
+  );
+
+  it('CAN-8505 a usage check whose chat is busy skips its run and waits again, keeping a run time saved meanwhile, then resumes once', async () => {
+    mockChat.tab = chatTab(target.chatId);
+    await inProcess(async ({ resume, registry, automations }) => {
+      const entry = limitedEntry(target);
+      await registry.recordUsageLimitedChat(entry);
+      const interruption = await shownInterruption(resume);
+      const service = scheduler(automations);
+      const created = await service.create({
+        name: 'Resume chat after Claude usage reset',
+        schedule: {
+          kind: 'one_time',
+          runAt: new Date(Date.now() + 100).toISOString(),
+          timezone: 'local',
+        },
+        action: {
+          type: 'worktree_session_prompt',
+          workspaceId: target.projectId,
+          worktreeId: target.worktreeId,
+          chatId: target.chatId,
+          prompt: 'Continue',
+          inputMode: 'typed',
+          purpose: 'usage_limit_resume',
+          resumeWhen: 'provider_usage_clear',
+          usageResumeInterruption: interruption,
+        },
+      });
+      if (!created.ok || !created.activity)
+        throw new Error('The usage check was not created.');
+      const activityId = created.activity.id;
+      const settled = new Set<string>();
+      // One scheduler tick, and the run it dispatched once it ends.
+      const dueRun = async (): Promise<ScheduledActivityRun> => {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        const runDueCheck: unknown = Reflect.get(service, 'runDueCheck');
+        if (typeof runDueCheck !== 'function')
+          throw new Error('No scheduler tick.');
+        await runDueCheck.call(service);
+        for (let attempt = 0; attempt < 300; attempt += 1) {
+          const run = (await service.listRuns({ activityId })).runs.find(
+            (candidate) =>
+              !settled.has(candidate.id) && candidate.status !== 'running',
+          );
+          if (run) {
+            settled.add(run.id);
+            return run;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        throw new Error('The run did not end.');
+      };
+      const activity = async (): Promise<ScheduledActivity | undefined> =>
+        (await service.allActivities()).find(({ id }) => id === activityId);
+
+      // Busy at clear, and the person saves a new run time during the run.
+      queue().setProviderTurnActive(target, true);
+      const edited = new Date(Date.now() + 400).toISOString();
+      mockChat.duringUsageRead = async (): Promise<void> => {
+        mockChat.duringUsageRead = undefined;
+        expect(
+          await service.update({
+            id: activityId,
+            enabled: false,
+            schedule: { kind: 'one_time', runAt: edited, timezone: 'local' },
+          }),
+        ).toMatchObject({ ok: true });
+      };
+      expect(await dueRun()).toMatchObject({
+        status: 'skipped',
+        manual: false,
+        error:
+          'The chat was busy, so nothing was sent. The resume will try again.',
+      });
+      // Nothing was sent or queued; the check waits for the saved time.
+      expect(queue().dispatches).toEqual([]);
+      expect(await registry.readUsageLimitedChats(true)).toEqual([entry]);
+      expect(await activity()).toMatchObject({
+        enabled: true,
+        schedule: { runAt: edited },
+        nextRunAt: edited,
+      });
+
+      // The turn ends before the saved time: the chat resumes with one
+      // prompt.
+      queue().setProviderTurnActive(target, false);
+      queue().finishTurn(target);
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      expect(await dueRun()).toMatchObject({ status: 'success' });
+      await queue().flush();
+      const ids = new Set(
+        mockChat.composerSends.map(({ request }) => request.userMessageId),
+      );
+      expect(ids.size).toBe(1);
+      expect(queue().dispatches).toEqual([
+        expect.objectContaining({ fromQueue: false }),
+      ]);
+      expect(await registry.readUsageLimitedChats(true)).toEqual([]);
+      expect(await activity()).toMatchObject({ enabled: false });
+    });
+  });
+
+  it('CAN-8505 a busy usage check with an unchanged run time looks again in five minutes; turned off during its run, it stays off', async () => {
+    mockChat.tab = chatTab(target.chatId);
+    await inProcess(async ({ resume, registry, automations }) => {
+      await registry.recordUsageLimitedChat(limitedEntry(target));
+      const interruption = await shownInterruption(resume);
+      const service = scheduler(automations);
+      const check = async (): Promise<string> => {
+        const created = await service.create({
+          name: 'Resume chat after Claude usage reset',
+          schedule: {
+            kind: 'one_time',
+            runAt: new Date(Date.now() + 100).toISOString(),
+            timezone: 'local',
+          },
+          action: {
+            type: 'worktree_session_prompt',
+            workspaceId: target.projectId,
+            worktreeId: target.worktreeId,
+            chatId: target.chatId,
+            prompt: 'Continue',
+            inputMode: 'typed',
+            purpose: 'usage_limit_resume',
+            resumeWhen: 'provider_usage_clear',
+            usageResumeInterruption: interruption,
+          },
+        });
+        if (!created.ok || !created.activity)
+          throw new Error('The usage check was not created.');
+        return created.activity.id;
+      };
+      const runEnded = async (activityId: string): Promise<void> => {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        const runDueCheck: unknown = Reflect.get(service, 'runDueCheck');
+        if (typeof runDueCheck !== 'function')
+          throw new Error('No scheduler tick.');
+        await runDueCheck.call(service);
+        for (let attempt = 0; attempt < 300; attempt += 1) {
+          const { runs } = await service.listRuns({ activityId });
+          if (runs.some(({ status }) => status === 'skipped')) return;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        throw new Error('The run did not end.');
+      };
+      queue().setProviderTurnActive(target, true);
+
+      const waiting = await check();
+      const before = Date.now();
+      await runEnded(waiting);
+      const rearmed = (await service.allActivities()).find(
+        ({ id }) => id === waiting,
+      );
+      expect(rearmed?.enabled).toBe(true);
+      const next = Date.parse(rearmed?.nextRunAt ?? '');
+      expect(next).toBeGreaterThanOrEqual(before + 5 * 60_000);
+      expect(next).toBeLessThanOrEqual(Date.now() + 5 * 60_000);
+      expect(await service.delete({ id: waiting })).toMatchObject({ ok: true });
+
+      // Turned off while its run reads usage: it stays off.
+      const turnedOff = await check();
+      mockChat.duringUsageRead = async (): Promise<void> => {
+        mockChat.duringUsageRead = undefined;
+        expect(
+          await service.update({ id: turnedOff, enabled: true }),
+        ).toMatchObject({ ok: true });
+        expect(
+          await service.update({ id: turnedOff, enabled: false }),
+        ).toMatchObject({ ok: true });
+      };
+      await runEnded(turnedOff);
+      expect(
+        (await service.allActivities()).find(({ id }) => id === turnedOff),
+      ).toMatchObject({ enabled: false });
+      expect(queue().dispatches).toEqual([]);
     });
   });
 
@@ -2743,7 +3217,7 @@ describe('CAN-8555 I3: a click acts only from its own live composer, on the noti
   });
 });
 
-describe('CAN-8413 and CAN-8555 an Orchestrator or Bot Resume states only what the app confirmed', () => {
+describe('CAN-8413, CAN-8555 and CAN-8505 an Orchestrator or Bot Resume states only what the app confirmed', () => {
   const now = Date.parse('2026-12-01T10:00:00.000Z');
   /** The reset a fresh usage read found (a `schedule` plan's time). */
   const readReset = '2026-12-01T12:00:00.000Z';
@@ -2764,13 +3238,14 @@ describe('CAN-8413 and CAN-8555 an Orchestrator or Bot Resume states only what t
     kind: 'reset_ahead',
     resetAt,
   });
-  // plan × notice reset → reply, the same for an Orchestrator and a Bot chat.
-  // `undefined`: the click goes on to send, which main starts or queues, or
-  // refuses (CAN-8555, the send table above).
-  const table: [
+  // plan × notice reset → reply in a terminal-interface chat, the same for an
+  // Orchestrator and a Bot chat. It takes its prompt in the terminal, so main
+  // refuses its resume and its usage check alike, and its Resume sends and
+  // schedules nothing.
+  const terminalTable: [
     keyof typeof plans,
     keyof typeof bannerResets,
-    UsageLimitResumeClickReply | undefined,
+    UsageLimitResumeClickReply,
   ][] = [
     // Usage couldn't be read: only a known reset still ahead is named.
     ['explain', 'unknown', unconfirmed],
@@ -2785,33 +3260,41 @@ describe('CAN-8413 and CAN-8555 an Orchestrator or Bot Resume states only what t
     ['schedule', 'unknown', ahead(Date.parse(readReset))],
     ['schedule', 'future', ahead(Date.parse(readReset))],
     ['schedule', 'elapsed', ahead(Date.parse(readReset))],
-    // A fresh read shows usage clear: the resume is sent at once.
-    ['resume', 'unknown', undefined],
-    ['resume', 'future', undefined],
-    ['resume', 'elapsed', undefined],
+    // A fresh read shows usage clear: asks for a message.
+    ['resume', 'unknown', { kind: 'reset_passed' }],
+    ['resume', 'future', { kind: 'reset_passed' }],
+    ['resume', 'elapsed', { kind: 'reset_passed' }],
   ];
+  // Outside the terminal interface (CAN-8505): `undefined`, the click goes on,
+  // to the send for `resume` (main starts or queues it, or refuses it,
+  // CAN-8555, the send table above), and to the usage check bound to the
+  // interruption for `check` and `schedule`. Only `explain` keeps its reply.
   const rows = [ORCHESTRATOR, BOT].flatMap((target) =>
-    table.map(
-      ([plan, banner, reply]) =>
-        [
-          target === BOT ? 'Bot' : 'Orchestrator',
-          plan,
-          banner,
-          target,
-          reply,
-        ] as const,
+    (['native', 'terminal'] as const).flatMap((mode) =>
+      terminalTable.map(
+        ([plan, banner, reply]) =>
+          [
+            target === BOT ? 'Bot' : 'Orchestrator',
+            mode,
+            plan,
+            banner,
+            target,
+            mode === 'terminal' || plan === 'explain' ? reply : undefined,
+          ] as const,
+      ),
     ),
   );
 
   it.each(rows)(
-    '%s, %s plan, %s notice reset',
-    (_, plan, banner, target, reply) => {
+    '%s, %s interface, %s plan, %s notice reset',
+    (_, mode, plan, banner, target, reply) => {
       expect(
         usageLimitResumeClickReply(
           target,
           plans[plan],
           bannerResets[banner],
           now,
+          mode === 'terminal',
         ),
       ).toEqual(reply);
     },
@@ -2825,12 +3308,13 @@ describe('CAN-8413 and CAN-8555 an Orchestrator or Bot Resume states only what t
           { kind: 'schedule', runAt: new Date(now).toISOString() },
           bannerResets.future,
           now,
+          true,
         ),
       ).toEqual(unconfirmed);
     }
   });
 
-  it('a failed usage refresh is a check plan, so a passed reset stays unconfirmed', () => {
+  it('a failed usage refresh is a check plan: a usage check, or in the terminal interface a passed reset stays unconfirmed', () => {
     const interruption = {
       provider: 'claude',
       accountEmail: ACCOUNT,
@@ -2848,6 +3332,15 @@ describe('CAN-8413 and CAN-8555 an Orchestrator or Bot Resume states only what t
     for (const target of [ORCHESTRATOR, BOT]) {
       expect(
         usageLimitResumeClickReply(target, plan, bannerResets.elapsed, now),
+      ).toBeUndefined();
+      expect(
+        usageLimitResumeClickReply(
+          target,
+          plan,
+          bannerResets.elapsed,
+          now,
+          true,
+        ),
       ).toEqual(unconfirmed);
     }
   });
@@ -2916,6 +3409,62 @@ describe('CAN-8413 and CAN-8555 an Orchestrator or Bot Resume states only what t
           ? { kind: 'reset_passed' }
           : undefined,
       );
+  });
+
+  it('a worktree chat keeps develop’s schedules: a timed resume at a known reset, a usage check otherwise', () => {
+    const worktree = {
+      projectId: 'workspace-1',
+      worktreeId: 'worktree-1',
+      chatId: 'chat-1',
+    };
+    const interruption = {
+      provider: 'claude',
+      accountEmail: ACCOUNT,
+      detectedAt: now - 60_000,
+      userMessageId: WATCHER_TURN,
+    } as const;
+    const request = (
+      plan: typeof plans.check | typeof plans.schedule,
+    ): AutomationCreateRequest =>
+      usageLimitResumeScheduleRequest({
+        target: worktree,
+        plan,
+        interruption,
+        providerName: 'Claude',
+        prompt: computeUsageLimitResumePrompt([]),
+        displayFields: {},
+      });
+    const timed = request(plans.schedule);
+    expect(timed.name).toBe('Resume chat after Claude usage reset');
+    expect(timed.schedule).toEqual({
+      kind: 'one_time',
+      runAt: readReset,
+      timezone: 'local',
+    });
+    expect(timed.action).not.toHaveProperty('resumeWhen');
+    expect(timed.action).not.toHaveProperty('usageResumeInterruption');
+    const gated = request(plans.check);
+    expect(gated.name).toBe('Resume chat when Claude is back');
+    expect(gated.action).toMatchObject({
+      resumeWhen: 'provider_usage_clear',
+      usageResumeInterruption: interruption,
+    });
+    // An Orchestrator or Bot chat gets the usage check at a known reset too.
+    for (const target of [ORCHESTRATOR, BOT]) {
+      expect(
+        usageLimitResumeScheduleRequest({
+          target,
+          plan: plans.schedule,
+          interruption,
+          providerName: 'Claude',
+          prompt: computeUsageLimitResumePrompt([]),
+          displayFields: {},
+        }).action,
+      ).toMatchObject({
+        resumeWhen: 'provider_usage_clear',
+        usageResumeInterruption: interruption,
+      });
+    }
   });
 
   it('a worktree chat keeps develop’s replies', () => {
@@ -2990,5 +3539,1661 @@ it('CAN-8413 a target read refuses a malformed target or a resume preview', asyn
         includeResumePreview: true,
       }),
     ).rejects.toThrow('includeResumePreview is not accepted with target');
+  });
+});
+
+const CLOCK = {
+  T0: Date.parse('2026-12-08T12:00:00.000Z'),
+  BEFORE: Date.parse('2026-12-08T12:00:01.000Z'),
+  BARRIER: Date.parse('2026-12-08T12:00:02.000Z'),
+  AFTER: Date.parse('2026-12-08T12:00:02.500Z'),
+  LATER: Date.parse('2026-12-08T12:00:03.000Z'),
+  RESETS: Date.parse('2026-12-08T17:00:00.000Z'),
+  ACCOUNT_1: 'acct-1@example.test',
+};
+
+function useClockTimers(): void {
+  jest.useFakeTimers({
+    now: CLOCK.T0,
+    doNotFake: ['nextTick', 'setImmediate'],
+  });
+}
+
+interface UsageClockModules {
+  latch: typeof LatchModuleNamespace;
+  accounts: typeof NativeAccountModuleNamespace;
+  pipelineLatch: typeof PipelineQuotaLatchModuleNamespace;
+}
+
+/**
+ * A process start: the latch, native account tracking and the pipeline
+ * reason replay, freshly loaded over a preferences file holding `record` as
+ * the durable Claude account, with the startup seed settled.
+ */
+async function loadUsageClock(record: object): Promise<UsageClockModules> {
+  await writeFile(
+    join(root, 'preferences.json'),
+    JSON.stringify({
+      version: 1,
+      preferences: { nativeProviderAccounts: { claude: record } },
+    }),
+  );
+  let modules: UsageClockModules | undefined;
+  await jest.isolateModulesAsync(async () => {
+    modules = {
+      latch: await import('../agents/ai-credits-quota-state'),
+      accounts: await import('../agents/native-account-change'),
+      pipelineLatch: await import('../pipelines/pipeline-quota-latch'),
+    };
+  });
+  if (!modules) throw new Error('modules did not load');
+  modules.accounts.startNativeAccountChangeTracking({
+    subscribe: () => (): undefined => undefined,
+    clearRoutingCaches: () => undefined,
+  });
+  // The startup seed has read the durable record.
+  await modules.accounts.nativeAccountChangeTestSeams.whenIdle();
+  return modules;
+}
+
+/** A run's stored native Claude usage-limit reason, as Resume replays it. */
+function savedClaudeQuotaReason(detectedAt: number): PipelineStatusReason {
+  return {
+    id: 'reason-usage-clock',
+    kind: 'provider_usage_limit',
+    code: 'usage_limit_exceeded',
+    provider: 'claude',
+    account_scope: 'native',
+    detected_at: new Date(detectedAt).toISOString(),
+    resets_at: new Date(CLOCK.RESETS).toISOString(),
+    source: { job_id: 'job', step_id: 'step', attempt: 1, iteration: 0 },
+  };
+}
+
+/**
+ * CAN-9814 rule 1, one clock: every input that can set, extend, restore or
+ * release a usage limit is an observation of when its read or event started,
+ * and the latch judges it against its barriers alone: the newest limit and
+ * the last verified recovery, seeded from the durable account record at
+ * restart. An input that started before a barrier it is subject to, or at
+ * the same millisecond, changes nothing; the same input started after every
+ * barrier applies. A routing or account change is not a barrier in this
+ * slice (CAN-9837).
+ */
+describe('CAN-9814 one clock for usage observations', () => {
+  type Effect = 'release' | 'set';
+
+  const rows: {
+    barrier: string;
+    /** The effects this barrier bars for an input that started before it. */
+    bars: Effect[];
+    /** The durable account record at startup. */
+    record?: object;
+    raise?: (modules: UsageClockModules) => void;
+  }[] = [
+    {
+      barrier: 'newest limit, even once its reset has passed',
+      bars: ['release'],
+      raise: ({ latch }) =>
+        latch.markProviderQuotaReached(
+          'claude',
+          CLOCK.BARRIER + 500,
+          latch.startQuotaObservation(),
+        ),
+    },
+    {
+      barrier: 'verified recovery',
+      bars: ['set'],
+      raise: ({ latch }) => {
+        expect(
+          latch.reconcileProviderQuotaReached(
+            'claude',
+            latch.startQuotaObservation(CLOCK.BARRIER),
+          ),
+        ).toBe(true);
+      },
+    },
+    {
+      barrier: 'verified recovery recorded before a restart',
+      bars: ['set'],
+      record: {
+        accountKey: CLOCK.ACCOUNT_1,
+        subscriptionRestoredAt: CLOCK.BARRIER,
+      },
+    },
+  ];
+
+  beforeEach(useClockTimers);
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it.each(rows)(
+    'an input that started before the $barrier changes nothing it bars',
+    async ({ bars, record, raise }) => {
+      const modules = await loadUsageClock(
+        record ?? { accountKey: CLOCK.ACCOUNT_1 },
+      );
+      const { latch } = modules;
+      latch.markProviderQuotaReached(
+        'claude',
+        undefined,
+        latch.startQuotaObservation(),
+      );
+      jest.setSystemTime(CLOCK.BARRIER);
+      raise?.(modules);
+      jest.setSystemTime(CLOCK.LATER);
+      // A routing read evicts an entry whose reset has passed.
+      latch.isProviderQuotaReached('claude');
+
+      // Before the barrier, and at the same millisecond: equality fails closed.
+      for (const startedAt of [CLOCK.BEFORE, CLOCK.BARRIER]) {
+        const stale = latch.startQuotaObservation(startedAt);
+        // Release: a usage read showing allowance.
+        expect(latch.reconcileProviderQuotaReached('claude', stale)).toBe(
+          !bars.includes('release'),
+        );
+        // Set: a stored limit observation.
+        latch.clearProviderQuotaReached('claude');
+        latch.markProviderQuotaReached('claude', undefined, stale);
+        expect(latch.isProviderQuotaReached('claude')).toBe(
+          !bars.includes('set'),
+        );
+        latch.clearProviderQuotaReached('claude');
+      }
+
+      // The same inputs started after every barrier apply.
+      latch.markProviderQuotaReached(
+        'claude',
+        undefined,
+        latch.startQuotaObservation(CLOCK.AFTER),
+      );
+      expect(latch.isProviderQuotaReached('claude')).toBe(true);
+      expect(
+        latch.reconcileProviderQuotaReached(
+          'claude',
+          latch.startQuotaObservation(CLOCK.AFTER + 1),
+        ),
+      ).toBe(true);
+      expect(latch.isProviderQuotaReached('claude')).toBe(false);
+    },
+  );
+
+  it('a restart keeps a saved quota reason: startup hydration and Resume restore it', async () => {
+    jest.setSystemTime(CLOCK.LATER);
+    // Saved before the restart: the account change and the last verified
+    // recovery came before the run's limit.
+    const { latch, pipelineLatch } = await loadUsageClock({
+      accountKey: CLOCK.ACCOUNT_1,
+      changedAt: CLOCK.T0,
+      subscriptionRestoredAt: CLOCK.BEFORE,
+    });
+    expect(latch.isProviderQuotaReached('claude')).toBe(false);
+
+    const reason = savedClaudeQuotaReason(CLOCK.AFTER);
+    // Startup hydration replays the stored reason; nothing invalidated it.
+    pipelineLatch.latchNativeQuotaFromPipelineReasons([reason]);
+    expect(latch.isProviderQuotaReached('claude')).toBe(true);
+
+    // Resume restores it again; an identical observation is a no-op.
+    pipelineLatch.latchNativeQuotaFromResumedReasons([reason], [reason.id]);
+    expect(latch.isProviderQuotaReached('claude')).toBe(true);
+    // A usage read from before the saved limit still cannot release it.
+    expect(
+      latch.reconcileProviderQuotaReached(
+        'claude',
+        latch.startQuotaObservation(CLOCK.BARRIER),
+      ),
+    ).toBe(false);
+    expect(latch.isProviderQuotaReached('claude')).toBe(true);
+  });
+});
+
+/**
+ * CAN-9814: one app-wide usage-limit lock per provider. While the latch says
+ * a provider is limited, one usage check runs at the reset (plus jitter) and
+ * then every five minutes, shared by every caller; nothing runs while it is
+ * clear. A subscription switch releases or rechecks at once, a check reply
+ * from before the switch is ignored, and a restart resumes the saved schedule
+ * without a burst. Only the usage read (the probe) is stubbed; the latch and
+ * the saved schedule file are real.
+ */
+describe('CAN-9814 the app-wide usage-limit lock', () => {
+  type LockModule = typeof LockModuleNamespace;
+  type LatchModule = typeof LatchModuleNamespace;
+  let lockModule: LockModule;
+  let latch: LatchModule;
+  const started: InstanceType<LockModule['ProviderUsageLock']>[] = [];
+  const T0 = Date.parse('2026-12-08T12:00:00.000Z');
+  const MINUTE = 60_000;
+
+  /**
+   * A stubbed reply. Its read started when the check did unless
+   * `observedAt` says otherwise (a joined, older read).
+   */
+  interface ProbeReply {
+    kind: UsageLockProbeResult['kind'];
+    resetsAt?: number;
+    observedAt?: number;
+  }
+
+  interface Probe {
+    calls: { provider: string; startedAt: number }[];
+    /** Each check's observation, in call order. */
+    checks: LatchModuleNamespace.QuotaObservation[];
+    results: ProbeReply[];
+    hold: boolean;
+    pending: ((reply: ProbeReply) => void)[];
+    /** What the real read does inside the check (a reconcile). */
+    during?: (
+      provider: 'claude' | 'codex',
+      check: LatchModuleNamespace.QuotaObservation,
+    ) => void;
+  }
+
+  function probeStub(): Probe {
+    return { calls: [], checks: [], results: [], hold: false, pending: [] };
+  }
+
+  function toResult(
+    reply: ProbeReply,
+    check: LatchModuleNamespace.QuotaObservation,
+  ): UsageLockProbeResult {
+    // An older joined read keeps its own start time.
+    const observed =
+      reply.observedAt !== undefined
+        ? latch.startQuotaObservation(reply.observedAt)
+        : check;
+    switch (reply.kind) {
+      case 'available':
+        return { kind: 'available', observed };
+      case 'limited':
+        return {
+          kind: 'limited',
+          observed,
+          ...(reply.resetsAt !== undefined ? { resetsAt: reply.resetsAt } : {}),
+        };
+      case 'unknown':
+        return { kind: 'unknown' };
+      case 'unverifiable':
+        return { kind: 'unverifiable', observed };
+    }
+  }
+
+  async function startLock(
+    probe: Probe,
+    overrides: Partial<
+      Parameters<LockModule['createProviderUsageLock']>[0] & object
+    > = {},
+  ): Promise<InstanceType<LockModule['ProviderUsageLock']>> {
+    const lock = lockModule.createProviderUsageLock({
+      random: () => 0,
+      log: () => undefined,
+      allowsAutomaticRead: (): boolean => true,
+      probe: (provider, check) => {
+        probe.calls.push({ provider, startedAt: check.startedAt });
+        probe.checks.push(check);
+        probe.during?.(provider, check);
+        if (probe.hold)
+          return new Promise((resolve) =>
+            probe.pending.push((reply) => resolve(toResult(reply, check))),
+          );
+        return Promise.resolve(
+          toResult(probe.results.shift() ?? { kind: 'unknown' }, check),
+        );
+      },
+      currentAccount: () => undefined,
+      loadAccounts: () => Promise.resolve({}),
+      ...overrides,
+    });
+    started.push(lock);
+    await lock.start();
+    return lock;
+  }
+
+  /**
+   * A scheduled resume of chat `c`, interrupted at T0 on ACCOUNT, and its
+   * registry entry with the reported reset.
+   */
+  function scheduledResume(resetsAt: number): {
+    interruption: UsageLimitResumeInterruption;
+    entry: UsageLimitedChatEntry;
+    check: UsageResumeCheck;
+  } {
+    const interruption: UsageLimitResumeInterruption = {
+      provider: 'claude',
+      detectedAt: T0,
+      userMessageId: 'm',
+      accountEmail: ACCOUNT,
+    };
+    return {
+      interruption,
+      entry: {
+        projectId: 'p',
+        worktreeId: 'w',
+        chatId: 'c',
+        workspaceName: 'Project',
+        chatTitle: 'Chat',
+        provider: 'claude',
+        detectedAt: T0,
+        interruptedUserMessageId: 'm',
+        usageResumeAccountEmail: ACCOUNT,
+        resetsAt,
+      },
+      check: {
+        action: {
+          type: 'worktree_session_prompt',
+          workspaceId: 'p',
+          worktreeId: 'w',
+          chatId: 'c',
+          prompt: 'continue',
+          resumeWhen: 'provider_usage_clear',
+          usageResumeInterruption: interruption,
+        },
+        createdAt: T0,
+      },
+    };
+  }
+
+  beforeEach(async () => {
+    jest.useFakeTimers({ now: T0, doNotFake: ['nextTick', 'setImmediate'] });
+    lockModule = await import('../agents/provider-usage-lock');
+    latch = await import('../agents/ai-credits-quota-state');
+    latch.clearAllProviderQuotaReached();
+  });
+
+  afterEach(async () => {
+    for (const lock of started.splice(0)) {
+      lock.stop();
+      await lock.whenSaved();
+    }
+    latch.clearAllProviderQuotaReached();
+    jest.useRealTimers();
+  });
+
+  it('makes no check and holds no timer while no provider is limited', async () => {
+    const probe = probeStub();
+    await startLock(probe);
+    // The app's own lock, as startup starts it, with nothing saved.
+    const { startProviderUsageLock } = lockModule;
+    const dispose = startProviderUsageLock();
+    await jest.advanceTimersByTimeAsync(60 * MINUTE);
+    expect(probe.calls).toEqual([]);
+    expect(jest.getTimerCount()).toBe(0);
+    expect(lockModule.getProviderUsageLockState('claude')).toEqual({
+      provider: 'claude',
+      locked: false,
+      checking: false,
+    });
+    dispose();
+  });
+
+  it('checks every five minutes while limited without a reset, and once at a known reset', async () => {
+    const probe = probeStub();
+    const lock = await startLock(probe);
+    latch.markProviderQuotaReached(
+      'claude',
+      undefined,
+      latch.startQuotaObservation(),
+    );
+    await jest.advanceTimersByTimeAsync(5 * MINUTE - 1);
+    expect(probe.calls).toHaveLength(0);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(probe.calls).toHaveLength(1);
+    await jest.advanceTimersByTimeAsync(10 * MINUTE);
+    expect(probe.calls.map((call) => call.startedAt - T0)).toEqual([
+      5 * MINUTE,
+      10 * MINUTE,
+      15 * MINUTE,
+    ]);
+    expect(lock.getState('claude')).toMatchObject({
+      locked: true,
+      nextCheckAt: T0 + 20 * MINUTE,
+    });
+
+    // Codex with a reported reset: nothing before it, one check 5 s after.
+    const resetsAt = Date.now() + 60 * MINUTE;
+    latch.markProviderQuotaReached(
+      'codex',
+      resetsAt,
+      latch.startQuotaObservation(),
+    );
+    const before = probe.calls.filter((c) => c.provider === 'codex').length;
+    await jest.advanceTimersByTimeAsync(60 * MINUTE + 4_999);
+    expect(probe.calls.filter((c) => c.provider === 'codex')).toHaveLength(
+      before,
+    );
+    probe.results.push({ kind: 'unknown' });
+    await jest.advanceTimersByTimeAsync(1);
+    expect(
+      probe.calls.filter((c) => c.provider === 'codex').map((c) => c.startedAt),
+    ).toEqual([resetsAt + 5_000]);
+  });
+
+  it('runs one check in flight for every concurrent caller and reuses its fresh result', async () => {
+    const probe = probeStub();
+    probe.hold = true;
+    const lock = await startLock(probe);
+    latch.markProviderQuotaReached(
+      'claude',
+      undefined,
+      latch.startQuotaObservation(),
+    );
+    await jest.advanceTimersByTimeAsync(5 * MINUTE);
+    // Two windows' resume checks and a scheduled resume arrive mid-check.
+    const readers = [
+      lock.readThroughLock('claude'),
+      lock.readThroughLock('claude'),
+      lock.readThroughLock('claude'),
+    ];
+    expect(probe.calls).toHaveLength(1);
+    expect(lock.getState('claude').checking).toBe(true);
+    for (const resolve of probe.pending.splice(0)) resolve({ kind: 'unknown' });
+    await Promise.all(readers);
+    expect(lock.isResultFresh('claude')).toBe(true);
+    await lock.readThroughLock('claude');
+    await jest.advanceTimersByTimeAsync(4 * MINUTE);
+    await lock.readThroughLock('claude');
+    expect(probe.calls).toHaveLength(1);
+    // A limit recorded after the check began makes its result stale.
+    latch.markProviderQuotaReached(
+      'claude',
+      undefined,
+      latch.startQuotaObservation(),
+    );
+    expect(lock.isResultFresh('claude')).toBe(false);
+  });
+
+  it('releases once when the account changes, and once when a check finds allowance', async () => {
+    const probe = probeStub();
+    const lock = await startLock(probe);
+    const events: unknown[] = [];
+    lock.subscribeProviderClear((event) => events.push(event));
+
+    // A different native account: the account tracking clears the latch and
+    // the lock releases now, once.
+    latch.markProviderQuotaReached(
+      'claude',
+      undefined,
+      latch.startQuotaObservation(),
+    );
+    latch.clearProviderQuotaReached('claude');
+    latch.clearProviderQuotaReached('claude');
+    expect(events).toEqual([
+      { provider: 'claude', releasedAt: Date.now(), verified: false },
+    ]);
+    expect(lock.getState('claude').locked).toBe(false);
+    await jest.advanceTimersByTimeAsync(10 * MINUTE);
+    expect(probe.calls).toHaveLength(0);
+    expect(jest.getTimerCount()).toBe(0);
+
+    // Limited again: the five-minute check's read reconciles the latch and
+    // the lock releases verified.
+    latch.markProviderQuotaReached(
+      'claude',
+      undefined,
+      latch.startQuotaObservation(),
+    );
+    probe.results.push({ kind: 'available' });
+    probe.during = (provider, check): void => {
+      latch.reconcileProviderQuotaReached(provider, check);
+    };
+    await jest.advanceTimersByTimeAsync(5 * MINUTE - 1);
+    expect(probe.calls).toHaveLength(0);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(probe.calls).toHaveLength(1);
+    expect(events).toHaveLength(2);
+    expect(events[1]).toMatchObject({ provider: 'claude', verified: true });
+    expect(lock.getState('claude').locked).toBe(false);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('resumes the saved schedule after a restart without a burst of checks', async () => {
+    const probe = probeStub();
+    const before = await startLock(probe);
+    latch.markProviderQuotaReached(
+      'claude',
+      undefined,
+      latch.startQuotaObservation(),
+    );
+    await before.whenSaved();
+    before.stop();
+    // The process ends: the in-memory latch is gone, the saved file stays.
+    latch.clearAllProviderQuotaReached();
+    await jest.advanceTimersByTimeAsync(3 * MINUTE);
+
+    const after = await startLock(probe);
+    expect(latch.isProviderQuotaReached('claude')).toBe(true);
+    expect(after.getState('claude')).toMatchObject({
+      locked: true,
+      nextCheckAt: T0 + 5 * MINUTE,
+    });
+    await jest.advanceTimersByTimeAsync(2 * MINUTE - 1);
+    expect(probe.calls).toHaveLength(0);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(probe.calls).toHaveLength(1);
+    await after.whenSaved();
+    after.stop();
+
+    // A schedule already due at startup runs once, a jitter after startup.
+    latch.clearAllProviderQuotaReached();
+    await jest.advanceTimersByTimeAsync(30 * MINUTE);
+    const startedAt = Date.now();
+    await startLock(probe);
+    await jest.advanceTimersByTimeAsync(4_999);
+    expect(probe.calls).toHaveLength(1);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(probe.calls.map((call) => call.startedAt)).toEqual([
+      T0 + 5 * MINUTE,
+      startedAt + 5_000,
+    ]);
+  });
+  it('P makes no usage read when automatic reads are off, and releases unverified at the reset', async () => {
+    const probe = probeStub();
+    const lock = await startLock(probe, { allowsAutomaticRead: () => false });
+    const events: unknown[] = [];
+    lock.subscribeProviderClear((event) => events.push(event));
+
+    // A known reset: nothing is read, and the lock lets one item try after it.
+    const resetsAt = Date.now() + 60 * MINUTE;
+    latch.markProviderQuotaReached(
+      'claude',
+      resetsAt,
+      latch.startQuotaObservation(),
+    );
+    await jest.advanceTimersByTimeAsync(60 * MINUTE + 5_000);
+    expect(probe.calls).toEqual([]);
+    expect(events).toEqual([
+      { provider: 'claude', releasedAt: resetsAt + 5_000, verified: false },
+    ]);
+
+    // No reset: nothing is read either; the lock waits five minutes from the
+    // limit, then releases unverified.
+    const reachedAt = Date.now();
+    latch.markProviderQuotaReached(
+      'codex',
+      undefined,
+      latch.startQuotaObservation(),
+    );
+    await jest.advanceTimersByTimeAsync(10_000);
+    expect(lock.getState('codex')).toMatchObject({
+      locked: true,
+      nextCheckAt: reachedAt + 5 * MINUTE,
+    });
+    await jest.advanceTimersByTimeAsync(5 * MINUTE);
+    expect(probe.calls).toEqual([]);
+    expect(events[1]).toEqual({
+      provider: 'codex',
+      releasedAt: reachedAt + 5 * MINUTE,
+      verified: false,
+    });
+    expect(latch.isProviderQuotaReached('codex')).toBe(false);
+  });
+
+  it('E a later reset extends the latch, and an account switch releases without a latch entry', async () => {
+    const probe = probeStub();
+    const lock = await startLock(probe);
+    const events: unknown[] = [];
+    lock.subscribeProviderClear((event) => events.push(event));
+
+    // A check that finds a reset the limit lacked moves the latch's reset
+    // with the lock.
+    latch.markProviderQuotaReached(
+      'codex',
+      undefined,
+      latch.startQuotaObservation(),
+    );
+    const laterReset = Date.now() + 60 * MINUTE;
+    probe.results.push({ kind: 'limited', resetsAt: laterReset });
+    await jest.advanceTimersByTimeAsync(5 * MINUTE);
+    expect(probe.calls).toHaveLength(1);
+    expect(latch.peekProviderQuotaReached('codex')?.resetsAt).toBe(laterReset);
+    expect(lock.getState('codex')).toMatchObject({
+      resetsAt: laterReset,
+      nextCheckAt: laterReset + 5_000,
+    });
+    await jest.advanceTimersByTimeAsync(10 * MINUTE);
+    expect(probe.calls).toHaveLength(1);
+    expect(latch.isProviderQuotaReached('codex')).toBe(true);
+
+    // The latch entry already expired; a different account still releases.
+    latch.markProviderQuotaReached(
+      'claude',
+      Date.now() + MINUTE,
+      latch.startQuotaObservation(),
+    );
+    await jest.advanceTimersByTimeAsync(MINUTE + 1);
+    expect(latch.isProviderQuotaReached('claude')).toBe(false);
+    expect(lock.getState('claude').locked).toBe(true);
+    latch.clearProviderQuotaReached('claude');
+    expect(events).toEqual([
+      { provider: 'claude', releasedAt: Date.now(), verified: false },
+    ]);
+    expect(lock.getState('claude').locked).toBe(false);
+  });
+
+  it('V a read that shows allowance without passing the canonical recovery check is not a verified release', async () => {
+    const probe = probeStub();
+    // A saved schedule whose next check comes before the reset.
+    const resetsAt = Date.now() + 10 * MINUTE;
+    const lock = await startLock(probe, {
+      load: () =>
+        Promise.resolve({
+          claude: {
+            reachedAt: T0 - MINUTE,
+            resetsAt,
+            nextCheckAt: T0 + MINUTE,
+          },
+        }),
+    });
+    const events: unknown[] = [];
+    lock.subscribeProviderClear((event) => events.push(event));
+
+    // Before the reset, a partial read keeps the lock.
+    probe.results.push({ kind: 'available' });
+    await jest.advanceTimersByTimeAsync(MINUTE);
+    expect(probe.calls).toHaveLength(1);
+    expect(events).toEqual([]);
+    expect(lock.getState('claude')).toMatchObject({
+      locked: true,
+      nextCheckAt: resetsAt + 5_000,
+    });
+
+    // After it (the latch has expired), the same partial read releases
+    // unverified, so one waiting item tries first.
+    probe.results.push({ kind: 'available' });
+    await jest.advanceTimersByTimeAsync(resetsAt + 5_000 - Date.now());
+    expect(probe.calls).toHaveLength(2);
+    expect(events).toEqual([
+      { provider: 'claude', releasedAt: resetsAt + 5_000, verified: false },
+    ]);
+  });
+
+  it('S a reader and the timer share one schedule: one read per five minutes', async () => {
+    const probe = probeStub();
+    const lock = await startLock(probe);
+    latch.markProviderQuotaReached(
+      'claude',
+      undefined,
+      latch.startQuotaObservation(),
+    );
+    // A waiting resume before the scheduled check reads nothing.
+    await jest.advanceTimersByTimeAsync(MINUTE);
+    await lock.readThroughLock('claude');
+    expect(probe.calls).toHaveLength(0);
+    await jest.advanceTimersByTimeAsync(4 * MINUTE);
+    expect(probe.calls).toHaveLength(1);
+    // Right after the timer's check, a reader reuses it.
+    await jest.advanceTimersByTimeAsync(1);
+    await lock.readThroughLock('claude');
+    await jest.advanceTimersByTimeAsync(5 * MINUTE - 1);
+    expect(probe.calls.map((call) => call.startedAt - T0)).toEqual([
+      5 * MINUTE,
+      10 * MINUTE,
+    ]);
+  });
+
+  it('I a saved lock from the previous account is not restored after an account switch during startup', async () => {
+    const reachedAt = T0 - MINUTE;
+    const saved = {
+      claude: { reachedAt, nextCheckAt: T0 + 4 * MINUTE, account: 'acct-1' },
+    };
+    const probe = probeStub();
+    let account: string | undefined;
+    // The account switch lands while the saved schedule is still loading:
+    // the account tracking has seen the new account.
+    for (const switchAccount of [
+      (): void => {
+        account = 'acct-2';
+      },
+    ]) {
+      latch.clearAllProviderQuotaReached();
+      account = undefined;
+      let finishLoad: (value: Record<string, unknown>) => void = () =>
+        undefined;
+      const starting = startLock(probe, {
+        currentAccount: () => account,
+        load: () =>
+          new Promise((resolve) => {
+            finishLoad = resolve;
+          }),
+        loadAccounts: () =>
+          Promise.resolve({ claude: { accountKey: 'acct-1' } }),
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      const lock = started[started.length - 1];
+      switchAccount();
+      finishLoad(saved);
+      await starting;
+      expect(latch.isProviderQuotaReached('claude')).toBe(false);
+      expect(lock.getState('claude').locked).toBe(false);
+      lock.stop();
+    }
+
+    // The durable account record names another account, or a change after
+    // the limit: the saved entry is dropped too, and left out of the next save.
+    type Known = Record<string, { accountKey: string; changedAt?: number }>;
+    for (const loadAccounts of [
+      (): Promise<Known> =>
+        Promise.resolve({ claude: { accountKey: 'acct-2' } }),
+      (): Promise<Known> =>
+        Promise.resolve({
+          claude: { accountKey: 'acct-1', changedAt: reachedAt + 1 },
+        }),
+    ]) {
+      latch.clearAllProviderQuotaReached();
+      const restarted = await startLock(probe, {
+        load: () => Promise.resolve(saved),
+        loadAccounts,
+      });
+      expect(restarted.getState('claude').locked).toBe(false);
+      expect(latch.isProviderQuotaReached('claude')).toBe(false);
+    }
+    // The same account restores it.
+    latch.clearAllProviderQuotaReached();
+    const same = await startLock(probe, {
+      load: () => Promise.resolve(saved),
+      loadAccounts: () => Promise.resolve({ claude: { accountKey: 'acct-1' } }),
+    });
+    expect(same.getState('claude').locked).toBe(true);
+  });
+
+  it('I an older Codex probe does not release or extend a newer limit after that limit’s latch expires', async () => {
+    const probe = probeStub();
+    probe.hold = true;
+    const lock = await startLock(probe);
+    const events: unknown[] = [];
+    lock.subscribeProviderClear((event) => events.push(event));
+    latch.markProviderQuotaReached(
+      'codex',
+      undefined,
+      latch.startQuotaObservation(),
+    );
+    await jest.advanceTimersByTimeAsync(5 * MINUTE);
+    expect(probe.calls).toHaveLength(1);
+
+    // A newer rejection with a reset 10 s ahead, while the probe is out.
+    await jest.advanceTimersByTimeAsync(1_000);
+    const resetsAt = Date.now() + 10_000;
+    latch.markProviderQuotaReached(
+      'codex',
+      resetsAt,
+      latch.startQuotaObservation(),
+    );
+    await jest.advanceTimersByTimeAsync(12_000);
+    // The newer latch has expired; the older probe's reply arrives.
+    probe.pending.shift()?.({ kind: 'unverifiable' });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(events).toEqual([]);
+    expect(lock.getState('codex').locked).toBe(true);
+
+    // The check planned for the newer limit decides.
+    await jest.advanceTimersByTimeAsync(resetsAt + 5_000 - Date.now());
+    expect(probe.calls).toHaveLength(2);
+    probe.pending.shift()?.({ kind: 'unverifiable' });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(events).toEqual([
+      { provider: 'codex', releasedAt: resetsAt + 5_000, verified: false },
+    ]);
+  });
+
+  it('G a reader queued behind a check from before a newer limit goes through the gate: no read before the schedule or against the policy', async () => {
+    const probe = probeStub();
+    probe.hold = true;
+    let allowed = true;
+    const lock = await startLock(probe, { allowsAutomaticRead: () => allowed });
+    latch.markProviderQuotaReached(
+      'claude',
+      undefined,
+      latch.startQuotaObservation(),
+    );
+    await jest.advanceTimersByTimeAsync(5 * MINUTE);
+    expect(probe.calls).toHaveLength(1);
+
+    // A newer limit while the check is out, so the reader cannot join it.
+    await jest.advanceTimersByTimeAsync(1_000);
+    latch.markProviderQuotaReached(
+      'claude',
+      undefined,
+      latch.startQuotaObservation(),
+    );
+    let readDone = false;
+    void lock.readThroughLock('claude').then(() => {
+      readDone = true;
+    });
+    await jest.advanceTimersByTimeAsync(1_000);
+    probe.pending.shift()?.({ kind: 'unknown' });
+    await jest.advanceTimersByTimeAsync(0);
+    // The old check settled: the reader starts nothing and returns; the next
+    // check stays five minutes after the old one started.
+    expect(probe.calls).toHaveLength(1);
+    expect(readDone).toBe(true);
+    await jest.advanceTimersByTimeAsync(5 * MINUTE - 2_000 - 1);
+    expect(probe.calls).toHaveLength(1);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(probe.calls).toHaveLength(2);
+    probe.pending.shift()?.({ kind: 'unknown' });
+    await jest.advanceTimersByTimeAsync(0);
+
+    // With automatic reads turned off, a queued reader reads nothing at all.
+    await jest.advanceTimersByTimeAsync(5 * MINUTE);
+    expect(probe.calls).toHaveLength(3);
+    allowed = false;
+    await jest.advanceTimersByTimeAsync(1_000);
+    latch.markProviderQuotaReached(
+      'claude',
+      undefined,
+      latch.startQuotaObservation(),
+    );
+    void lock.readThroughLock('claude');
+    probe.pending.shift()?.({ kind: 'unknown' });
+    await jest.advanceTimersByTimeAsync(10 * MINUTE);
+    expect(probe.calls).toHaveLength(3);
+  });
+
+  type SavedLocks = Parameters<
+    ConstructorParameters<LockModule['ProviderUsageLock']>[0]['save']
+  >[0];
+
+  it.each<{
+    barrier: string;
+    during?: (l: LatchModule) => void;
+    known?: {
+      accountKey: string;
+      changedAt?: number;
+      subscriptionRestoredAt?: number;
+    };
+  }>([
+    {
+      barrier: 'verified recovery while loading',
+      during: (l: LatchModule): void => {
+        // No entry is left to delete; the read still verified recovery.
+        expect(
+          l.reconcileProviderQuotaReached('claude', l.startQuotaObservation()),
+        ).toBe(true);
+      },
+    },
+    {
+      barrier: 'account change recorded before the restart',
+      known: { accountKey: 'acct-1', changedAt: T0 - 30_000 },
+    },
+    {
+      barrier: 'verified recovery recorded before the restart',
+      known: { accountKey: 'acct-1', subscriptionRestoredAt: T0 - 30_000 },
+    },
+  ])(
+    'rule 1: a saved limit from before the $barrier is not restored',
+    async ({ during, known }) => {
+      const saved = {
+        claude: {
+          reachedAt: T0 - MINUTE,
+          nextCheckAt: T0 + 4 * MINUTE,
+          account: 'acct-1',
+        },
+      };
+      const saves: SavedLocks[] = [];
+      let finishLoad: (value: Record<string, unknown>) => void = () =>
+        undefined;
+      const starting = startLock(probeStub(), {
+        load: () =>
+          new Promise((resolve) => {
+            finishLoad = resolve;
+          }),
+        loadAccounts: () =>
+          Promise.resolve({ claude: known ?? { accountKey: 'acct-1' } }),
+        save: (locks) => {
+          saves.push(locks);
+          return Promise.resolve();
+        },
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      during?.(latch);
+      finishLoad(saved);
+      const lock = await starting;
+      expect(lock.getState('claude').locked).toBe(false);
+      expect(latch.isProviderQuotaReached('claude')).toBe(false);
+      expect(saves.every((locks) => locks.claude === undefined)).toBe(true);
+    },
+  );
+
+  it('rule 3: Cowork or OAuth-apps windows neither extend nor keep Claude’s lock', async () => {
+    const rateLimits = (resetsAt: number): ProviderRateLimitSnapshot[] => [
+      {
+        limitId: 'five_hour',
+        primary: {
+          usedPercent: 20,
+          resetsAt: new Date(resetsAt).toISOString(),
+        },
+      },
+      {
+        limitId: 'seven_day_cowork',
+        scope: { surface: 'cowork' },
+        primary: {
+          usedPercent: 100,
+          resetsAt: new Date(resetsAt + 3 * 24 * 60 * MINUTE).toISOString(),
+        },
+      },
+      {
+        limitId: 'seven_day_oauth_apps',
+        scope: { surface: 'oauth_apps' },
+        primary: {
+          usedPercent: 100,
+          resetsAt: new Date(resetsAt + 2 * 24 * 60 * MINUTE).toISOString(),
+        },
+      },
+    ];
+    const resetsAt = Date.now() + 60 * MINUTE;
+    let readStartedAt = 0;
+    let read: LatchModuleNamespace.QuotaObservation | undefined;
+    const reader: NativeUsageReader = {
+      refreshProviderUsage: (): Promise<void> => {
+        read = latch.startQuotaObservation();
+        readStartedAt = read.startedAt;
+        return Promise.resolve();
+      },
+      nativeUsageForResume: () => ({
+        provider: 'claude',
+        authState: 'authenticated',
+        hasRemainingLimits: true,
+        rateLimits: rateLimits(resetsAt),
+        lastUpdatedAt: new Date(Date.now()).toISOString(),
+      }),
+      nativeUsageReadObservation: () => read,
+    };
+    const lock = lockModule.createProviderUsageLock({
+      random: () => 0,
+      log: () => undefined,
+      allowsAutomaticRead: (): boolean => true,
+      // The real check over a stubbed usage reader.
+      probe: lockModule.createNativeUsageProbe(() => Promise.resolve(reader)),
+      currentAccount: () => undefined,
+      load: () => Promise.resolve({}),
+      loadAccounts: () => Promise.resolve({}),
+      save: () => Promise.resolve(),
+    });
+    started.push(lock);
+    await lock.start();
+    const events: unknown[] = [];
+    lock.subscribeProviderClear((event) => events.push(event));
+    latch.markProviderQuotaReached(
+      'claude',
+      resetsAt,
+      latch.startQuotaObservation(),
+    );
+
+    // Nothing reads before the reset.
+    await jest.advanceTimersByTimeAsync(30 * MINUTE);
+    expect(readStartedAt).toBe(0);
+    expect(lock.getState('claude')).toMatchObject({ locked: true, resetsAt });
+
+    // At the reset, Claude Code windows have allowance: the used-up Cowork
+    // and OAuth-apps windows do not extend the limit, and the read releases
+    // it, unverified (no recovery check ran).
+    await jest.advanceTimersByTimeAsync(resetsAt + 5_000 - Date.now());
+    expect(readStartedAt).toBe(resetsAt + 5_000);
+    expect(events).toEqual([
+      { provider: 'claude', releasedAt: resetsAt + 5_000, verified: false },
+    ]);
+    expect(latch.isProviderQuotaReached('claude')).toBe(false);
+  });
+  it('W a scheduled resume due while the lock is held is deferred to just after the lock’s next check, not 15 minutes', async () => {
+    const probe = probeStub();
+    const lock = await startLock(probe);
+    const resetsAt = Date.now() + 60 * MINUTE;
+    latch.markProviderQuotaReached(
+      'claude',
+      resetsAt,
+      latch.startQuotaObservation(),
+    );
+    // The resume falls due at the reported reset; the lock's check is 5 s on.
+    await jest.advanceTimersByTimeAsync(60 * MINUTE);
+    const gate = jest.requireActual<typeof GateModule>(
+      '../automations/usage-limit-resume-gate',
+    );
+    const { entry, check } = scheduledResume(resetsAt);
+    const [qualification] = await gate.qualifyUsageResumeChecks([check], {
+      ...gate.desktopUsageResumeGate,
+      now: () => Date.now(),
+      readRegistry: () => Promise.resolve([entry]),
+      refresh: async (provider) => {
+        await gate.readResumeUsageThroughLock(provider, lock);
+        return {
+          summary: undefined,
+          freshnessMs: 30_000,
+          currentAccountEmail: ACCOUNT,
+          refreshFailed: false,
+        };
+      },
+      wakeBy: (provider) => lock.getState(provider).wakeBy,
+    });
+    expect(probe.calls).toHaveLength(0);
+    expect(qualification.decision).toEqual({
+      kind: 'defer',
+      runAt: new Date(resetsAt + 5_000 + 35_000).toISOString(),
+    });
+    // The desktop gate is wired to the app's lock.
+    expect(typeof gate.desktopUsageResumeGate.wakeBy).toBe('function');
+  });
+
+  it('rule 2: while the lock is held a summary showing allowance neither dispatches a scheduled resume nor passes the final guard, until the lock releases', async () => {
+    const probe = probeStub();
+    const lock = await startLock(probe);
+    const resetsAt = Date.now() + 60 * MINUTE;
+    latch.markProviderQuotaReached(
+      'claude',
+      resetsAt,
+      latch.startQuotaObservation(),
+    );
+    const gate = jest.requireActual<typeof GateModule>(
+      '../automations/usage-limit-resume-gate',
+    );
+    const { interruption, entry, check } = scheduledResume(resetsAt);
+    // A summary for the same account that shows allowance, as a read of
+    // another surface or from before the limit would. Like production, it is
+    // stamped when a read publishes it (the lock's check), not on every look.
+    let summaryUpdatedAt = 0;
+    probe.during = (): void => {
+      summaryUpdatedAt = Date.now();
+    };
+    const read = (): {
+      summary: ProviderUsageSummary;
+      freshnessMs: number;
+      currentAccountEmail: string;
+      refreshFailed: boolean;
+    } => ({
+      summary: {
+        provider: 'claude',
+        authState: 'authenticated',
+        hasRemainingLimits: true,
+        accountEmail: ACCOUNT,
+        rateLimits: [{ limitId: 'five_hour', primary: { usedPercent: 20 } }],
+        lastUpdatedAt: new Date(summaryUpdatedAt).toISOString(),
+      },
+      freshnessMs: 30_000,
+      currentAccountEmail: ACCOUNT,
+      refreshFailed: false,
+    });
+    const dependencies: NonNullable<
+      Parameters<typeof gate.qualifyUsageResumeChecks>[1]
+    > = {
+      ...gate.desktopUsageResumeGate,
+      now: () => Date.now(),
+      readRegistry: () => Promise.resolve([entry]),
+      refresh: async (provider) => {
+        await gate.readResumeUsageThroughLock(provider, lock);
+        return read();
+      },
+      peek: () => Promise.resolve(read()),
+      wakeBy: (provider) => lock.getState(provider).wakeBy,
+      lockHeld: (provider) => lock.getState(provider).locked,
+    };
+    await jest.advanceTimersByTimeAsync(10 * MINUTE);
+    // Another surface's read has just published it.
+    summaryUpdatedAt = Date.now();
+    const [held] = await gate.qualifyUsageResumeChecks([check], dependencies);
+    expect(probe.calls).toHaveLength(0);
+    expect(held.decision.kind).toBe('defer');
+    const wakeBy = lock.getState('claude').wakeBy ?? 0;
+    expect(wakeBy).toBe(resetsAt + 5_000 + 35_000);
+    expect(
+      held.decision.kind === 'defer' && Date.parse(held.decision.runAt),
+    ).toBeLessThanOrEqual(wakeBy);
+    await expect(
+      gate.usageStillClear(interruption, dependencies),
+    ).resolves.toBe(false);
+
+    // A verified recovery releases the lock; then the same summary answers.
+    const events: unknown[] = [];
+    lock.subscribeProviderClear((event) => events.push(event));
+    latch.reconcileProviderQuotaReached(
+      'claude',
+      latch.startQuotaObservation(),
+    );
+    expect(events).toEqual([
+      { provider: 'claude', releasedAt: Date.now(), verified: true },
+    ]);
+    // The release ran no check, so the gate reads once through the lock.
+    const [clear] = await gate.qualifyUsageResumeChecks([check], dependencies);
+    expect(probe.calls).toHaveLength(1);
+    expect(clear.decision).toEqual({ kind: 'dispatch' });
+    await expect(
+      gate.usageStillClear(interruption, dependencies),
+    ).resolves.toBe(true);
+  });
+
+  it('F after the lock’s check releases it, a resume woken just after that check reads again and dispatches, not 15 minutes later', async () => {
+    const resetsAt = Date.now() + 60 * MINUTE;
+    // The real check over a stubbed usage reader. Like production, a read
+    // stamps the summary when it publishes it, not every look.
+    let reads = 0;
+    let read: LatchModuleNamespace.QuotaObservation | undefined;
+    let summaryUpdatedAt = 0;
+    const summary = (): ProviderUsageSummary => ({
+      provider: 'claude',
+      authState: 'authenticated',
+      hasRemainingLimits: true,
+      accountEmail: ACCOUNT,
+      rateLimits: [
+        {
+          limitId: 'five_hour',
+          primary: {
+            usedPercent: 20,
+            resetsAt: new Date(resetsAt + 5 * 60 * MINUTE).toISOString(),
+          },
+        },
+      ],
+      lastUpdatedAt: new Date(summaryUpdatedAt).toISOString(),
+    });
+    const reader: NativeUsageReader = {
+      refreshProviderUsage: (): Promise<void> => {
+        reads += 1;
+        read = latch.startQuotaObservation();
+        summaryUpdatedAt = Date.now();
+        return Promise.resolve();
+      },
+      nativeUsageForResume: summary,
+      nativeUsageReadObservation: () => read,
+    };
+    const lock = await startLock(probeStub(), {
+      probe: lockModule.createNativeUsageProbe(() => Promise.resolve(reader)),
+    });
+    latch.markProviderQuotaReached(
+      'claude',
+      resetsAt,
+      latch.startQuotaObservation(),
+    );
+    const gate = jest.requireActual<typeof GateModule>(
+      '../automations/usage-limit-resume-gate',
+    );
+    const { check, entry } = scheduledResume(resetsAt);
+    const dependencies: NonNullable<
+      Parameters<typeof gate.qualifyUsageResumeChecks>[1]
+    > = {
+      ...gate.desktopUsageResumeGate,
+      now: () => Date.now(),
+      readRegistry: () => Promise.resolve([entry]),
+      refresh: async (provider) => {
+        await gate.readResumeUsageThroughLock(provider, lock);
+        return {
+          summary: summary(),
+          freshnessMs: USAGE_RESUME_FRESHNESS_MS,
+          currentAccountEmail: ACCOUNT,
+          refreshFailed: false,
+        };
+      },
+      peek: () =>
+        Promise.resolve({
+          summary: summary(),
+          freshnessMs: USAGE_RESUME_FRESHNESS_MS,
+          currentAccountEmail: ACCOUNT,
+          refreshFailed: false,
+        }),
+      wakeBy: (provider) => lock.getState(provider).wakeBy,
+      lockHeld: (provider) => lock.getState(provider).locked,
+    };
+
+    // The lock's check at its next check time finds allowance and releases.
+    const nextCheckAt = resetsAt + 5_000;
+    await jest.advanceTimersByTimeAsync(nextCheckAt - Date.now());
+    expect(reads).toBe(1);
+    expect(lock.getState('claude').locked).toBe(false);
+
+    // Rule W woke the resume 35 s after that check: the check's summary is
+    // past the gate's 30 s window, so the gate reads again through the lock
+    // rather than reuse it, and dispatches.
+    await jest.advanceTimersByTimeAsync(35_000);
+    const [qualification] = await gate.qualifyUsageResumeChecks(
+      [check],
+      dependencies,
+    );
+    expect(reads).toBe(2);
+    expect(qualification.decision).toEqual({ kind: 'dispatch' });
+  });
+
+  it('F two resume gates at once start one read through the lock, reuse it within the gate’s window, and never reuse a check that published no summary', async () => {
+    const probe = probeStub();
+    probe.hold = true;
+    const lock = await startLock(probe);
+    const gate = jest.requireActual<typeof GateModule>(
+      '../automations/usage-limit-resume-gate',
+    );
+    const reading = [
+      gate.readResumeUsageThroughLock('claude', lock),
+      gate.readResumeUsageThroughLock('claude', lock),
+    ];
+    expect(probe.calls).toHaveLength(1);
+    probe.pending.splice(0).forEach((reply) => reply({ kind: 'available' }));
+    await Promise.all(reading);
+
+    // Within the window both reuse that read.
+    await jest.advanceTimersByTimeAsync(USAGE_RESUME_FRESHNESS_MS - 1);
+    await Promise.all([
+      gate.readResumeUsageThroughLock('claude', lock),
+      gate.readResumeUsageThroughLock('claude', lock),
+    ]);
+    expect(probe.calls).toHaveLength(1);
+
+    // Past it, though the lock would still reuse it for five minutes, they
+    // join one new read.
+    await jest.advanceTimersByTimeAsync(1);
+    const again = [
+      gate.readResumeUsageThroughLock('claude', lock),
+      gate.readResumeUsageThroughLock('claude', lock),
+    ];
+    expect(probe.calls).toHaveLength(2);
+    probe.pending.splice(0).forEach((reply) => reply({ kind: 'available' }));
+    await Promise.all(again);
+    expect(lock.isResultFresh('claude')).toBe(true);
+
+    // A check whose read published nothing (unknown, as when the usage
+    // fetch skips a recent read) speaks from its own start: the lock still
+    // reuses it, but it vouches for no summary's age, so the gate reads again.
+    probe.hold = false;
+    await jest.advanceTimersByTimeAsync(USAGE_RESUME_FRESHNESS_MS);
+    await gate.readResumeUsageThroughLock('claude', lock);
+    expect(probe.calls).toHaveLength(3);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(lock.isResultFresh('claude')).toBe(true);
+    expect(lock.isResultFresh('claude', USAGE_RESUME_FRESHNESS_MS)).toBe(false);
+    await gate.readResumeUsageThroughLock('claude', lock);
+    expect(probe.calls).toHaveLength(4);
+  });
+});
+
+describe('CAN-9815 a Bot routine waits for the usage reset, then runs once', () => {
+  const HOUR = 60 * 60_000;
+
+  function routine(
+    id: string,
+    target: { projectId: string; worktreeId: string; chatId: string },
+    model: string,
+    nextRunAt: string,
+  ): Record<string, unknown> {
+    const created = new Date(Date.now() - 24 * HOUR).toISOString();
+    return {
+      version: 1,
+      id,
+      name: `Routine ${id}`,
+      enabled: true,
+      schedule: { kind: 'cron', expression: '0 * * * *', timezone: 'local' },
+      action: {
+        type: 'worktree_session_prompt',
+        workspaceId: target.projectId,
+        worktreeId: target.worktreeId,
+        chatId: target.chatId,
+        prompt: 'Daily check',
+        inputMode: 'typed',
+        model,
+      },
+      createdAt: created,
+      updatedAt: created,
+      nextRunAt,
+      failureCount: 0,
+    };
+  }
+
+  it('holds a due routine on a locked provider, keeps it due, and runs its held occurrence once on release', async () => {
+    mockChat.tab = chatTab(BOT.chatId);
+    // A native session prompt reaches the scheduler's hold; production Bot
+    // routines are converted workflows that project back to this action.
+    jest.doMock('../automations/native-chat-dispatch', () => ({
+      ...jest.requireActual<object>('../automations/native-chat-dispatch'),
+      refusesNativeChatDispatch: (): boolean => false,
+    }));
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const paths = await import('../lib/paths');
+        const uninstall = paths.installDesktopWorktreeRowSource();
+        try {
+          await writeWorkEntries(paths);
+          // The held occurrence is three hourly slots overdue.
+          const heldAt = new Date(
+            Math.floor((Date.now() - 3 * HOUR) / HOUR) * HOUR,
+          ).toISOString();
+          const file = paths.getAutomationsFilePath();
+          await mkdir(join(file, '..'), { recursive: true });
+          await writeFile(
+            file,
+            JSON.stringify({
+              version: 1,
+              updatedAt: new Date().toISOString(),
+              activities: [
+                routine('bot-claude', BOT, 'opus[1m]', heldAt),
+                routine(
+                  'orchestrator-codex',
+                  ORCHESTRATOR,
+                  'gpt-5.2-codex',
+                  heldAt,
+                ),
+              ],
+              recentRuns: [],
+            }),
+          );
+          (
+            await import('@canopy/execution-engine/model-catalog')
+          ).initClaudeModels([{ id: 'opus[1m]', label: 'Opus' }]);
+          const latch = await import('../agents/ai-credits-quota-state');
+          latch.clearAllProviderQuotaReached();
+          latch.markProviderQuotaReached(
+            'claude',
+            Date.now() + HOUR,
+            latch.startQuotaObservation(),
+          );
+          const lock = await import('../agents/provider-usage-lock');
+          const disposeLock = lock.startProviderUsageLock();
+          const service = (
+            await import('../automations/service')
+          ).getAutomationsService();
+          const dueCheck = (): Promise<void> =>
+            (
+              service as unknown as { runDueCheck(): Promise<void> }
+            ).runDueCheck();
+          const find = async (
+            id: string,
+          ): Promise<ScheduledActivity | undefined> =>
+            (await service.allActivities()).find((a) => a.id === id);
+          await service.start();
+          try {
+            const held = await find('bot-claude');
+            expect(held?.nextRunAt).toBe(heldAt);
+            expect(held?.usageLimitWait).toMatchObject({
+              provider: 'claude',
+              scheduledFor: heldAt,
+            });
+            const onDisk = JSON.parse(await readFile(file, 'utf8')) as {
+              activities: { id: string; usageLimitWait?: { since: string } }[];
+            };
+            const since = onDisk.activities.find((a) => a.id === 'bot-claude')
+              ?.usageLimitWait?.since;
+            expect(since).toBeDefined();
+            // A routine on the clear provider runs as before.
+            const codex = await find('orchestrator-codex');
+            expect(codex?.usageLimitWait).toBeUndefined();
+            expect(codex?.lastScheduledFor).toBe(heldAt);
+
+            // Another tick while locked keeps the same record.
+            await dueCheck();
+            expect((await find('bot-claude'))?.usageLimitWait?.since).toBe(
+              since,
+            );
+
+            // The release's provider-clear event alone drains it.
+            latch.clearProviderQuotaReached('claude');
+            for (let i = 0; i < 100; i += 1) {
+              if ((await find('bot-claude'))?.lastScheduledFor === heldAt)
+                break;
+              await new Promise((resolve) => setTimeout(resolve, 20));
+            }
+            const ran = await find('bot-claude');
+            expect(ran?.usageLimitWait).toBeUndefined();
+            expect(Date.parse(ran?.nextRunAt ?? '')).toBeGreaterThan(
+              Date.now(),
+            );
+            const heldRuns = async (): Promise<ScheduledActivityRun[]> =>
+              (
+                await service.listRuns({ activityId: 'bot-claude' })
+              ).runs.filter((run) => run.scheduledFor === heldAt);
+            expect(await heldRuns()).toHaveLength(1);
+
+            // A later pass doesn't run the held occurrence again.
+            await dueCheck();
+            expect(await heldRuns()).toHaveLength(1);
+          } finally {
+            service.stop();
+            disposeLock();
+          }
+        } finally {
+          uninstall();
+        }
+      });
+    } finally {
+      jest.dontMock('../automations/native-chat-dispatch');
+    }
+  });
+});
+
+describe('CAN-9815 a paused Bot workflow run resumes once when its provider clears', () => {
+  const MINUTE = 60_000;
+  type Resume = BotRunUsageResumeDeps['resume'];
+
+  function reason(
+    id: string,
+    provider: 'claude' | 'codex',
+    kind: PipelineStatusReason['kind'] = 'provider_usage_limit',
+  ): PipelineStatusReason {
+    return {
+      id,
+      kind,
+      code:
+        kind === 'input_required' ? 'input_requested' : 'usage_limit_exceeded',
+      provider,
+      account_scope: 'native',
+      detected_at: new Date(Date.now() - 10 * MINUTE).toISOString(),
+      resets_at: new Date(Date.now() + 60 * MINUTE).toISOString(),
+      source: { job_id: 'job', step_id: 'step', attempt: 1, iteration: 0 },
+    };
+  }
+
+  function run(
+    id: string,
+    reasons: PipelineStatusReason[],
+    owner: { projectId: string; originProjectId?: string },
+  ): ExecutionState {
+    return {
+      id,
+      status: 'paused',
+      project_id: owner.projectId,
+      ...(owner.originProjectId
+        ? {
+            agent_origin: {
+              projectId: owner.originProjectId,
+              worktreeId: 'task',
+              chatId: 'chat',
+            },
+          }
+        : {}),
+      pending_pauses: [],
+      status_reasons: reasons,
+    } as unknown as ExecutionState;
+  }
+
+  it('resumes each eligible Bot run once per pause, without putting the lock back, and leaves every other run alone', async () => {
+    await jest.isolateModulesAsync(async () => {
+      const latch = await import('../agents/ai-credits-quota-state');
+      const quotaLatch = await import('../pipelines/pipeline-quota-latch');
+      const lock = await import('../agents/provider-usage-lock');
+      const { startBotRunUsageResume } =
+        await import('../pipelines/bot-run-usage-resume');
+      latch.clearAllProviderQuotaReached();
+      for (const provider of ['claude', 'codex'] as const)
+        latch.markProviderQuotaReached(
+          provider,
+          Date.now() + 60 * MINUTE,
+          latch.startQuotaObservation(Date.now() - 10 * MINUTE),
+        );
+      const disposeLock = lock.startProviderUsageLock();
+
+      // Stored runs, keyed by id. A Bot run in a user repository is a Bot
+      // run through its agent origin: resume rewrites `project_id`.
+      const stored = new Map<string, ExecutionState>(
+        [
+          run('bot-in-user-repo', [reason('r-bot', 'claude')], {
+            projectId: 'user-project',
+            originProjectId: BOT.projectId,
+          }),
+          run('orchestrator', [reason('r-orch', 'claude')], {
+            projectId: 'app-advisor',
+          }),
+          run('not-a-bot', [reason('r-user', 'claude')], {
+            projectId: 'user-project',
+          }),
+          run('bot-codex', [reason('r-codex', 'codex')], {
+            projectId: BOT.projectId,
+          }),
+          run(
+            'bot-mixed',
+            [
+              reason('r-mix', 'claude'),
+              reason('r-input', 'claude', 'input_required'),
+            ],
+            { projectId: BOT.projectId },
+          ),
+          run(
+            'bot-both',
+            [
+              reason('r-both-claude', 'claude'),
+              reason('r-both-codex', 'codex'),
+            ],
+            { projectId: BOT.projectId },
+          ),
+        ].map((state) => [state.id, state]),
+      );
+      let listing: () => ExecutionState[] = () =>
+        [...stored.values()]
+          .filter((state) => state.status === 'paused')
+          .map((state) => structuredClone(state));
+      let listed = 0;
+      const outcomes: { id: string; status: string }[] = [];
+      // The resume service's compare-and-set: only ids still current resume,
+      // and they leave the stored state. Its latch replay runs unless the
+      // caller opts out, as in production.
+      const resume: Resume = (request) => {
+        const state = stored.get(request.executionId);
+        if (!state) return Promise.reject(new Error('not found'));
+        if (request.replayQuotaLatch !== false)
+          quotaLatch.latchNativeQuotaFromResumedReasons(
+            state.status_reasons,
+            request.statusReasonIds,
+          );
+        const current = new Set(state.status_reasons.map((r) => r.id));
+        const ids = (request.statusReasonIds ?? []).filter((id) =>
+          current.has(id),
+        );
+        if (ids.length === 0) {
+          outcomes.push({ id: state.id, status: 'stale-noop' });
+          return Promise.resolve({ status: 'stale-noop', state });
+        }
+        state.status_reasons = state.status_reasons.filter(
+          (r) => !ids.includes(r.id),
+        );
+        state.status = 'running';
+        outcomes.push({ id: state.id, status: 'started' });
+        return Promise.resolve({ status: 'started', state });
+      };
+      const settle = async (passes: number): Promise<void> => {
+        for (let i = 0; i < 500 && listed < passes; i += 1)
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(listed).toBe(passes);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      };
+      // The same deps main's startAppBotRunUsageResume wires, with stored
+      // runs and the resume service faked.
+      const dispose = startBotRunUsageResume({
+        subscribeProviderClear: lock.subscribeProviderClear,
+        isClear: (provider) => !lock.getProviderUsageLockState(provider).locked,
+        whenLockStarted: lock.whenProviderUsageLockStarted,
+        listPausedExecutions: () => {
+          listed += 1;
+          return Promise.resolve(listing());
+        },
+        resume,
+        getWindow: () => null,
+        now: Date.now,
+        info: () => undefined,
+        warn: () => undefined,
+      });
+      try {
+        // The startup pass: both providers are locked, nothing resumes.
+        await settle(1);
+        // A read of the runs taken now goes stale once the run resumes.
+        const staleRead = structuredClone(stored.get('bot-in-user-repo'));
+        expect(outcomes).toEqual([]);
+
+        // An unverified Claude release resumes the Claude-only Bot runs.
+        latch.clearProviderQuotaReached('claude');
+        await settle(2);
+        expect(outcomes).toEqual([
+          { id: 'bot-in-user-repo', status: 'started' },
+          { id: 'orchestrator', status: 'started' },
+        ]);
+        // The resume did not replay its old reasons into the latch.
+        expect(lock.getProviderUsageLockState('claude').locked).toBe(false);
+
+        // A second clear over the stale read is a no-op: the pause's ids
+        // were consumed (a lost reply, or another reader racing it).
+        listing = (): ExecutionState[] =>
+          staleRead ? [structuredClone(staleRead)] : [];
+        latch.markProviderQuotaReached(
+          'claude',
+          Date.now() + 60 * MINUTE,
+          latch.startQuotaObservation(),
+        );
+        latch.clearProviderQuotaReached('claude');
+        await settle(3);
+        expect(outcomes.slice(2)).toEqual([
+          { id: 'bot-in-user-repo', status: 'stale-noop' },
+        ]);
+        listing = (): ExecutionState[] =>
+          [...stored.values()]
+            .filter((state) => state.status === 'paused')
+            .map((state) => structuredClone(state));
+
+        // The Codex release resumes the Codex run and the run limited on
+        // both, now that both read clear.
+        latch.clearProviderQuotaReached('codex');
+        await settle(4);
+        expect(outcomes.slice(3)).toEqual([
+          { id: 'bot-codex', status: 'started' },
+          { id: 'bot-both', status: 'started' },
+        ]);
+        // Never resumed: a non-Bot run, and a run with another blocker.
+        expect(stored.get('not-a-bot')?.status).toBe('paused');
+        expect(stored.get('bot-mixed')?.status).toBe('paused');
+      } finally {
+        dispose();
+        disposeLock();
+      }
+    });
+  });
+
+  it('resumes a paused Bot run on the startup pass when its provider reads clear, as after a limit dropped while the app was closed', async () => {
+    await jest.isolateModulesAsync(async () => {
+      const latch = await import('../agents/ai-credits-quota-state');
+      const lock = await import('../agents/provider-usage-lock');
+      const { startBotRunUsageResume } =
+        await import('../pipelines/bot-run-usage-resume');
+      // Nothing saved and no limit in the latch: Claude reads clear.
+      latch.clearAllProviderQuotaReached();
+      const disposeLock = lock.startProviderUsageLock();
+      const state = run('bot-after-restart', [reason('r-restart', 'claude')], {
+        projectId: BOT.projectId,
+      });
+      const resumed: string[][] = [];
+      const dispose = startBotRunUsageResume({
+        subscribeProviderClear: lock.subscribeProviderClear,
+        isClear: (provider) => !lock.getProviderUsageLockState(provider).locked,
+        whenLockStarted: lock.whenProviderUsageLockStarted,
+        listPausedExecutions: () =>
+          Promise.resolve(state.status === 'paused' ? [state] : []),
+        resume: (request) => {
+          resumed.push(request.statusReasonIds ?? []);
+          state.status = 'running';
+          return Promise.resolve({ status: 'started', state });
+        },
+        getWindow: () => null,
+        now: Date.now,
+        info: () => undefined,
+        warn: () => undefined,
+      });
+      try {
+        await lock.whenProviderUsageLockStarted();
+        for (let i = 0; i < 500 && resumed.length === 0; i += 1)
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(resumed).toEqual([['r-restart']]);
+      } finally {
+        dispose();
+        disposeLock();
+      }
+    });
   });
 });

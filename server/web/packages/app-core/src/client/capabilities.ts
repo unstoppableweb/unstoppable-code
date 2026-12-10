@@ -142,9 +142,10 @@ export interface CanopyCapabilities {
    * Host can save the person's own Claude (Anthropic) and ChatGPT (OpenAI)
    * API keys for cloud chats (`core.integration.providerKey.*`, through
    * `CanopyClient.providerKeys`) and run their `byok/` models. Web sets it
-   * from the server-only provider-keys flag; the settings nav carries the
-   * same answer for the Model providers page. Desktop leaves it unset.
-   * Default-deny.
+   * from the server-only provider-keys flag. Desktop leaves it unset on its
+   * client: it saves keys in Settings › Cloud chats (the settings host's
+   * `providerApiKeys`) and lists their `byok/` models in its cloud chat
+   * catalog, so no desktop surface reads this capability. Default-deny.
    */
   readonly providerApiKeys?: boolean;
   /** Local Cursor rule review and workspace opt-in. Unset is default-deny. */
@@ -907,6 +908,16 @@ export interface CanopyCapabilities {
    * keeps a Workflow step as its plain tool row.
    */
   readonly chatWorkflowRuns?: boolean;
+  /**
+   * Host lists an agent's Slack interest terms and removes one through
+   * `CanopyClient.slackInterestTerms` (CAN-9847). Optional and default-deny:
+   * unset is the confirmed default for unconfigured and
+   * configured-but-unavailable hosts, and the Orchestrator's and Bots'
+   * settings then show no Slack tab. Desktop serves it; web Remote Control
+   * reports it for a computer that announces `features.slackInterestTerms`;
+   * cloud chats leave it unset.
+   */
+  readonly slackInterestTerms?: boolean;
   /**
    * Host reads a workflow agent's transcript by the chat's ids through
    * `CanopyClient.workflowRuns.agentTranscripts` (CAN-9286). Optional and

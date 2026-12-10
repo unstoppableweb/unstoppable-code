@@ -12,3 +12,11 @@ export function draftSaveFailedMessage(): string {
 // Both notices sit in the composer's notice stack beside others with their
 // own Dismiss buttons, so the accessible name says which one this is.
 export const DRAFT_NOTICE_DISMISS_LABEL = 'Dismiss draft notice';
+
+// A Bot's handoff (CAN-9556 Rule D2) that didn't fit beside this chat's
+// draft. Static copy: it names neither the task nor the draft, so nothing
+// here needs the replay mask.
+export const DRAFT_HANDOFF_WAITING_TITLE = 'A handoff is waiting.';
+export const DRAFT_HANDOFF_WAITING_MESSAGE =
+  "It doesn't fit with this draft. Shorten the draft, then try again.";
+export const DRAFT_HANDOFF_WAITING_RETRY = 'Try again';

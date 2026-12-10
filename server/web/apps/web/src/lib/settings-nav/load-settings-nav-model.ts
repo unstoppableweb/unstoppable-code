@@ -55,8 +55,8 @@ export async function loadSettingsNavModel(
     account: {
       aiGatewayEnabled: true,
       // The `providerApiKeys` capability, from the same server-only flag the
-      // web client reports it from. Desktop's bootstrap omits it, so the item
-      // stays hidden there.
+      // web client reports it from. Desktop reads the same answer from its
+      // settings bootstrap.
       providerApiKeys,
       billingEnabled,
       digestsEnabled,

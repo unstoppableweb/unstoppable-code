@@ -117,6 +117,12 @@ interface ParsedUpdateRequest extends ParsedCapabilityPackageFields {
    * row under its lock, so the update reaches no wider audience than that.
    */
   expectedAudience?: SharedSkillAudience;
+  /**
+   * The package digest the caller read on the copy, or null for none
+   * (CAN-7733): checked under the row lock, so a package another publish
+   * attached since is never replaced.
+   */
+  expectedCurrentPackageDigest?: string | null;
 }
 
 /** Who sees a shared skill: its owner scope, or a private one's public link. */
@@ -390,6 +396,18 @@ function parseExpectedContentHash(value: unknown): string | undefined {
   return value;
 }
 
+function parseExpectedCurrentPackageDigest(
+  value: unknown,
+): string | null | undefined {
+  if (value === undefined || value === null) return value;
+  if (!isPipelinePackageDigest(value)) {
+    throw new SkillParseError(
+      'expectedCurrentPackageDigest must be a package digest or null',
+    );
+  }
+  return value;
+}
+
 function parseRevokePublicShare(
   value: unknown,
 ): ParsedUpdateRequest['revokePublicShare'] {
@@ -544,6 +562,9 @@ function parseUpdateRequestBody(bodyText: string): ParsedUpdateRequest {
           shareScope === 'organization' ? organizationId : undefined,
         revokePublicShare: parseRevokePublicShare(parsedBody.revokePublicShare),
         expectedAudience: parseExpectedAudience(parsedBody.expectedAudience),
+        expectedCurrentPackageDigest: parseExpectedCurrentPackageDigest(
+          parsedBody.expectedCurrentPackageDigest,
+        ),
         ...(parsedBody.preservePackage === true
           ? { preservePackage: true }
           : {}),
@@ -595,6 +616,7 @@ async function validateLockedSkillUpdate(
   expectedOwner?: LibraryExpectedOwner,
   expectNoPackage?: boolean,
   expectedAudience?: SharedSkillAudience,
+  expectedCurrentPackageDigest?: string | null,
 ): Promise<void> {
   const current = await loadLockedSkill(tx, previous.externalId);
   if (!current || !canReadSharedResource(user, current, accessMode)) {
@@ -617,6 +639,9 @@ async function validateLockedSkillUpdate(
   }
   if (
     current.contentHash !== previous.contentHash ||
+    (expectedCurrentPackageDigest !== undefined &&
+      (current.packageLink?.package.digest ?? null) !==
+        expectedCurrentPackageDigest) ||
     current.ownerType !== previous.ownerType ||
     (current.ownerUserId ?? null) !== (previous.ownerUserId ?? null) ||
     (current.ownerOrganizationTeamId ?? null) !==
@@ -1169,6 +1194,7 @@ export async function updateSharedSkill(
         options.expectedOwner,
         options.expectNoPackage,
         updateRequest.expectedAudience,
+        updateRequest.expectedCurrentPackageDigest,
       );
 
       const written = await tx.customSkill.updateMany({
@@ -1206,6 +1232,7 @@ export async function updateSharedSkill(
       options.expectedOwner,
       options.expectNoPackage,
       updateRequest.expectedAudience,
+      updateRequest.expectedCurrentPackageDigest,
     );
 
     await attachSkillCapabilityPackage(

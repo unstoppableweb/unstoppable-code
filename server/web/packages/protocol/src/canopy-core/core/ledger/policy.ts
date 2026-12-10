@@ -1,5 +1,6 @@
 import {
   LEDGER_DEFAULT_STATUS_BY_TYPE,
+  LEDGER_MAX_OPEN_CHILD_ENTRY_IDS,
   isLedgerTerminalStatus,
   type LedgerActorKind,
   type LedgerActorRef,
@@ -336,12 +337,30 @@ export interface LedgerCascadeNode {
   };
 }
 
+/** The open children a refusal names: at most the cap, with `limit` when more are open. */
+function namedOpenChildren(entryIds: readonly string[]): {
+  readonly openChildEntryIds: readonly string[];
+  readonly limit?: number;
+} {
+  return entryIds.length > LEDGER_MAX_OPEN_CHILD_ENTRY_IDS
+    ? {
+        openChildEntryIds: entryIds.slice(0, LEDGER_MAX_OPEN_CHILD_ENTRY_IDS),
+        limit: LEDGER_MAX_OPEN_CHILD_ENTRY_IDS,
+      }
+    : { openChildEntryIds: entryIds };
+}
+
 /** What closing an entry does to the open entries under it (L05). */
 export type LedgerChildClosePlan<Node extends LedgerCascadeNode> =
   /** Nothing under it is open, or the close leaves its children alone. */
   | { readonly kind: 'none' }
   /** Refused `OPEN_CHILDREN`, naming these open entries. */
-  | { readonly kind: 'refuse'; readonly openChildEntryIds: readonly string[] }
+  | {
+      readonly kind: 'refuse';
+      readonly openChildEntryIds: readonly string[];
+      /** Set when more entries are open than the refusal names. */
+      readonly limit?: number;
+    }
   /** The stored hierarchy has a cycle; the writer reports it as damage. */
   | { readonly kind: 'cycle' }
   | {
@@ -420,7 +439,7 @@ export function planLedgerChildClose<Node extends LedgerCascadeNode>(
       ? { kind: 'none' }
       : {
           kind: 'refuse',
-          openChildEntryIds: nearestOpen.map((child) => child.entry.entryId),
+          ...namedOpenChildren(nearestOpen.map((child) => child.entry.entryId)),
         };
   }
   // Detach moves the same nearest open entries the refusal names, so an open
@@ -442,7 +461,7 @@ export function planLedgerChildClose<Node extends LedgerCascadeNode>(
     if (unauthorized.length > 0)
       return {
         kind: 'refuse',
-        openChildEntryIds: unauthorized.map((child) => child.entry.entryId),
+        ...namedOpenChildren(unauthorized.map((child) => child.entry.entryId)),
       };
   }
   return {

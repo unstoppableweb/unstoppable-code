@@ -1,8 +1,8 @@
 'use client';
 
 import type { JSX, ReactNode } from 'react';
-import { useCanopyClient } from '@canopy/app-state';
 import {
+  DelayedLoadingPlaceholder,
   SettingsRowsGroup,
   SettingsRowsSection,
 } from '@canopy/ui-shared/components';
@@ -15,7 +15,15 @@ import {
   ArtifactShareEmailsRow,
   useArtifactShareEmailPreference,
 } from '../ArtifactShareEmailsSetting';
-import { InstallUpdateEmailsRow } from './install-update-emails-section';
+import {
+  InstallUpdateEmailsPreferenceRow,
+  useInstallUpdateEmailPreference,
+} from '../InstallUpdateEmailsSetting';
+import {
+  EmailNotificationsSectionFrame,
+  EmailRowsSkeleton,
+  useKnownEmailRows,
+} from './notifications-page-skeleton';
 import {
   useNotificationsDeviceSlots,
   type NotificationsDeviceParts,
@@ -99,35 +107,54 @@ export function NotificationsPage(): JSX.Element {
 }
 
 /**
- * The emails the product sends: the work digest (once its preferences load,
- * and only while digests exist for this viewer), updates to installed items
- * (when the host offers them) and artifacts shared with the viewer (once its
- * read says the setting exists, or the read failed). Nothing while none
- * shows.
+ * The emails the product sends: the work digest (while digests exist for
+ * this viewer), updates to installed items (when the host offers them) and
+ * artifacts shared with the viewer (once its read says the setting exists,
+ * or the read failed). Until every read has answered, one skeleton of the
+ * rows known to show (as the route skeleton draws them), so the rows arrive
+ * together; nothing while no row is known, and nothing once none shows.
  */
 function EmailNotificationsSection(): JSX.Element | null {
   const digest = useDigestPreferences(ACCOUNT_DIGEST_OWNER);
-  const installUpdatesShown =
-    useCanopyClient().capabilities.installUpdateEmails === true;
+  const installUpdates = useInstallUpdateEmailPreference();
   const artifactShare = useArtifactShareEmailPreference();
-  // Nothing until the first read: with the flag off the read answers 404,
-  // and drawing the row first would flash an unreleased feature.
+  const known = useKnownEmailRows();
+  // With the flag off the digest read answers 404 and its rows never show.
   const digestShown = digest.available && !digest.loading;
-  if (!digestShown && !installUpdatesShown && !artifactShare.shown) {
+  const loading =
+    (digest.available && digest.loading) ||
+    (installUpdates.offered && installUpdates.state.kind === 'loading') ||
+    artifactShare.loading;
+  if (loading) {
+    // A row shows here once its read has said so, or when a signal known
+    // before the read says it will.
+    const digestRows = digestShown || (digest.available && known.digest);
+    if (!digestRows && !installUpdates.offered && !artifactShare.shown) {
+      return null;
+    }
+    return (
+      <EmailNotificationsSectionFrame>
+        <DelayedLoadingPlaceholder>
+          <EmailRowsSkeleton
+            digest={digestRows}
+            installUpdates={installUpdates.offered}
+            artifactShare={artifactShare.shown}
+          />
+        </DelayedLoadingPlaceholder>
+      </EmailNotificationsSectionFrame>
+    );
+  }
+  if (!digestShown && !installUpdates.offered && !artifactShare.shown) {
     return null;
   }
   return (
-    <SettingsRowsSection
-      title="Email"
-      headingId="notifications-email-heading"
-      dataTestId="notifications-email-section"
-    >
+    <EmailNotificationsSectionFrame>
       <SettingsRowsGroup>
         {digestShown ? <WorkDigestRows digest={digest} /> : null}
-        <InstallUpdateEmailsRow />
+        <InstallUpdateEmailsPreferenceRow preference={installUpdates} />
         <ArtifactShareEmailsRow preference={artifactShare} />
       </SettingsRowsGroup>
-    </SettingsRowsSection>
+    </EmailNotificationsSectionFrame>
   );
 }
 

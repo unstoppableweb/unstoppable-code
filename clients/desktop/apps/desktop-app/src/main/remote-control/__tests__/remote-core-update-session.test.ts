@@ -96,7 +96,10 @@ import {
   type RemoteCoreAccess,
 } from '../host/remote-core-access';
 import { oneWindowControllerProfile } from '@canopy/protocol/remote-control/channels';
-import { CHANNEL_UNAVAILABLE_CODE } from '@canopy/protocol/remote-control';
+import {
+  CHANNEL_UNAVAILABLE_CODE,
+  REMOTE_CORE_GATE_CODES,
+} from '@canopy/protocol/remote-control';
 import {
   CoreCallResultSchema,
   DESKTOP_ONE_WINDOW_MIN_PROTOCOL_VERSION,
@@ -1679,6 +1682,38 @@ describe("a paired window's shared-container operations over core.call (CAN-8398
     expect(h.seen).toEqual([]);
   });
 
+  // CAN-8398 4b-1: a browser's directory read meets the per-call gate like
+  // any core call beyond updates, refused before it is dispatched.
+  it('refuses a browser directory read whose expiry is stale or late, before dispatch', async () => {
+    const { h, clock } = await greeted('browser');
+    const operation = 'worker.filesystem.directory.list';
+    const params = {
+      scope: { workspaceId: 'proj-1', worktreeId: 'wt-1' },
+      fileRootId: 'repo',
+      relativePath: '',
+    };
+    expect(
+      await stamped(h, clock, operation, params, {
+        expiry: {
+          at: clock.reading + 60_000,
+          generation: clock.generation + 1,
+        },
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: { code: REMOTE_CORE_GATE_CODES.staleClock },
+    });
+    expect(
+      await stamped(h, clock, operation, params, {
+        expiry: { at: clock.reading, generation: clock.generation },
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: { code: REMOTE_CORE_GATE_CODES.deliveryExpired },
+    });
+    expect(h.seen).toEqual([]);
+  });
+
   it('keeps fileScope.get local', async () => {
     const { h, clock } = await greeted();
     expect(
@@ -1750,6 +1785,32 @@ describe("a paired window's shared-container operations over core.call (CAN-8398
     await h.controller.request(REMOTE_METHODS.hello, COMPATIBLE);
     for (const channel of ROUTED) await invoked(h, channel);
     expect(h.bridged).toEqual(ROUTED);
+  });
+
+  // CAN-8398 4b-1: a declaring browser lists directories over core, so the
+  // host refuses it file-tree:directory. Roots stays a channel: the web's
+  // saves, previews and @-mentions still need its host path.
+  async function browserDeclaring(
+    params: Record<string, unknown>,
+  ): Promise<Harness> {
+    current = await harness(undefined, 'browser');
+    await current.controller.request(REMOTE_METHODS.hello, params);
+    return current;
+  }
+
+  it('refuses file-tree:directory to a declaring browser and keeps file-tree:roots', async () => {
+    const h = await browserDeclaring({ ...COMPATIBLE, coreCalls: true });
+    expect(await invoked(h, IPC_CHANNELS.fileTreeDirectory)).toBe(
+      CHANNEL_UNAVAILABLE_CODE,
+    );
+    await invoked(h, IPC_CHANNELS.fileTreeRoots);
+    expect(h.bridged).toEqual([IPC_CHANNELS.fileTreeRoots]);
+  });
+
+  it('keeps file-tree:directory for a browser that did not declare', async () => {
+    const h = await browserDeclaring(COMPATIBLE);
+    await invoked(h, IPC_CHANNELS.fileTreeDirectory);
+    expect(h.bridged).toEqual([IPC_CHANNELS.fileTreeDirectory]);
   });
 });
 

@@ -26,6 +26,7 @@
     "./node/build-identity": "./src/node/build-identity.ts",
     "./node/build-storage-startup": "./src/node/build-storage-startup.ts",
     "./node/storage-path-observation": "./src/node/storage-path-observation.ts",
+    "./node/sqlite-store/definition": "./src/node/sqlite-store/definition.ts",
     "./node/secure-data-dir": "./src/node/secure-data-dir.ts",
     "./node/annotations": "./src/node/annotations/index.ts",
     "./node/annotations/daemon-annotation-reads": "./src/node/annotations/daemon-annotation-reads.ts",

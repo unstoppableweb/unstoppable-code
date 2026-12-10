@@ -8,7 +8,7 @@ import type {
 } from 'react';
 import { Button, type ButtonVariant } from '../primitives/Button';
 import { Tooltip } from '../primitives/Tooltip';
-import { MorphLabel } from './MorphLabel';
+import { MorphLabel, useTopBarMorphOpen } from './MorphLabel';
 
 export type ExecutionActionButtonVariant =
   | 'default'
@@ -45,10 +45,11 @@ export interface ExecutionActionButtonProps extends Pick<
    */
   placement?: 'row' | 'detail';
   /**
-   * Inside a `@container/topbar` narrower than 640px, the `primary` capsule
-   * morphs into a 28px circle showing only its icon, so the status region
-   * keeps its room; from 640px it shows only its label. The accessible name
-   * and tooltip carry the meaning. The other variants keep their label.
+   * In a top bar narrower than 640px, the `primary` capsule morphs into a
+   * 28px circle showing only its icon, so the status region keeps its room;
+   * from 640px it shows only its label. A measured bar unfolds it again only
+   * past a margin (`top-bar-compact.ts`). The accessible name and tooltip
+   * carry the meaning. The other variants keep their label.
    */
   iconOnlyWhenNarrow?: boolean;
   className?: string;
@@ -136,6 +137,9 @@ export function ExecutionActionButton({
   buttonRef,
 }: ExecutionActionButtonProps): JSX.Element {
   const collapses = iconOnlyWhenNarrow && variant === 'primary';
+  // The capsule's inset follows its label: open from 640px of top bar, with
+  // the bar's margin once it has measured itself.
+  const padOpen = useTopBarMorphOpen('topbar-640', 'wide');
   const labelNode = label ? (
     <span
       data-execution-action-label
@@ -180,7 +184,13 @@ export function ExecutionActionButton({
           // class is inert everywhere else, including the web.
           className={`electron-no-drag ${className}`}
         >
-          <span className="canopy-morph-pad" data-morph-at="topbar-640">
+          <span
+            className="canopy-morph-pad"
+            data-morph-at={padOpen === null ? 'topbar-640' : undefined}
+            data-morph-state={
+              padOpen === null ? undefined : padOpen ? 'open' : 'closed'
+            }
+          >
             <MorphLabel at="topbar-640" show="narrow">
               {icon}
             </MorphLabel>

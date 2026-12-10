@@ -11,6 +11,13 @@ export interface InsertChatTextDetail {
   targetChatId?: string;
   /** Draft-staging insertion: persist the live draft before acknowledging it. */
   stagingId?: string;
+  /**
+   * Handoff delivery (CAN-9556 Rule D2): merge the text into the draft the
+   * composer would save (its stash while it shows a recalled message), store
+   * that draft, and acknowledge only once it is stored. A composer that
+   * can't store it changes nothing and calls `markFailed`.
+   */
+  persist?: boolean;
   /** Synchronous acknowledgement used by callers that need a draft fallback. */
   markHandled?: () => void;
   /** A live editor refused acceptance; callers must not retry from a stale saved draft. */
@@ -31,6 +38,12 @@ export function isInsertChatTextDetail(
     'stagingId' in value &&
     value.stagingId !== undefined &&
     typeof value.stagingId !== 'string'
+  )
+    return false;
+  if (
+    'persist' in value &&
+    value.persist !== undefined &&
+    typeof value.persist !== 'boolean'
   )
     return false;
   if (!('text' in value) || typeof value.text !== 'string') return false;

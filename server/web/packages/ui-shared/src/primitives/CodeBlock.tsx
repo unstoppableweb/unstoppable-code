@@ -88,13 +88,13 @@ const VARIANT_CLASS_NAMES: Record<CodeBlockVariant, string> = {
   'audit-transcript': 'min-h-60 rounded-lg border bg-base/40 p-4 leading-6',
   document: 'p-3',
   command: 'px-2.5 py-1.5',
-  'output-preview': 'rounded-lg bg-fg-primary/[0.06] px-3 py-2',
+  'output-preview': 'rounded-lg bg-subtle px-3 py-2',
   'command-preview': 'px-2 py-1',
   'log-tail': 'px-3 py-2 leading-5',
   'catalog-source':
     'rounded-md ring-1 ring-inset ring-line-base bg-secondary p-3',
-  'approval-document': 'rounded-md bg-fg-primary/[0.06] px-3 py-2.5',
-  'approval-preview': 'rounded bg-fg-primary/[0.06] px-2 py-1.5',
+  'approval-document': 'rounded-lg bg-subtle px-3 py-2',
+  'approval-preview': 'rounded-lg bg-subtle px-3 py-2',
   'error-detail': 'rounded-md bg-base p-2 leading-snug',
   'tool-output-section': 'border-t px-2.5 py-2',
 };

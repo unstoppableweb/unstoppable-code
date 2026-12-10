@@ -84,7 +84,7 @@ function NoComputerRow(): JSX.Element {
  * are linked, over its rows. The rows learn which list they are in, so a
  * row that starts work can mark its logo.
  */
-function MessagingAppList({
+export function MessagingAppList({
   list,
   count,
   dataTestId,

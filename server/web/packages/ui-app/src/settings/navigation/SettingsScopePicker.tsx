@@ -63,6 +63,11 @@ export interface SettingsScopePickerProps {
    * Otherwise it switches the rail between the account and an organization.
    */
   readonly combined?: boolean;
+  /**
+   * Why the combined rail's organization could not be read ("Offline"),
+   * shown where its role would be (`settingsRailFailureLabel`).
+   */
+  readonly failureLabel?: string;
   /** Test-id prefix shared with the rail rows. */
   readonly testIdPrefix: string;
   /**
@@ -86,6 +91,7 @@ export function SettingsScopePicker({
   currentPath,
   onNavigate,
   combined = false,
+  failureLabel,
   testIdPrefix,
   maskClassName = '',
 }: SettingsScopePickerProps): JSX.Element {
@@ -131,9 +137,10 @@ export function SettingsScopePicker({
     scope.kind === 'account' ? blockClassName : maskClassName;
   // A blank line holds the heading's height until the role is known.
   const subtitle = combined
-    ? scope.kind === 'organization' && scope.role !== null
-      ? ROLE_LABEL[scope.role]
-      : '\u00a0'
+    ? (failureLabel ??
+      (scope.kind === 'organization' && scope.role !== null
+        ? ROLE_LABEL[scope.role]
+        : '\u00a0'))
     : scope.kind === 'account'
       ? 'Personal account'
       : scope.isPersonal

@@ -1,6 +1,10 @@
 'use client';
 
 import type { JSX } from 'react';
+import {
+  ActivityCardNote,
+  useInActivityCard,
+} from '@canopy/ui-shared/components';
 import type { RemoteControlPrStatus } from '@canopy/protocol/remote-control/shell';
 import { PullRequestSectionBody } from '../PullRequestSectionBody';
 import { remoteControlPrStatusToSectionModel } from '../remote-control-pr-section-mapper';
@@ -33,6 +37,23 @@ export function PullRequestSection({
   const hasPr = model.repos?.some((repo) => repo.status !== null) ?? false;
   // The latest refresh failed: say so, never "No pull request".
   const refreshError = prStatus?.refreshError;
+  const inCard = useInActivityCard();
+
+  if (inCard) {
+    const empty =
+      !hasPr && !model.isCreating && model.creationProgress === undefined;
+    if (empty) {
+      return refreshError === undefined ? (
+        <ActivityCardNote testId="activity-pr-empty">
+          No pull request.
+        </ActivityCardNote>
+      ) : (
+        <ActivityCardNote tone="warning" testId="activity-pr-error">
+          {refreshError}
+        </ActivityCardNote>
+      );
+    }
+  }
 
   if (!hasPr && !model.isCreating && model.creationProgress === undefined) {
     return refreshError === undefined ? (
@@ -51,11 +72,19 @@ export function PullRequestSection({
       {/* The error concerns the whole card (every row is from the last
           read), so it stands above them rather than replacing one chip:
           a recorded DESIGN.md deviation (REG-3025 design notes). */}
-      {refreshError !== undefined && (
-        <p className="pb-2 text-xs fg-warning" data-testid="activity-pr-error">
-          {refreshError} Showing the last status read.
-        </p>
-      )}
+      {refreshError !== undefined &&
+        (inCard ? (
+          <ActivityCardNote tone="warning" testId="activity-pr-error">
+            {`${refreshError} Showing the last status read.`}
+          </ActivityCardNote>
+        ) : (
+          <p
+            className="pb-2 text-xs fg-warning"
+            data-testid="activity-pr-error"
+          >
+            {refreshError} Showing the last status read.
+          </p>
+        ))}
       <PullRequestSectionBody
         repos={model.repos}
         isCreating={model.isCreating}

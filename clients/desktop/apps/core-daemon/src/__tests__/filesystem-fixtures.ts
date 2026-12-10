@@ -209,12 +209,13 @@ export function gitFreeEnvironment(): Record<string, string | undefined> {
  * Makes the single worktree a real Git repository: `dist/` and `*.log` are
  * ignored, and `node_modules` is excluded only by the built-in index policy.
  */
-export async function initGitRepository(dataRoot: string): Promise<string> {
+export async function initGitRepository(
+  dataRoot: string,
+  env: Record<string, string | undefined> = gitFreeEnvironment(),
+): Promise<string> {
   const home = worktreeHome(dataRoot, 'single');
   await rm(paths.join(home, '.git'), { recursive: true, force: true });
-  await promisify(execFile)('git', ['init', '--quiet', home], {
-    env: gitFreeEnvironment(),
-  });
+  await promisify(execFile)('git', ['init', '--quiet', home], { env });
   await writeFile(paths.join(home, '.gitignore'), 'dist/\n*.log\n');
   await writeFile(paths.join(home, 'debug.log'), '');
   await file(dataRoot, 'workspaces/single/worktrees/task/node_modules/x/i.js');

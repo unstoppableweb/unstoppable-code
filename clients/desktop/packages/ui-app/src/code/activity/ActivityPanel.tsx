@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -48,6 +49,7 @@ import {
   type CollapsedIconColor,
   type RailTabBarTab,
   type SpaceRole,
+  PanelSectionHeaderActionSlotContext,
 } from '@canopy/ui-shared/components';
 import {
   formatRelativeTime,
@@ -98,9 +100,11 @@ import {
   ACTIVITY_POINTER_DRAG_ACTIVATION_CONSTRAINT,
   ActivityCardStyle,
   ActivityCardView,
+  VERTICAL_AUTO_SCROLL,
   type ActivityCardRow,
   type ActivityCardRowGroup,
 } from './ActivityCardView';
+import { useActivityCardSettle } from './useActivityCardSettle';
 import { FilesTab, type FilesTabRoot } from './FilesTab';
 import { SummarySectionBody } from './SummarySectionBody';
 import { ActivitySectionSkeleton } from './ActivitySectionSkeleton';
@@ -156,8 +160,9 @@ const TABS: readonly RailTabBarTab<ActivityTab>[] = [
 ];
 
 /**
- * Sections the card lists under "what the agent works with" rather than
- * "what happened here". Everything else, host extras included, is work.
+ * Sections the card counts as "what the agent works with" rather than "what
+ * happened here"; the kind doesn't place them, the saved order does.
+ * Everything else, host extras included, is work.
  */
 const ACTIVITY_CARD_SETUP_SECTIONS: ReadonlySet<string> = new Set([
   'mcp-servers',
@@ -830,22 +835,13 @@ export interface ActivityPanelProps {
    * in place. `card` implies `hideTabs`.
    */
   readonly layout?: 'stack' | 'card';
-  /**
-   * Opens a card row's section in its own panel instead of expanding it in
-   * the card; `false` keeps the in-place expansion for that section.
-   */
-  readonly onOpenCardSection?: (sectionId: string) => boolean;
-  /** Sections the person hid from the card; More lists them under Hidden. */
-  readonly cardHiddenSections?: ReadonlySet<string>;
-  /** Hides or shows a section on the card. Absent, card rows offer no Hide. */
-  readonly onCardSectionHiddenChange?: (
-    sectionId: string,
-    hidden: boolean,
-  ) => void;
   /** What the card says with no content; see `ActivityCardView`. */
   readonly cardEmptyTitle?: string;
-  /** Moves Activity from the card to a side panel; see `ActivityCardView`. */
-  readonly onMoveCardToSidePanel?: () => void;
+  /**
+   * The kind of task (a Work chat, a code task) whose last card rows a task
+   * never opened here starts from. Absent, every task shares one guess.
+   */
+  readonly cardLayoutKind?: string;
   /** Controlled ordering seam for hosts with their own persistence model. */
   readonly sectionOrder?: readonly string[];
   readonly onSectionOrderChange?: (order: readonly string[]) => void;
@@ -863,11 +859,8 @@ export type ActivitySectionBodyProps = Omit<
   | 'sectionBodyOnly'
   | 'hideTabs'
   | 'layout'
-  | 'onOpenCardSection'
-  | 'cardHiddenSections'
-  | 'onCardSectionHiddenChange'
   | 'cardEmptyTitle'
-  | 'onMoveCardToSidePanel'
+  | 'cardLayoutKind'
   | 'sectionOrder'
   | 'onSectionOrderChange'
 > & {
@@ -1311,11 +1304,8 @@ export function ActivityPanel({
   extraSections = [],
   hideTabs = false,
   layout = 'stack',
-  onOpenCardSection,
-  cardHiddenSections,
-  onCardSectionHiddenChange,
   cardEmptyTitle,
-  onMoveCardToSidePanel,
+  cardLayoutKind = 'default',
   sectionOrder,
   onSectionOrderChange,
   sectionBodyOnly,
@@ -1348,6 +1338,22 @@ export function ActivityPanel({
   useEffect(() => {
     if (cardActionKey !== null) setCardActionKey(null);
   }, [cardActionKey]);
+  // Open sections' header action slots, for bodies rendered outside the card.
+  const [cardHeaderSlots, setCardHeaderSlots] = useState<
+    ReadonlyMap<string, HTMLElement>
+  >(() => new Map());
+  const setCardHeaderSlot = useCallback(
+    (key: string, slot: HTMLElement | null): void => {
+      setCardHeaderSlots((current) => {
+        if ((current.get(key) ?? null) === slot) return current;
+        const next = new Map(current);
+        if (slot === null) next.delete(key);
+        else next.set(key, slot);
+        return next;
+      });
+    },
+    [],
+  );
   const cardBody = (id: string, body: ReactNode): JSX.Element => (
     <ActivityCardActionContext.Provider
       value={{ runOnMount: cardActionKey === id }}
@@ -1468,6 +1474,67 @@ export function ActivityPanel({
   const visibleOrder = order.filter((id) =>
     sectionRendersWith(id, presenceInput, sectionContext),
   );
+  // A section hidden while it reports nothing (Memory) gets no row, but its
+  // body stays mounted, hidden, so it can report content and earn one.
+  const hiddenWhileMounted = visibleOrder.filter(
+    (id) =>
+      extraSections.find((section) => section.key === id)
+        ?.hiddenWhileMounted === true,
+  );
+  // Field-by-field: a body-only override keeps the built-in subtitle.
+  const resolveSectionSubtitle = (id: string): ReactNode => {
+    const sectionOverride = sectionOverrides?.[id];
+    if (sectionOverride?.subtitle !== undefined)
+      return sectionOverride.subtitle;
+    const extra = extraSections.find((section) => section.key === id);
+    if (extra?.subtitle !== undefined) return extra.subtitle;
+    return isActivitySectionId(id)
+      ? ACTIVITY_SECTION_DESCRIPTORS[id].subtitle(sectionContext)
+      : undefined;
+  };
+  /**
+   * The card row's trailing state: the host's short value, else a plain-text
+   * subtitle. Agent tasks draws a progress bar in the rail, so the row states
+   * its count.
+   */
+  const cardRowValue = (id: string): ReactNode => {
+    const hostValue =
+      sectionOverrides?.[id]?.cardValue ??
+      extraSections.find((section) => section.key === id)?.cardValue;
+    if (hostValue !== undefined) return hostValue;
+    if (id === 'todo') {
+      if (todoItems.length === 0) return undefined;
+      const completed = todoItems.filter(
+        (item) => item.status === 'completed',
+      ).length;
+      return `${completed}/${todoItems.length}`;
+    }
+    const subtitle = resolveSectionSubtitle(id);
+    return typeof subtitle === 'string' && subtitle !== ''
+      ? subtitle
+      : undefined;
+  };
+  const cardContentKeys = visibleOrder.filter(
+    (id) =>
+      !hiddenWhileMounted.includes(id) &&
+      sectionHasContentWith(id, presenceInput, sectionContext),
+  );
+  // Plain-text values only: those are what a reopened chat can show again.
+  const cardValueTexts: Record<string, string> = {};
+  for (const id of cardContentKeys) {
+    const value = cardRowValue(id);
+    if (typeof value === 'string') cardValueTexts[id] = value;
+  }
+  const cardSettle = useActivityCardSettle({
+    enabled: layout === 'card',
+    // Per chat: some values (Cost) belong to the chat, not the task.
+    taskKey: `${workspaceLocalId}/${worktreeLocalId}/${selectedChatId ?? ''}`,
+    kind: cardLayoutKind,
+    renderable: visibleOrder,
+    contentKeys: cardContentKeys,
+    valueTexts: cardValueTexts,
+    hydrating: hydrating === true,
+  });
 
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -1921,12 +1988,7 @@ export function ActivityPanel({
         extra?.title ??
         (isActivitySectionId(id) ? ACTIVITY_SECTION_DESCRIPTORS[id].title : id),
       icon: sectionOverride?.icon ?? extra?.icon ?? descriptor?.icon ?? null,
-      subtitle:
-        sectionOverride?.subtitle !== undefined
-          ? sectionOverride.subtitle
-          : extra?.subtitle !== undefined
-            ? extra.subtitle
-            : descriptor?.subtitle(sectionContext),
+      subtitle: resolveSectionSubtitle(id),
       headerAction:
         sectionOverride?.headerAction !== undefined
           ? sectionOverride.headerAction
@@ -1936,35 +1998,7 @@ export function ActivityPanel({
     };
   };
 
-  /**
-   * The card row's trailing state when the host gives no short value.
-   * Plain-text subtitles carry over; Agent tasks draws a progress bar in the
-   * rail, so the row states its count.
-   */
-  const cardRowValue = (
-    id: string,
-    subtitle: ReactNode,
-  ): string | undefined => {
-    if (id === 'todo') {
-      if (todoItems.length === 0) return undefined;
-      const completed = todoItems.filter(
-        (item) => item.status === 'completed',
-      ).length;
-      return `${completed}/${todoItems.length}`;
-    }
-    return typeof subtitle === 'string' && subtitle !== ''
-      ? subtitle
-      : undefined;
-  };
-
   const renderActivityCard = (): JSX.Element => {
-    // A section hidden while it reports nothing (Memory) gets no row, but its
-    // body stays mounted, hidden, so it can report content and earn one.
-    const hiddenWhileMounted = visibleOrder.filter(
-      (id) =>
-        extraSections.find((section) => section.key === id)
-          ?.hiddenWhileMounted === true,
-    );
     // A section that keeps its body mounted (Memory, to keep following
     // changes) renders it once and keeps it while its row is collapsed, as
     // the stack does.
@@ -1978,8 +2012,14 @@ export function ActivityPanel({
       const node = retained ? retainedBodyNode(id) : null;
       if (node) retainedBodies.set(id, node);
     }
+    // Until the card settles, a remembered section keeps its row while it
+    // answers, and with nothing remembered the card shows loading instead.
     const rows: ActivityCardRow[] = visibleOrder
-      .filter((id) => !hiddenWhileMounted.includes(id))
+      .filter(
+        (id) =>
+          !cardSettle.loading &&
+          (!hiddenWhileMounted.includes(id) || cardSettle.pending.has(id)),
+      )
       .map((id): ActivityCardRow => {
         const chrome = resolveSectionChrome(id);
         const hasContent = sectionHasContentWith(
@@ -1987,14 +2027,23 @@ export function ActivityPanel({
           presenceInput,
           sectionContext,
         );
+        // A remembered section still answering keeps its row, and its last
+        // value while its new one loads.
+        const waiting = cardSettle.pending.has(id);
+        const liveValue = hasContent ? cardRowValue(id) : undefined;
+        const value =
+          liveValue ?? (waiting ? cardSettle.values[id] : undefined);
+        const pending = !hasContent && waiting;
         const block = ACTIVITY_CARD_SETUP_SECTIONS.has(id) ? 'setup' : 'work';
-        const group: ActivityCardRowGroup = hasContent ? block : 'add';
+        const group: ActivityCardRowGroup =
+          hasContent || pending ? block : 'add';
         // An empty section's host title names its action (Add MCP server);
         // every other row names its section.
-        const actionTitle = hasContent
-          ? undefined
-          : (sectionOverrides?.[id]?.actionLabel ??
-            extraSections.find((section) => section.key === id)?.actionLabel);
+        const actionTitle =
+          hasContent || pending
+            ? undefined
+            : (sectionOverrides?.[id]?.actionLabel ??
+              extraSections.find((section) => section.key === id)?.actionLabel);
         const name = ACTIVITY_CARD_TITLES[id] ?? chrome.title;
         return {
           key: id,
@@ -2003,11 +2052,7 @@ export function ActivityPanel({
           label: typeof name === 'string' ? name : id,
           title: actionTitle ?? name,
           icon: chrome.icon,
-          value: hasContent
-            ? (sectionOverrides?.[id]?.cardValue ??
-              extraSections.find((section) => section.key === id)?.cardValue ??
-              cardRowValue(id, chrome.subtitle))
-            : undefined,
+          value,
           headerAction: chrome.headerAction,
           renderBody: (): ReactNode => {
             const node = retainedBodies.get(id);
@@ -2017,9 +2062,18 @@ export function ActivityPanel({
               cardBody(id, renderBody(id))
             );
           },
-          onActivate: hasContent ? undefined : sectionOverrides?.[id]?.onAction,
+          // A pending row does nothing until its section answers.
+          onActivate: pending
+            ? (): void => undefined
+            : hasContent
+              ? undefined
+              : sectionOverrides?.[id]?.onAction,
+          // A placeholder only where a value may be coming: this chat's
+          // memory says which rows had one; a guess can't, so it holds one.
+          pending: waiting && value === undefined && cardSettle.guessed,
           bodyIsAction:
             !hasContent &&
+            !pending &&
             (sectionOverrides?.[id]?.actionCard ??
               extraSections.find((section) => section.key === id)
                 ?.actionCard) === true,
@@ -2036,18 +2090,14 @@ export function ActivityPanel({
           rows={rows}
           expandedKeys={expandedCardKeys}
           onToggleExpanded={toggleCardSection}
-          onOpenSection={onOpenCardSection}
           onReorder={reorderSections}
-          hiddenKeys={cardHiddenSections}
-          onHiddenChange={onCardSectionHiddenChange}
           {...(cardEmptyTitle === undefined
             ? {}
             : { emptyTitle: cardEmptyTitle })}
+          loading={cardSettle.loading}
           onRunAction={setCardActionKey}
           onMoreOpen={(): void => setActionBodiesMounted(true)}
-          {...(onMoveCardToSidePanel === undefined
-            ? {}
-            : { onMoveToSidePanel: onMoveCardToSidePanel })}
+          onHeaderActionSlotChange={setCardHeaderSlot}
         />
         {parked.map(([id, node]) => (
           <div key={id} hidden>
@@ -2073,7 +2123,13 @@ export function ActivityPanel({
         {[...retainedBodies].map(([id, node]) =>
           createPortal(
             <ActivityCardStyle>
-              {cardBody(id, renderBody(id))}
+              {/* Rendered outside the card, so its header action reaches
+                  the open header through the slot the card reports. */}
+              <PanelSectionHeaderActionSlotContext.Provider
+                value={cardHeaderSlots.get(id) ?? null}
+              >
+                {cardBody(id, renderBody(id))}
+              </PanelSectionHeaderActionSlotContext.Provider>
             </ActivityCardStyle>,
             node,
             id,
@@ -2107,6 +2163,7 @@ export function ActivityPanel({
         <DndContext
           sensors={sensors}
           collisionDetection={closestCenter}
+          autoScroll={VERTICAL_AUTO_SCROLL}
           onDragEnd={handleDragEnd}
         >
           <SortableContext

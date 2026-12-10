@@ -1,4 +1,3 @@
-import { useCustomizeDiscoveryEnabled } from './CustomizeDiscoveryProvider';
 import type { CustomizeContentsRead } from './CustomizeManifestPreview';
 import {
   type ComponentType,
@@ -411,8 +410,6 @@ export function PluginCatalogDetail({
   sourceKey = '',
   contentsRead,
 }: PluginCatalogDetailProps): JSX.Element {
-  // Customize's light logo plate, only while New Customize is on.
-  const logoPlate = useCustomizeDiscoveryEnabled();
   const [viewing, setViewing] = useState<{
     readonly key: string;
     readonly name: string;
@@ -468,9 +465,9 @@ export function PluginCatalogDetail({
       size={40}
       fallback="monogram"
       name={entry.name}
-      shape={logoPlate ? 'tile' : 'circle'}
+      shape="tile"
       fit="contain"
-      plate={logoPlate}
+      plate
     />
   );
   if (layout) {
@@ -733,17 +730,13 @@ export function PluginCatalogDetail({
           <Heading level={4} variant="title">
             Included
           </Heading>
-          {logoPlate ? (
-            // New Customize, where this page has no preview read (the web's
-            // curated summary): the kinds its listing counts, and no claim
-            // that contents come only with Add when it counts none.
-            <ContentCountsTable
-              components={entry.components}
-              emptyLabel={LISTING_NAMES_NO_CONTENTS}
-            />
-          ) : (
-            <p className="text-xs fg-secondary">{includedNote}</p>
-          )}
+          {/* Where this page has no preview read (the web's curated summary):
+          the kinds its listing counts, and no claim that contents come only
+          with Add when it counts none. */}
+          <ContentCountsTable
+            components={entry.components}
+            emptyLabel={LISTING_NAMES_NO_CONTENTS}
+          />
         </div>
       </div>
     </div>

@@ -104,6 +104,7 @@ import {
   detectCodexQuotaReached,
   detectAiCreditsNoBillingSource,
   markProviderQuotaReached,
+  startQuotaObservation,
 } from './ai-credits-quota-state';
 import { recordUsageLimitedChat } from '../lib/usage-limited-chats-registry';
 import { recordChatEventDropped } from '../lib/chat-event-drop-diagnostics';
@@ -2084,7 +2085,11 @@ export class CodexProvider implements AgentProvider {
         quota.reached &&
         !isOrgGatewayRoute(currentSelectedModel)
       ) {
-        markProviderQuotaReached('codex', quota.resetsAt);
+        markProviderQuotaReached(
+          'codex',
+          quota.resetsAt,
+          startQuotaObservation(),
+        );
         const admission = emitAiCreditsUsageLimitReached(
           emitDerivedNotice,
           'codex',

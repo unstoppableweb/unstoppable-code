@@ -1,30 +1,24 @@
 import { redirect } from 'next/navigation';
-import type { JSX } from 'react';
-import { AccountModelProvidersPage as SharedAccountModelProvidersPage } from '@canopy/ui-app/settings/model-providers/AccountModelProvidersPage';
-import { loadSettingsNavViewer } from '@/lib/settings-nav/load-organization-settings-nav-model';
-import { readModelProvidersPageData } from '@/lib/model-provider-keys/page-data';
 import { isCloudProviderKeysEnabled } from '@/lib/feature-flags/ai-gateway';
+import { isCloudManagedDelegationEnabledFor } from '@/lib/feature-flags/cloud-managed-delegation';
+import { loadSettingsNavViewer } from '@/lib/settings-nav/load-organization-settings-nav-model';
 
 /**
- * Model providers tab: the person's own Claude and ChatGPT API keys for cloud
- * chats. Shown only with the `providerApiKeys` capability (the server-only
- * provider-keys flag), so a direct URL while it is off goes back to the
- * account tab, as AI gateway does. The key service re-checks the flag on
- * every read. The session/PENDING gate and the shared page header live in the
- * account layout.
+ * Model providers is the API keys section of Cloud chats: old links, App
+ * Advisor and the settings.open action land there, at API keys while it
+ * shows. While Cloud chats has nothing to show, they land on the account
+ * page, as Model providers did with its flag off. The account layout keeps
+ * the session gate.
  */
-export default async function AccountModelProvidersPage(): Promise<JSX.Element> {
+export default async function AccountModelProvidersPage(): Promise<never> {
   const user = await loadSettingsNavViewer();
   if (user === null) redirect('/login');
-  if (!(await isCloudProviderKeysEnabled(user))) redirect('/account');
-
-  const page = await readModelProvidersPageData(user.id);
-  if (page === null) redirect('/account');
-
-  return (
-    <SharedAccountModelProvidersPage
-      route={{ scope: 'account', page: 'model-providers' }}
-      page={page}
-    />
-  );
+  // The flags alone decide, as they decide which sections Cloud chats shows,
+  // so an old link never waits on (or fails with) the key store.
+  const [keys, delegation] = await Promise.all([
+    isCloudProviderKeysEnabled(user),
+    isCloudManagedDelegationEnabledFor(user),
+  ]);
+  if (!keys && !delegation) redirect('/account');
+  redirect(`/account/cloud-chats#${keys ? 'api-keys' : 'delegation'}`);
 }

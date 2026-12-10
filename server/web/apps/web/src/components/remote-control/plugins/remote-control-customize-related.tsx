@@ -21,7 +21,6 @@ import {
   useResourceContext,
   type CustomizeRelatedSubject,
 } from '@canopy/ui-app/capability';
-import { useCustomizeDiscoveryEnabled } from '@canopy/ui-app/customize-discovery';
 import { useBrand } from '@/components/brand-provider';
 import { useRemoteControlMarketplaceShares } from './use-remote-control-marketplace-shares';
 import { useRemoteControlMarketplaceAutomations } from './use-remote-control-marketplace-automations';
@@ -39,7 +38,10 @@ const RelatedCatalogContext = createContext<RemoteControlRelatedCatalog | null>(
   null,
 );
 
-/** The catalog lanes the plugins layout read for every page's Related. */
+/**
+ * The catalog lanes the plugins layout read for every page's Related; `null`
+ * for a guest, who has no Related.
+ */
 export function RemoteControlRelatedCatalogProvider({
   catalog,
   children,
@@ -58,11 +60,14 @@ export function RemoteControlRelatedCatalogProvider({
 export function useRemoteControlRelatedSection(
   subject: UnifiedPluginEntry | CustomizeRelatedSubject | undefined,
 ): ReactNode {
-  const enabled = useCustomizeDiscoveryEnabled();
   const brand = useBrand();
   const router = useRouter();
   const { personalOrganizationId } = useResourceContext();
   const catalog = useContext(RelatedCatalogContext);
+  // Related reads the account's shares and automations, so it is the
+  // account's: the plugins layout supplies its catalog only for an account.
+  // A guest has no lists to read and no Related (CAN-9812).
+  const enabled = catalog !== null;
   const shares = useRemoteControlMarketplaceShares({
     enabled,
     agentsEnabled: true,

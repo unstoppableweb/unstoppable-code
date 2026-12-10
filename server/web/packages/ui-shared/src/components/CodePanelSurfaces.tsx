@@ -1,5 +1,14 @@
 import { useEffect } from 'react';
-import type { ComponentPropsWithRef, JSX, ReactNode } from 'react';
+import type {
+  ComponentPropsWithoutRef,
+  ComponentPropsWithRef,
+  JSX,
+  ReactNode,
+} from 'react';
+import {
+  TopBarCompactProvider,
+  useTopBarCompactMeasurement,
+} from './top-bar-compact';
 import { retainWindowResizeMarker } from './window-resize-marker';
 
 export function TranscriptViewport(
@@ -47,17 +56,28 @@ export function AgentActivityPanel({
   );
 }
 
+/**
+ * The worktree top bar's frame. It measures its own width and tells the
+ * labels inside whether the bar is compact (`top-bar-compact.ts`), so Launch
+ * and Create PR fold on one width and unfold only past a margin.
+ * `@container/topbar` stays for the priority tiers and as the labels'
+ * fallback before that first measurement.
+ */
 export function WorktreeTopBarSurface(
-  props: Omit<ComponentPropsWithRef<'div'>, 'className'>,
+  props: Omit<ComponentPropsWithoutRef<'div'>, 'className'>,
 ): JSX.Element {
   // Shed controls and folding labels follow a window drag frame by frame
   // instead of easing behind it (`window-resize-marker.ts`).
   useEffect(() => retainWindowResizeMarker(window), []);
+  const [compact, ref] = useTopBarCompactMeasurement();
   return (
-    <div
-      {...props}
-      className="@container/topbar canopy-shed-scope relative flex shrink-0 cursor-default items-stretch bg-secondary after:pointer-events-none after:absolute after:inset-x-0 after:bottom-0 after:h-[var(--default-border-width)] after:bg-line-base after:content-['']"
-    />
+    <TopBarCompactProvider value={compact}>
+      <div
+        {...props}
+        ref={ref}
+        className="@container/topbar canopy-shed-scope relative flex shrink-0 cursor-default items-stretch bg-secondary after:pointer-events-none after:absolute after:inset-x-0 after:bottom-0 after:h-[var(--default-border-width)] after:bg-line-base after:content-['']"
+      />
+    </TopBarCompactProvider>
   );
 }
 

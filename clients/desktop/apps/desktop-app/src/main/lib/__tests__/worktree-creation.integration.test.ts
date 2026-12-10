@@ -2228,6 +2228,49 @@ exec git "$@"
     );
 
     it(
+      'refuses a suggested branch checked out elsewhere before reserving, so a retry is not refused as in use',
+      async () => {
+        const suffix = path.basename(process.env.CANOPY_DATA_DIR ?? '');
+        const branchName = `feature/held-${suffix}`;
+        const holder = path.join(root, `holder-${suffix}`);
+        git(singleRepo, ['worktree', 'add', '-q', '-b', branchName, holder]);
+        try {
+          // The New Task dialog's deferred create, as the IPC handler runs it.
+          const refusal: unknown = await createWorktreeFromSelection({
+            workspaceId: SINGLE,
+            workspaceKind: 'single-repo',
+            branch: { kind: 'suggested', branchName },
+            base: { kind: 'repository-default' },
+            deferGitSetup: true,
+          }).then(
+            () => undefined,
+            (error: unknown) => error,
+          );
+          expect(refusal).toMatchObject({ reason: 'branch-checked-out' });
+          expect(refusal instanceof Error ? refusal.message : '').toContain(
+            `Branch "${branchName}" is already checked out at `,
+          );
+          // No recovery-required row is left holding the branch name.
+          expect(await readWorkspaceWorktrees(SINGLE)).toEqual([]);
+
+          // Once the other checkout lets the branch go, the same create works.
+          git(holder, ['checkout', '-q', '--detach']);
+          const { record } = await createWorktreeFromSelection({
+            workspaceId: SINGLE,
+            workspaceKind: 'single-repo',
+            branch: { kind: 'suggested', branchName },
+            base: { kind: 'repository-default' },
+          });
+          expect(record.branchName).toBe(branchName);
+          await expectRecordPersisted(SINGLE, record);
+        } finally {
+          git(singleRepo, ['worktree', 'remove', '--force', holder]);
+        }
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
       "tracks a base worktree's current branch",
       async () => {
         const base = await createWorktreeFromSelection({
@@ -3826,6 +3869,37 @@ exec git "$@"
       });
       expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
     });
+
+    it(
+      'refuses a suggested branch a member checkout holds before reserving',
+      async () => {
+        await writeJson(getWorkspaceConfigPath(MULTI), {
+          version: 1,
+          type: 'multi-repo',
+          sourceRepoPath: singleRepo,
+          repos: [{ id: 'api', name: 'api', repoPath: apiRepo }],
+        });
+        const suffix = path.basename(process.env.CANOPY_DATA_DIR ?? '');
+        const branchName = `feature/held-${suffix}`;
+        const holder = path.join(root, `api-holder-${suffix}`);
+        git(apiRepo, ['worktree', 'add', '-q', '-b', branchName, holder]);
+        try {
+          await expect(
+            createWorktreeFromSelection({
+              workspaceId: MULTI,
+              workspaceKind: 'multi-repo',
+              branch: { kind: 'suggested', branchName },
+              base: { kind: 'repository-default' },
+              deferGitSetup: true,
+            }),
+          ).rejects.toMatchObject({ reason: 'branch-checked-out' });
+          expect(await readWorkspaceWorktrees(MULTI)).toEqual([]);
+        } finally {
+          git(apiRepo, ['worktree', 'remove', '--force', holder]);
+        }
+      },
+      TEST_TIMEOUT_MS,
+    );
 
     it('keeps the existing error for an absent workspace', async () => {
       await expect(

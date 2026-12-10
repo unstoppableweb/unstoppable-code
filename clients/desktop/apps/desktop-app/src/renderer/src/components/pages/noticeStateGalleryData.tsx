@@ -1,4 +1,7 @@
-import { SESSION_RESUME_NOTICE_COPY } from '@canopy/ui-shared/components';
+import {
+  SESSION_RESUME_NOTICE_COPY,
+  SETTINGS_NEXT_TURN_NOTICE_COPY,
+} from '@canopy/ui-shared/components';
 import type { ReactNode } from 'react';
 import type {
   NoticeActionsPlacement,
@@ -54,6 +57,9 @@ import { SKILL_SHARE_NUDGE_COPY } from '@/components/chat/SkillShareNudgeBanner'
 import {
   DRAFT_RESTORE_FAILED_MESSAGE,
   DRAFT_RESTORE_FAILED_TITLE,
+  DRAFT_HANDOFF_WAITING_MESSAGE,
+  DRAFT_HANDOFF_WAITING_RETRY,
+  DRAFT_HANDOFF_WAITING_TITLE,
   DRAFT_SAVE_FAILED_TITLE,
   draftSaveFailedMessage,
 } from '@/components/chat/chatDraftNoticeCopy';
@@ -861,6 +867,14 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
         message: 'Updates are about 2 minutes behind the agent.',
       },
       {
+        id: 'settings-next-turn',
+        title: 'Settings change during a reply',
+        note: 'Labs "Steer by default" only. The running reply keeps its old settings, so a new message queues with the settings_change reason (CAN-7356).',
+        intent: 'neutral',
+        heading: SETTINGS_NEXT_TURN_NOTICE_COPY.title,
+        message: SETTINGS_NEXT_TURN_NOTICE_COPY.message,
+      },
+      {
         id: 'draft-restore-failed',
         title: 'Saved draft unreadable',
         note: "Shown once, on the chat whose stored draft couldn't be read when it loaded. The composer starts empty.",
@@ -877,6 +891,15 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
         heading: DRAFT_SAVE_FAILED_TITLE,
         message: draftSaveFailedMessage(),
         dismissible: true,
+      },
+      {
+        id: 'draft-handoff-waiting',
+        title: 'Bot handoff waiting',
+        note: "CAN-9556. A migrated task's handoff that doesn't fit beside this chat's draft stays queued; the draft is kept as it was. Try again adds it once the draft is shorter; it is also tried on each reload.",
+        intent: 'attention',
+        heading: DRAFT_HANDOFF_WAITING_TITLE,
+        message: DRAFT_HANDOFF_WAITING_MESSAGE,
+        actions: [{ label: DRAFT_HANDOFF_WAITING_RETRY, variant: 'primary' }],
       },
       {
         id: 'cloud-chat-deleted-elsewhere',

@@ -12,6 +12,7 @@ import {
   CanopyJsonValueSchema,
   CanopyKeyedRetryDirectiveSchema,
 } from '../../errors';
+import { boundedRecord } from '../../bounded-record';
 
 /*
  * The guarded W5 settings commands (CAN-5524, W7b-1a): the Zod of the
@@ -82,10 +83,28 @@ const hookAction = z.union([
     })
     .catchall(CanopyJsonValueSchema),
 ]);
-const hookMap = z.record(
-  // The catalog's propertyNames carries bounds and no type.
-  z.string().min(1).max(512).meta({ type: undefined }),
-  z.array(hookAction).nullable(),
+/** The most repositories, hook keys or repository changes one request may name (CAN-9223). */
+export const CORE_WORKSPACE_REPOSITORY_LIST_MAX_ITEMS = 256;
+/** The most actions one hook event may hold (CAN-9223). */
+export const CORE_WORKSPACE_HOOK_ACTIONS_MAX_ITEMS = 64;
+/** The most dev server patterns one script may hold (CAN-9223). */
+export const CORE_WORKSPACE_DEV_SERVER_PATTERNS_MAX_ITEMS = 8;
+/** The most presets one Cowork workspace may hold (CAN-9223). */
+export const CORE_WORKSPACE_PRESETS_MAX_ITEMS = 50;
+/** The most destructive items one composition split may approve (CAN-9223). */
+export const CORE_WORKSPACE_DESTRUCTIVE_APPROVALS_MAX_ITEMS = 1_000;
+/** The most hooks one hook map may set (CAN-9223). */
+export const CORE_WORKSPACE_HOOK_MAP_MAX_ENTRIES = 256;
+/** The most scripts or commands one script map may set (CAN-9223). */
+export const CORE_WORKSPACE_SCRIPT_MAP_MAX_ENTRIES = 256;
+
+const hookMap = boundedRecord(
+  z.record(
+    // The catalog's propertyNames carries bounds and no type.
+    z.string().min(1).max(512).meta({ type: undefined }),
+    z.array(hookAction).max(CORE_WORKSPACE_HOOK_ACTIONS_MAX_ITEMS).nullable(),
+  ),
+  CORE_WORKSPACE_HOOK_MAP_MAX_ENTRIES,
 );
 
 export const CoreWorkspaceHooksUpdateParamsSchema = z.strictObject({
@@ -95,9 +114,9 @@ export const CoreWorkspaceHooksUpdateParamsSchema = z.strictObject({
     z.strictObject({ kind: z.literal('replace'), hooks: hookMap.optional() }),
     z.strictObject({
       kind: z.literal('repositories'),
-      repos: z.array(
-        z.strictObject({ repoId: slug, hooks: hookMap.optional() }),
-      ),
+      repos: z
+        .array(z.strictObject({ repoId: slug, hooks: hookMap.optional() }))
+        .max(CORE_WORKSPACE_REPOSITORY_LIST_MAX_ITEMS),
     }),
   ]),
   _meta: keyedMeta,
@@ -128,10 +147,13 @@ export const CoreWorkspaceHooksUpdateErrorSchema =
 
 // --- core.workspace.plugins.update (#9) ------------------------------------
 
+/** The most entries one plugin selection list may hold (CAN-9223). */
+export const CORE_WORKSPACE_PLUGIN_SELECTION_MAX_ITEMS = 1_000;
+
 const ref = <Shape extends z.ZodRawShape>(
   shape: Shape,
 ): z.ZodArray<z.ZodObject<Shape, z.core.$strict>> =>
-  z.array(z.strictObject(shape));
+  z.array(z.strictObject(shape)).max(CORE_WORKSPACE_PLUGIN_SELECTION_MAX_ITEMS);
 
 /**
  * Plugin selections in their persisted shape (`ChatTabPluginSelections`)
@@ -139,7 +161,9 @@ const ref = <Shape extends z.ZodRawShape>(
  * in process (`normalizePluginSelections`).
  */
 export const CoreWorkspacePluginSelectionsSchema = z.strictObject({
-  collectionIds: z.array(z.string()),
+  collectionIds: z
+    .array(z.string())
+    .max(CORE_WORKSPACE_PLUGIN_SELECTION_MAX_ITEMS),
   skillRefs: ref({
     sourceId: z.string(),
     skillName: z.string(),
@@ -174,6 +198,7 @@ export const CoreWorkspacePluginSelectionsSchema = z.strictObject({
         handler: z.enum(['canopy', 'provider', 'account']),
       }),
     )
+    .max(CORE_WORKSPACE_PLUGIN_SELECTION_MAX_ITEMS)
     .optional(),
   unresolvedCapabilities: z
     .array(
@@ -234,22 +259,28 @@ export const CoreWorkspacePluginsUpdateParamsSchema = z.strictObject({
     }),
     z.strictObject({
       kind: z.literal('selectRecommended'),
-      selections: z.array(
-        z.union([
-          z.strictObject({
-            kind: z.literal('skill'),
-            sourceId: z.string(),
-            skillName: z.string(),
-          }),
-          z.strictObject({
-            kind: z.literal('plugin'),
-            marketplaceId: z.string(),
-            pluginName: z.string(),
-          }),
-        ]),
-      ),
-      optOutKeys: z.array(z.string()),
-      clearOptOutKeys: z.array(z.string()),
+      selections: z
+        .array(
+          z.union([
+            z.strictObject({
+              kind: z.literal('skill'),
+              sourceId: z.string(),
+              skillName: z.string(),
+            }),
+            z.strictObject({
+              kind: z.literal('plugin'),
+              marketplaceId: z.string(),
+              pluginName: z.string(),
+            }),
+          ]),
+        )
+        .max(CORE_WORKSPACE_PLUGIN_SELECTION_MAX_ITEMS),
+      optOutKeys: z
+        .array(z.string())
+        .max(CORE_WORKSPACE_PLUGIN_SELECTION_MAX_ITEMS),
+      clearOptOutKeys: z
+        .array(z.string())
+        .max(CORE_WORKSPACE_PLUGIN_SELECTION_MAX_ITEMS),
     }),
     // Adds one of the person's own accounts of a connector to the defaults
     // and drops their other accounts of it (CAN-6229), never an
@@ -413,6 +444,7 @@ export const CoreWorkspaceCoworkUpdateParamsSchema = z.strictObject({
           pluginSelections: CoreWorkspacePluginSelectionsSchema,
         }),
       )
+      .max(CORE_WORKSPACE_PRESETS_MAX_ITEMS)
       .optional(),
     archiveRetentionDays: days(0).optional(),
     autoArchiveDays: days(1).optional(),
@@ -494,11 +526,15 @@ export const CoreWorktreeHooksSetPausedParamsSchema = z.strictObject({
   change: z.union([
     z.strictObject({
       kind: z.literal('replace'),
-      pausedHookKeys: z.array(z.string()),
+      pausedHookKeys: z
+        .array(z.string())
+        .max(CORE_WORKSPACE_REPOSITORY_LIST_MAX_ITEMS),
     }),
     z.strictObject({
       kind: z.enum(['pause', 'resume']),
-      hookKeys: z.array(z.string()),
+      hookKeys: z
+        .array(z.string())
+        .max(CORE_WORKSPACE_REPOSITORY_LIST_MAX_ITEMS),
     }),
   ]),
   _meta: keyedMeta,

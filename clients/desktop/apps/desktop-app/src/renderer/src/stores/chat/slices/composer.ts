@@ -18,6 +18,7 @@ import { saveTryItDraft, clearTryItDraft } from '@/lib/tryItDraftStorage';
 import {
   cancelChatDraftWrite,
   claimChatDraftSaveFailureReport,
+  commitChatDraft,
   readStoredTabDraft,
   removeChatDraft,
   scheduleChatDraftWrite,
@@ -109,6 +110,24 @@ export const createComposerSlice: StateCreator<
     set((state) => ({
       tabDrafts: { ...state.tabDrafts, [tabId]: content },
     }));
+  },
+
+  commitTabDraft: (tabId, content): boolean => {
+    if (isReleasedPairedTab(get(), tabId)) return false;
+    let stagedTryIt: boolean;
+    try {
+      stagedTryIt = saveTryItDraft(tabId, content);
+    } catch (error) {
+      reportClientAppError(error, { source: 'chat_composer.try_it_draft' });
+      return false;
+    }
+    if (stagedTryIt) removeChatDraft(tabId);
+    else if (!commitChatDraft(tabId, content)) return false;
+    cancelChatDraftWrite(tabId);
+    set((state) => ({
+      tabDrafts: { ...state.tabDrafts, [tabId]: content },
+    }));
+    return true;
   },
 
   scheduleTabDraftWrite: (tabId, content): void => {

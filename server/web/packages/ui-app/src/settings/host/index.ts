@@ -10,6 +10,7 @@ export {
   useSettingsClient,
   useSettingsDeviceAiGatewayChoice,
   useSettingsDownloadFile,
+  useSettingsProviderApiKeys,
   useSettingsHost,
   useSettingsNavigation,
   useSettingsPathname,

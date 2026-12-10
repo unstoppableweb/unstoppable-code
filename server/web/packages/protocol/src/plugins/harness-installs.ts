@@ -122,8 +122,24 @@ export interface ItemHarnessInstalls {
    * plugin beside its Codex one). They go when this item is uninstalled.
    */
   readonly companions?: readonly ItemHarnessCompanion[];
+  /**
+   * On an Add's reply only, never saved or cached (CAN-9832): what became of
+   * each native copy the Add selected.
+   */
+  readonly companionOutcomes?: readonly ItemHarnessCompanionOutcome[];
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+/**
+ * What one Add did with one native copy, as a fixed code (never raw error
+ * text): `added` installed and linked it, `kept` found it already installed
+ * (the user's own, or linked by an earlier Add) and left it as it was,
+ * `failed` installed nothing that stays.
+ */
+export interface ItemHarnessCompanionOutcome {
+  readonly companion: ItemHarnessCompanion;
+  readonly outcome: 'added' | 'kept' | 'failed';
 }
 
 /** A native copy one Add installed for some harnesses (see `companions`). */
@@ -196,11 +212,6 @@ export interface InstallItemForHarnessesRequest {
    * catalog grouping picked it. Absent: nothing stands in.
    */
   readonly standIn?: PluginStandInCandidate;
-  /**
-   * Native copies of the same integration to install for harnesses this
-   * item can't serve (see `ItemHarnessInstalls.companions`).
-   */
-  readonly companions?: readonly ItemHarnessCompanion[];
 }
 
 /** Whether an install request is a new Add or adds newly set-up harnesses. */
@@ -226,6 +237,94 @@ export function harnessInstallItemKey(item: HarnessInstallItemRef): string {
   return item.kind === 'plugin'
     ? `plugin:${item.marketplaceId}/${item.pluginName.toLowerCase()}`
     : `skill:${item.sourceId}/${item.skillName}`;
+}
+
+/**
+ * One item's saved companion links: its record key and the record keys
+ * (`harnessInstallItemKey`) of the copies they name.
+ */
+export type ItemCompanionLinks = readonly [
+  ownerKey: string,
+  companionKeys: readonly string[],
+];
+
+/** The longest companion link key read: a marketplace id and a name. */
+const COMPANION_LINK_KEY_MAX_LENGTH = 1100;
+
+/**
+ * Companion link keys read at a trust boundary (CAN-9832): plugin record keys
+ * only, each at most 1,100 characters, deduplicated, sorted, and at most
+ * `ITEM_HARNESS_COMPANIONS_MAX`. Anything else is dropped. The keys are
+ * compared with `harnessInstallItemKey` results and never shown, so a key
+ * that names no listed copy simply matches nothing.
+ */
+export function readCompanionLinkKeys(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const keys = new Set<string>();
+  for (const key of value)
+    if (
+      typeof key === 'string' &&
+      key.startsWith('plugin:') &&
+      key.length <= COMPANION_LINK_KEY_MAX_LENGTH
+    )
+      keys.add(key);
+  return [...keys].sort().slice(0, ITEM_HARNESS_COMPANIONS_MAX);
+}
+
+/**
+ * A plugin's saved companion links as the record keys Works with compares:
+ * the desktop reads its records through this, and the Portal projection
+ * sends exactly this list (CAN-9832), so both surfaces see the same keys.
+ */
+export function companionLinkKeys(
+  companions: readonly ItemHarnessCompanion[] | undefined,
+): string[] {
+  return readCompanionLinkKeys(
+    (companions ?? []).map(({ item }) => harnessInstallItemKey(item)),
+  );
+}
+
+/**
+ * Whether an item's uninstall also removes the companion copies its saved
+ * links name. Off for everyone (CAN-9812): main removed them in the
+ * background and dropped each one's outcome, so a copy could stay installed
+ * after the item reported success. CAN-9832 turns it on with per-companion
+ * outcomes and links kept until their copy is gone. Off, a companion is
+ * never removed with its item: it stays installed as its own entry, the
+ * uninstall confirmation lists only the item, and main's uninstall and that
+ * confirmation both read this one switch.
+ */
+export const UNINSTALL_REMOVES_COMPANIONS: boolean = false;
+
+/**
+ * Whether Works with shows the companion copies an item's saved links name
+ * under that item. On since CAN-9832: the Portal projection carries each
+ * plugin's links as record keys (`companionLinkKeys`), so the desktop and
+ * Portal Customize mark the same copies. A Portal payload that is over budget
+ * carries no links, and the Portal then shows each copy as its own entry.
+ * Off (CAN-9812), no surface reads saved links for display.
+ */
+export const WORKS_WITH_SHOWS_LINKED_COMPANIONS: boolean = true;
+
+/**
+ * The companion copies another item still links, by record key. An item's
+ * uninstall removes only the copies its own links name and this set leaves
+ * out: two Adds can bring the same copy along, and the copy stays while any
+ * other item links it. Main's uninstall, the desktop uninstall confirmation
+ * and Works with all apply this one rule, so they cannot disagree on which
+ * copies go with an item.
+ */
+export function companionKeysLinkedElsewhere(
+  /** The item being uninstalled; absent counts every item's links. */
+  ownerKey: string | undefined,
+  links: Iterable<ItemCompanionLinks>,
+): ReadonlySet<string> {
+  const keys = new Set<string>();
+  for (const [owner, companionKeys] of links) {
+    if (owner === ownerKey) continue;
+    for (const key of companionKeys) keys.add(key);
+  }
+  return keys;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

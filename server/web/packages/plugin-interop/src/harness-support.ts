@@ -111,8 +111,17 @@ export interface PluginHarnessRow {
   id: PluginHarnessId;
   name: string;
   installation: PluginHarnessInstallation;
-  /** Experimental qualification or the recorded per-harness install outcome. */
+  /**
+   * Fixed guidance: an experimental qualification or the recorded outcome's
+   * sentence. Never a caught diagnostic; that goes in `failureDetail`.
+   */
   note?: string;
+  /**
+   * A failed install's own diagnostic, as the harness stager reported it
+   * (it can quote local paths). Shown only under replay's block, beside fixed
+   * copy (`PluginHarnessConnections`).
+   */
+  failureDetail?: string;
 }
 
 type PluginHarnessFacetProvider = 'claude' | 'codex';
@@ -249,7 +258,7 @@ function withRecordedInstall(
         return { ...row, installation: 'Installed', note: state.reason };
       if (state.outsideChange === 'removed')
         return { ...row, note: state.reason };
-      return { ...row, note: `Couldn't install: ${state.reason}` };
+      return { ...row, failureDetail: state.reason };
   }
 }
 

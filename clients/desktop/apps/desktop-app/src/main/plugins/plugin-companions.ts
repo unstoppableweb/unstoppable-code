@@ -3,108 +3,141 @@ import {
   pluginInfoHarnessRows,
 } from '@canopy/plugin-interop/harness-support';
 import {
-  ITEM_HARNESS_COMPANIONS_MAX,
+  ITEM_INSTALL_HARNESSES,
+  companionKeysLinkedElsewhere,
+  companionLinkKeys,
+  harnessInstallItemKey,
+  parseHarnessCompatibility,
   type HarnessCompatibilityHarness,
   type HarnessInstallItemRef,
+  type ItemCompanionLinks,
   type ItemHarnessCompanion,
+  type ItemHarnessInstalls,
   type MarketplaceInfo,
 } from '@canopy/protocol/plugins';
-import { marketplaceBrowseNameKey } from '@canopy/ui-shared/lib/marketplace-browse-curation';
-import { verifiedOfficialMarketplaceProvider } from '@canopy/ui-shared/lib/unified-plugin-entry';
+import {
+  companionCatalogIndex,
+  companionNameKey,
+  companionServedHarnesses,
+  pluginCompanionCandidates,
+  type CompanionCatalogMarketplace,
+} from '@canopy/ui-shared/lib/plugin-companions';
+import { pluginNeedsInstall } from '@canopy/ui-shared/lib/plugin-install-status';
 
 /**
- * The native copies one Add brings along (Sergii's QA): for every harness
- * this plugin can't serve, another listing of the same integration that can
- * (Slack's Claude plugin beside its Codex one). Resolved here, in main, so
- * every Add — a plugin page, a Browse row, the Portal — installs the same
- * copies. All five harnesses count, read through the plugin page's own
- * harness rule (`pluginInfoHarnessRows`).
- *
- * A copy is the same integration when its name matches and the copy itself
- * is listed in a provider's official marketplace, or both listings name the
- * same author. An official item alone vouches for nothing, so an unrelated
- * plugin that shares a name in some third-party catalog never comes along.
- * A marketplace that only takes Codex's signed-out catalog id is not official
- * (`verifiedOfficialMarketplaceProvider`).
- * Official copies are chosen before same-author ones.
+ * Whether one Add also installs native copies for the harnesses the item
+ * can't serve (CAN-9832), only from verified official marketplaces
+ * (`isCompanionSource`), and leaves those harnesses to the copy instead of
+ * converting the item for them. The item's uninstall leaves the copies
+ * installed while `UNINSTALL_REMOVES_COMPANIONS` is off.
  */
-export function pluginCompanionsFromCatalog(
+export const AUTOMATIC_COMPANION_INSTALLS: boolean = true;
+
+/**
+ * The catalog as the companion rule reads it: each listing's harness rows
+ * read the way the renderer's catalog does (`projectDesktopMarketplaceInventory`),
+ * so main and the Works with promise pass the rule the same rows. Pass the
+ * served snapshot (records included).
+ */
+function companionCatalog(
+  marketplaces: readonly MarketplaceInfo[],
+): CompanionCatalogMarketplace[] {
+  return marketplaces.map((marketplace) => ({
+    ...marketplace,
+    plugins: marketplace.plugins.map((plugin) => ({
+      name: plugin.name,
+      ...(plugin.displayName !== undefined
+        ? { displayName: plugin.displayName }
+        : {}),
+      ...(plugin.externalSource !== undefined
+        ? { externalSource: plugin.externalSource }
+        : {}),
+      harnessRows: pluginInfoHarnessRows(
+        plugin,
+        PLUGIN_HARNESSES,
+        true,
+        false,
+        pluginNeedsInstall(plugin),
+        parseHarnessCompatibility(plugin.harnessCompatibility),
+      ),
+    })),
+  }));
+}
+
+/** What one Add of a plugin does about native copies, from one snapshot. */
+export interface CompanionDecision {
+  /** The copies the Add would install or link (`pluginCompanionCandidates`). */
+  readonly candidates: readonly ItemHarnessCompanion[];
+  /** The harnesses a copy serves instead of the item (`companionServedHarnesses`). */
+  readonly served: ReadonlySet<HarnessCompatibilityHarness>;
+}
+
+/**
+ * Main's reading of the shared rule for one plugin, so every Add installs
+ * the same copies (CAN-9832): the candidates and the harnesses they serve
+ * instead of the item (fix 2), both from the served snapshot and saved
+ * links the Works with promise reads.
+ */
+export function companionDecisionFromCatalog(
   marketplaces: readonly MarketplaceInfo[],
   item: Extract<HarnessInstallItemRef, { kind: 'plugin' }>,
-  /** The record's harnesses: a native copy serves only those. */
-  harnesses: readonly HarnessCompatibilityHarness[],
-): ItemHarnessCompanion[] {
-  const owner = marketplaces.find((entry) => entry.id === item.marketplaceId);
-  const plugin = owner?.plugins.find(
-    (entry) => entry.name.toLowerCase() === item.pluginName.toLowerCase(),
+  records: Readonly<Record<string, ItemHarnessInstalls>>,
+): CompanionDecision {
+  const catalog = companionCatalog(marketplaces);
+  const index = companionCatalogIndex(catalog);
+  const linkedCopies = companionKeysLinkedElsewhere(
+    undefined,
+    Object.entries(records).map(
+      ([key, record]): ItemCompanionLinks => [
+        key,
+        companionLinkKeys(record.companions),
+      ],
+    ),
   );
-  if (owner === undefined || plugin === undefined) return [];
-  const ownRows = pluginInfoHarnessRows(plugin, PLUGIN_HARNESSES, false);
-  const unserved = harnesses.filter(
-    (harness) =>
-      ownRows.find((row) => row.id === harness)?.installation ===
-      'Not supported',
-  );
-  if (unserved.length === 0) return [];
-  const key = marketplaceBrowseNameKey(plugin.displayName ?? plugin.name);
-  const author = plugin.author?.trim().toLowerCase();
-  const copies = marketplaces.flatMap((marketplace) =>
-    marketplace.id === owner.id
-      ? []
-      : marketplace.plugins
-          .filter(
-            (candidate) =>
-              marketplaceBrowseNameKey(
-                candidate.displayName ?? candidate.name,
-              ) === key &&
-              (verifiedOfficialMarketplaceProvider(marketplace) !== undefined ||
-                (author !== undefined &&
-                  author !== '' &&
-                  candidate.author?.trim().toLowerCase() === author)),
-          )
-          .map((candidate) => ({
-            marketplace,
-            candidate,
-            official:
-              verifiedOfficialMarketplaceProvider(marketplace) !== undefined,
-            rows: pluginInfoHarnessRows(candidate, PLUGIN_HARNESSES, false),
-          })),
-  );
-  copies.sort((a, b) => Number(b.official) - Number(a.official));
-  const companions: ItemHarnessCompanion[] = [];
-  for (const harness of unserved) {
-    const serving = copies.filter(
-      ({ rows }) =>
-        rows.find((row) => row.id === harness)?.installation !==
-          'Not supported' && rows.some((row) => row.id === harness),
+  return {
+    candidates: pluginCompanionCandidates(
+      catalog,
+      item,
+      ITEM_INSTALL_HARNESSES,
+      index,
+    ),
+    served: companionServedHarnesses(
+      catalog,
+      item,
+      ITEM_INSTALL_HARNESSES,
+      linkedCopies,
+      index,
+    ),
+  };
+}
+
+/**
+ * The record keys whose rows the decision for `item` reads: the item's own
+ * and every listing of the same integration (`companionNameKey`). Only
+ * these are served (outside changes read from disk), so one decision never
+ * reads every record's files.
+ */
+export function companionRelatedKeys(
+  marketplaces: readonly MarketplaceInfo[],
+  item: Extract<HarnessInstallItemRef, { kind: 'plugin' }>,
+): Set<string> {
+  const owner = marketplaces
+    .find((entry) => entry.id === item.marketplaceId)
+    ?.plugins.find(
+      (entry) => entry.name.toLowerCase() === item.pluginName.toLowerCase(),
     );
-    // An installed copy first, so a second Add doesn't fetch another one.
-    const chosen =
-      serving.find(
-        ({ rows }) =>
-          rows.find((row) => row.id === harness)?.installation === 'Installed',
-      ) ?? serving[0];
-    if (chosen === undefined) continue;
-    const ref = {
-      kind: 'plugin' as const,
-      marketplaceId: chosen.marketplace.id,
-      pluginName: chosen.candidate.name,
-    };
-    const existing = companions.find(
-      (companion) =>
-        companion.item.kind === 'plugin' &&
-        companion.item.marketplaceId === ref.marketplaceId &&
-        companion.item.pluginName.toLowerCase() ===
-          ref.pluginName.toLowerCase(),
-    );
-    if (existing !== undefined) {
-      const index = companions.indexOf(existing);
-      companions[index] = {
-        item: existing.item,
-        harnesses: [...existing.harnesses, harness],
-      };
-    } else if (companions.length < ITEM_HARNESS_COMPANIONS_MAX)
-      companions.push({ item: ref, harnesses: [harness] });
-  }
-  return companions;
+  const keys = new Set<string>();
+  if (owner === undefined) return keys;
+  const key = companionNameKey(owner);
+  for (const marketplace of marketplaces)
+    for (const plugin of marketplace.plugins)
+      if (companionNameKey(plugin) === key)
+        keys.add(
+          harnessInstallItemKey({
+            kind: 'plugin',
+            marketplaceId: marketplace.id,
+            pluginName: plugin.name,
+          }),
+        );
+  return keys;
 }

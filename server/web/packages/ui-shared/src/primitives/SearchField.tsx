@@ -305,7 +305,7 @@ export const SearchField = forwardRef<HTMLInputElement, SearchFieldProps>(
           <SearchIcon
             size="sm"
             aria-hidden="true"
-            className="pointer-events-none shrink-0 fg-quaternary"
+            className="pointer-events-none shrink-0 fg-tertiary"
           />
           <input
             {...inputProps}

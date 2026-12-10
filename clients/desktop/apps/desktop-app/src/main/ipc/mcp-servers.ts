@@ -221,7 +221,6 @@ import {
   configureRemoteImageDiskCache,
   resolveRemoteImageDataUrl,
 } from '../mcp/remote-image-cache';
-import { isCustomizeDiscoveryEnabledInMain } from '../lib/customize-discovery-enabled';
 import {
   MCP_ACCEPT_HEADER,
   discoverHttpTools,
@@ -2106,7 +2105,7 @@ export async function saveMcpServer(
   // Every harness it was installed for is checked against the saved
   // definition (CAN-6817). The save already succeeded, so a failure here is
   // only logged; the record keeps its last result.
-  if (server.definition.id && (await isCustomizeDiscoveryEnabledInMain()))
+  if (server.definition.id)
     await resyncMcpServerHarnessInstalls(harnessInstallDeps, id).catch(
       (error: unknown) => {
         logMainProcessWarn(

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import { CanopyQueryRequestMetadataSchema } from '../../common';
+import { boundedRecord } from '../../bounded-record';
 import {
   CanopyStreamEndSchema,
   defineCanopyInstruction,
@@ -55,9 +56,9 @@ const requestHeaders = z.partialRecord(
   z.enum(MCP_HOST_REQUEST_HEADERS),
   headerValue,
 );
-const responseHeaders = z.partialRecord(
-  z.enum(MCP_HOST_RESPONSE_HEADERS),
-  headerValue,
+const responseHeaders = boundedRecord(
+  z.partialRecord(z.enum(MCP_HOST_RESPONSE_HEADERS), headerValue),
+  MCP_HOST_RESPONSE_HEADERS.length,
 );
 
 /** One proxied request for a server this desktop allowed in cloud chats. */

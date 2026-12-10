@@ -16,6 +16,8 @@ import {
   accountNavRowKey,
   parseSettingsPathname,
   settingsNavModelFromBootstrap,
+  settingsRailFailure,
+  settingsRailFailureLabel,
   settingsRailGroups,
   settingsRailModel,
   useSettingsRailTarget,
@@ -40,6 +42,7 @@ import {
   selectHostedSettingsRow,
   signedOutSettingsNavModel,
 } from './hosted-settings-model';
+import { startHostedSettingsSignIn } from './hosted-settings-sign-in';
 
 /** Test-id prefix shared with the local rows (`settings-nav-<key>`). */
 export const HOSTED_SETTINGS_NAV_TEST_ID_PREFIX = 'settings-nav-';
@@ -102,6 +105,7 @@ export function HostedSettingsNav({
   query,
 }: HostedSettingsNavProps): JSX.Element {
   useBrowsedOrganizationSync();
+  const store = useSettingsStoreApi();
   const host = useSettingsHost();
   const router = host.useRouter();
   const account = useHostedSettingsAccount();
@@ -190,7 +194,12 @@ export function HostedSettingsNav({
         : railEntry.status === 'error'
           ? null
           : undefined;
-  const rail = settingsRailModel(model, target, railRead);
+  const rail = settingsRailModel(
+    model,
+    target,
+    railRead,
+    settingsRailFailure(railEntry.error ?? {}),
+  );
   const shared = settingsRailGroups(rail);
   const groups = [...shared.account, ...shared.organization];
   const currentKey = selectHostedSettingsRow(
@@ -255,6 +264,7 @@ export function HostedSettingsNav({
       currentPath={location === null ? '' : settingsRouteToPath(location.route)}
       onNavigate={(href) => router.push(href)}
       combined={rail.kind === 'combined'}
+      failureLabel={settingsRailFailureLabel(rail)}
       testIdPrefix={HOSTED_SETTINGS_NAV_TEST_ID_PREFIX}
       // eslint-disable-next-line shadcn/no-restyle -- replay mask marker
       maskClassName="ph-mask"
@@ -266,6 +276,13 @@ export function HostedSettingsNav({
       currentKey={currentKey}
       LinkComponent={host.Link}
       testIdPrefix={HOSTED_SETTINGS_NAV_TEST_ID_PREFIX}
+      noteActions={{
+        retry: () =>
+          void store
+            .getState()
+            .loadBootstrap(railOrganizationId, { force: true }),
+        signIn: startHostedSettingsSignIn,
+      }}
       loading={rail.kind === 'combined' && rail.loading}
       loadingOrganization={rail.nav.organization}
     />

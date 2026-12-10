@@ -7,6 +7,7 @@ import { DiscordMessagingApp } from '../discord/DiscordMessagingApp';
 import { SlackMessagingApp } from '../slack/SlackLinkSettings';
 import { TelegramMessagingApp } from '../telegram/TelegramMessagingApp';
 import { MessagingAppsSection } from './MessagingAppsSection';
+import { MessagingAppsSkeleton } from './messaging-apps-skeleton';
 import { MESSAGING_APPS_TITLE } from './messaging-apps-copy';
 
 export interface MessagingAppsSettingsProps {
@@ -52,9 +53,7 @@ export function MessagingAppsSettings({
                     channels={[slack, telegram, discord]}
                     loadingFallback={
                       <DelayedLoadingPlaceholder>
-                        <span data-testid="messaging-apps-loading">
-                          Loading messaging apps…
-                        </span>
+                        <MessagingAppsSkeleton channels={channels} />
                       </DelayedLoadingPlaceholder>
                     }
                   />

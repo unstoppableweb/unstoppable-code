@@ -58,6 +58,7 @@ import {
   type OrgTranscriptSessionsListParams,
   type OrgTranscriptSessionsListResult,
   type CapabilitySetupConnectorRef,
+  type CapabilitySetupSuggestedBotRef,
   type StoredProjectConnectorSetup,
   type StoredProjectRecommendedConnectorSetup,
 } from '@canopy/protocol/canopy-core';
@@ -299,6 +300,8 @@ export interface OrganizationDefaultsSettingsCalls {
     readonly connectors?: readonly CapabilitySetupConnectorRef[];
     /** Recommended catalog connectors (CAN-8460); absent leaves them unchanged. */
     readonly recommendedConnectors?: readonly CapabilitySetupRecommendedConnectorRef[];
+    /** Suggested Bots (CAN-9817); absent leaves them unchanged. */
+    readonly suggestedBots?: readonly CapabilitySetupSuggestedBotRef[];
     readonly idempotencyKey: string;
   }): Promise<OrganizationDefaultsUpdateResult>;
 }
@@ -400,6 +403,7 @@ export function createWebCoreOrganizationDefaultsSettingsCalls(): OrganizationDe
       items,
       connectors,
       recommendedConnectors,
+      suggestedBots,
       idempotencyKey,
     }) =>
       withWebCoreClient(async (client) => {
@@ -415,6 +419,9 @@ export function createWebCoreOrganizationDefaultsSettingsCalls(): OrganizationDe
             ...(recommendedConnectors === undefined
               ? {}
               : { recommendedConnectors: [...recommendedConnectors] }),
+            ...(suggestedBots === undefined
+              ? {}
+              : { suggestedBots: [...suggestedBots] }),
             _meta: { idempotencyKey },
           }),
         );

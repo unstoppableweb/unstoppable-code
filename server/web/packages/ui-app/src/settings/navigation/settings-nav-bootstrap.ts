@@ -39,6 +39,7 @@ export function settingsNavModelFromBootstrap(
       digestsEnabled: bootstrap.account.digestsEnabled,
       integrationsEnabled: bootstrap.account.integrationsEnabled,
       delegationEnabled: bootstrap.account.delegationEnabled,
+      providerApiKeys: bootstrap.account.providerApiKeys,
     },
     // Global Admin is a web-only surface; organization roles never imply it.
     adminVisible: false,

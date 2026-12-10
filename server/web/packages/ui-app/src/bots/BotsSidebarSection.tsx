@@ -70,6 +70,11 @@ export interface BotsSidebarSectionProps {
    * and a Settings item first in its menu.
    */
   readonly onOpenBotSettings?: (botId: string) => void;
+  /**
+   * CAN-9525: opens Share for a custom Bot. Omitted where the host can't
+   * share Bots; the default Bot never offers it.
+   */
+  readonly onShareBot?: (botId: string) => void;
   /** Live status for a Bot row (working, unread, question). */
   readonly statusFor?: (botId: string) => BotRowStatus | undefined;
   /**
@@ -103,6 +108,8 @@ export interface BotSidebarRowProps {
   readonly pinnedProjectId?: string;
   /** Opens this Bot's settings (`BotsSidebarSectionProps.onOpenBotSettings`). */
   readonly onOpenBotSettings?: (botId: string) => void;
+  /** Opens Share for this Bot (`BotsSidebarSectionProps.onShareBot`). */
+  readonly onShareBot?: (botId: string) => void;
 }
 
 /**
@@ -121,6 +128,7 @@ export const BotSidebarRow = memo(function BotSidebarRow({
   projects = NO_PROJECTS,
   pinnedProjectId,
   onOpenBotSettings,
+  onShareBot,
 }: BotSidebarRowProps): JSX.Element {
   const open = useCallback(
     (): void =>
@@ -135,6 +143,10 @@ export const BotSidebarRow = memo(function BotSidebarRow({
   const openSettings =
     writable && onOpenBotSettings !== undefined
       ? (): void => onOpenBotSettings(bot.botId)
+      : undefined;
+  const share =
+    writable && onShareBot !== undefined && bot.kind === 'custom'
+      ? (): void => onShareBot(bot.botId)
       : undefined;
   // A section row's hover shows the Settings cog and Pin to top; Hide from
   // sidebar (hides the row only; the Bot keeps running) and Archive are in
@@ -153,6 +165,7 @@ export const BotSidebarRow = memo(function BotSidebarRow({
               ...(openSettings === undefined
                 ? {}
                 : { onOpenSettings: openSettings }),
+              ...(share === undefined ? {} : { onShare: share }),
             })}
             onSelect={(item): void => {
               menu.close();
@@ -224,6 +237,7 @@ export function BotsSidebarSection({
   onOpenBotsList,
   onNewBot,
   onOpenBotSettings,
+  onShareBot,
   statusFor,
   renderBotChildren,
   actions,
@@ -327,6 +341,7 @@ export function BotsSidebarSection({
                 actions={actions}
                 projects={projects}
                 onOpenBotSettings={onOpenBotSettings}
+                {...(onShareBot === undefined ? {} : { onShareBot })}
               />
               {renderBotChildren?.(bot.botId)}
             </div>

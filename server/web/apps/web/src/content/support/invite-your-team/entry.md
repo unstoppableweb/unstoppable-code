@@ -25,13 +25,13 @@ A team is one shared place to work with other people. Teammates see the projects
 ## Create a team from Personal
 
 1. At the top of the sidebar, select the context switcher. It shows **Personal** when Personal is selected.
-2. Below the divider, select **Invite your team**. The **Create a team** dialog opens.
+2. Below the divider, select **Invite teammates**. The **Create a team** dialog opens.
 3. Under **Team name**, enter a name for the team.
 4. Under **Projects to include**, choose the Personal projects to bring into the team. A multi-repo project moves after its repositories are in the team. To skip this, include none. You can add projects later from the desktop app.
 5. Optional: under **Invite by email (optional)**, enter a teammate's email address.
 6. Select **Create team**. If you entered an email address, the button reads **Create team and invite**.
 
-![The Create a team dialog after submitting, with a checklist showing Created Acme, Moved 2 projects to Acme, and Invited alex@example.com, an Invite more people field below it, and a Manage button](/support/accounts-and-billing/invite-your-team/invite-dialog.png)
+![The Create a team dialog after submitting, with a checklist showing Created Acme, Moved 2 projects to Acme, and Invited alex@example.com, an Invite more people field below it, and an Organization settings button](/support/accounts-and-billing/invite-your-team/invite-dialog.png)
 
 The dialog becomes a checklist with one row for the team, one for the projects, and one for each invitation. Each row shows a check when its step is done:
 
@@ -41,17 +41,17 @@ The dialog becomes a checklist with one row for the team, one for the projects, 
 
 To invite someone else, enter their address under **Invite more people** and select **Invite**.
 
-When you're done, select **Manage** to open the team's settings on the web, or close the dialog. Your new team appears in the context switcher, so you can switch to it there.
+When you're done, select **Organization settings** to open the team's settings on the web, or close the dialog. Your new team appears in the context switcher, so you can switch to it there.
 
 ## Invite people to an organization
 
 1. Select the context switcher at the top of the sidebar, and choose the organization.
-2. Open the context switcher again. Below the divider, select **Invite your team**. The **Invite your team** dialog opens.
+2. Open the context switcher again. Below the divider, select **Invite teammates**. The **Invite teammates** dialog opens.
 3. Under **Invite by email**, enter an email address and select **Invite**.
 4. Add more people under **Invite more people**.
-5. Select **Manage** to open the organization's settings on the web, or close the dialog.
+5. Select **Organization settings** to open the organization's settings on the web, or close the dialog.
 
-If you don't see **Invite your team** for an organization, you're not one of its owners or admins. Ask one of them to invite people.
+If you don't see **Invite teammates** for an organization, you're not one of its owners or admins. Ask one of them to invite people.
 
 ## How your teammates join
 
@@ -59,7 +59,7 @@ Each person you invite gets an email with an **Accept invitation** button. If th
 
 ## Manage members on the web
 
-**Manage** opens the organization's settings on the web. There, the organization's **Members** and **Teams** pages are where you manage who belongs to it.
+**Organization settings** opens the organization's settings on the web. There, the organization's **Members** and **Teams** pages are where you manage who belongs to it.
 
 ## No organization yet?
 

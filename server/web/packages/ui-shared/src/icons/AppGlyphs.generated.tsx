@@ -2932,6 +2932,31 @@ const LucideMic = /* @__PURE__ */ React.memo(function LucideMic(
   );
 });
 
+const LucideMicOff = /* @__PURE__ */ React.memo(function LucideMicOff(
+  props: AppIconBaseProps,
+): JSX.Element {
+  return (
+    <AppIconBase
+      {...props}
+      viewBox="0 0 24 24"
+      artworkFamily="lucide"
+      fill={props.fill ?? 'none'}
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      data-glyph="mic-off"
+    >
+      <path d="M12 19v3" />
+      <path d="M15 9.34V5a3 3 0 0 0-5.68-1.33" />
+      <path d="M16.95 16.95A7 7 0 0 1 5 12v-2" />
+      <path d="M18.89 13.23A7 7 0 0 0 19 12v-2" />
+      <path d="m2 2 20 20" />
+      <path d="M9 9v3a3 3 0 0 0 5.12 2.12" />
+    </AppIconBase>
+  );
+});
+
 const LucideMinimize2 = /* @__PURE__ */ React.memo(function LucideMinimize2(
   props: AppIconBaseProps,
 ): JSX.Element {
@@ -4925,6 +4950,7 @@ export const IconMerged: AppGlyph = LucideGitMerge;
 export const IconMergedSimple: AppGlyph = LucideGitMerge;
 export const IconMessageCircleDashed: AppGlyph = LucideMessageCircleDashed;
 export const IconMicrophone: AppGlyph = LucideMic;
+export const IconMicrophoneOff: AppGlyph = LucideMicOff;
 export const IconMinimax: AppGlyph = SimpleIconsMinimaxInset2;
 export const IconMinimize45: AppGlyph = LucideMinimize2;
 export const IconMinusSmall: AppGlyph = LucideMinus;

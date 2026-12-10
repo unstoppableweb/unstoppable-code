@@ -6,7 +6,13 @@ import {
 } from '@canopy/protocol/thinking';
 import { useEffect, useRef, useState, type JSX, type ReactNode } from 'react';
 import { AgentIcon } from '../../icons';
-import { StepRow } from './StepRow';
+import { Stack } from '../../primitives/Stack';
+import {
+  CHAT_META_TEXT_CLASS,
+  STEP_GROUP_BODY_CLASS,
+  STEP_ROW_BODY_CLASS,
+  StepRow,
+} from './StepRow';
 import { formatDuration, formatTokenCount } from '../../lib/format-usage';
 import { AgentCardOpenChatAction } from './AgentCardOpenChatAction';
 import { ToolCallCard, toolCallResultFrom } from './ToolCallCard';
@@ -88,9 +94,8 @@ export interface AgentBlockCardProps {
   /** Leading header content, rendered before the agent label. */
   headerStatus?: ReactNode;
   /**
-   * Trailing header content, rendered after the agent label. Right-aligned
-   * status belongs here: an `ml-auto` item in the leading slot would push the
-   * agent label to the right with it.
+   * The agent's state in words ("Queued", "Waiting for approval"), in the
+   * row's status slot right after its words, where "Failed" sits.
    */
   headerTrailing?: ReactNode;
   /**
@@ -170,10 +175,51 @@ function contextCell(
 }
 
 /**
+ * One of an opened agent's quiet toggles (Show result, Show prompt) with the
+ * box it opens under it.
+ */
+function AgentBodyToggle({
+  open,
+  onToggle,
+  showLabel,
+  hideLabel,
+  children,
+}: {
+  open: boolean;
+  onToggle: () => void;
+  showLabel: string;
+  hideLabel: string;
+  children: string;
+}): JSX.Element {
+  return (
+    <Stack gap="tight" align="start">
+      <ControlButton
+        type="button"
+        aria-expanded={open}
+        onClick={onToggle}
+        presentation="agent-block-output"
+      >
+        {open ? hideLabel : showLabel}
+      </ControlButton>
+      {open && (
+        <CodeBlock
+          variant="output-preview"
+          replay="block"
+          className="max-h-75 self-stretch"
+        >
+          {children}
+        </CodeBlock>
+      )}
+    </Stack>
+  );
+}
+
+/**
  * Pure display agent-block card. Renders an icon + subagent header with an
  * optional background badge and inline description preview, an expand state
- * that reveals (when present) a usage-stats grid, the host's sub-block
- * children, and collapsible Prompt/Result sections.
+ * that reveals (when present) its model and usage, the host's sub-block
+ * children, and Show result / Show prompt toggles. The opened body is the
+ * plain step body: it starts under the row's words, with no box around it.
  */
 export function AgentBlockCard({
   subagentType,
@@ -279,18 +325,14 @@ export function AgentBlockCard({
       isOpen={isExpanded}
       onToggle={(): void => setIsExpanded((prev) => !prev)}
       ariaLabel={isExpanded ? collapseLabel : expandLabel}
-      trailing={headerTrailing}
+      status={headerTrailing}
       extent={headerAction != null ? 'remaining' : undefined}
     />
   );
   return (
-    <div
-      className="flex flex-col items-start gap-1"
-      data-testid={dataTestId}
-      data-tool-use-id={toolUseId}
-    >
+    <div data-testid={dataTestId} data-tool-use-id={toolUseId}>
       {headerAction != null ? (
-        <div className="flex items-center gap-2 self-stretch">
+        <div className="flex items-center gap-2">
           {header}
           <span className="flex shrink-0 items-center">{headerAction}</span>
         </div>
@@ -299,18 +341,16 @@ export function AgentBlockCard({
       )}
 
       {isExpanded && (
-        <div className="self-stretch pl-5.5">
-          <div className="overflow-hidden rounded-md bg-fg-primary/[0.03] text-s">
+        <div className={STEP_ROW_BODY_CLASS} data-chat-reveal-body="">
+          <Stack gap="inline">
             {onOpenChat ? (
-              <div className="border-b px-2.5 py-2">
-                <AgentCardOpenChatAction onOpenChat={onOpenChat} />
-              </div>
+              <AgentCardOpenChatAction onOpenChat={onOpenChat} />
             ) : null}
             {metadata}
             {(model || reasoningEffort) && (
               <div
                 data-testid="agent-block-configuration"
-                className="flex flex-wrap gap-x-3 gap-y-0.5 border-b px-2.5 py-1.5 text-3xs fg-secondary"
+                className={`flex flex-wrap gap-x-3 gap-y-0.5 ${CHAT_META_TEXT_CLASS}`}
               >
                 {model && <span>Model: {model}</span>}
                 {reasoningEffort && (
@@ -321,70 +361,44 @@ export function AgentBlockCard({
             {usageCells && (
               <div
                 data-testid="agent-block-usage-grid"
-                className="flex flex-wrap items-center gap-x-3 gap-y-0.5 border-b px-2.5 py-1.5 text-3xs tabular-nums fg-secondary"
+                className={`flex flex-wrap items-center gap-x-3 gap-y-0.5 tabular-nums ${CHAT_META_TEXT_CLASS}`}
               >
                 {usageCells}
               </div>
             )}
 
             {subBlocks != null ? (
-              <div className="grid grid-cols-1 content-start max-h-125 overflow-auto px-2.5 py-2 gap-1">
-                {subBlocks}
-              </div>
+              // The agent's steps, row after row with no gap, as in any
+              // opened group.
+              <div className={STEP_GROUP_BODY_CLASS}>{subBlocks}</div>
             ) : isRunning && description ? (
-              <div
-                className={`${REPLAY_BLOCK_CLASS} px-2.5 py-2 text-xs fg-secondary`}
-              >
+              <p className={`${REPLAY_BLOCK_CLASS} fg-secondary`}>
                 {description}
-              </div>
+              </p>
             ) : null}
 
             {result && (
-              <>
-                <ControlButton
-                  type="button"
-                  onClick={(): void => setShowResult((prev) => !prev)}
-                  presentation="agent-block-output"
-                >
-                  {showResult ? 'Hide result' : 'Show result'}
-                </ControlButton>
-                {showResult && (
-                  <CodeBlock
-                    variant="tool-output-section"
-                    wrap="all"
-                    tone={isError ? 'destructive' : 'secondary'}
-                    className="max-h-75"
-                  >
-                    {displayResult?.content}
-                  </CodeBlock>
-                )}
-              </>
+              <AgentBodyToggle
+                open={showResult}
+                onToggle={(): void => setShowResult((prev) => !prev)}
+                showLabel="Show result"
+                hideLabel="Hide result"
+              >
+                {displayResult?.content ?? result}
+              </AgentBodyToggle>
             )}
 
             {prompt && (
-              <>
-                <ControlButton
-                  type="button"
-                  onClick={(): void => setShowPrompt((prev) => !prev)}
-                  presentation="agent-block-output"
-                >
-                  {showPrompt ? 'Hide prompt' : 'Show prompt'}
-                </ControlButton>
-                {showPrompt && (
-                  <CodeBlock
-                    variant="tool-output-section"
-                    size="xs"
-                    wrap="all"
-                    tone="secondary"
-                    replay="block"
-                    className="max-h-50"
-                  >
-                    {prompt}
-                  </CodeBlock>
-                )}
-              </>
+              <AgentBodyToggle
+                open={showPrompt}
+                onToggle={(): void => setShowPrompt((prev) => !prev)}
+                showLabel="Show prompt"
+                hideLabel="Hide prompt"
+              >
+                {prompt}
+              </AgentBodyToggle>
             )}
-          </div>
+          </Stack>
         </div>
       )}
     </div>

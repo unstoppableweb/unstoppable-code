@@ -855,12 +855,21 @@ export type LedgerOwnerCandidatePage = z.output<
   typeof LedgerOwnerCandidatePageSchema
 >;
 
+/**
+ * The most open child ids an OPEN_CHILDREN refusal names (CAN-9223). When
+ * more are open, the refusal names this many and sets `limit` to it.
+ */
+export const LEDGER_MAX_OPEN_CHILD_ENTRY_IDS = 1_000;
+
 export const LedgerErrorDetailsSchema = z.strictObject({
   reason: LedgerErrorReasonSchema,
   field: z.string().min(1).max(256).optional(),
   limit: z.int().min(0).optional(),
   currentEntry: LedgerEntrySchema.optional(),
-  openChildEntryIds: z.array(LedgerUuidSchema).optional(),
+  openChildEntryIds: z
+    .array(LedgerUuidSchema)
+    .max(LEDGER_MAX_OPEN_CHILD_ENTRY_IDS)
+    .optional(),
 });
 export type LedgerErrorDetails = z.output<typeof LedgerErrorDetailsSchema>;
 

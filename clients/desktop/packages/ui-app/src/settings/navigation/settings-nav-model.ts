@@ -53,7 +53,12 @@ export interface SettingsNavGroup<Id extends string = SettingsNavGroupId> {
   readonly rows: readonly SettingsNavRow[];
   /** A muted line under the rows, such as who manages the rest. */
   readonly note?: string;
+  /** What the note offers; drawn only when the host can do it. */
+  readonly noteAction?: SettingsNavNoteAction;
 }
+
+/** A way out the rail can offer beside a group's note. */
+export type SettingsNavNoteAction = 'retry' | 'signIn';
 
 /** The Settings page row prefix; the page is the rest of the key. */
 const SETTINGS_SUBTAB_ROW_PREFIX = 'organization-settings-';

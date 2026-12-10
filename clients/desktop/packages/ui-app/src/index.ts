@@ -389,6 +389,7 @@ export {
   type McpServersSectionBodyProps,
   type McpServersSectionItem,
 } from './code/activity/McpServersSectionBody';
+export { ActivityCardRowMenu } from './code/activity/ActivityCardRowMenu';
 export {
   ScriptsSectionBody,
   type ScriptsSectionBodyProps,

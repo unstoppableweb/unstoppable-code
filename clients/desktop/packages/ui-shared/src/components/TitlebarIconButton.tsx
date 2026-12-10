@@ -53,7 +53,7 @@ export interface TitlebarIconButtonProps extends Omit<
    */
   tooltipShortcut?: string;
   /**
-   * Keep the hover look (subtle surface, primary ink) while `aria-expanded`
+   * Keep the hover look (muted surface, primary ink) while `aria-expanded`
    * is true, for a toggle whose card or panel is open beside it.
    */
   holdHoverWhenExpanded?: boolean;

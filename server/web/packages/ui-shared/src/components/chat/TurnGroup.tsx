@@ -1,12 +1,12 @@
-import { DisclosureToggle } from '../../primitives/Disclosure';
 import { Stack } from '../../primitives/Stack';
 import { useEffect, useState, type JSX, type ReactNode } from 'react';
-import { ChevronDownIcon, ChevronRightIcon } from '../../icons';
+import { RevertIcon } from '../../icons/AppIcons';
 import type {
   TurnOutcomeCounts,
   TurnOutcomeStepDetail,
 } from '@canopy/protocol/remote-control/shell';
 import { CollapsedTurnSummary, type TurnSummary } from './CollapsedTurnSummary';
+import { STEP_GROUP_BODY_CLASS, StepRow } from './StepRow';
 import {
   resolveTurnCompletionStatus,
   type TurnCompletionStatus,
@@ -22,16 +22,15 @@ export interface TurnGroupProps {
    */
   intermediateBlocks?: ReactNode;
   /**
-   * Aggregate counts surfaced on the collapsed chip-row. Omit when the host
+   * Aggregate counts behind the finished turn's header. Omit when the host
    * doesn't have the summary (component still renders the intermediate
    * region in that case).
    */
   intermediateSummary?: TurnSummary;
   /**
    * Wall-clock duration of the collapsed turn, forwarded to
-   * {@link CollapsedTurnSummary} so the row can read "4 steps · 12s" rather
-   * than a bare step count. Optional, and safe to pass a raw computed
-   * difference: the summary discards zero, negative, and non-finite values.
+   * {@link CollapsedTurnSummary} so its header reads "Worked for 12s".
+   * Optional; omitted, the header reads "Worked".
    */
   intermediateElapsedMs?: number;
   /**
@@ -46,8 +45,6 @@ export interface TurnGroupProps {
    * primitive has no way to reveal a row, so the outcome only describes them.
    */
   intermediateOutcomeSteps?: readonly TurnOutcomeStepDetail[];
-  /** Optional host-provided branded app icon for app/tool summary chips. */
-  appIcon?: ReactNode;
   /** Whether the intermediate region defaults to collapsed. Defaults to `true`. */
   collapsedByDefault?: boolean;
   /** True when this turn was reverted by a later marker. */
@@ -82,7 +79,6 @@ export function TurnGroup({
   intermediateOutcomes,
   completionStatus,
   intermediateOutcomeSteps,
-  appIcon,
   collapsedByDefault = true,
   reverted = false,
   revertedPreview,
@@ -103,6 +99,14 @@ export function TurnGroup({
   const hasIntermediate = intermediateBlocks != null;
   const hasSummary = intermediateSummary != null;
 
+  const revertedHeader = (
+    <RevertedTurnHeader
+      isOpen={!isRevertedCollapsed}
+      onToggle={(): void => setIsRevertedCollapsed((value) => !value)}
+      preview={revertedPreview}
+    />
+  );
+
   if (reverted && isRevertedCollapsed) {
     return (
       <div
@@ -113,42 +117,14 @@ export function TurnGroup({
         data-reverted="true"
         data-reverted-collapsed="true"
       >
-        <DisclosureToggle
-          variant="reverted-turn"
-          onClick={(): void => setIsRevertedCollapsed(false)}
-          open={false}
-          aria-label="Expand reverted turn"
-        >
-          <span className="flex-shrink-0">
-            <ChevronRightIcon />
-          </span>
-          <span className="font-medium fg-primary/80">Reverted</span>
-          {revertedPreview ? (
-            <span className="truncate">— {revertedPreview}</span>
-          ) : null}
-        </DisclosureToggle>
+        {revertedHeader}
       </div>
     );
   }
 
   const content = (
     <>
-      {reverted && (
-        <DisclosureToggle
-          variant="reverted-turn"
-          onClick={(): void => setIsRevertedCollapsed(true)}
-          open={true}
-          aria-label="Collapse reverted turn"
-        >
-          <span className="flex-shrink-0">
-            <ChevronDownIcon />
-          </span>
-          <span className="font-medium fg-primary/80">Reverted</span>
-          {revertedPreview ? (
-            <span className="truncate">— {revertedPreview}</span>
-          ) : null}
-        </DisclosureToggle>
-      )}
+      {reverted && revertedHeader}
       {userBubble}
 
       {hasIntermediate && hasSummary ? (
@@ -167,11 +143,10 @@ export function TurnGroup({
             outcomeSteps={intermediateOutcomeSteps}
             isExpanded={!isCollapsed}
             onToggle={(): void => setIsCollapsed((prev) => !prev)}
-            appIcon={appIcon}
           />
           {!isCollapsed && (
             <div
-              className="animate-collapse-in flex flex-col gap-2"
+              className={`animate-collapse-in ${STEP_GROUP_BODY_CLASS}`}
               data-testid="turn-group-intermediate-region"
             >
               {intermediateBlocks}
@@ -209,5 +184,36 @@ export function TurnGroup({
     <Stack data-testid={dataTestId} gap="inline">
       {content}
     </Stack>
+  );
+}
+
+/**
+ * A reverted turn's one row, on desktop and on the shared-run page: "Reverted
+ * turn" and the prompt it answered, opening the turn like any step row.
+ */
+export function RevertedTurnHeader({
+  isOpen,
+  onToggle,
+  preview,
+}: {
+  isOpen: boolean;
+  onToggle: () => void;
+  /** The start of the turn's prompt. */
+  preview?: string;
+}): JSX.Element {
+  return (
+    <div className="px-2">
+      <StepRow
+        meta
+        step
+        expandable
+        isOpen={isOpen}
+        onToggle={onToggle}
+        ariaLabel={isOpen ? 'Collapse reverted turn' : 'Expand reverted turn'}
+        icon={<RevertIcon size="sm" aria-hidden="true" />}
+        label="Reverted turn"
+        detail={preview || undefined}
+      />
+    </div>
   );
 }

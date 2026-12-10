@@ -31,6 +31,7 @@ import {
   PreviewHtmlFileResultSchema,
   HelloResultSchema,
   SessionClockReadingSchema,
+  expiryOnHostClock,
   InvokeParamsSchema,
   isRemoteChannelUnavailableError,
   CoreCallResultSchema,
@@ -54,6 +55,7 @@ import {
   type DialogOpenParams,
   type DialogOpenResult,
   type HelloParams,
+  type SessionClockBase,
   type FileReadParams,
   type FileReadResult,
   type PreviewHtmlFileParams,
@@ -82,9 +84,6 @@ function expiredCall(): RpcRemoteError {
     'timeout',
   );
 }
-
-/** Wall and monotonic clocks apart by more than this since a clock base mean a sleep. */
-const CLOCK_BASE_DRIFT_MS = 2_000;
 import { TunnelStreamMux } from '../tunnel/stream-mux';
 import {
   RemoteHostUpdateTracker,
@@ -243,13 +242,7 @@ export class RemoteHostConnection {
    * The host's session clock as of a reading, and when this computer took
    * it: the base a paired call's deadline is stamped from (CAN-9276).
    */
-  private clockBase: {
-    reading: number;
-    generation: number;
-    at: number;
-    /** The wall clock then, to tell when this computer's monotonic clock paused. */
-    wall: number;
-  } | null = null;
+  private clockBase: SessionClockBase | null = null;
   private clockRefresh: Promise<void> | null = null;
   private suspensionCount = 0;
   /**
@@ -629,19 +622,15 @@ export class RemoteHostConnection {
   ): { generation: number; at: number } | undefined {
     const base = this.clockBase;
     if (!base) return undefined;
-    if (
-      Math.abs(Date.now() - base.wall - (performance.now() - base.at)) >
-      CLOCK_BASE_DRIFT_MS
-    ) {
+    const expiry = expiryOnHostClock(base, budgetMs ?? 0, {
+      monotonic: performance.now(),
+      wall: Date.now(),
+    });
+    if (!expiry) {
       this.refreshClock(rpc);
       return undefined;
     }
-    return budgetMs === null
-      ? undefined
-      : {
-          generation: base.generation,
-          at: base.reading + (performance.now() - base.at) + budgetMs,
-        };
+    return budgetMs === null ? undefined : expiry;
   }
 
   /**

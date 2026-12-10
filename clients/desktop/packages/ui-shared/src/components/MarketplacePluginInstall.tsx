@@ -81,8 +81,15 @@ export function PluginInstallStatusCell({
 }: PluginInstallStatusCellProps): JSX.Element {
   if (needsInstall || installing) {
     // One button for both states, so focus stays on it while the install runs.
+    // The label is an install failure, which can quote paths and command
+    // output: replay blocks the tooltip.
     return (
-      <Tooltip label={error} clamp={false} suppressed={!error || installing}>
+      <Tooltip
+        label={error}
+        clamp={false}
+        replayBlock
+        suppressed={!error || installing}
+      >
         <Button
           variant={error && !installing ? 'ghost-destructive' : 'ghost'}
           size="sm"

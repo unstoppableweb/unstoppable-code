@@ -1,5 +1,6 @@
 import type { ComponentPropsWithRef, JSX } from 'react';
-import { TextLink, type TextLinkProps } from '../primitives/TextLink';
+import { Button } from '../primitives/Button';
+import type { ButtonLinkProps } from '../primitives/button-href';
 
 const STATUS_FRAME =
   'electron-no-drag inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 text-xs font-normal';
@@ -22,8 +23,20 @@ export function PullRequestHeaderStatus({
   );
 }
 
+/** The pull request link in a header: a compact ghost button that opens it. */
 export function PullRequestHeaderLink(
-  props: Omit<TextLinkProps, 'className' | 'variant'>,
+  props: Omit<
+    ButtonLinkProps,
+    'className' | 'variant' | 'size' | 'iconOnly' | 'leadingIcon'
+  >,
 ): JSX.Element {
-  return <TextLink {...props} variant="pull-request-header" />;
+  return (
+    <Button
+      {...props}
+      variant="ghost"
+      size="compact"
+      leadingIcon
+      className="electron-no-drag shrink-0"
+    />
+  );
 }

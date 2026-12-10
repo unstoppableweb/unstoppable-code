@@ -1,9 +1,5 @@
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import { ActivityCardToggle } from '@/components/activity/ActivityCardControl';
-import {
-  activityTabMenuItems,
-  useActivityPlacementFollowsSidePanel,
-} from '@/components/activity/activity-placement';
 import { useChatTabRename } from '@/components/chat/ChatTabRenameDialog';
 import { useTerminalRename } from '@canopy/ui-app/terminal-core';
 import { PanelAddTabMenu } from '@/components/panels/PanelAddTabMenu';
@@ -174,6 +170,13 @@ export interface PanelGridSurfaceProps {
    */
   onNewChatTab?: (groupId: string) => void;
   /**
+   * Puts the Activity button at the end of each tab strip. For a host whose
+   * top bar belongs to another window (App Advisor docked in the main
+   * window), so no top bar here can carry it; every other host's top bar
+   * does.
+   */
+  activityToggleInTabStrip?: boolean;
+  /**
    * Names what loads in the card shown until the grid mounts. A host that
    * shows the same card for its own wait first (the chat page, for an
    * entry's tabs) passes its label, so the card reads the same throughout.
@@ -309,6 +312,7 @@ export function PanelGridSurface({
   includeAuxWindowContent = true,
   addMenuExcludeKinds,
   onNewChatTab,
+  activityToggleInTabStrip = false,
   loadingLabel,
 }: PanelGridSurfaceProps): JSX.Element {
   const worktreeKey = makeWorktreePanelKey(projectId, worktreeId);
@@ -509,6 +513,11 @@ export function PanelGridSurface({
   const pairedTerminalHidden = usePairedComputerConnectionStore(() =>
     pairedTaskHidesPanelKind(worktreeKey, 'terminal'),
   );
+  // Known from the first render for a worktree shown before, so switching to
+  // it mounts its grid in the same commit that takes the previous one down.
+  const layoutMode = useShownWorkspaceLayoutMode(worktreeKey);
+  const modeHydrated = layoutMode !== null;
+  const minimal = layoutMode === 'minimal';
   const effectiveAddMenuExcludeKinds = useMemo(():
     | readonly PanelKind[]
     | undefined => {
@@ -519,36 +528,24 @@ export function PanelGridSurface({
     if (!canCreateChatTab) unavailable.push('chat');
     if (!isInAppBrowserAvailable()) unavailable.push('browser');
     if (pairedTerminalHidden) unavailable.push('terminal');
+    // Activity is the card in the chat; Minimal offers no Activity tab.
+    if (minimal && activityIsCard) unavailable.push('activity-section');
     return unavailable.length > 0 ? [...(kinds ?? []), ...unavailable] : kinds;
   }, [
+    activityIsCard,
     addMenuExcludeKinds,
     canCreateChatTab,
+    minimal,
     pairedTerminalHidden,
     readOnly,
     readOnlyRunAllowed,
     unavailableForScope,
   ]);
-  // Known from the first render for a worktree shown before, so switching to
-  // it mounts its grid in the same commit that takes the previous one down.
-  const layoutMode = useShownWorkspaceLayoutMode(worktreeKey);
-  const modeHydrated = layoutMode !== null;
-  const minimal = layoutMode === 'minimal';
   // The grid itself mounts once the worktree's layout is in memory, which on
   // a first visit is a second read after the mode's. The same store answers
   // the grid below, so this turns in the commit that mounts it.
   const layoutInMemory = usePanelLayoutStore(
     (state) => state.layouts[worktreeKey] !== undefined,
-  );
-  // The Activity tab's menu moves Activity to the chat, in Minimal only.
-  const activityTabLeadingActions = useCallback(
-    (tab: { readonly kind: string }) =>
-      minimal && activityIsCard ? activityTabMenuItems(worktreeKey, tab) : [],
-    [activityIsCard, minimal, worktreeKey],
-  );
-  // Only once the layout is in memory: a tab it restores is not one opened.
-  useActivityPlacementFollowsSidePanel(
-    worktreeKey,
-    minimal && activityIsCard && layoutInMemory,
   );
   const gridLoading = !modeHydrated || !layoutInMemory;
 
@@ -765,16 +762,9 @@ export function PanelGridSurface({
 
   const chatReadState = useChatReadStateServices({ projectId, worktreeId });
 
-  // Archived chats live in each surface's top bar, never the tab strip.
-  // The Activity toggle sits at the right end of the group whose chat hosts
-  // the card, beside the card it opens.
-  const renderTabStripAccessory = useCallback(
-    (group: PanelGroupModel): ReactNode => (
-      <ActivityCardToggle
-        projectId={projectId}
-        worktreeId={worktreeId}
-        activePanelId={group.activePanelId}
-      />
+  const renderActivityToggle = useCallback(
+    (): ReactNode => (
+      <ActivityCardToggle projectId={projectId} worktreeId={worktreeId} />
     ),
     [projectId, worktreeId],
   );
@@ -991,7 +981,6 @@ export function PanelGridSurface({
           ? undefined
           : openTerminalRename,
       getTabArchiveAction: rootChatArchiveAction,
-      getTabLeadingActions: activityTabLeadingActions,
       // Not gated on read-only: viewers may mark chats read and unread.
       getChatReadState: chatReadState?.getChatReadState,
       onSetChatUnread: chatReadState?.onSetChatUnread,
@@ -1029,9 +1018,10 @@ export function PanelGridSurface({
         }
       },
       addTabLabel: readOnly ? 'Add panel' : `New ${CHAT_UNIT_LABEL}`,
-      tabStripAccessoryForGroup: activityIsCard
-        ? renderTabStripAccessory
-        : undefined,
+      tabStripAccessoryForGroup:
+        activityToggleInTabStrip && activityIsCard
+          ? renderActivityToggle
+          : undefined,
       // An empty Side Panel lists what can be opened there.
       emptyContentForGroup: (group, actions): ReactNode =>
         group.groupId === DEFAULT_EXTRAS_GROUP_ID ? (
@@ -1073,10 +1063,11 @@ export function PanelGridSurface({
       canRevealFile,
       projectId,
       resolvedStartPage,
-      renderTabStripAccessory,
+      activityToggleInTabStrip,
+      activityIsCard,
+      renderActivityToggle,
       resolveFileTabPath,
       rootChatArchiveAction,
-      activityTabLeadingActions,
       isBotPrimaryChatPanel,
       keepsBotPrimaryTab,
       withBotPrimaryTabKept,

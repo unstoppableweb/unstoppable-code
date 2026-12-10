@@ -34,8 +34,8 @@
 .workspace-layout-toggle-reveal-content[data-highlight-pressed='true']
   button[aria-pressed='true'] {
   /* A visible Side Panel or Bottom Drawer keeps its toggle in the hover
-     look: the shared subtle surface and primary ink. */
-  background-color: var(--bg-subtle);
+     look: the titlebar buttons' muted surface and primary ink. */
+  background-color: var(--bg-muted);
   color: var(--fg-primary);
 }
 .workspace-layout-toggle-reveal[data-open='true']:focus-within {

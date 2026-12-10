@@ -31,6 +31,7 @@ import {
   createPrismaSlackRepliesBudget,
   createSlackRepliesNoteBinding,
 } from './replies-budget';
+import { CHANNEL_SLACK_MEMBER_STORE } from './channel-tables/member-store';
 import {
   CHANNEL_SLACK_DISPATCH_EVENT_STORE,
   CHANNEL_SLACK_DISPATCH_STORE,
@@ -45,10 +46,12 @@ import {
 } from './reply-publisher-composition';
 import {
   addReaction,
+  conversationMembers,
   findBotMessageWithKey,
   postEphemeral,
   postMessage,
   setAgentSessionStatus,
+  userInfo,
 } from './web-api';
 
 /** The brand the Slack bot speaks for; the worker has no request host. */
@@ -105,6 +108,7 @@ export function createSlackDispatchConsumer(
     dispatches: CHANNEL_SLACK_DISPATCH_STORE,
     notices: CHANNEL_SLACK_SETUP_NOTICE_STORE,
     followUps: CHANNEL_SLACK_FOLLOW_UP_STORE,
+    members: CHANNEL_SLACK_MEMBER_STORE,
     resolve: (input) => resolveSlackMentionTarget(input),
     markConnectionUsed: (connectionId) => touchConnectionLastUsed(connectionId),
     openSession: (input) =>
@@ -123,6 +127,9 @@ export function createSlackDispatchConsumer(
       postEphemeral: (token, message) =>
         postEphemeral(token, message, slackOptions),
       addReaction: (token, target) => addReaction(token, target, slackOptions),
+      userInfo: (token, user) => userInfo(token, user, slackOptions),
+      conversationMembers: (token, page) =>
+        conversationMembers(token, page, slackOptions),
       setAgentSessionStatus: (token, target) =>
         setAgentSessionStatus(token, target, slackOptions),
       findBotMessageWithKey: async (token, target) => {

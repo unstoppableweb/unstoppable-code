@@ -12,24 +12,25 @@ export const ACTIVITY_CARD_ELEMENT_ID = 'worktree-activity-card';
  */
 export const ACTIVITY_CARD_VISIBLE_STORAGE_KEY = 'canopy.activityCard.visible';
 
-/** Where Activity shows: in the chat as the card, or as a Side Panel tab. */
-export const ACTIVITY_PLACEMENT_STORAGE_KEY = 'canopy.activity.placement';
+/**
+ * Retired choices, dropped on load: the per-chat show/hide (it can't tell
+ * "never toggled" from "shown again"), where Activity showed (the card or a
+ * Side Panel tab, now always the card), and sections hidden from the card
+ * (sections can no longer be hidden).
+ */
+const RETIRED_STORAGE_KEYS = [
+  'canopy.activityCard.hiddenChats',
+  'canopy.activity.placement',
+  'canopy.activityCard.hiddenSections',
+] as const;
 
 /**
- * The per-chat choice this replaced. It can't tell "never toggled" from
- * "shown again", so it is dropped rather than carried over.
+ * The Activity section order of Work chats on this device. A Work
+ * workspace has no project row that keeps an order, so it lives here.
  */
-const LEGACY_HIDDEN_CHATS_STORAGE_KEY = 'canopy.activityCard.hiddenChats';
+export const WORK_ACTIVITY_SECTION_ORDER_STORAGE_KEY =
+  'canopy.activity.workSectionOrder';
 
-/**
- * Where the sections hidden from the card are kept: one list for every
- * project on this device, since not caring about a section is a personal
- * taste, not a project's.
- */
-export const ACTIVITY_CARD_HIDDEN_SECTIONS_STORAGE_KEY =
-  'canopy.activityCard.hiddenSections';
-
-export type ActivityPlacement = 'chat' | 'side-panel';
 type CardChoice = 'shown' | 'hidden';
 
 /**
@@ -45,10 +46,6 @@ function withStorage<T>(run: (storage: Storage) => T, fallback: T): T {
     reportClientAppError(error);
     return fallback;
   }
-}
-
-function readString(storageKey: string): string | null {
-  return withStorage((storage) => storage.getItem(storageKey), null);
 }
 
 function writeString(storageKey: string, value: string): void {
@@ -67,16 +64,10 @@ function readStringList(storageKey: string): readonly string[] {
 
 function readCardChoice(): CardChoice | null {
   const raw = withStorage((storage) => {
-    storage.removeItem(LEGACY_HIDDEN_CHATS_STORAGE_KEY);
+    for (const key of RETIRED_STORAGE_KEYS) storage.removeItem(key);
     return storage.getItem(ACTIVITY_CARD_VISIBLE_STORAGE_KEY);
   }, null);
   return raw === 'shown' || raw === 'hidden' ? raw : null;
-}
-
-/** The saved placement, or `null` before the person or a layout set one. */
-function readPlacement(): ActivityPlacement | null {
-  const raw = readString(ACTIVITY_PLACEMENT_STORAGE_KEY);
-  return raw === 'chat' || raw === 'side-panel' ? raw : null;
 }
 
 interface ActivityCardState {
@@ -94,40 +85,33 @@ interface ActivityCardState {
   readonly revealedWorktrees: ReadonlySet<string>;
   /** Whether the hosting chat has room for the card beside its column. */
   readonly cardFitsBeside: boolean;
-  /** Where Activity shows in Minimal. Advanced always uses the card. */
-  readonly placement: ActivityPlacement;
-  /** Whether a placement was saved, by the person or by following a layout. */
-  readonly placementChosen: boolean;
   /**
    * The chat panel that last had focus, by worktree panel key. The card
    * follows it, and stays with it while focus moves to a non-chat panel.
    * Kept for this session only.
    */
   readonly focusedChatPanels: Readonly<Record<string, string>>;
-  /** Section ids the person hid from the card, on this device. */
-  readonly hiddenSections: ReadonlySet<string>;
+  /** Work chats' section order on this device; empty before a reorder. */
+  readonly workSectionOrder: readonly string[];
+  readonly setWorkSectionOrder: (order: readonly string[]) => void;
   readonly setCardShown: (shown: boolean) => void;
   /** Shows `worktreeKey`'s card for this session without saving a choice. */
   readonly revealForSession: (worktreeKey: string) => void;
   readonly setCardFitsBeside: (fits: boolean) => void;
-  readonly setPlacement: (placement: ActivityPlacement) => void;
   readonly setFocusedChatPanel: (worktreeKey: string, panelId: string) => void;
-  readonly setSectionHidden: (sectionId: string, hidden: boolean) => void;
 }
-
-const savedPlacement = readPlacement();
 
 export const useActivityCardStore = create<ActivityCardState>((set) => ({
   cardChoice: readCardChoice(),
   revealedWorktrees: new Set(),
   // Unknown until the hosting chat measures, which it does before paint.
   cardFitsBeside: false,
-  placement: savedPlacement ?? 'chat',
-  placementChosen: savedPlacement !== null,
   focusedChatPanels: {},
-  hiddenSections: new Set(
-    readStringList(ACTIVITY_CARD_HIDDEN_SECTIONS_STORAGE_KEY),
-  ),
+  workSectionOrder: readStringList(WORK_ACTIVITY_SECTION_ORDER_STORAGE_KEY),
+  setWorkSectionOrder: (order): void => {
+    writeString(WORK_ACTIVITY_SECTION_ORDER_STORAGE_KEY, JSON.stringify(order));
+    set({ workSectionOrder: [...order] });
+  },
   setCardShown: (shown): void => {
     const cardChoice: CardChoice = shown ? 'shown' : 'hidden';
     writeString(ACTIVITY_CARD_VISIBLE_STORAGE_KEY, cardChoice);
@@ -148,24 +132,6 @@ export const useActivityCardStore = create<ActivityCardState>((set) => ({
     set((state) =>
       state.cardFitsBeside === fits ? state : { cardFitsBeside: fits },
     ),
-  setPlacement: (placement): void =>
-    set((state) => {
-      if (state.placementChosen && state.placement === placement) return state;
-      writeString(ACTIVITY_PLACEMENT_STORAGE_KEY, placement);
-      return { placement, placementChosen: true };
-    }),
-  setSectionHidden: (sectionId, hidden): void =>
-    set((state) => {
-      if (state.hiddenSections.has(sectionId) === hidden) return state;
-      const hiddenSections = new Set(state.hiddenSections);
-      if (hidden) hiddenSections.add(sectionId);
-      else hiddenSections.delete(sectionId);
-      writeString(
-        ACTIVITY_CARD_HIDDEN_SECTIONS_STORAGE_KEY,
-        JSON.stringify([...hiddenSections]),
-      );
-      return { hiddenSections };
-    }),
   setFocusedChatPanel: (worktreeKey, panelId): void =>
     set((state) =>
       state.focusedChatPanels[worktreeKey] === panelId

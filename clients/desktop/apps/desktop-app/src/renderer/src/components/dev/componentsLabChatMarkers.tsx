@@ -150,7 +150,7 @@ export const CHAT_MARKERS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     id: 'chat-voice-mode',
     name: 'Voice mode',
     group: 'Unified',
-    note: 'Voice mode in the composer (CAN-8468): the button beside the dictation mic (off, on, ended early, disabled) and the row that replaces the toolbar while it runs: getting ready, downloading, starting, listening, live words in light italics, thinking, speaking with Stop talking, and muted, with Stop in place of Send.',
+    note: 'Voice mode in the composer (CAN-8468): the button beside the dictation mic (off, on, ended early, disabled) and the row that replaces the toolbar while it runs: getting ready, downloading, starting, listening, live words in light italics, thinking, speaking (talk over it to stop it), and muted (a red, crossed-out microphone), with End in place of Send.',
     source: 'packages/ui-shared/src/components/chat/VoiceModeControls.tsx',
     prs: [],
     View: VoiceModeControlsSheet,

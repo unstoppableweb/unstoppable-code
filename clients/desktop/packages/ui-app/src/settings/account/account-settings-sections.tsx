@@ -148,10 +148,15 @@ export function AccountSettingsSections({
       <div ref={signInRef} className="scroll-mt-6">
         <AccountSignInSection signIn={signIn} />
       </div>
-      {/* Under Sign-in once it has loaded. Ready sign-in data stays ready
-          (`useAccountPageData`), so a later read of it that fails never takes
-          these down with a key being created or shown once. */}
-      {signInReady ? <ApiKeysPanel /> : null}
+      {/* API keys reads its list on its own, so it mounts while Sign-in
+          loads and stays once it is ready; a Sign-in read that fails leaves
+          the page at that section and its error. Ready sign-in data stays
+          ready (`useAccountPageData`), so a later read of it that fails
+          never takes these down with a key being created or shown once. */}
+      {signIn.status === 'error' ? null : <ApiKeysPanel />}
+      {/* Under API keys once Sign-in has loaded, and only when there is a
+          session to list, so it adds at the page's bottom. Ready sign-in data
+          stays ready (`useAccountPageData`). */}
       {signInReady ? <ActiveSessionsSection /> : null}
     </>
   );

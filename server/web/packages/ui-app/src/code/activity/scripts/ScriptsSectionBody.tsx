@@ -1,7 +1,19 @@
 'use client';
 
 import { CodeBlock } from '@canopy/ui-shared/primitives/CodeBlock';
-import { ControlButton } from '@canopy/ui-shared/components';
+import {
+  ActivityCardGroup,
+  ActivityCardItem,
+  ActivityCardLinkAction,
+  ActivityCardNote,
+  ActivityCardRunAction,
+  ActivityCardShowMore,
+  ActivityCardState,
+  ActivityCardStopAction,
+  ControlButton,
+  StatusGlyph,
+  useInActivityCard,
+} from '@canopy/ui-shared/components';
 import { CompletedRunSurface } from '@canopy/ui-shared/components';
 import { useEffect, useRef, useState, type JSX, type ReactNode } from 'react';
 import {
@@ -26,6 +38,7 @@ import {
 } from '@canopy/ui-shared/icons/AppIcons';
 import { ChevronIcon } from '@canopy/ui-shared/icons';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
+import { formatDuration, type StatusGlyphState } from '@canopy/ui-shared/lib';
 import { ScriptOutputModal } from './ScriptOutputModal';
 import { Divider, EmptyStateRow, Surface } from '@canopy/ui-shared/components';
 import { Notice } from '@canopy/ui-shared/primitives/Notice';
@@ -361,6 +374,9 @@ export function ScriptsSectionBody({
   groupWorkspaceLifecycles = true,
 }: ScriptsSectionBodyProps): JSX.Element {
   const compact = useActivityItemDensity() === 'compact';
+  const inCard = useInActivityCard();
+  /** The card keeps project setup scripts behind one row until opened. */
+  const [setupExpanded, setSetupExpanded] = useState(false);
   const [confirmingKey, setConfirmingKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [enlargedKey, setEnlargedKey] = useState<string | null>(null);
@@ -652,6 +668,329 @@ export function ScriptsSectionBody({
       }}
     />
   );
+
+  const dialogs = (
+    <>
+      {enlargedKey !== null &&
+        runs[enlargedKey] !== undefined &&
+        renderOutputModal(
+          runs[enlargedKey],
+          (): void => setEnlargedKey(null),
+          isActive(runs[enlargedKey].status) &&
+            runs[enlargedKey].orphan === undefined &&
+            (runs[enlargedKey].cancelable !== false ||
+              runs[enlargedKey].status === 'stopping') &&
+            onStop
+            ? (): void => stopRun(enlargedKey)
+            : undefined,
+        )}
+      {confirmingOrphan !== null &&
+        runs[confirmingOrphan.scriptKey]?.orphan !== undefined && (
+          <OrphanStopDialog
+            run={runs[confirmingOrphan.scriptKey]}
+            mode={confirmingOrphan.mode}
+            busy={busyKey === confirmingOrphan.scriptKey}
+            onConfirm={(): void =>
+              stopOrphan(
+                confirmingOrphan.scriptKey,
+                runs[confirmingOrphan.scriptKey],
+                confirmingOrphan.mode,
+                true,
+              )
+            }
+            onCancel={(): void => setConfirmingOrphan(null)}
+          />
+        )}
+      {confirmingGroup !== null &&
+        runs[confirmingGroup.scriptKey]?.orphan !== undefined && (
+          <OrphanGroupStopDialog
+            members={confirmingGroup.members}
+            busy={busyKey === confirmingGroup.scriptKey}
+            onConfirm={(): void =>
+              forceStopGroup(confirmingGroup.scriptKey, confirmingGroup.members)
+            }
+            onCancel={(): void => setConfirmingGroup(null)}
+          />
+        )}
+      {removingKey !== null && runs[removingKey] !== undefined && (
+        <ConfirmDialog
+          title={`Remove run “${runs[removingKey].label}”?`}
+          // Removing never signals a process: say so, since the run may still
+          // be running.
+          message="Its output will be deleted. If its process is still running, it keeps running."
+          confirmLabel="Remove run"
+          busyLabel="Removing…"
+          busy={busyKey === removingKey}
+          destructive
+          dataTestId="activity-scripts-remove-run-dialog"
+          onConfirm={(): void => removeRun(removingKey)}
+          onCancel={(): void => setRemovingKey(null)}
+        />
+      )}
+    </>
+  );
+
+  if (inCard) {
+    // The Activity card's form: one row per script, its state on the left
+    // (the terminal icon while idle) and Run or Stop on the right; finished
+    // runs under a Completed label. A run's row opens its output.
+    const cardEntry = (
+      entry: ScriptsSectionEntry,
+      label: string,
+    ): JSX.Element => {
+      const key = entry.script.scriptKey;
+      const run = runs[key];
+      if (run !== undefined && isActive(run.status) && run.orphan) {
+        const busy = busyKey === key;
+        const force = forceOffered.has(key) || groupOffered.has(key);
+        return (
+          <ActivityCardItem
+            key={key}
+            testId="activity-scripts-entry"
+            icon={<StatusGlyph state="needs-you" />}
+            label={
+              run.orphan.pid !== undefined
+                ? `${run.label} · Process ${run.orphan.pid}`
+                : run.label
+            }
+            title={`${run.label} is still running from before a restart`}
+            onClick={(): void => setEnlargedKey(key)}
+            actions={
+              onStopOrphan ? (
+                <ActivityCardStopAction
+                  label={busy ? 'Stopping…' : force ? 'Force stop' : 'Stop'}
+                  disabled={busy}
+                  testId="activity-scripts-stop-orphan"
+                  onClick={(): void => requestOrphanStop(key, run)}
+                />
+              ) : undefined
+            }
+          >
+            <ActivityCardState tone="warning">Orphan</ActivityCardState>
+          </ActivityCardItem>
+        );
+      }
+      if (run !== undefined && isActive(run.status)) {
+        const stopping = run.status === 'stopping';
+        return (
+          <ActivityCardItem
+            key={key}
+            testId="activity-scripts-entry"
+            icon={<StatusGlyph state="running" />}
+            label={label}
+            title={label}
+            onClick={
+              entry.script.interactive
+                ? undefined
+                : (): void => setEnlargedKey(key)
+            }
+            actions={
+              <>
+                {!stopping && run.hasDevServerHits && renderDevServerControl
+                  ? renderDevServerControl(run, true)
+                  : null}
+                {onStop && (run.cancelable !== false || stopping) ? (
+                  <ActivityCardStopAction
+                    label={stopping ? 'Stopping…' : `Stop ${label}`}
+                    disabled={stopping}
+                    testId="activity-scripts-stop"
+                    onClick={(): void => stopRun(key)}
+                  />
+                ) : null}
+              </>
+            }
+          />
+        );
+      }
+      return (
+        <ActivityCardItem
+          key={key}
+          testId="activity-scripts-entry"
+          icon={
+            entry.script.interactive ? (
+              <TerminalBorderedIcon
+                data-testid="interactive-script-icon"
+                aria-hidden="true"
+              />
+            ) : (
+              <TerminalIcon
+                data-testid="default-script-icon"
+                aria-hidden="true"
+              />
+            )
+          }
+          label={label}
+          title={label}
+          actions={
+            onRun ? (
+              <ActivityCardRunAction
+                label={
+                  entry.script.interactive
+                    ? `Run ${label} in terminal`
+                    : `Run ${label}`
+                }
+                disabled={entry.runDisabled}
+                testId="activity-scripts-run"
+                onClick={(): void =>
+                  entry.confirmBeforeRun
+                    ? setConfirmingKey(key)
+                    : runEntry(entry)
+                }
+              />
+            ) : undefined
+          }
+        />
+      );
+    };
+    const isRunning = (entry: ScriptsSectionEntry): boolean => {
+      const run = runs[entry.script.scriptKey];
+      return run !== undefined && isActive(run.status);
+    };
+    // Project and repository scripts sit behind "Project setup scripts",
+    // the way the panel collapses them; a running one stays in view.
+    const mainItems: JSX.Element[] = [];
+    const setupItems: JSX.Element[] = [];
+    const place = (entry: ScriptsSectionEntry, label: string): void => {
+      (isRunning(entry) ? mainItems : setupItems).push(cardEntry(entry, label));
+    };
+    for (const row of rows) {
+      if (row.kind === 'entry') {
+        mainItems.push(cardEntry(row.entry, row.entry.script.label));
+      } else if (row.kind === 'workspace-lifecycle') {
+        place(row.group.entry, row.group.entry.script.label);
+        for (const detail of [row.group.before, row.group.after]) {
+          if (detail !== undefined) place(detail, detail.script.displayName);
+        }
+      } else {
+        for (const entry of row.group.entries) {
+          place(entry, `${row.group.repoName} · ${entry.script.displayName}`);
+        }
+      }
+    }
+    const completedItems = completedRuns.map(([scriptKey, run]) => {
+      const stopped =
+        run.status === 'failed' &&
+        run.exitCode === null &&
+        !run.timedOut &&
+        !run.startError;
+      const glyph: StatusGlyphState =
+        run.status === 'success'
+          ? 'done'
+          : run.lostFrom === 'unrecorded' || run.timedOut || stopped
+            ? 'cancelled'
+            : 'failed';
+      const state =
+        run.status === 'success'
+          ? formatDuration(run.durationMs)
+          : run.lostFrom === 'unrecorded'
+            ? 'May still be running'
+            : run.startError
+              ? 'Failed to start'
+              : run.timedOut
+                ? 'Timed out'
+                : run.exitCode === null
+                  ? 'Stopped'
+                  : `Exit ${run.exitCode}`;
+      return (
+        <ActivityCardItem
+          key={`completed-${run.label}-${run.startedAt}`}
+          testId="activity-scripts-completed-run"
+          icon={<StatusGlyph state={glyph} />}
+          label={run.label}
+          title={
+            run.lostFrom === 'unrecorded'
+              ? `${run.label}: started by an earlier version, may still be running`
+              : run.label
+          }
+          onClick={(): void => setEnlargedKey(scriptKey)}
+          actions={
+            run.lostFrom === 'unrecorded' && onRemoveRun ? (
+              <ActivityCardLinkAction
+                disabled={busyKey === scriptKey}
+                testId="activity-scripts-remove-run"
+                onClick={(): void => setRemovingKey(scriptKey)}
+              >
+                Remove
+              </ActivityCardLinkAction>
+            ) : undefined
+          }
+        >
+          <ActivityCardState
+            tone={run.lostFrom === 'unrecorded' ? 'warning' : 'quiet'}
+          >
+            {state}
+          </ActivityCardState>
+        </ActivityCardItem>
+      );
+    });
+    const confirming = entries.find(
+      (entry) => entry.script.scriptKey === confirmingKey,
+    );
+    return (
+      <div className="flex flex-col" data-testid="activity-scripts-body">
+        {mainItems.length === 0 &&
+          setupItems.length === 0 &&
+          completedItems.length === 0 && (
+            <ActivityCardNote testId="activity-scripts-empty">
+              No scripts to show.
+            </ActivityCardNote>
+          )}
+        {mainItems}
+        {setupItems.length > 0 &&
+          (setupExpanded ? (
+            setupItems
+          ) : (
+            <ActivityCardShowMore
+              testId="activity-scripts-setup-toggle"
+              onClick={(): void => setSetupExpanded(true)}
+            >
+              Project setup scripts
+            </ActivityCardShowMore>
+          ))}
+        {error !== null && (
+          <ActivityCardNote tone="warning">{error}</ActivityCardNote>
+        )}
+        {notice !== null && (
+          <ActivityCardNote testId="activity-scripts-orphan-notice">
+            {notice}
+          </ActivityCardNote>
+        )}
+        {completedItems.length > 0 && (
+          <div className="contents" data-testid="activity-scripts-completed">
+            <ActivityCardGroup>Completed</ActivityCardGroup>
+            {completedItems}
+          </div>
+        )}
+        {confirming !== undefined && (
+          <ConfirmDialog
+            title={`Run ${confirming.script.label}?`}
+            message={confirming.script.command ? 'It runs:' : ''}
+            confirmLabel="Run"
+            dataTestId="activity-scripts-run-confirm"
+            onConfirm={(): void => runEntry(confirming)}
+            onCancel={(): void => setConfirmingKey(null)}
+          >
+            {confirming.script.command ? (
+              <Surface variant="sunken" corner="8" className="overflow-hidden">
+                <CodeBlock
+                  variant="command"
+                  inset="compact"
+                  size="2xs"
+                  wrap="words"
+                  tone="secondary"
+                  replay="block"
+                  className="max-h-20"
+                >
+                  {confirming.script.command}
+                </CodeBlock>
+              </Surface>
+            ) : null}
+          </ConfirmDialog>
+        )}
+        {dialogs}
+      </div>
+    );
+  }
 
   const renderEntry = (
     entry: ScriptsSectionEntry,
@@ -1064,62 +1403,7 @@ export function ScriptsSectionBody({
           })}
         </Disclosure>
       )}
-      {enlargedKey !== null &&
-        runs[enlargedKey] !== undefined &&
-        renderOutputModal(
-          runs[enlargedKey],
-          (): void => setEnlargedKey(null),
-          isActive(runs[enlargedKey].status) &&
-            runs[enlargedKey].orphan === undefined &&
-            (runs[enlargedKey].cancelable !== false ||
-              runs[enlargedKey].status === 'stopping') &&
-            onStop
-            ? (): void => stopRun(enlargedKey)
-            : undefined,
-        )}
-      {confirmingOrphan !== null &&
-        runs[confirmingOrphan.scriptKey]?.orphan !== undefined && (
-          <OrphanStopDialog
-            run={runs[confirmingOrphan.scriptKey]}
-            mode={confirmingOrphan.mode}
-            busy={busyKey === confirmingOrphan.scriptKey}
-            onConfirm={(): void =>
-              stopOrphan(
-                confirmingOrphan.scriptKey,
-                runs[confirmingOrphan.scriptKey],
-                confirmingOrphan.mode,
-                true,
-              )
-            }
-            onCancel={(): void => setConfirmingOrphan(null)}
-          />
-        )}
-      {confirmingGroup !== null &&
-        runs[confirmingGroup.scriptKey]?.orphan !== undefined && (
-          <OrphanGroupStopDialog
-            members={confirmingGroup.members}
-            busy={busyKey === confirmingGroup.scriptKey}
-            onConfirm={(): void =>
-              forceStopGroup(confirmingGroup.scriptKey, confirmingGroup.members)
-            }
-            onCancel={(): void => setConfirmingGroup(null)}
-          />
-        )}
-      {removingKey !== null && runs[removingKey] !== undefined && (
-        <ConfirmDialog
-          title={`Remove run “${runs[removingKey].label}”?`}
-          // Removing never signals a process: say so, since the run may still
-          // be running.
-          message="Its output will be deleted. If its process is still running, it keeps running."
-          confirmLabel="Remove run"
-          busyLabel="Removing…"
-          busy={busyKey === removingKey}
-          destructive
-          dataTestId="activity-scripts-remove-run-dialog"
-          onConfirm={(): void => removeRun(removingKey)}
-          onCancel={(): void => setRemovingKey(null)}
-        />
-      )}
+      {dialogs}
     </div>
   );
 }

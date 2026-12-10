@@ -102,6 +102,12 @@ export const settingsBootstrapSchema = z.looseObject({
     integrationsEnabled: z.boolean(),
     /** Cloud managed delegation is on: the Delegation page is listed (CAN-7571). */
     delegationEnabled: z.boolean().optional(),
+    /**
+     * Cloud provider keys are on for this person: Cloud chats offers its API
+     * keys section on a host that keeps them. Absent from servers before the
+     * field, which hides the section.
+     */
+    providerApiKeys: z.boolean().optional(),
     /** @deprecated Retained for shipped clients, which require it; the server always sends `true`. */
     freeAccess: z.boolean(),
   }),

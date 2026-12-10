@@ -7,6 +7,8 @@ export interface CostActivityScopeValue {
   readonly store: CostScopeStore;
   readonly value: CostScopeView | null;
   readonly hasContent: boolean;
+  /** The total as plain text (`$0.73`), so the Activity card can remember it. */
+  readonly totalText: string | null;
 }
 
 export const CostActivityScopeContext =

@@ -143,7 +143,6 @@ import {
   parseCatalogFrontmatterAndBody,
   parseFrontmatterAndBody,
 } from '../lib/frontmatter';
-import { isCustomizeDiscoveryEnabledInMain } from '../lib/customize-discovery-enabled';
 import {
   ContainedPathRefusedError,
   isPathInside,
@@ -4421,11 +4420,9 @@ async function buildMarketplaces(
   // Provider state this refresh read anyway; a provider that could not be
   // read contributes no observations, so its receipts are left for later.
   const receiptObservations = claudeManagedMarketplaceObservations(known);
-  // Official-catalog listings that may answer a status (flag on only).
+  // Official-catalog listings that may answer a status (when asked for).
   const statusListings = new Set<PluginMarketplaceEntry>();
-  const statusFlagOn =
-    options.codexListingStatuses !== undefined &&
-    (await isCustomizeDiscoveryEnabledInMain());
+  const statusFlagOn = options.codexListingStatuses !== undefined;
   let checkedAt: string | undefined;
   try {
     const codexList = await listCodexPlugins();

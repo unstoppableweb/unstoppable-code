@@ -39,9 +39,15 @@ import {
   getPublicWorkspaceTemplateShare,
   getReadableWorkspaceTemplateShare,
 } from '@/lib/workspace-templates/workspace-template-service';
+import {
+  getPublicBotShare,
+  getSharedBot,
+  isBotSharedWithMembers,
+} from '@/lib/bots/bot-service';
 import { getActiveCuratedPluginManifest } from '@/lib/curated-plugins/catalog-service';
 import { getSystemMarketplacePlugin } from '@/lib/plugin-marketplaces/marketplace-catalog';
 import { getCanopyApiUserForWebSession } from '@/lib/plans/plan-web-session';
+import { requireProtectedRouteUser } from '@/lib/account/protected-route-gate';
 import {
   marketplaceLoginPath,
   marketplaceSharePath,
@@ -97,6 +103,11 @@ async function readPublicDetail(
       const data = await getPublicWorkspaceTemplateShare(id);
       return data ? { kind, data, itemId: id } : null;
     }
+    // Found by its share id or its Bot's id; its links use the Bot's id.
+    case 'bot': {
+      const data = await getPublicBotShare(id);
+      return data ? { kind, data, itemId: data.externalId } : null;
+    }
   }
 }
 
@@ -150,13 +161,33 @@ export async function resolveMarketplaceShare(
     );
     return { source: 'public' as const, ...publicDetail, management };
   }
-  if (principal.kind === 'guest')
-    return {
-      source: 'sign-in' as const,
-      location: marketplaceLoginPath(marketplaceSharePath(kind, id)),
-    };
-  if (!principal.remoteControlEntitled)
+  if (principal.kind === 'guest' || !principal.remoteControlEntitled) {
+    // A Bot link is the Bot's id for every audience. Only a live team or
+    // organization Bot asks a guest to sign in or an unentitled account to
+    // connect; a revoked public share, a private Bot or an unknown id is not
+    // found for everyone (CAN-9526). Other share kinds keep their order.
+    if (kind === 'bot' && !(await isBotSharedWithMembers(id)))
+      return { source: 'not-found' as const };
+    if (principal.kind === 'guest')
+      return {
+        source: 'sign-in' as const,
+        location: marketplaceLoginPath(marketplaceSharePath(kind, id)),
+      };
     return { source: 'unentitled' as const };
+  }
+  if (kind === 'bot') {
+    // A member Bot is read only behind this request's own protected-route
+    // gate (session, account status, two-factor), the one the layout runs:
+    // Next.js reuses the layout on a client navigation without running it
+    // again (CAN-9526). It redirects as the layout would.
+    const requestHeaders = await headers();
+    await requireProtectedRouteUser({
+      requestHeaders,
+      currentPath:
+        requestHeaders.get('x-canopy-pathname') ??
+        marketplaceSharePath(kind, id),
+    });
+  }
   const user = await getCanopyApiUserForWebSession(await headers());
   if (!user || user.isAnonymous || user.email !== principal.user.email)
     return { source: 'not-found' as const };
@@ -179,6 +210,9 @@ export async function resolveMarketplaceShare(
           const data = await getReadableWorkspaceTemplateShare(user, id);
           return data ? { kind, data } : null;
         }
+        // Team and organization Bots (CAN-9526): not behind a rollout flag.
+        case 'bot':
+          return { kind, data: await getSharedBot(user, id) };
       }
     })();
     if (

@@ -6,9 +6,9 @@ import { isCloudPluginMarketplacesEnabled } from '@/lib/feature-flags/plugin-mar
 import { loadMarketplaceCatalog } from '@/lib/marketplace/marketplace-catalog';
 import { buildMarketplaceListMetadata } from '@/lib/marketplace/marketplace-metadata';
 import {
-  customizeDiscoveryLegacyRedirect,
   marketplaceListPath,
   marketplaceDirectoryRedirect,
+  marketplacePagerPath,
   normalizeMarketplaceParams,
   type MarketplaceSearchParams,
 } from '@/lib/marketplace/marketplace-params';
@@ -23,7 +23,6 @@ import {
   firstScreenWanted,
 } from '@/lib/first-screen/first-screen-read.server';
 import { resolvePortalPluginsPrincipal } from '../plugins-access';
-import { isCustomizeDiscoveryEnabledForRequest } from '@/lib/marketplace/customize-discovery.server';
 import { RouteJsonLd } from '@/components/seo/json-ld';
 import {
   buildBreadcrumbJsonLd,
@@ -79,17 +78,9 @@ export default async function PortalPluginsTabPage({
     resolvePortalPluginsPrincipal(),
     getBrandForCurrentRequest(),
   ]);
-  // New Customize (CAN-6809) removed these tabs: an old link lands on All
-  // with the matching filter rather than on a tab that is not on screen.
-  const legacyRedirect = customizeDiscoveryLegacyRedirect(
-    normalized.tab,
-    normalized.query,
-  );
-  if (
-    legacyRedirect !== null &&
-    (await isCustomizeDiscoveryEnabledForRequest(principal.kind))
-  )
-    redirect(legacyRedirect);
+  // Customize (CAN-6809) has no Collections or Project templates tab, but an
+  // old link to either keeps its own paged list, page and params (CAN-9812);
+  // its header names that kind and its All tab leads back.
   if (tab === 'pipelines' && principal.kind === 'guest') {
     redirect(
       marketplaceListPath('workflows', normalized.query, normalized.page),
@@ -118,11 +109,12 @@ export default async function PortalPluginsTabPage({
   // one reports no redirect, so an outage never bounces the visitor.
   if (catalog.paging.redirectPage !== null) {
     redirect(
-      marketplaceListPath(
+      marketplacePagerPath(
         normalized.tab,
         catalog.paging.query,
         catalog.paging.redirectPage,
         { discover: normalized.discover },
+        search,
       ),
     );
   }

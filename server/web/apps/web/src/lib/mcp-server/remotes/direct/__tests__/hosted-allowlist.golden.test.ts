@@ -665,6 +665,8 @@ class FakeComputer implements RemoteIpcTransport {
             closed: true,
           }
         );
+      case 'app-advisor:slack-relevance':
+        return { score: 70 };
       case 'chat:get-transcript-page':
         if (isRecord(arg) && arg.projectId === 'app-advisor')
           return { messages: this.slackTranscript, transcriptRevision: 1 };
@@ -2388,6 +2390,12 @@ describe('direct tool paths', () => {
       chatId: 'slack-thread-1-sender-a',
       userMessageId: 'slack-message-1',
     });
+    // The Slack worker's relevance check (CAN-9803), in a Slack session only.
+    expect(
+      await createSlackOrchestratorSession(computer).scoreRelevance(
+        'anyone know why #12544 is red?',
+      ),
+    ).toBe(70);
     // A later messaging channel's turn status by the neutral name (CAN-9004),
     // in that channel's session only.
     computer.profile = { firstPartyClient: 'telegram' };
@@ -3287,6 +3295,29 @@ describe('Slack Orchestrator session (CAN-7604)', () => {
     expect(hostedInvocationAllowed('chat:command', [send])).toBe(false);
     expect(
       hostedInvocationAllowed('app-advisor:slack-turn-status', [thread]),
+    ).toBe(false);
+    // The relevance check (CAN-9803): exactly `{ text }` of 1 to 4,000
+    // characters, a Slack session only.
+    const check = { text: 'anyone know why #12544 is red?' };
+    expect(
+      hostedInvocationAllowed('app-advisor:slack-relevance', [check], slack),
+    ).toBe(true);
+    for (const arg of [
+      { ...check, chatId: CHAT },
+      { text: '' },
+      { text: 'x'.repeat(4_001) },
+    ]) {
+      expect(
+        hostedInvocationAllowed('app-advisor:slack-relevance', [arg], slack),
+      ).toBe(false);
+    }
+    expect(
+      hostedInvocationAllowed('app-advisor:slack-relevance', [check]),
+    ).toBe(false);
+    expect(
+      hostedInvocationAllowed('app-advisor:slack-relevance', [check], {
+        firstPartyClient: 'telegram',
+      }),
     ).toBe(false);
   });
 

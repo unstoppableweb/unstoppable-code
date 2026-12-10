@@ -17,6 +17,7 @@ import {
   ChecklistAction,
   ChecklistDismiss,
   ClaudeAiCreditsFallbackErrorNotice,
+  SendWhileRunningControl,
   Surface,
   useChatMessageContextMenu,
 } from '@canopy/ui-shared/components';
@@ -26,6 +27,7 @@ import {
   ThinkingIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import type { ChatDetail } from '@canopy/protocol/chat-detail';
+import type { SendWhileRunning } from '@canopy/protocol/remote-control/shell';
 import {
   SpecimenCell,
   SpecimenGrid,
@@ -323,6 +325,51 @@ export function ChatDetailSheet(): JSX.Element {
         </SpecimenCell>
         <SpecimenCell label="Loading: the saved level is not known yet">
           <ChatDetailControl value={null} onChange={noop} />
+        </SpecimenCell>
+      </SpecimenGrid>
+    </SpecimenPanel>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// When a turn is running (Steer / Queue)
+// ---------------------------------------------------------------------------
+
+function SendWhileRunningPicker({
+  initial,
+}: {
+  readonly initial: SendWhileRunning | null;
+}): JSX.Element {
+  const [value, setValue] = useState<SendWhileRunning | null>(initial);
+  return (
+    <SendWhileRunningControl
+      value={value}
+      fallback="steer"
+      onChange={setValue}
+    />
+  );
+}
+
+export function SendWhileRunningSheet(): JSX.Element {
+  return (
+    <SpecimenPanel title="SendWhileRunningControl">
+      <SpecimenGrid min={280}>
+        <SpecimenCell label="Nothing saved: shows the default (Steer while Labs → Steer by default is on)">
+          <SendWhileRunningPicker initial={null} />
+        </SpecimenCell>
+        <SpecimenCell label="Steer saved">
+          <SendWhileRunningPicker initial="steer" />
+        </SpecimenCell>
+        <SpecimenCell label="Queue saved">
+          <SendWhileRunningPicker initial="queue" />
+        </SpecimenCell>
+        <SpecimenCell label="Disabled">
+          <SendWhileRunningControl
+            value="steer"
+            fallback="steer"
+            onChange={noop}
+            disabled
+          />
         </SpecimenCell>
       </SpecimenGrid>
     </SpecimenPanel>

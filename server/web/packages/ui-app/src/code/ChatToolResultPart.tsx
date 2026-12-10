@@ -1,7 +1,7 @@
 'use client';
 
 import type { JSX } from 'react';
-import { CollapsibleBlock } from '@canopy/ui-shared/components';
+import { ToolCallCard } from '@canopy/ui-shared/components';
 import { WrenchIcon } from '@canopy/ui-shared/icons';
 import { useCapabilities } from '@canopy/app-state';
 import { readRemoteControlChatPartVisual } from '@canopy/protocol/remote-control/shell';
@@ -53,17 +53,19 @@ function VisualToolResult({
   return content ? <ToolResultRow content={content} /> : null;
 }
 
+/** A tool result on its own: a tool row that opens to the result's box. */
 function ToolResultRow({ content }: { content: string }): JSX.Element {
   return (
-    <CollapsibleBlock
+    <ToolCallCard
+      toolName="Tool"
       label="Tool result"
-      content={content}
       icon={<WrenchIcon />}
+      result={{ kind: 'text', content }}
     />
   );
 }
 
-/** The shared, unchanged collapsible transcript row for a tool result. */
+/** A tool-result part: its visual where the host shows one, else its row. */
 export function ChatToolResultPart({
   content,
   visual,

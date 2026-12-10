@@ -111,6 +111,12 @@ import {
 } from '../canopy-cloud/shared-item-subscriptions';
 import { createHash, randomUUID } from 'node:crypto';
 import { stableStringify } from '@canopy/desktop-shared/lib/stable-hash';
+import {
+  wakeCheckWriteOutcome,
+  type BotWakeCheckIo,
+  type BotWakeCheckRoutine,
+  type BotWakeCheckWriteOutcome,
+} from '../bots/wake-check';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { BrowserWindow } from 'electron';
@@ -264,6 +270,7 @@ import {
   validateAutomationTrigger,
 } from '@canopy/desktop-shared/lib/automations';
 import {
+  nextUsageLimitResumeCheckAt,
   USAGE_RESUME_EXPIRY_MS,
   USAGE_RESUME_NOT_PENDING,
 } from '@canopy/desktop-shared/lib/usage-limit-resume-outlook';
@@ -278,6 +285,7 @@ import {
   usageResumeBinding,
   usageResumeExpired,
   usageResumeTarget,
+  type UsageResumeAction,
   type UsageResumeCheck,
   type UsageResumeDecision,
   type UsageResumeQualification,
@@ -363,6 +371,20 @@ import {
   isBotProjectId,
   projectIdForBotId,
 } from '@canopy/protocol/chat-targets';
+import {
+  dropStaleUsageWait,
+  recordUsageWait,
+  usageHoldProvider,
+  USAGE_HOLD_PROVIDERS,
+  type BotRoutineRun,
+  type UsageHoldProvider,
+} from './bot-routine-usage-hold';
+import {
+  getProviderUsageLockState,
+  subscribeProviderClear,
+  whenProviderUsageLockStarted,
+} from '../agents/provider-usage-lock';
+import { resolveAiCreditsRoutingActivation } from '../agents/ai-credits-routing';
 import {
   resolveAutomationPrimaryTab,
   type AutomationPrimaryTab,
@@ -592,6 +614,28 @@ const SHARED_PIPELINE_REVIEW_MESSAGE =
 
 export const UNCONVERTED_CHAT_AUTOMATION_MESSAGE =
   'This automation has to move to a workflow before it can run. Restart the app to move it, then run it again.';
+
+/** A busy chat's usage check looks again on the lock's cadence (CAN-8505). */
+const BUSY_USAGE_RESUME_RETRY_MS = 5 * 60_000;
+
+/**
+ * A scheduled usage resume found its chat busy, so it sent and queued nothing
+ * (CAN-8505). The run is skipped and, unless someone changed the check
+ * meanwhile, the check tries again later.
+ */
+class UsageResumeTargetBusyError extends Error {
+  constructor(
+    readonly binding: UsageResumeAction['usageResumeInterruption'],
+    manual: boolean,
+  ) {
+    super(
+      manual
+        ? 'The chat was busy, so nothing was sent.'
+        : 'The chat was busy, so nothing was sent. The resume will try again.',
+    );
+    this.name = 'UsageResumeTargetBusyError';
+  }
+}
 
 /**
  * A chat automation that converts to a workflow reached the native chat
@@ -871,6 +915,27 @@ function missedOccurrenceRunId(
     .update(JSON.stringify([activityId, scheduledFor]))
     .digest('hex');
   return `missed-${digest}`;
+}
+
+/**
+ * CAN-9816: a digest of what a routine does and when, without its If Command
+ * gate or its run state, so a Bot's wake check proposal is refused once the
+ * person changed the routine, and not because it ran meanwhile.
+ */
+function wakeCheckDefinitionSha256(activity: ScheduledActivity): string {
+  return createHash('sha256')
+    .update(
+      stableStringify({
+        name: activity.name,
+        schedule: activity.schedule,
+        action: automationActionWithCurrentWorktreeReferences(activity.action),
+        targetRequirement: activity.targetRequirement ?? null,
+        dependencies: activity.dependencies ?? null,
+        executionContext: activity.executionContext ?? null,
+        executionLocation: activity.executionLocation ?? null,
+      }),
+    )
+    .digest('hex');
 }
 
 /** A pipeline action's run values; `undefined` for any other action. */
@@ -2353,20 +2418,26 @@ function namesInheritingAutomationAgent(
  * new Orchestrator chat starts on, which can differ from the stored one.
  */
 async function appAdvisorAutomationStartSelection(
-  action: AutomationPromptAction,
+  // Undefined: a workflow whose prompt names no model.
+  action: AutomationPromptAction | undefined,
   preferences: PreferencesData,
+  // CAN-9815: the usage hold reads a custom Bot's default without storing a
+  // lane; a run keeps the defaults it always had.
+  options: { projectId?: string; persistLane?: boolean } = {},
 ): Promise<{ model: ChatModel; thinkingLevel: ThinkingLevel }> {
+  const projectId = options.projectId ?? APP_ADVISOR_PROJECT_ID;
+  const lane =
+    options.persistLane === undefined
+      ? undefined
+      : { persistLane: options.persistLane };
   if (isBotsExperimentEnabled())
-    return resolveBotChatStartSelection(preferences, APP_ADVISOR_PROJECT_ID);
+    return resolveBotChatStartSelection(preferences, projectId, lane);
   return {
-    model: namesInheritingAutomationAgent(action)
-      ? (
-          await resolveBotChatStartSelection(
-            preferences,
-            APP_ADVISOR_PROJECT_ID,
-          )
-        ).model
-      : preferences.appAdvisorModel,
+    model:
+      action !== undefined && namesInheritingAutomationAgent(action)
+        ? (await resolveBotChatStartSelection(preferences, projectId, lane))
+            .model
+        : preferences.appAdvisorModel,
     thinkingLevel: preferences.appAdvisorThinkingLevel,
   };
 }
@@ -2643,6 +2714,8 @@ export class AutomationsService {
   private accountChangeUnsubscribe: (() => void) | null = null;
   private interval: ReturnType<typeof setInterval> | null = null;
   private sessionActivityUnsubscribe: (() => void) | null = null;
+  private providerClearUnsubscribe: (() => void) | null = null;
+  private usageLockStartAwaited = false;
   private dueCheckRunning = false;
   // Local-only dedupe key for the last reported due-check failure; never sent.
   private lastDueCheckFailureKey: string | null = null;
@@ -2662,6 +2735,14 @@ export class AutomationsService {
   private readonly agentRunActivities = new Map<string, number>();
   private enabledIntentRevisions = new Map<string, number>();
   private usageResumeEditTokens = new WeakMap<ScheduledActivity, object>();
+  /**
+   * Usage checks whose enabled value someone changed since their run was
+   * dispatched (CAN-8505). The form saves `enabled` unchanged with every
+   * edit, so the intent revision can't tell a run-time edit from turning it
+   * off. The run and its completion are in one process: startup fails every
+   * running run.
+   */
+  private usageResumeEnabledChanged = new Set<string>();
   private readonly archive = getAutomationRunArchive();
   private pendingArchiveWrites: Promise<void>[] = [];
   private archiveMaintenance: Promise<void> = Promise.resolve();
@@ -2717,6 +2798,11 @@ export class AutomationsService {
     this.sessionActivityUnsubscribe = subscribeChatSessionActivity(() => {
       void this.runDueCheck().catch(() => undefined);
     });
+    // CAN-9815 rule D: routines waiting for a usage reset run at the release;
+    // the tick is the fallback for a missed event.
+    this.providerClearUnsubscribe = subscribeProviderClear(() => {
+      void this.runDueCheck().catch(() => undefined);
+    });
     // CAN-8019 (A6): owed grant revocations retry after startup, never on
     // it, and on sign-in; nothing on the start path calls the network.
     this.grantRevocationTimer = setTimeout(() => {
@@ -2765,6 +2851,8 @@ export class AutomationsService {
     }
     this.sessionActivityUnsubscribe?.();
     this.sessionActivityUnsubscribe = null;
+    this.providerClearUnsubscribe?.();
+    this.providerClearUnsubscribe = null;
     if (this.grantRevocationTimer !== null) {
       clearTimeout(this.grantRevocationTimer);
       this.grantRevocationTimer = null;
@@ -2800,6 +2888,94 @@ export class AutomationsService {
       (entry) => entry.id === id,
     );
     return activity ? cloneActivity(activity) : undefined;
+  }
+
+  /**
+   * CAN-9816: a routine as a Bot's wake check proposal reads it: whether it
+   * is the Bot's (the CAN-8174 rule), its check and its definition digest.
+   * Unfiltered like the background read: the proposal's own checks decide.
+   */
+  async readBotWakeCheckRoutine(
+    id: string,
+    botId: string,
+  ): Promise<BotWakeCheckRoutine | null> {
+    const activity = (await this.ensureFile()).activities.find(
+      (entry) => entry.id === id,
+    );
+    return activity === undefined
+      ? null
+      : this.botWakeCheckRoutineOf(activity, botId);
+  }
+
+  private async botWakeCheckRoutineOf(
+    activity: ScheduledActivity,
+    botId: string,
+  ): Promise<BotWakeCheckRoutine> {
+    return {
+      automationId: activity.id,
+      name: activity.name,
+      ownedByBot: await this.belongsToBot(activity, botId),
+      local: firesLocally(activity),
+      ifCommand: activity.ifCommand?.trim() ? activity.ifCommand : null,
+      definitionSha256: wakeCheckDefinitionSha256(activity),
+    };
+  }
+
+  /**
+   * CAN-9816: the person's accept of a Bot's wake check, as one queued
+   * operation. `admit` (rule A) runs first, on every attempt and every path:
+   * a refusal writes nothing and is this call's error. Then it reads the
+   * routine and decides with {@link wakeCheckWriteOutcome} (ownership,
+   * blank, length, screen, staleness), and only an `applied` outcome
+   * reaches the routine's own update, in the same queue turn. The person's
+   * write: no agent policy applies, and it is recorded as theirs.
+   */
+  async writeBotWakeCheck(
+    change: Parameters<BotWakeCheckIo['write']>[0],
+    admit: Parameters<BotWakeCheckIo['write']>[1],
+  ): Promise<BotWakeCheckWriteOutcome> {
+    const written = await this.enqueueMutation(
+      async (): Promise<
+        { outcome: BotWakeCheckWriteOutcome } | { refusal: { error: unknown } }
+      > => {
+        try {
+          await admit();
+        } catch (error) {
+          // Returned, not thrown: a refusal is not a failed mutation.
+          return { refusal: { error } };
+        }
+        const routine = await this.readBotWakeCheckRoutine(
+          change.automationId,
+          change.botId,
+        );
+        const outcome = wakeCheckWriteOutcome(routine, change);
+        if (outcome !== 'applied') return { outcome };
+        const result = await this.updateUnguarded(
+          { id: change.automationId, ifCommand: change.ifCommand ?? '' },
+          // The same queue turn: the stored routine is read again, not the
+          // update's copy, which leaves out the maker (`workflowProvenance`)
+          // that makes a routine the Bot's.
+          async () =>
+            wakeCheckWriteOutcome(
+              await this.readBotWakeCheckRoutine(
+                change.automationId,
+                change.botId,
+              ),
+              change,
+            ) === 'applied',
+          undefined,
+          {},
+          false,
+          false,
+          true,
+        );
+        // Refused by the update's own rules, such as a shared install's
+        // newer save: definite, nothing was written.
+        return { outcome: result.ok ? 'applied' : 'routine_changed' };
+      },
+    );
+    if ('refusal' in written) throw written.refusal.error;
+    return written.outcome;
   }
 
   /**
@@ -5047,13 +5223,14 @@ export class AutomationsService {
               }
             }
             let action = normalizeAutomationAction(request.action);
-            // An Orchestrator or Bot chat has no usage resume yet (CAN-8413;
-            // CAN-8505 adds the scheduled one), and the trusted resume
-            // refuses these chats.
+            // An Orchestrator or Bot chat resumes only through the usage
+            // check bound to its interruption (CAN-8505); the trusted resume
+            // refuses a plain timed resume for these chats.
             if (
               action.type === 'worktree_session_prompt' &&
               action.purpose === 'usage_limit_resume' &&
-              isBotProjectId(action.workspaceId)
+              isBotProjectId(action.workspaceId) &&
+              !isUsageResumeAction(action)
             )
               return { ok: false, error: USAGE_RESUME_INELIGIBLE };
             const gated = isUsageResumeAction(action);
@@ -5930,6 +6107,8 @@ export class AutomationsService {
     trusted: AutomationTrustedUpdate = {},
     clearArtifactRepublish = false,
     captureArtifactContent = false,
+    /** The caller already runs inside the mutation queue. */
+    queued = false,
   ): Promise<AutomationScheduleCommit> {
     if (!isRecord(request) || typeof request.id !== 'string') {
       return { ok: false, error: 'Automation id is required.' };
@@ -6355,6 +6534,10 @@ export class AutomationsService {
         else if (effectiveGlobal)
           activity.executionContext = candidate.executionContext;
         if (request.name !== undefined) activity.name = request.name.trim();
+        const usageResumeEnabledValueChanged =
+          usageResumeAction !== undefined &&
+          (request.enabled !== undefined || sharedUpdateRebinds) &&
+          activity.enabled !== effectiveEnabled;
         if (request.enabled !== undefined || sharedUpdateRebinds) {
           activity.enabled = effectiveEnabled;
           // BOTS-27: a schedule the person turns on again drops the reason
@@ -6496,6 +6679,9 @@ export class AutomationsService {
         if (clearArtifactRepublish || grantActionChanged)
           this.grantGenerations.set(activity.id, Symbol());
         if (usageResumeAction) this.usageResumeEditTokens.set(activity, {});
+        // Recorded once written, so a failed save changes nothing (CAN-8505).
+        if (usageResumeEnabledValueChanged)
+          this.usageResumeEnabledChanged.add(activity.id);
         if (startsTargeting !== undefined)
           markSharedWorkflowPage(file.activities, startsTargeting);
         // CAN-7285: an update that saved a new bundled pipeline owns it; one
@@ -6530,7 +6716,7 @@ export class AutomationsService {
         releaseTarget();
       }
     };
-    return this.enqueueMutation(async () => {
+    const commit = async (): Promise<AutomationScheduleCommit> => {
       // CAN-5782: the guards of the record's target as it is here, in the
       // queue, and of the one it moves to.
       const fresh = (await this.ensureFile()).activities.find(
@@ -6562,7 +6748,8 @@ export class AutomationsService {
           }
         },
       );
-    });
+    };
+    return queued ? commit() : this.enqueueMutation(commit);
   }
 
   async delete(
@@ -7556,6 +7743,7 @@ export class AutomationsService {
     this.dueCheckRunning = true;
     this.dueCheckRequested = false;
     try {
+      await this.awaitUsageLockStartOnce();
       const now = new Date();
       const usageChecks: DueUsageResumeCheck[] = [];
       const due = await this.enqueueMutation(async () => {
@@ -7563,15 +7751,26 @@ export class AutomationsService {
         const dueRuns: DueAutomationRun[] = [];
         const initialRunsToArchive: ScheduledActivityRun[] = [];
         let changed = false;
+        // CAN-9815: read once per pass; nothing below reads usage itself.
+        const lockedProviders = new Set(
+          USAGE_HOLD_PROVIDERS.filter(
+            (provider) => getProviderUsageLockState(provider).locked,
+          ),
+        );
         try {
           for (const activity of file.activities) {
-            if (!activity.enabled || !firesLocally(activity)) continue;
+            if (!activity.enabled || !firesLocally(activity)) {
+              if (dropStaleUsageWait(activity)) changed = true;
+              continue;
+            }
             activity.nextRunAt = nextRunForEnabledActivity(activity, file, now);
+            if (dropStaleUsageWait(activity)) changed = true;
             const scheduledFor = activity.nextRunAt;
             if (!scheduledFor || Date.parse(scheduledFor) > now.getTime()) {
               continue;
             }
             if (activity.sharedPipelineReview) {
+              delete activity.usageLimitWait;
               activity.lastScheduledFor = scheduledFor;
               activity.nextRunAt = computeNextAfterScheduledWindow(
                 activity,
@@ -7627,6 +7826,15 @@ export class AutomationsService {
               }
               continue;
             }
+            // CAN-9815 rule H: a Bot routine whose provider is locked stays
+            // due at this occurrence (nothing advances) until the release.
+            const heldOn =
+              lockedProviders.size === 0
+                ? undefined
+                : await this.usageHoldFor(activity, lockedProviders);
+            if (recordUsageWait(activity, heldOn, scheduledFor, now))
+              changed = true;
+            if (heldOn !== undefined) continue;
             const trigger = triggerForScheduledOccurrence(
               activity,
               scheduledFor,
@@ -7724,6 +7932,88 @@ export class AutomationsService {
         void this.runDueCheck().catch(() => undefined);
       }
     }
+  }
+
+  /**
+   * CAN-9815 rule S: the first due check waits, once per process, for the
+   * usage lock to restore its saved schedule, so a limit from before a
+   * restart holds routines instead of letting them fail. The lock's start
+   * reads two local files and always settles (its failure is caught).
+   */
+  private async awaitUsageLockStartOnce(): Promise<void> {
+    if (this.usageLockStartAwaited) return;
+    this.usageLockStartAwaited = true;
+    await whenProviderUsageLockStarted();
+  }
+
+  /**
+   * CAN-9815 rule P: the locked provider a due Bot or Orchestrator routine
+   * waits for. Only a routine whose workflow target is a Bot is held. A
+   * read that fails holds nothing, so the routine runs as before.
+   */
+  private async usageHoldFor(
+    activity: ScheduledActivity,
+    lockedProviders: ReadonlySet<UsageHoldProvider>,
+  ): Promise<UsageHoldProvider | undefined> {
+    try {
+      const run = await this.botRoutineRun(activity);
+      if (!run) return undefined;
+      return usageHoldProvider(run, {
+        isLocked: (provider) => lockedProviders.has(provider),
+        routesThroughAiCredits: (provider, tabRouting) =>
+          resolveAiCreditsRoutingActivation(tabRouting, provider) !== null,
+      });
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** What a Bot routine's next run starts on; undefined for other routines. */
+  private async botRoutineRun(
+    activity: ScheduledActivity,
+  ): Promise<BotRoutineRun | undefined> {
+    const target = await this.readWorkflowTarget(
+      activity,
+      activity.executionContext,
+    );
+    if (target?.kind !== 'bot' || !isBotId(target.botId)) return undefined;
+    const prompt =
+      activity.action.type === 'worktree_pipeline'
+        ? this.workflowPrompt(activity)
+        : undefined;
+    const chat =
+      activity.action.type === 'worktree_pipeline'
+        ? prompt && 'chat' in prompt
+          ? prompt.chat
+          : undefined
+        : activity.action;
+    const named =
+      chat && 'model' in chat ? chat.model?.trim() || undefined : undefined;
+    const concrete =
+      named !== undefined && !isInheritingAgentModel(named) ? named : undefined;
+    if (chat?.type === 'worktree_session_prompt') {
+      // Read the chat a run reads: saved references resolve to current IDs.
+      const current = automationActionWithCurrentWorktreeReferences(chat);
+      if (current.type !== 'worktree_session_prompt') return undefined;
+      const tab = await buildExistingTabDispatchOptions(
+        current.workspaceId,
+        current.worktreeId,
+        current.chatId,
+      );
+      return {
+        model: concrete ?? tab.model,
+        ...(tab.aiCreditsRouting
+          ? { aiCreditsRouting: tab.aiCreditsRouting }
+          : {}),
+      };
+    }
+    if (concrete !== undefined) return { model: concrete };
+    const selection = await appAdvisorAutomationStartSelection(
+      chat?.type === 'app_advisor_prompt' ? chat : undefined,
+      await readPreferencesFile(),
+      { projectId: projectIdForBotId(target.botId), persistLane: false },
+    );
+    return { model: selection.model };
   }
 
   private dispatchDueRuns(runs: DueAutomationRun[]): void {
@@ -7828,6 +8118,7 @@ export class AutomationsService {
               } catch {
                 continue;
               }
+              this.usageResumeEnabledChanged.delete(activity.id);
               due.push({
                 activityId: activity.id,
                 runId: run.id,
@@ -7977,6 +8268,7 @@ export class AutomationsService {
     scheduledFor: string,
     now: Date,
   ): void {
+    delete activity.usageLimitWait;
     activity.lastScheduledFor = scheduledFor;
     if (activity.schedule.kind === 'one_time') {
       activity.enabled = false;
@@ -7995,6 +8287,7 @@ export class AutomationsService {
     scheduledFor: string,
     now: Date,
   ): void {
+    delete activity.usageLimitWait;
     activity.lastScheduledFor = scheduledFor;
     if (activity.schedule.kind === 'one_time') {
       activity.enabled = false;
@@ -8176,6 +8469,14 @@ export class AutomationsService {
         ifCommandError,
       });
     } catch (error) {
+      // Busy is not a failure to report: nothing was sent (CAN-8505).
+      if (error instanceof UsageResumeTargetBusyError) {
+        return await this.completeRun(activityId, runId, {
+          status: 'skipped',
+          message: error.message,
+          ...(manual ? {} : { rearmBinding: error.binding }),
+        });
+      }
       if (error instanceof ScheduledWorkflowRefusal && !ifCommandRan) {
         return await this.completeRun(activityId, runId, {
           status: 'skipped',
@@ -8240,6 +8541,8 @@ export class AutomationsService {
         }
       | {
           status: 'skipped';
+          /** A busy usage check's interruption, to re-arm it (CAN-8505). */
+          rearmBinding?: UsageResumeAction['usageResumeInterruption'];
           message: string;
           skipReason?: AutomationSkipReason;
           ifCommandOutput?: string;
@@ -8314,6 +8617,13 @@ export class AutomationsService {
             }
           }
           this.applyRunResult(activity, archived);
+          if (outcome.status === 'skipped' && outcome.rearmBinding)
+            await this.rearmBusyUsageResume(
+              file,
+              activity,
+              archived,
+              outcome.rearmBinding,
+            );
         }
         await this.archive.appendRun(archived);
         if (activity) await this.persistAndNotify(file);
@@ -8381,12 +8691,84 @@ export class AutomationsService {
           }
         }
         this.applyRunResult(activity, run);
+        if (outcome.status === 'skipped' && outcome.rearmBinding)
+          await this.rearmBusyUsageResume(
+            file,
+            activity,
+            run,
+            outcome.rearmBinding,
+          );
       }
       await this.archive.appendRun(run);
       await this.persistAndNotify(file);
       this.notifyRunWatchers(run);
       return cloneRun(run);
     });
+  }
+
+  /**
+   * A busy scheduled usage check sent nothing (CAN-8505), so it waits again,
+   * unless someone changed it meanwhile: turned it on or off, removed it or
+   * its Bot, or saved another check for the same interruption. A run time
+   * saved during the run is kept; otherwise it looks again in five minutes.
+   * Runs inside the mutation queue.
+   */
+  private async rearmBusyUsageResume(
+    file: AutomationsFile,
+    activity: ScheduledActivity,
+    run: ScheduledActivityRun,
+    binding: UsageResumeAction['usageResumeInterruption'],
+  ): Promise<void> {
+    if (
+      run.manual ||
+      activity.enabled ||
+      activity.disabledReason !== undefined ||
+      !firesLocally(activity) ||
+      activity.schedule.kind !== 'one_time' ||
+      !isUsageResumeAction(activity.action) ||
+      !matchesUsageResumeBinding(
+        binding,
+        activity.action.usageResumeInterruption,
+      ) ||
+      this.usageResumeEnabledChanged.has(activity.id)
+    )
+      return;
+    const target = usageResumeTarget(activity.action);
+    if (
+      file.activities.some(
+        (other) =>
+          other.id !== activity.id &&
+          other.enabled &&
+          isUsageResumeAction(other.action) &&
+          isDeepStrictEqual(usageResumeTarget(other.action), target) &&
+          matchesUsageResumeBinding(
+            binding,
+            other.action.usageResumeInterruption,
+          ),
+      )
+    )
+      return;
+    if (isBotProjectId(target.projectId)) {
+      try {
+        const { assertBotChatScope } = await import('../bots/bot-chat-scope');
+        await assertBotChatScope(target, 'send');
+      } catch {
+        return;
+      }
+    }
+    const now = Date.now();
+    const runAt =
+      activity.schedule.runAt === run.scheduledFor
+        ? nextUsageLimitResumeCheckAt({
+            now,
+            createdAt: Date.parse(activity.createdAt),
+            retryAt: new Date(now + BUSY_USAGE_RESUME_RETRY_MS).toISOString(),
+          })
+        : activity.schedule.runAt;
+    activity.schedule = { ...activity.schedule, runAt };
+    activity.nextRunAt = runAt;
+    activity.enabled = true;
+    activity.updatedAt = nextActivityUpdateTime(activity.updatedAt);
   }
 
   /**
@@ -9395,14 +9777,26 @@ export class AutomationsService {
               scheduledInputId: userMessageId,
               ...(gate
                 ? {
-                    gate: { interruption: gate, requireClearUsage: background },
+                    gate: {
+                      interruption: gate,
+                      // A Bot or Orchestrator chat's Run now waits for clear
+                      // usage too (CAN-8505).
+                      requireClearUsage:
+                        background || isBotProjectId(target.projectId),
+                    },
                   }
                 : {}),
             },
           );
+          if (result.busyTargets?.length)
+            throw new UsageResumeTargetBusyError(gate, !background);
           if (result.resumedCount !== 1)
             throw new Error('The scheduled resume could not be dispatched.');
-          return { ...target, userMessageId };
+          // A Bot resume sends one prompt per interruption, not per run.
+          return {
+            ...target,
+            userMessageId: result.resumeMessageId ?? userMessageId,
+          };
         }
         if (!this.surfaces) {
           throw new Error('Automations service is not configured.');

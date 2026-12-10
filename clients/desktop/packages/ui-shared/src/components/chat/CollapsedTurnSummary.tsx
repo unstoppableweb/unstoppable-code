@@ -1,5 +1,4 @@
 import { ControlButton } from '../../primitives/Button';
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import {
   forwardRef,
   useRef,
@@ -9,38 +8,14 @@ import {
   type MouseEventHandler,
   type ReactNode,
 } from 'react';
-import {
-  AppAdvisorIcon,
-  AppAdvisorWatcherIcon,
-  ChevronDownIcon,
-  ChevronRightIcon,
-  ClaudeLogo,
-  DocumentIcon,
-  DocumentSearchIcon,
-  GlobeIcon,
-  GraphIcon,
-  MagnifyingGlassIcon,
-  MessageIcon,
-  PipelineIcon,
-  PlanModeIcon,
-  TerminalBorderedIcon,
-  TerminalIcon,
-  AgentIcon,
-  QuestionMarkIcon,
-  TaskIcon,
-  WrenchIcon,
-} from '../../icons';
-import {
-  DocumentPencilIcon,
-  LightbulbIcon,
-  PickIcon,
-} from '../../icons/AppIcons';
+import { ChevronRightIcon } from '../../icons';
+import { useIsPhone } from '../../primitives/useMediaQuery';
+import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 import type {
   TurnOutcomeCounts,
   TurnOutcomeStepDetail,
 } from '@canopy/protocol/remote-control/shell';
 import { HoverCard } from '../../primitives/HoverCard';
-import { useIsPhone } from '../../primitives/useMediaQuery';
 import { describeStepCounts, type StepKind } from './step-words';
 import { TurnOutcomeTooltip } from './TurnOutcomeTooltip';
 import { TurnOutcomeWords } from './TurnOutcomeWords';
@@ -51,7 +26,6 @@ import {
 import type { TurnCompletionStatus } from './turn-completion-status';
 import { STEP_ROW_DETAIL_INK_CLASS } from './StepRow';
 import { TurnWorkHeader } from './TurnWorkHeader';
-import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 
 /**
  * Tool-counts summary surfaced on collapsed turn groups. Mirrors the
@@ -91,19 +65,14 @@ export interface CollapsedTurnSummaryProps {
   /** Click handler. Hosts can leave this unset for read-only summaries. */
   onToggle?: () => void;
   /**
-   * Optional host-provided branded app icon. Defaults to a neutral tool icon
-   * because this shared package cannot know the active product brand.
-   */
-  appIcon?: ReactNode;
-  /**
    * Optional wall-clock duration of the collapsed turn, in milliseconds.
    *
    * Deliberately a value, not a timer. Every host that could supply this
    * already owns the turn's start and end — the desktop transcript from its
    * turn records, the portal from the wire entity — and a clock started here
    * would be a second, disagreeing source of truth that also kept a collapsed
-   * row re-rendering forever. Omit it and the row simply renders the step
-   * count, which is what every current caller does.
+   * row re-rendering forever. Omit it and the header reads "Worked" with no
+   * time.
    *
    * Non-finite or non-positive values render nothing rather than "0s" or
    * "NaNs", so a host can pass a computed difference through without guarding
@@ -141,60 +110,6 @@ export interface CollapsedTurnSummaryProps {
   onJumpToOutcome?: (toolUseId?: string) => void;
 }
 
-/**
- * One count chip of a collapsed turn summary. Hosts with their own tool
- * vocabulary (the desktop transcript) build these themselves; the key lands
- * on `data-tool-chip`.
- */
-export interface TurnSummaryChip {
-  key: string;
-  icon: ReactNode;
-  label: string;
-  count: number;
-}
-
-function buildChips(
-  summary: TurnSummary,
-  appIcon?: ReactNode,
-): TurnSummaryChip[] {
-  const chips: TurnSummaryChip[] = [];
-  const push = (
-    key: keyof TurnSummary,
-    icon: ReactNode,
-    label: string,
-  ): void => {
-    const count = summary[key];
-    if (count != null && count > 0) {
-      chips.push({ key, icon, label, count });
-    }
-  };
-
-  push('messages', <MessageIcon />, 'messages');
-  push('thinking', <LightbulbIcon />, 'thinking');
-  push('bash', <TerminalIcon />, 'bash');
-  push('read', <DocumentIcon />, 'read');
-  push('edit', <DocumentPencilIcon />, 'edit');
-  push('write', <DocumentPencilIcon />, 'write');
-  push('plan', <PlanModeIcon />, 'plan');
-  push('grep', <DocumentSearchIcon />, 'grep');
-  push('glob', <MagnifyingGlassIcon />, 'glob');
-  push('todo', <TaskIcon />, 'todo');
-  push('web', <GlobeIcon />, 'web');
-  push('agent', <AgentIcon />, 'agents');
-  push('askUser', <QuestionMarkIcon />, 'questions');
-  push('scriptOutput', <TerminalBorderedIcon />, 'script output');
-  push('claude', <ClaudeLogo />, 'claude');
-  push('watcher', <AppAdvisorWatcherIcon />, 'watcher');
-  push('canopy', appIcon ?? <WrenchIcon />, 'app');
-  push('graph', <GraphIcon />, 'code graph');
-  push('appAdvisor', <AppAdvisorIcon />, ORCHESTRATOR_LABEL.toLowerCase());
-  push('pipelineEditor', <PipelineIcon />, 'workflow');
-  push('computerUse', <PickIcon />, 'computer use');
-  push('other', <WrenchIcon />, 'other');
-
-  return chips;
-}
-
 const SUMMARY_STEP_KINDS: Partial<Record<keyof TurnSummary, StepKind>> = {
   thinking: 'thinking',
   bash: 'command',
@@ -206,10 +121,14 @@ const SUMMARY_STEP_KINDS: Partial<Record<keyof TurnSummary, StepKind>> = {
   glob: 'search',
   todo: 'tasks',
   web: 'web',
+  agent: 'agent',
+  askUser: 'question',
   graph: 'graph',
+  // `plan` counts the plan comment tools (RespondToComment and friends), not
+  // a written plan: the run line counts them as tools too.
 };
 
-/** Every counted summary key, in chip order. Messages are not steps. */
+/** Every counted summary key, in reading order. Messages are not steps. */
 const SUMMARY_STEP_ORDER: readonly (keyof TurnSummary)[] = [
   'thinking',
   'bash',
@@ -235,7 +154,7 @@ const SUMMARY_STEP_ORDER: readonly (keyof TurnSummary)[] = [
 ];
 
 /**
- * A turn summary's steps by kind, in chip order, for the clean chat look's
+ * A turn summary's steps by kind, in reading order, for the clean chat look's
  * plain-words row. Tools without a kind of their own count as "used N
  * tools".
  */
@@ -250,29 +169,6 @@ export function turnSummaryStepCounts(
   return counts;
 }
 
-/**
- * The leading label for the row: "1 step", "4 steps", or "Agent steps".
- *
- * WHY ZERO IS NOT "0 steps". `buildChips` only emits a family with `count > 0`,
- * so `totalSteps` is `0` for any turn whose intermediate messages carry no
- * `tool_use` parts — a reasoning-only turn, most commonly. Those turns still
- * pass `hasCollapsibleIntermediate`, so this row renders on top of content that
- * genuinely does expand. Labelling it "0 steps" tells the reader there is
- * nothing behind the chevron and actively discourages the click. The neutral
- * label keeps the row legible (the reason the label exists at all) without
- * making a false claim about what it contains.
- *
- * PLURALISATION is a naive `s`, which is correct for this one noun; there is no
- * localisation layer in this package to defer to, and inventing one for a
- * single word would be worse than the honest limitation.
- */
-export function formatStepCount(total: number): string {
-  if (total === 0) {
-    return 'Agent steps';
-  }
-  return `${total} ${total === 1 ? 'step' : 'steps'}`;
-}
-
 /** Whether a turn has any blocked, errored or interrupted step to report. */
 export function hasTurnOutcomes(
   outcomes: TurnOutcomeCounts | undefined,
@@ -280,26 +176,16 @@ export function hasTurnOutcomes(
   return turnOutcomeEntries(outcomes).length > 0;
 }
 
-/** Shared and desktop chip keys with a plain-language step equivalent. */
-const CHIP_STEP_KINDS: Partial<Record<string, StepKind>> = {
-  ...SUMMARY_STEP_KINDS,
-  agent: 'agent',
-  askUser: 'question',
-  writeEdit: 'edit',
-  fileEdit: 'edit',
-  fileAdd: 'edit',
-  search: 'search',
-  tasks: 'tasks',
-};
-
-function describeTurnSummaryChip(chip: TurnSummaryChip): string {
-  const kind = CHIP_STEP_KINDS[chip.key];
-  return kind
-    ? describeStepCounts([[kind, chip.count]])
-    : `${chip.count} ${chip.label}`;
+/** How many steps a turn took: every counted step, never a message. */
+export function countTurnSteps(
+  counts: Iterable<readonly [StepKind, number]>,
+): number {
+  let total = 0;
+  for (const [, count] of counts) total += count;
+  return total;
 }
 
-/** The nonzero outcomes in words, blocked first: `1 blocked, 2 errors, 1 interrupted`. */
+/** The nonzero outcomes in words, blocked first: `1 blocked, 2 failed, 1 interrupted`. */
 function formatTurnOutcomeWords(
   outcomes: TurnOutcomeCounts | undefined,
   recoveredFailed?: number,
@@ -312,18 +198,22 @@ function formatTurnOutcomeWords(
 }
 
 /**
- * The summary control's accessible name:
- * `Agent steps: Ran 4 commands, 1 blocked, 2 errors`. Outcomes follow the chips,
- * blocked first. With neither, the name is the bare `Agent steps`, never a
- * dangling colon.
+ * The summary control's accessible name: the header's visible words, then
+ * what the steps did and how they went, in the same words as the hover and
+ * the run lines: `Agent steps: Worked for 3m, ran 4 commands, used 2 tools,
+ * 1 blocked, 2 failed`. It leads with "Agent steps" so the control keeps the
+ * name automation finds it by. Messages are not steps.
  */
 export function formatTurnSummaryAriaLabel(
-  chips: readonly TurnSummaryChip[],
+  stepCounts: Iterable<readonly [StepKind, number]>,
   outcomes?: TurnOutcomeCounts,
   recoveredFailed?: number,
+  visibleLabel?: string,
 ): string {
+  const words = describeStepCounts(stepCounts);
   const detail = [
-    ...chips.map(describeTurnSummaryChip),
+    visibleLabel ?? '',
+    words.charAt(0).toLowerCase() + words.slice(1),
     formatTurnOutcomeWords(outcomes, recoveredFailed),
   ]
     .filter((part) => part !== '')
@@ -350,7 +240,7 @@ export interface TurnOutcomeControlProps {
 const OUTCOME_TOOLTIP_OPEN_KEYS: readonly string[] = ['ArrowDown'];
 
 /**
- * "· 1 blocked · 2 errors · 1 interrupted": what went wrong in a finished
+ * "· 1 blocked · 2 failed · 1 interrupted": what went wrong in a finished
  * turn, said quietly in {@link TurnOutcomeWords}, the same words a run of
  * steps ends with. No glyph and no color: the words carry the meaning.
  *
@@ -572,8 +462,12 @@ export const CollapsedTurnSummaryRow = forwardRef<
         data-testid={dataTestId}
         presentation="collapsed-turn-disclosure"
       >
-        <span className="flex-shrink-0 fg-secondary" aria-hidden="true">
-          {isExpanded ? <ChevronDownIcon /> : <ChevronRightIcon />}
+        {/* The step rows' one chevron: right when closed, turned down open. */}
+        <span
+          className={`flex-shrink-0 fg-tertiary transition-transform [&_svg]:size-3.5${isExpanded ? ' rotate-90' : ''}`}
+          aria-hidden="true"
+        >
+          <ChevronRightIcon />
         </span>
         {children}
       </ControlButton>
@@ -594,25 +488,14 @@ export const CollapsedTurnSummaryRow = forwardRef<
 });
 
 /**
- * Pure display summary of a collapsed turn: a step count, an optional elapsed
- * time, and the per-tool-family count chips. Click toggles a parent's expanded
- * state via `onToggle`. State is owned by the caller so this stays a leaf
- * component.
- *
- * WHY THERE IS A TEXT LABEL AT ALL. This row used to be chips and nothing
- * else, so a turn that ran one tool rendered as a ~30px strip reading "wrench
- * 1" — an unlabelled glyph next to a bare integer, with the entire meaning
- * carried by an `aria-label` that a sighted user never sees. Leading with "4
- * steps · 12s" makes the row legible at a glance, and the chips become the
- * detail behind the summary rather than the whole of it. The chips, the
- * `aria-label`, the `data-tool-chip` keys, and `dataTestId` are all unchanged:
- * desktop UI automation selects on them.
+ * A finished turn's header, "Worked for 3m 24s", that folds its steps away.
+ * What the steps did reads as words on hover and in the accessible name.
+ * State is owned by the caller so this stays a leaf component.
  */
 export function CollapsedTurnSummary({
   summary,
   isExpanded,
   onToggle,
-  appIcon,
   elapsedMs,
   completionStatus = 'complete',
   outcomes,
@@ -620,12 +503,7 @@ export function CollapsedTurnSummary({
   outcomeSteps,
   onJumpToOutcome,
 }: CollapsedTurnSummaryProps): JSX.Element {
-  const chips = buildChips(summary, appIcon);
-  const ariaLabel = formatTurnSummaryAriaLabel(
-    chips,
-    outcomes,
-    recoveredFailed,
-  );
+  const stepCounts = turnSummaryStepCounts(summary);
 
   // Clean chat look: the finished turn's header, "Worked for 3m 24s", opens
   // the steps; what they did reads as words on hover.
@@ -637,9 +515,11 @@ export function CollapsedTurnSummary({
       expandable
       isOpen={isExpanded}
       onToggle={onToggle}
-      ariaLabel={ariaLabel}
-      title={describeStepCounts(turnSummaryStepCounts(summary)) || undefined}
-      stepCount={chips.reduce((total, chip) => total + chip.count, 0)}
+      ariaLabel={(label) =>
+        formatTurnSummaryAriaLabel(stepCounts, outcomes, recoveredFailed, label)
+      }
+      title={describeStepCounts(stepCounts) || undefined}
+      stepCount={countTurnSteps(stepCounts)}
       outcome={
         hasTurnOutcomes(outcomes) ? (
           <TurnOutcomeControl

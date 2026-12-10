@@ -258,6 +258,16 @@ const respond = defineWebCoreOperation(
         'This request suggests no rule to create.',
         { retry: LIST_RESOURCE },
       );
+    // The web core offers no grants (CAN-9137): an answer naming one would
+    // settle without it, so it is refused instead.
+    if ('grantId' in params && params.grantId !== null)
+      throw refuse(
+        'failed_precondition',
+        'This request offers no rule to grant.',
+        {
+          retry: LIST_RESOURCE,
+        },
+      );
     // A denial's message reaches the agent as the reason (CAN-5653), and
     // stopTurn ends the turn with it (REG-3132).
     const answer = cloudInteractionAnswerSchema.safeParse({

@@ -30,7 +30,7 @@ type TeamDialog =
     };
 
 /**
- * The account menu's Invite your team dialogs on the web (CAN-3706): Create a
+ * The account menu's Invite teammates dialogs on the web (CAN-3706): Create a
  * team from Personal, or invite into an organization. Both are the shared
  * dialog and outlive the closed menu.
  */

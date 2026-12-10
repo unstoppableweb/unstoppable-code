@@ -1,7 +1,7 @@
 import type { JSX } from 'react';
 import type { VoiceSessionState } from '../../lib/voice/voice-types';
 import { LoadingSpinner } from './loading/spinners/LoadingSpinner';
-import { Button, Tooltip } from '@canopy/ui-shared';
+import { Tooltip } from '@canopy/ui-shared';
 import { MicIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
   ComposerIconButton,
@@ -16,12 +16,6 @@ interface VoiceInputButtonProps {
   disabled?: boolean;
   /** Uses the 32px capsule geometry shared by the Home composer toolbar. */
   capsule?: boolean;
-  /**
-   * The composer's primary action while the draft is empty: the send
-   * button's solid accent circle. Listening, starting and errors keep their
-   * own tones so the state still reads.
-   */
-  primary?: boolean;
   /** Its keyboard shortcut, shown in the tooltip while it can start. */
   shortcut?: string;
   /**
@@ -40,7 +34,6 @@ export function VoiceInputButton({
   onStop,
   disabled = false,
   capsule = false,
-  primary = false,
   shortcut,
   preparing = false,
 }: VoiceInputButtonProps): JSX.Element {
@@ -92,29 +85,6 @@ export function VoiceInputButton({
   // Rich tooltip, not a native `title`: the native one lags on macOS and the
   // label doubles as the state readout (listening / error) that must appear
   // the moment the pointer lands (CAN-2799).
-  if (primary && tone === 'strong') {
-    return (
-      <Tooltip
-        label={tooltipLabel}
-        {...(tooltipShortcut ? { shortcut: tooltipShortcut } : {})}
-      >
-        <Button
-          variant="primary"
-          iconOnly
-          data-testid="voice-input-button"
-          data-state={state}
-          data-emphasis="primary"
-          onClick={handleClick}
-          disabled={disabled}
-          aria-label={title}
-          aria-pressed={false}
-        >
-          <MicIcon size="sm" />
-        </Button>
-      </Tooltip>
-    );
-  }
-
   return (
     <Tooltip
       label={tooltipLabel}

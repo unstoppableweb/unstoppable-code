@@ -2,6 +2,7 @@ import { BRAND } from '@canopy/brand/current';
 import type { DesktopShareDeepLinkAudience } from '@canopy/protocol';
 import {
   CanopyCloudClientError,
+  type CanopyCloudCredentialContext,
   requestCanopyCloudJson,
   requestCanopyCloudPublicJson,
 } from './client';
@@ -34,8 +35,13 @@ function beaconPath(): string {
   return `/api/v1/${BRAND.web.apiNamespace}/share-events/desktop-handoff`;
 }
 
+/**
+ * With `credentialContext`, the event is sent with that credential only:
+ * it is never resolved again nor downgraded to the anonymous transport.
+ */
 export async function reportShareHandoffEvent(
   input: ShareHandoffEventInput,
+  credentialContext?: CanopyCloudCredentialContext,
 ): Promise<void> {
   const body = JSON.stringify({
     entityType:
@@ -59,8 +65,13 @@ export async function reportShareHandoffEvent(
     entityExternalId: input.externalId,
   });
   try {
-    await requestCanopyCloudJson(beaconPath(), { method: 'POST', body });
+    await requestCanopyCloudJson(beaconPath(), {
+      method: 'POST',
+      body,
+      credentialContext,
+    });
   } catch (error) {
+    if (credentialContext !== undefined) return;
     const missingCredentials =
       error instanceof CanopyCloudClientError &&
       (error.code === 'missing-api-key' ||

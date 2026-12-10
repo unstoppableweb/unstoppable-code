@@ -22,7 +22,6 @@ import {
   DetailFact,
   DetailFactError,
   MarketplaceKindLabel,
-  ErrorBanner,
   ErrorState,
   MissingPluginsBadge,
   Notice,
@@ -37,9 +36,6 @@ import {
   REPLAY_MASK_CLASS,
 } from '@canopy/ui-shared/lib/replay-privacy';
 import { MarketplaceDetailPageShell } from '../capability/MarketplaceDetailPageShell';
-import { MarketplaceEntityHeader } from '../capability/MarketplaceEntityHeader';
-import { MarketplaceSourceInvalidBanner } from './MarketplaceSourceInvalidBanner';
-import { useCustomizeDiscoveryEnabled } from '../capability/CustomizeDiscoveryProvider';
 import { MarketplaceSourceLogo } from './MarketplacesManagePage';
 import { RelatedItemsSection } from '@canopy/ui-shared/components';
 import { formatDateOrEmpty } from '@canopy/ui-shared/lib/format-date';
@@ -116,7 +112,8 @@ export function MarketplaceSourceDetail({
         ) : state.sources === null && state.listError ? (
           <ErrorState
             message={
-              <span className={REPLAY_MASK_CLASS}>{state.listError}</span>
+              // A failed read can quote command output: replay blocks it.
+              <span className={REPLAY_BLOCK_CLASS}>{state.listError}</span>
             }
             onRetry={() => void state.reload()}
           />
@@ -316,8 +313,6 @@ function MarketplaceSourceDetailBody({
   const installingKey = state.installingPlugins[source.id];
   const sourceBusy = operation !== undefined && operation !== 'install';
   const sourceUrl = safeMarketplaceSourceUrl(source.sourceUrl);
-  // New Customize: the shared detail layout for the header and facts.
-  const discovery = useCustomizeDiscoveryEnabled();
   const updated = formatDateOrEmpty(source.lastUpdatedAt);
   const isInteractive = (plugin: MarketplaceSourcePlugin): boolean =>
     onOpenPlugin !== undefined &&
@@ -390,7 +385,8 @@ function MarketplaceSourceDetailBody({
               </NoticeButton>
             }
           >
-            <span className={REPLAY_MASK_CLASS}>
+            {/* An install failure can quote paths and command output. */}
+            <span className={REPLAY_BLOCK_CLASS}>
               {state.pluginErrors[errorKey]}
             </span>
           </Notice>
@@ -413,214 +409,135 @@ function MarketplaceSourceDetailBody({
         className="flex flex-col gap-6 outline-none"
         data-testid="marketplace-source-detail"
       >
-        {discovery ? (
-          <CapabilityDetailLayout
-            dataTestId="marketplace-source-detail-layout"
-            logo={<MarketplaceSourceLogo source={source} size="xl" />}
-            title={<span className={REPLAY_MASK_CLASS}>{source.name}</span>}
-            titleId="plugin-detail-title"
-            typeLabel={<MarketplaceKindLabel />}
-            // The list row's line 2: where the marketplace comes from.
-            publisher={
-              <span className={REPLAY_MASK_CLASS}>{source.sourceLabel}</span>
-            }
-            actions={
-              source.actions.update ? (
-                <DetailActionBar
-                  secondary={
-                    source.actions.update ? (
-                      <Button
-                        size="compact"
-                        variant="secondary"
-                        disabled={operation !== undefined || bulk.running}
-                        onClick={() => void state.update(source.id)}
-                        data-testid="marketplace-source-detail-update"
-                      >
-                        {operation === 'update' ? 'Updating…' : 'Update'}
-                      </Button>
-                    ) : undefined
-                  }
-                />
-              ) : undefined
-            }
-            description={source.description}
-            descriptionReplay="mask"
-            facts={{
-              source: (
-                <DetailFact
-                  label="Source"
-                  testId="marketplace-source-detail-source"
-                >
-                  <span className={REPLAY_MASK_CLASS}>
-                    {sourceUrl ? (
-                      <TextLink
-                        href={sourceUrl}
-                        size="xs"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                      >
-                        {source.sourceLabel}
-                      </TextLink>
-                    ) : (
-                      source.sourceLabel
-                    )}
-                  </span>
-                </DetailFact>
-              ),
-              updated: updated ? (
-                <DetailFact
-                  label="Updated"
-                  testId="marketplace-source-detail-updated"
-                >
-                  {updated}
-                </DetailFact>
-              ) : undefined,
-              entity: (
-                <DetailFact
-                  label="Plugins"
-                  testId="marketplace-source-detail-plugins"
-                >
-                  <span className="inline-flex flex-wrap items-center gap-2">
-                    {marketplaceSourcePluginCountLabel(source.pluginCount)}
-                    <MissingPluginsBadge
-                      count={missingCount}
-                      testId="marketplace-source-detail-missing-count"
-                    />
-                  </span>
-                </DetailFact>
-              ),
-            }}
-            factsFooter={
-              <>
-                {source.status.state === 'invalid' && (
-                  // New Customize: an invalid marketplace is said under the
-                  // facts; Update stays in the action bar.
-                  <span className="inline-flex flex-wrap items-center gap-1.5 text-s">
-                    <span className={REPLAY_BLOCK_CLASS}>
-                      <DetailFactError
-                        error={
-                          source.status.note
-                            ? `This marketplace could not be loaded: ${source.status.note}`
-                            : 'This marketplace could not be loaded'
-                        }
-                        testId="marketplace-source-invalid"
-                      />
-                    </span>
-                    <span aria-hidden>·</span>
+        <CapabilityDetailLayout
+          dataTestId="marketplace-source-detail-layout"
+          logo={<MarketplaceSourceLogo source={source} size="xl" />}
+          title={<span className={REPLAY_MASK_CLASS}>{source.name}</span>}
+          titleId="plugin-detail-title"
+          typeLabel={<MarketplaceKindLabel />}
+          // The list row's line 2: where the marketplace comes from.
+          publisher={
+            <span className={REPLAY_MASK_CLASS}>{source.sourceLabel}</span>
+          }
+          actions={
+            source.actions.update ? (
+              <DetailActionBar
+                secondary={
+                  source.actions.update ? (
                     <Button
-                      variant="link"
-                      disabled={state.refreshing}
-                      onClick={() => void state.refresh()}
+                      size="compact"
+                      variant="secondary"
+                      disabled={operation !== undefined || bulk.running}
+                      onClick={() => void state.update(source.id)}
+                      data-testid="marketplace-source-detail-update"
                     >
-                      Refresh status
+                      {operation === 'update' ? 'Updating…' : 'Update'}
                     </Button>
-                  </span>
-                )}
-                {(state.sourceErrors[source.id] ||
-                  state.sourceWarnings[source.id]) && (
-                  // New Customize: a failed read or a warning is said under
-                  // the facts with its retry, not in a banner.
-                  <span className="inline-flex flex-wrap items-center gap-1.5 text-s">
-                    <span className={REPLAY_MASK_CLASS}>
-                      <DetailFactError
-                        error={
-                          state.sourceErrors[source.id] ||
-                          state.sourceWarnings[source.id] ||
-                          ''
-                        }
-                        tone={
-                          state.sourceErrors[source.id] ? 'failed' : 'attention'
-                        }
-                        testId="marketplace-source-detail-status-error"
-                      />
-                    </span>
-                    <span aria-hidden>·</span>
-                    <Button variant="link" onClick={() => void state.reload()}>
-                      Refresh status
-                    </Button>
-                  </span>
-                )}
-              </>
-            }
-          />
-        ) : (
-          <>
-            <MarketplaceEntityHeader
-              privateName
-              name={source.name}
-              meta={
-                <>
-                  <span className={REPLAY_MASK_CLASS}>
-                    {sourceUrl ? (
-                      <TextLink
-                        href={sourceUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        variant="inherited-hover"
-                      >
-                        {source.sourceLabel}
-                      </TextLink>
-                    ) : (
-                      source.sourceLabel
-                    )}
-                  </span>
-                  {' · '}
-                  {marketplaceSourcePluginCountLabel(source.pluginCount)}
-                </>
-              }
-            >
-              {source.description && (
-                <p className={`pt-2 text-s fg-secondary ${REPLAY_MASK_CLASS}`}>
-                  {source.description}
-                </p>
-              )}
-              <div className="pt-3 flex flex-wrap items-center gap-2">
-                <MissingPluginsBadge
-                  count={missingCount}
-                  testId="marketplace-source-detail-missing-count"
-                />
-                {source.actions.update && (
-                  <Button
-                    size="compact"
-                    variant="secondary"
-                    disabled={operation !== undefined || bulk.running}
-                    onClick={() => void state.update(source.id)}
-                  >
-                    {operation === 'update' ? 'Updating…' : 'Update'}
-                  </Button>
-                )}
-              </div>
-            </MarketplaceEntityHeader>
-
-            <MarketplaceSourceInvalidBanner source={source} state={state} />
-            {state.sourceErrors[source.id] ? (
-              <ErrorBanner
-                errorSource="marketplace-source-detail-body"
-                errorRecordingDisabled={state.recordedErrors.has(
-                  state.sourceErrors[source.id],
-                )}
-                className=""
-                error={state.sourceErrors[source.id]}
-                blockMessageFromReplay
-                onRetry={() => void state.reload()}
-                retryLabel="Refresh status"
-              />
-            ) : state.sourceWarnings[source.id] ? (
-              <Notice
-                intent="attention"
-                actions={
-                  <NoticeButton onClick={() => void state.reload()}>
-                    Refresh status
-                  </NoticeButton>
+                  ) : undefined
                 }
+              />
+            ) : undefined
+          }
+          description={source.description}
+          descriptionReplay="mask"
+          facts={{
+            source: (
+              <DetailFact
+                label="Source"
+                testId="marketplace-source-detail-source"
               >
                 <span className={REPLAY_MASK_CLASS}>
-                  {state.sourceWarnings[source.id]}
+                  {sourceUrl ? (
+                    <TextLink
+                      href={sourceUrl}
+                      size="xs"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      {source.sourceLabel}
+                    </TextLink>
+                  ) : (
+                    source.sourceLabel
+                  )}
                 </span>
-              </Notice>
-            ) : null}
-          </>
-        )}
+              </DetailFact>
+            ),
+            updated: updated ? (
+              <DetailFact
+                label="Updated"
+                testId="marketplace-source-detail-updated"
+              >
+                {updated}
+              </DetailFact>
+            ) : undefined,
+            entity: (
+              <DetailFact
+                label="Plugins"
+                testId="marketplace-source-detail-plugins"
+              >
+                <span className="inline-flex flex-wrap items-center gap-2">
+                  {marketplaceSourcePluginCountLabel(source.pluginCount)}
+                  <MissingPluginsBadge
+                    count={missingCount}
+                    testId="marketplace-source-detail-missing-count"
+                  />
+                </span>
+              </DetailFact>
+            ),
+          }}
+          factsFooter={
+            <>
+              {source.status.state === 'invalid' && (
+                // New Customize: an invalid marketplace is said under the
+                // facts; Update stays in the action bar.
+                <span className="inline-flex flex-wrap items-center gap-1.5 text-s">
+                  <span className={REPLAY_BLOCK_CLASS}>
+                    <DetailFactError
+                      error={
+                        source.status.note
+                          ? `This marketplace could not be loaded: ${source.status.note}`
+                          : 'This marketplace could not be loaded'
+                      }
+                      testId="marketplace-source-invalid"
+                    />
+                  </span>
+                  <span aria-hidden>·</span>
+                  <Button
+                    variant="link"
+                    disabled={state.refreshing}
+                    onClick={() => void state.refresh()}
+                  >
+                    Refresh status
+                  </Button>
+                </span>
+              )}
+              {(state.sourceErrors[source.id] ||
+                state.sourceWarnings[source.id]) && (
+                // New Customize: a failed read or a warning is said under
+                // the facts with its retry, not in a banner.
+                <span className="inline-flex flex-wrap items-center gap-1.5 text-s">
+                  {/* Raw read or command output: DetailFactError blocks it
+                      from replay. */}
+                  <DetailFactError
+                    error={
+                      state.sourceErrors[source.id] ||
+                      state.sourceWarnings[source.id] ||
+                      ''
+                    }
+                    tone={
+                      state.sourceErrors[source.id] ? 'failed' : 'attention'
+                    }
+                    testId="marketplace-source-detail-status-error"
+                  />
+                  <span aria-hidden>·</span>
+                  <Button variant="link" onClick={() => void state.reload()}>
+                    Refresh status
+                  </Button>
+                </span>
+              )}
+            </>
+          }
+        />
 
         <div className="flex flex-wrap items-center gap-2">
           <SearchField
@@ -723,8 +640,8 @@ function MarketplaceSourceDetailBody({
             )}
           </div>
         )}
-        {/* New Customize: Related last, after the plugins it lists. */}
-        {discovery && onOpenSource && (
+        {/* Related last, after the plugins it lists. */}
+        {onOpenSource && (
           <MarketplaceSourceRelated
             source={source}
             sources={state.sources ?? []}

@@ -2,7 +2,23 @@
 
 import { FormField, SettingsSelect } from '@canopy/ui-shared/components';
 import { type JSX } from 'react';
-import { USAGE_RANGE_OPTIONS } from './useMemberUsage';
+import type { TelemetryTimeGranularity } from '@canopy/protocol/telemetry';
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+export interface UsageRangeOption {
+  ms: number;
+  label: string;
+  granularity: TelemetryTimeGranularity;
+}
+
+export const USAGE_RANGE_OPTIONS: ReadonlyArray<UsageRangeOption> = [
+  { ms: 7 * MS_PER_DAY, label: 'Last 7 days', granularity: 'day' },
+  { ms: 30 * MS_PER_DAY, label: 'Last 30 days', granularity: 'day' },
+  { ms: 90 * MS_PER_DAY, label: 'Last 90 days', granularity: 'week' },
+];
+
+export const DEFAULT_USAGE_RANGE_MS = 30 * MS_PER_DAY;
 
 interface UsageRangeSelectProps {
   rangeMs: number;

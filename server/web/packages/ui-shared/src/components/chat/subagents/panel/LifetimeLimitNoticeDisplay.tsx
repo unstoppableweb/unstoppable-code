@@ -17,10 +17,10 @@ export type LifetimeLimitNoticeDisplayProps =
 export const LIFETIME_LIMIT_NOTICE_COPY = {
   fullTitle: 'Lifetime limit reached',
   fullMessage:
-    "Extend this worktree's lifetime limit to start new managed delegates. Refused starts aren't retried.",
-  readOnlyMessage: "New managed delegates can't start in this worktree.",
+    "Extend this worktree's lifetime limit to start new helper agents. Refused starts aren't retried.",
+  readOnlyMessage: "New helper agents can't start in this worktree.",
   atCapMessage:
-    "This worktree has reached this build's maximum lifetime limit for managed delegates.",
+    "This worktree has reached this build's maximum lifetime limit for helper agents.",
   unavailableTitle: 'Lifetime limit unavailable',
   unavailableMessage: "Couldn't read this worktree's lifetime limit.",
   gatedTitle: 'Lifetime limit not shown here',

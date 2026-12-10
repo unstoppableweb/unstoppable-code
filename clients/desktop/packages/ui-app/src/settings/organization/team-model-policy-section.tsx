@@ -5,7 +5,6 @@ import { Stack } from '@canopy/ui-shared/primitives/Stack';
 import {
   SETTINGS_CARD_CLASS,
   SETTINGS_CARD_GROUP_CLASS,
-  SETTINGS_CARD_SUBTITLE_CLASS,
   SETTINGS_CARD_ROW_CLASS,
 } from '@canopy/ui-shared/components/settings/SettingsCard';
 import { useEffect, useMemo, useRef, useState, type JSX } from 'react';
@@ -13,11 +12,9 @@ import {
   Button,
   DelayedLoadingPlaceholder,
   ErrorBanner,
-  Skeleton,
   SettingsRowsRow,
   ToggleSwitch,
   EmptyStateRow,
-  Heading,
 } from '@canopy/ui-shared/components';
 import type {
   OrganizationConfigDetail,
@@ -35,6 +32,14 @@ import {
 } from './team-api';
 import type { SettingsFailure } from '../errors';
 import { Badge } from '@canopy/ui-shared/primitives/Badge';
+import {
+  MODEL_POLICY_ENFORCE_DESCRIPTION,
+  MODEL_POLICY_ENFORCE_LABEL,
+  MODEL_POLICY_SUBTITLE,
+  MODEL_POLICY_TITLE,
+  ModelPolicySkeleton,
+} from './team-model-policy-skeleton';
+import { SettingsCardHeader } from './settings-card-header';
 
 const MODEL_POLICY_ERROR_SCOPE = 'settings.organization.model-policy';
 
@@ -330,17 +335,11 @@ function ModelPolicyCard({ detail }: TeamModelPolicySectionProps): JSX.Element {
       className={SETTINGS_CARD_CLASS}
       data-testid="team-model-policy-section"
     >
-      <div className="flex min-w-0 flex-col gap-1">
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <Heading level={2} variant="section">
-              Model access
-            </Heading>
-            <p className={SETTINGS_CARD_SUBTITLE_CLASS}>
-              Choose which AI models your members may use.
-            </p>
-          </div>
-          {showList && pendingReviewIds.length > 0 ? (
+      <SettingsCardHeader
+        title={MODEL_POLICY_TITLE}
+        subtitle={MODEL_POLICY_SUBTITLE}
+        trailing={
+          showList && pendingReviewIds.length > 0 ? (
             <Badge
               tone="warning"
               className="shrink-0"
@@ -348,9 +347,9 @@ function ModelPolicyCard({ detail }: TeamModelPolicySectionProps): JSX.Element {
             >
               {pendingReviewIds.length} new
             </Badge>
-          ) : null}
-        </div>
-      </div>
+          ) : null
+        }
+      />
       <div className={`${SETTINGS_CARD_GROUP_CLASS} flex flex-col gap-4`}>
         <Stack gap="item" className="empty:hidden">
           <ErrorBanner
@@ -378,11 +377,11 @@ function ModelPolicyCard({ detail }: TeamModelPolicySectionProps): JSX.Element {
             <Stack gap="item">
               <div>
                 <SettingsRowsRow
-                  label="Enforce member model access policy"
-                  description="Members can only use the models you choose from an enabled policy."
+                  label={MODEL_POLICY_ENFORCE_LABEL}
+                  description={MODEL_POLICY_ENFORCE_DESCRIPTION}
                   control={
                     <ToggleSwitch
-                      label="Enforce member model access policy"
+                      label={MODEL_POLICY_ENFORCE_LABEL}
                       checked={enforcing}
                       disabled={saving}
                       dataTestId="enforce-member-model-policy-checkbox"
@@ -513,54 +512,6 @@ function ModelPolicyCard({ detail }: TeamModelPolicySectionProps): JSX.Element {
         </div>
       </div>
     </section>
-  );
-}
-
-const noop = (): void => undefined;
-
-/** Sample models for the loading state: plain, of the loaded shape. */
-const SAMPLE_POLICY_MODELS: readonly OrgModelCatalogEntry[] = [
-  { id: 'sample-model-1', label: 'Sample model' },
-  { id: 'sample-model-2', label: 'Another model' },
-];
-
-/**
- * The card body while the policy loads: its enforcement switch and model rows
- * with sample models inside `Skeleton`, so skullet measures them into bars in
- * place.
- */
-function ModelPolicySkeleton(): JSX.Element {
-  return (
-    <Skeleton
-      loading
-      label="Loading model policy"
-      testId="settings-skeleton-form"
-      className="w-full"
-    >
-      <SettingsRowsRow
-        label="Enforce member model access policy"
-        description="Members can only use the models you choose."
-        control={
-          <ToggleSwitch
-            label="Enforce member model access policy"
-            checked={false}
-            onChange={noop}
-          />
-        }
-      />
-      <ul className="flex flex-col">
-        {SAMPLE_POLICY_MODELS.map((model) => (
-          <ModelPolicyRow
-            key={model.id}
-            model={model}
-            allowed
-            pendingReview={false}
-            busy={false}
-            onChange={noop}
-          />
-        ))}
-      </ul>
-    </Skeleton>
   );
 }
 

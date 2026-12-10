@@ -101,6 +101,10 @@ export async function buildMarketplaceShareSeo(
       title = detail.data.template.name;
       description = detail.data.template.description;
       break;
+    case 'bot':
+      title = detail.data.bot.name;
+      description = detail.data.bot.description ?? undefined;
+      break;
   }
   const origin =
     kind === 'blueprint' ? new URL(appCanonicalOrigin()) : context.origin;
@@ -123,8 +127,10 @@ export async function buildMarketplaceShareSeo(
           ? { images: [new URL(logoUrl, appCanonicalOrigin()).href] }
           : {}),
         url,
-        index: true,
-        follow: true,
+        // A Bot's "Anyone with the link" share is handed out, not published:
+        // keep its link preview but out of search (CAN-9526).
+        index: kind !== 'bot',
+        follow: kind !== 'bot',
       }),
       alternates: { canonical: url.href },
     },

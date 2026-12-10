@@ -37,6 +37,8 @@ export interface ArchivePayloadCopyEntry {
   contentsOnly?: boolean;
   /** Immediate child names omitted when contentsOnly is true. */
   excludeNames?: readonly string[];
+  /** Add missing files only; never overwrite one the destination has. */
+  keepExisting?: boolean;
 }
 
 export interface ArchiveGitCaptureRepositoryInput {
@@ -422,6 +424,8 @@ function validPayloadEntry(value: unknown): boolean {
     (value.missingSource === 'ignore' || value.missingSource === 'error') &&
     (value.contentsOnly === undefined ||
       typeof value.contentsOnly === 'boolean') &&
+    (value.keepExisting === undefined ||
+      typeof value.keepExisting === 'boolean') &&
     (value.excludeNames === undefined ||
       (Array.isArray(value.excludeNames) &&
         value.excludeNames.every(

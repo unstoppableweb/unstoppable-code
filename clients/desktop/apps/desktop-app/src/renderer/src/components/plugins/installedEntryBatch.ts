@@ -1,5 +1,4 @@
 import {
-  findInstalledItem,
   installedEntryStatusState,
   installedItemTargetKey,
   marketplaceDisplayName,
@@ -15,6 +14,7 @@ import {
   type InstalledItemTarget,
   type InstalledItemUninstallTarget,
 } from '@canopy/protocol/installed-items';
+import { UNINSTALL_REMOVES_COMPANIONS } from '@canopy/protocol/plugins';
 import type { UnifiedEntryRef } from '@canopy/protocol/unified-entry';
 
 /**
@@ -80,8 +80,9 @@ function takesStatus(member: InstalledBatchMember): boolean {
 }
 
 /**
- * The installed copies the item's one Add brought along (`addedWithItem`):
- * the same plugin, so they share the primary's status and removal. The detail
+ * The installed copies the item's uninstall takes with it (`addedWithItem`:
+ * its saved links name them and no other item's do, main's rule): the same
+ * plugin, so they share the primary's status and removal. The detail
  * snapshot decides, not the catalog: the plugins page and this section load
  * separate snapshots, so a copy installed after the catalog was built still
  * reads `available` there. A copy joins when the snapshot has a ready entry
@@ -91,16 +92,18 @@ function takesStatus(member: InstalledBatchMember): boolean {
  * with no install). A copy the snapshot has no ready entry for (not in the
  * list, still loading, failed) has no member to build: the catalog state would
  * only say it might be installed, and a batch member needs a snapshot entry
- * to send a status or an uninstall target, so it is left out, as is any other
- * kind of item. A copy with no status of its own, or a pending cleanup, stays
- * in: an uninstall retry must reach it (`batchStatusTargets` skips it).
+ * to send a status, so it is left out, as is any other kind of item. A copy
+ * with a pending cleanup stays in the confirmation's list
+ * (`batchStatusTargets` skips it).
  *
- * Membership follows `addedWithItem` by design: the acceptance rule for this
- * feature is that one Status and Uninstall cover every installed
- * `alsoAvailableFrom` copy with it, the same plugin the item's one Add
- * installs. The uninstall confirmation names every copy that will be removed
- * (Plugin | Harness | Marketplace) before anything is, and main still applies
- * its own per-target checks on each uninstall.
+ * Membership follows `addedWithItem` by design: one Status covers every
+ * installed copy the item's Add linked to it. The uninstall sends only the
+ * item's own target. With `UNINSTALL_REMOVES_COMPANIONS` on (CAN-9832),
+ * main removes the copies in its queued slot, keeping any copy another item
+ * still links or the user has since added on their own, and the
+ * confirmation names each of them (Plugin | Harness | Marketplace), so this
+ * list and main's removal follow one rule (`companionKeysLinkedElsewhere`).
+ * Off, the copies stay installed and the confirmation lists none.
  */
 export function collectCopyMembers(
   ref: UnifiedEntryRef,
@@ -116,25 +119,6 @@ export function collectCopyMembers(
     if (!isReady(state)) return [];
     const member = { copy, state };
     return hasOwnInstall(member) || hasPendingUninstall(member) ? [member] : [];
-  });
-}
-
-/**
- * The copies an uninstall left behind, read again from the current snapshot:
- * a copy stays in the batch until its cleanup is gone, even once its catalog
- * listing has dropped out of `alsoAvailableFrom`. A copy no longer in the
- * snapshot is done and drops out.
- */
-export function carriedCopyMembers(
-  carried: readonly InstalledBatchMember[],
-  snapshot: InstalledItemSnapshotState,
-): InstalledBatchMember[] {
-  if (snapshot.kind !== 'ready') return [];
-  return carried.flatMap((member) => {
-    const item = findInstalledItem(snapshot.snapshot, member.state.item.target);
-    return item
-      ? [{ ...member, state: { ...member.state, item, configurations: [] } }]
-      : [];
   });
 }
 
@@ -182,19 +166,17 @@ export function batchStatusTargets(
   ];
 }
 
-/** A batch member whose uninstall the batch really sends. */
+/** A batch member an uninstall removes. */
 interface RemovableMember {
   readonly member: InstalledBatchMember;
   readonly uninstallTarget: InstalledItemUninstallTarget;
 }
 
 /**
- * The members an uninstall reaches: removable, or with an uninstall still
- * waiting for cleanup, and with an uninstall target, once each. A pending copy
- * is kept even when the snapshot reports it not removable: dropping it would
- * report the batch done with its saved uninstall left behind, so main decides
- * (and its error shows). The one source for both what is sent and what the
- * confirmation lists.
+ * The members an uninstall removes, for the confirmation: removable, or with
+ * an uninstall still waiting for cleanup, and with an uninstall target, once
+ * each. A pending copy is listed even when the snapshot reports it not
+ * removable, since main's removal still reaches it.
  */
 function removableMembers(
   batch: readonly InstalledBatchMember[],
@@ -209,51 +191,6 @@ function removableMembers(
     seen.add(key);
     return [{ member, uninstallTarget }];
   });
-}
-
-/** The copies (never the primary) that one sent uninstall target removes. */
-export function batchCopiesFor(
-  batch: readonly InstalledBatchMember[],
-  target: InstalledItemUninstallTarget,
-): InstalledBatchMember[] {
-  const key = JSON.stringify(target);
-  return removableMembers(batch).flatMap(({ member, uninstallTarget }) =>
-    member.copy && JSON.stringify(uninstallTarget) === key ? [member] : [],
-  );
-}
-
-/** The row's own uninstall first, then every other removable copy's. */
-export function batchUninstallTargets(
-  batch: readonly InstalledBatchMember[],
-  target: InstalledItemUninstallTarget,
-): InstalledItemUninstallTarget[] {
-  const own = JSON.stringify(target);
-  return [
-    target,
-    ...removableMembers(batch)
-      .map(({ uninstallTarget }) => uninstallTarget)
-      .filter((other) => JSON.stringify(other) !== own),
-  ];
-}
-
-/**
- * Uninstalls the other copies first and the primary (the first target) last,
- * and only if every copy went. The primary is the row's own item: while it
- * stays installed the confirmation stays open, so a failed copy's first error
- * shows and a retry collects what is left. Without one, the row would turn
- * read-only under a pending confirmation and swallow the error.
- */
-export async function uninstallBatch(
-  targets: readonly InstalledItemUninstallTarget[],
-  uninstall: (
-    target: InstalledItemUninstallTarget,
-  ) => Promise<InstalledItemMutationOutcome>,
-): Promise<InstalledItemMutationOutcome> {
-  const [primary, ...copies] = targets;
-  if (primary === undefined) return { ok: true, notices: [] };
-  const outcomes = await Promise.all(copies.map((copy) => uninstall(copy)));
-  const failed = outcomes.find((outcome) => !outcome.ok);
-  return failed ?? uninstall(primary);
 }
 
 /**
@@ -303,7 +240,9 @@ function installedHarnessLabel(source: HarnessSource): string | undefined {
  * What one Uninstall removes, for the confirmation: each copy the batch
  * uninstalls, with its harness and marketplace. Fewer than two has nothing
  * to list. A copy's harness comes from its own install data, else its
- * official marketplace's provider.
+ * official marketplace's provider. With `UNINSTALL_REMOVES_COMPANIONS` off
+ * (CAN-9812, until CAN-9832) main removes only the item, so the
+ * confirmation lists no copy: it names only what is actually removed.
  */
 export function batchRemovalScope(
   batch: readonly InstalledBatchMember[],
@@ -314,6 +253,7 @@ export function batchRemovalScope(
   },
   sourceName: string | undefined,
 ): InstalledItemRemovalScopeRow[] {
+  if (!UNINSTALL_REMOVES_COMPANIONS) return [];
   const removable = removableMembers(batch);
   if (removable.length < 2) return [];
   return removable.map(({ member: { copy, state } }) => {

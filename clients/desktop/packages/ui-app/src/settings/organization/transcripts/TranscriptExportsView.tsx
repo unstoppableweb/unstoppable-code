@@ -48,6 +48,10 @@ import {
   formatTranscriptRange,
   memberName,
 } from './transcripts-format';
+import {
+  TRANSCRIPT_EXPORT_COLUMN_HEADS,
+  TranscriptExportsTail,
+} from './transcripts-views-parts';
 import { useLoadMoreSentinel, usePagedList } from './use-paged-list';
 import { usePollWhileVisible } from './use-poll-while-visible';
 
@@ -397,32 +401,23 @@ export function TranscriptExportsView({
   const columns = useMemo(
     (): ReadonlyArray<DataTableColumn<OrgTranscriptExport>> => [
       {
-        key: 'export',
-        header: 'Export',
-        overflow: 'wrap',
+        ...TRANSCRIPT_EXPORT_COLUMN_HEADS.export,
         render: (item) => (
           <ExportCell item={item} blockClassName={blockClassName} />
         ),
       },
       {
-        key: 'requested',
-        header: 'Requested',
-        showFrom: 'sm',
+        ...TRANSCRIPT_EXPORT_COLUMN_HEADS.requested,
         render: (item) => (
           <RequestedCell item={item} blockClassName={blockClassName} />
         ),
       },
       {
-        key: 'status',
-        header: 'Status',
-        overflow: 'wrap',
+        ...TRANSCRIPT_EXPORT_COLUMN_HEADS.status,
         render: (item) => <ExportStatus item={item} />,
       },
       {
-        key: 'actions',
-        header: 'Actions',
-        headerHidden: true,
-        align: 'right',
+        ...TRANSCRIPT_EXPORT_COLUMN_HEADS.actions,
         render: (item) => (
           <ExportRowActions
             item={item}
@@ -483,11 +478,7 @@ export function TranscriptExportsView({
           onRetry={retry}
         />
       ) : null}
-      <div ref={sentinel} aria-hidden="true" />
-      <p className="text-xs text-pretty fg-secondary">
-        Any owner can download a Ready export. Only one export can run at a time
-        per organization, so Export is off while one is preparing.
-      </p>
+      <TranscriptExportsTail sentinelRef={sentinel} />
       {deleting === null ? null : (
         <DeleteExportDialog
           busy={deleteBusy}

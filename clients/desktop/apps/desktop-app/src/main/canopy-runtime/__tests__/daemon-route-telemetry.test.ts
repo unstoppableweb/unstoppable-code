@@ -2079,7 +2079,6 @@ describe('one route decision is recorded exactly once (CAN-5093)', () => {
 // modules in beforeAll with their own module mocks.
 import type * as CatalogClientModule from '@canopy/core-client';
 import type * as CatalogConnectionModule from '../electron-daemon-connection';
-import type * as CatalogCustomizeModule from '../../lib/customize-discovery-enabled';
 import type * as CatalogDaemonModule from '../../../../../core-daemon/src/catalog-source-list';
 import type * as CatalogE2eGateModule from '../../lib/e2e-gate';
 import type * as CatalogFsModule from 'node:fs';
@@ -2507,7 +2506,6 @@ describe('catalog source list parity with Electron main (CAN-9057)', () => {
 
   let logging: typeof CatalogLoggingModule;
   let e2eGate: typeof CatalogE2eGateModule;
-  let customize: typeof CatalogCustomizeModule;
   let preferencesStore: typeof CatalogPreferencesModule;
   const spies: jest.SpyInstance[] = [];
   let pluginService: typeof CatalogPluginServiceModule;
@@ -2562,7 +2560,6 @@ describe('catalog source list parity with Electron main (CAN-9057)', () => {
     await jest.isolateModulesAsync(async () => {
       logging = await import('../../lib/main-process-logging');
       e2eGate = await import('../../lib/e2e-gate');
-      customize = await import('../../lib/customize-discovery-enabled');
       preferencesStore = await import('../../lib/preferences-store');
       pluginService = await import('../../plugins/plugin-service');
       ({ createCoreCatalogSourceListQuery } =
@@ -2595,9 +2592,6 @@ describe('catalog source list parity with Electron main (CAN-9057)', () => {
         .spyOn(logging, 'logMainProcessWarn')
         .mockImplementation((): void => undefined),
       jest.spyOn(e2eGate, 'isE2eBuild').mockReturnValue(true),
-      jest
-        .spyOn(customize, 'isCustomizeDiscoveryEnabledInMain')
-        .mockResolvedValue(false),
       jest
         .spyOn(preferencesStore, 'readPreferencesFile')
         .mockResolvedValue({ ...DEFAULT_PREFERENCES }),
@@ -3028,5 +3022,312 @@ describe('daemon terminal closes revoke window grants (CAN-9030)', () => {
       jest.dontMock('../electron-daemon-health');
       jest.dontMock('@canopy/core-runtime/node/terminal');
     }
+  });
+});
+
+import type * as CaptureElectronMainModule from '@canopy/desktop-instrumentation/electron/main';
+
+// CAN-9488: restored from ba690578057^1 (packages/desktop-instrumentation/src/__tests__/electron-main-capture-golden.test.ts).
+describe('Electron-main PostHog capture (CAN-4179)', () => {
+  type Main = typeof CaptureElectronMainModule;
+
+  interface Capture {
+    distinctId: string;
+    event: string;
+    properties?: Record<string, unknown>;
+  }
+
+  const mockCapture = jest.fn<void, [Capture]>();
+  const mockCaptureException = jest.fn<
+    void,
+    [unknown, string | undefined, Record<string, unknown>, string?]
+  >();
+  const mockFlush = jest.fn<Promise<void>, []>();
+  const mockShutdown = jest.fn<Promise<void>, [number]>();
+  const mockConstructor = jest.fn<object, [string, Record<string, unknown>]>(
+    () => ({
+      capture: mockCapture,
+      captureException: mockCaptureException,
+      flush: mockFlush,
+      shutdown: mockShutdown,
+      on: jest.fn(),
+    }),
+  );
+  jest.mock('posthog-node', () => ({ PostHog: mockConstructor }), {
+    virtual: true,
+  });
+
+  interface Recorded {
+    readonly options: Record<string, unknown> | undefined;
+    readonly captures: Capture[];
+    readonly exceptions: {
+      error: unknown;
+      properties?: Record<string, unknown>;
+    }[];
+    readonly flushes: number;
+    readonly shutdowns: number;
+  }
+
+  const recorded: Recorded = {
+    get options() {
+      return mockConstructor.mock.calls.at(-1)?.[1];
+    },
+    get captures() {
+      return mockCapture.mock.calls.map(([message]) => message);
+    },
+    get exceptions() {
+      return mockCaptureException.mock.calls.map(([error, , properties]) => ({
+        error,
+        properties,
+      }));
+    },
+    get flushes() {
+      return mockFlush.mock.calls.length;
+    },
+    get shutdowns() {
+      return mockShutdown.mock.calls.length;
+    },
+  };
+
+  const ANON = '11111111-2222-4333-8444-555555555555';
+  const EPOCH_KEY = '__canopy_operation_epoch';
+  const SENTINELS = [
+    '/Users/sentinel-user/secret-project',
+    'sentinel.person@example.com',
+    'sk-sentinel0123456789abcdef0123456789',
+    'Sentinel prompt: summarise my private notes',
+    'https://example.com/callback?code=sentinel-code',
+  ];
+  const ALL_ON = { events: true, errors: true, launchEvents: true };
+  const ALL_OFF = { events: false, errors: false, launchEvents: false };
+
+  let current: Main | undefined;
+
+  beforeEach(() => {
+    jest.resetModules();
+    for (const mock of [mockConstructor, mockCapture, mockCaptureException])
+      mock.mockClear();
+    mockFlush.mockReset().mockResolvedValue(undefined);
+    mockShutdown.mockReset().mockResolvedValue(undefined);
+    Object.assign(globalThis, {
+      __CANOPY_MAIN_BYTECODE_CHUNK_ID__: undefined,
+      __CANOPY_MAIN_FALLBACK_CHUNK_ID__: undefined,
+      __CANOPY_POSTHOG_ENABLED__: true,
+      __CANOPY_POSTHOG_PROJECT_KEY__: 'phc_sentinel_project',
+      __CANOPY_POSTHOG_HOST__: 'http://127.0.0.1:18763',
+      __CANOPY_APP_VERSION__: '1.2.3',
+      __CANOPY_BRAND_ID__: 'canopy',
+      __CANOPY_RELEASE_FLAVOR__: 'rc',
+    });
+  });
+
+  afterEach(() => {
+    current?.disposeMainAppErrorHandler();
+    current = undefined;
+    jest.restoreAllMocks();
+    Object.assign(globalThis, {
+      __CANOPY_POSTHOG_ENABLED__: false,
+      __CANOPY_POSTHOG_PROJECT_KEY__: '',
+      __CANOPY_POSTHOG_HOST__: 'https://us.i.posthog.com',
+      __CANOPY_APP_VERSION__: undefined,
+      __CANOPY_BRAND_ID__: undefined,
+      __CANOPY_RELEASE_FLAVOR__: undefined,
+    });
+  });
+
+  // Not async: requireActual is synchronous, and the restored rows still `await load()`.
+  function load(): Promise<{ main: Main; recorded: Recorded }> {
+    current = jest.requireActual<Main>(
+      '@canopy/desktop-instrumentation/electron/main',
+    );
+    return Promise.resolve({ main: current, recorded });
+  }
+
+  function productOperation(main: Main): void {
+    main.startDesktopOperation('canopy.git_commit');
+    main.succeedDesktopOperation('canopy.git_commit');
+  }
+
+  function events(recorded: Recorded): string[] {
+    return recorded.captures.map((capture) => capture.event);
+  }
+
+  function accountSource(domain: string | null): {
+    getSnapshot(): Promise<string | null>;
+    onSnapshotChanged(listener: (domain: string | null) => void): () => void;
+  } {
+    return {
+      getSnapshot: () => Promise.resolve(domain),
+      onSnapshotChanged: () => () => undefined,
+    };
+  }
+
+  it('refuses an anonymous id that is not a v4 UUID and starts no client', async () => {
+    const { main, recorded } = await load();
+    const result = await main.initializePostHogMain(() =>
+      Promise.resolve('not-a-uuid'),
+    );
+    expect(result).toMatchObject({
+      enabled: false,
+      reason: 'anonymous_id_unavailable',
+    });
+    expect(recorded.options).toBeUndefined();
+  });
+
+  it('builds the SDK client with the pinned batching and no exception autocapture', async () => {
+    const { main, recorded } = await load();
+    await main.initializePostHogMain(() => Promise.resolve(ANON));
+    expect(recorded.options).toMatchObject({
+      flushAt: 20,
+      flushInterval: 5_000,
+      requestTimeout: 5_000,
+      disableCompression: true,
+      enableExceptionAutocapture: false,
+      isServer: false,
+    });
+  });
+
+  it('captures with the anonymous id as distinctId and never identifies the person', async () => {
+    const { main, recorded } = await load();
+    await main.initializePostHogMain(() => Promise.resolve(ANON));
+    main.setDesktopPostHogCapturePolicy(ALL_ON);
+    main.captureDesktopPostHogEvent('desktop:sentinel_event');
+    const captured = recorded.captures.find(
+      (c) => c.event === 'desktop:sentinel_event',
+    );
+    expect(captured?.distinctId).toBe(ANON);
+    expect(captured?.properties).toMatchObject({
+      distinct_id: ANON,
+      $is_identified: false,
+    });
+  });
+
+  it('carries no path, email, token or prompt sentinel from the context into any SDK call', async () => {
+    const { main, recorded } = await load();
+    await main.initializePostHogMain(() => Promise.resolve(ANON));
+    main.setDesktopPostHogCapturePolicy(ALL_ON);
+    const secrets = SENTINELS.slice(0, 4);
+    main.captureDesktopPostHogEvent('desktop:sentinel_event', {
+      path: SENTINELS[0],
+      email: SENTINELS[1],
+      token: SENTINELS[2],
+      prompt: SENTINELS[3],
+    });
+    main.captureDesktopInstrumentationError(new Error(secrets.join(' ')), {
+      context: { path: SENTINELS[0] },
+    });
+    const sent = JSON.stringify([
+      recorded.captures,
+      recorded.exceptions.map((e) => e.properties),
+    ]);
+    for (const sentinel of secrets) expect(sent).not.toContain(sentinel);
+  });
+
+  it('drops queued product operations when events narrow before init', async () => {
+    const { main, recorded } = await load();
+    main.setDesktopPostHogCapturePolicy(ALL_ON);
+    productOperation(main);
+    main.setDesktopPostHogCapturePolicy({
+      events: false,
+      errors: true,
+      launchEvents: true,
+    });
+    main.setDesktopPostHogCapturePolicy(ALL_ON);
+    await main.initializePostHogMain(() => Promise.resolve(ANON));
+    expect(events(recorded)).not.toContain('git:commit_create');
+  });
+
+  it('captures nothing for product operations while events are off', async () => {
+    const { main, recorded } = await load();
+    await main.initializePostHogMain(() => Promise.resolve(ANON));
+    main.setDesktopPostHogCapturePolicy(ALL_OFF);
+    expect(main.isDesktopPostHogOperationCaptureEnabled()).toBe(false);
+    mockCapture.mockClear();
+    productOperation(main);
+    expect(recorded.captures).toEqual([]);
+  });
+
+  it('drops a batch captured before events narrowed, at delivery, by its epoch', async () => {
+    const { main, recorded } = await load();
+    await main.initializePostHogMain(() => Promise.resolve(ANON));
+    main.setDesktopPostHogCapturePolicy(ALL_ON);
+    productOperation(main);
+    const stale = recorded.captures.find(
+      (c) => c.event === 'git:commit_create',
+    );
+    expect(stale?.properties?.[EPOCH_KEY]).toEqual(expect.any(Number));
+    main.setDesktopPostHogCapturePolicy({
+      events: false,
+      errors: true,
+      launchEvents: true,
+    });
+    main.setDesktopPostHogCapturePolicy(ALL_ON);
+    const network = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response('{}'));
+    const send = recorded.options?.fetch as (
+      url: string,
+      init: RequestInit & { method: 'POST' },
+    ) => Promise<Response>;
+    await send('http://127.0.0.1:18763/batch/', {
+      method: 'POST',
+      body: JSON.stringify({
+        batch: [{ event: stale?.event, properties: stale?.properties }],
+      }),
+    });
+    expect(network).not.toHaveBeenCalled();
+  });
+
+  it('drops errors and clears buffered exceptions while error reports are off', async () => {
+    const { main, recorded } = await load();
+    await main.initializePostHogMain(() => Promise.resolve(ANON));
+    main.captureDesktopInstrumentationError(new Error('buffered'));
+    main.setDesktopPostHogCapturePolicy({
+      events: true,
+      errors: false,
+      launchEvents: true,
+    });
+    main.captureDesktopInstrumentationError(new Error('while-off'));
+    main.setDesktopPostHogCapturePolicy(ALL_ON);
+    expect(recorded.exceptions).toHaveLength(0);
+  });
+
+  it('publishes the account as an email domain only, when events are on', async () => {
+    const { main, recorded } = await load();
+    await main.initializePostHogMain(
+      () => Promise.resolve(ANON),
+      accountSource('Example.COM'),
+    );
+    expect(await main.getDesktopPostHogEmailDomain()).toBe('example.com');
+    expect(events(recorded)).not.toContain('$set');
+    main.setDesktopPostHogCapturePolicy(ALL_ON);
+    const set = recorded.captures.find((c) => c.event === '$set');
+    expect(set?.properties).toMatchObject({
+      email_domain: 'example.com',
+      $set: { email_domain: 'example.com' },
+    });
+    expect(JSON.stringify(recorded.captures)).not.toContain('@');
+  });
+
+  it('strips the query from a URL value in the capture context', async () => {
+    const { main, recorded } = await load();
+    await main.initializePostHogMain(() => Promise.resolve(ANON));
+    main.setDesktopPostHogCapturePolicy(ALL_ON);
+    main.captureDesktopPostHogEvent('desktop:sentinel_event', {
+      callback: SENTINELS[4],
+    });
+    main.captureDesktopInstrumentationError(new Error('url-query'), {
+      context: { callback: SENTINELS[4] },
+    });
+    const captured = recorded.captures.find(
+      (c) => c.event === 'desktop:sentinel_event',
+    );
+    expect(captured?.properties?.callback).toBe('https://example.com/callback');
+    expect(recorded.exceptions.at(-1)?.properties?.callback).toBe(
+      'https://example.com/callback',
+    );
+    expect(
+      JSON.stringify([mockCapture.mock.calls, mockCaptureException.mock.calls]),
+    ).not.toContain('sentinel-code');
   });
 });

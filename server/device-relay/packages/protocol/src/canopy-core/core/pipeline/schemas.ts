@@ -9,6 +9,8 @@ import {
   PIPELINE_DEFINITION_SOURCES,
   PipelineRunOwnerSchema,
 } from '../../pipeline-values';
+import { boundedRecord } from '../../bounded-record';
+import { canopyJsonValueSchemaWithin } from '../../errors';
 import type { ShareRemoteMetadata } from '../../../sharing';
 
 export { PIPELINE_DEFINITION_SOURCES, PipelineRunOwnerSchema };
@@ -51,10 +53,28 @@ export const PipelineDefinitionFormatSchema = z.enum(
   PIPELINE_DEFINITION_FORMATS,
 );
 
-/** A YAML or JSON document as text, or its already parsed object. */
+/** The most top-level keys a parsed document may hold (CAN-9223). */
+export const PIPELINE_DEFINITION_DOCUMENT_MAX_KEYS = 1_000;
+
+const documentJson = canopyJsonValueSchemaWithin(
+  PIPELINE_DEFINITION_DOCUMENT_MAX_LENGTH,
+);
+
+/**
+ * A YAML or JSON document as text, or its already parsed object. Either is
+ * refused past the same length before the handler validates it (CAN-9223).
+ */
 export const PipelineDefinitionDocumentSchema = z.union([
   z.string().max(PIPELINE_DEFINITION_DOCUMENT_MAX_LENGTH),
-  z.record(z.string(), z.unknown()),
+  boundedRecord(
+    z
+      .record(z.string(), z.unknown())
+      .refine(
+        (document) => documentJson.safeParse(document).success,
+        'The document is not JSON-safe or is too long.',
+      ),
+    PIPELINE_DEFINITION_DOCUMENT_MAX_KEYS,
+  ),
 ]);
 
 export const PipelineDefinitionDiagnosticSchema = z.looseObject({
@@ -104,7 +124,10 @@ export const PipelineDefinitionListParamsSchema = z.strictObject({
     .min(1)
     .max(PIPELINE_DEFINITION_LIST_MAX_LIMIT)
     .optional(),
-  sources: z.array(PipelineDefinitionSourceSchema).optional(),
+  sources: z
+    .array(PipelineDefinitionSourceSchema)
+    .max(PIPELINE_DEFINITION_SOURCES.length)
+    .optional(),
   enabled: z.boolean().optional(),
   /**
    * `bounded`: read `project` definitions within the unattended-scan bounds

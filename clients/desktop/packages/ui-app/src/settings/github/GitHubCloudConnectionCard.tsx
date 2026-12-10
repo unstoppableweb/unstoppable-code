@@ -29,11 +29,14 @@ import type {
 import { CodeReviewApprovalsSection } from './code-review-approvals-section';
 import { useIntegrationsSettingsSlots } from './integrations-settings-slots';
 import {
+  GitHubAccountActionsLoading,
+  GitHubAccountStatusLoading,
+} from './github-account-skeleton';
+import {
   ActionButton,
   asksToReconnect,
   CheckAgainAction,
   ConnectAction,
-  ConnectionLoadingView,
   describeStatus,
   ErrorView,
   isBlockedOnGitHub,
@@ -396,6 +399,8 @@ function GitHubCloudRows({
   ) : null;
   const appRow =
     connection !== null && showsAppRow(connection, controller.stale);
+  // The first read: nothing to describe yet, so the row shows samples.
+  const firstRead = connection === null && controller.loading;
 
   return (
     <>
@@ -407,11 +412,14 @@ function GitHubCloudRows({
           </span>
         }
         description={
-          // A polite live region, mounted from the first render so the first
-          // state it describes is announced as a change.
-          <span role="status" data-testid="github-cloud-status">
-            {accountStatus(controller, brand.displayName, login)}
-          </span>
+          <>
+            {/* A polite live region, mounted from the first render so the
+                first state it describes is announced as a change. */}
+            <span role="status" data-testid="github-cloud-status">
+              {accountStatus(controller, brand.displayName, login)}
+            </span>
+            {firstRead ? <GitHubAccountStatusLoading /> : null}
+          </>
         }
         control={
           connection ? (
@@ -421,10 +429,11 @@ function GitHubCloudRows({
               press={press}
               onDisconnect={() => setConfirming(true)}
             />
+          ) : firstRead ? (
+            <GitHubAccountActionsLoading />
           ) : undefined
         }
       >
-        <ConnectionLoadingView controller={controller} />
         <NoticeView controller={controller} press={press} />
         {cardError ? (
           <ErrorView controller={controller} error={cardError} press={press} />

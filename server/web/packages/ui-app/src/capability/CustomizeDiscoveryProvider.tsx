@@ -25,17 +25,15 @@ import {
 import type { UnifiedPluginEntry } from '@canopy/ui-shared/lib';
 
 /**
- * New Customize (CAN-6809, the `customize-discovery` Labs experiment).
+ * Customize's filter state (CAN-6809; graduated from the
+ * `customize-discovery` Labs experiment in CAN-9812).
  *
- * Each host resolves whether it is on its own way (desktop from main's Labs
- * snapshot, Portal from the account's choice on the server) and mounts this
- * provider above every Customize surface. It also holds the filter menu's
- * state, so the filters outlive a tab change (a route change on Portal) and
- * the toolbar and the list read one value. Without a provider New Customize
- * is off, so a host that never wires it keeps today's Customize.
+ * Each host mounts this provider above every Customize surface. It holds the
+ * filter menu's state, so the filters outlive a tab change (a route change on
+ * Portal) and the toolbar and the list read one value, and the Shared with me
+ * toggle and its counter.
  */
 interface CustomizeDiscoveryState {
-  readonly enabled: boolean;
   readonly filters: CustomizeDiscoveryFilters;
   readonly setFilters: Dispatch<SetStateAction<CustomizeDiscoveryFilters>>;
   /** Marketplace source labels the listed entries carry. */
@@ -120,7 +118,6 @@ function mergeShares(
 }
 
 const CustomizeDiscoveryContext = createContext<CustomizeDiscoveryState>({
-  enabled: false,
   filters: DEFAULT_CUSTOMIZE_DISCOVERY_FILTERS,
   setFilters: () => undefined,
   sourceOptions: NO_SOURCES,
@@ -142,11 +139,16 @@ function sameOptions(
 }
 
 export function CustomizeDiscoveryProvider({
-  enabled,
   children,
+  storesSharedSeen = true,
 }: {
-  readonly enabled: boolean;
   readonly children: ReactNode;
+  /**
+   * Whether opening Shared with me saves its seen time in this browser.
+   * The web turns it off for guests, who have no shares, so a guest visit
+   * never moves the marker an account later reads (CAN-9812).
+   */
+  readonly storesSharedSeen?: boolean;
 }): JSX.Element {
   const [filters, setFiltersState] = useState<CustomizeDiscoveryFilters>(
     DEFAULT_CUSTOMIZE_DISCOVERY_FILTERS,
@@ -183,35 +185,34 @@ export function CustomizeDiscoveryProvider({
     undefined,
   );
   useEffect(() => {
-    if (enabled) setSharedSeen(readSharedSeenMarker());
-  }, [enabled]);
+    setSharedSeen(readSharedSeenMarker());
+  }, []);
   // Opening Shared with me clears the count, and shares that arrive while it
   // is open count as seen too.
   useEffect(() => {
-    if (!enabled || !sharedWithMe) return;
+    if (!sharedWithMe) return;
     const marker = customizeSharedWithMeSeenMarker(sharedShares, Date.now());
-    writeSharedSeenMarker(marker);
+    if (storesSharedSeen) writeSharedSeenMarker(marker);
     setSharedSeen(marker);
-  }, [enabled, sharedWithMe, sharedShares]);
+  }, [sharedWithMe, sharedShares, storesSharedSeen]);
   const sharedNewCount =
-    !enabled || sharedSeen === undefined || sharedWithMe
+    sharedSeen === undefined || sharedWithMe
       ? 0
       : customizeSharedWithMeNewCount(sharedShares, sharedSeen);
   const value = useMemo(
     (): CustomizeDiscoveryState => ({
-      enabled,
       filters,
       setFilters,
       sourceOptions,
       setSourceOptions,
-      sharedWithMe: enabled && sharedWithMe,
+      sharedWithMe,
       setSharedWithMe,
       publishShares,
       sharedNewCount,
     }),
     [
-      enabled,
       filters,
+      setFilters,
       sourceOptions,
       setSourceOptions,
       sharedWithMe,
@@ -221,16 +222,18 @@ export function CustomizeDiscoveryProvider({
   );
   return (
     <CustomizeDiscoveryContext.Provider value={value}>
-      <ItemStateMarksProvider enabled={enabled}>
-        {children}
-      </ItemStateMarksProvider>
+      <ItemStateMarksProvider enabled>{children}</ItemStateMarksProvider>
     </CustomizeDiscoveryContext.Provider>
   );
 }
 
-/** The one switch every New Customize change reads. */
+/**
+ * New Customize graduated (CAN-9812): always on, for every host and account.
+ * Kept only until the remaining readers drop their old-Customize branches
+ * (the CAN-9812 follow-up slice); new code must not read it.
+ */
 export function useCustomizeDiscoveryEnabled(): boolean {
-  return useContext(CustomizeDiscoveryContext).enabled;
+  return true;
 }
 
 /** The filter menu's state, shared by the toolbar and the list. */

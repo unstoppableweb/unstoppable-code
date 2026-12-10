@@ -74,6 +74,8 @@ jest.mock('@/lib/web-core/idempotency', () => {
   };
 });
 
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   CatalogOrganizationDefaultsGetResultSchema,
   CatalogOrganizationDefaultsUpdateResultSchema,
@@ -102,6 +104,7 @@ import {
 } from '@/lib/capabilities/plugin-selection-overrides';
 import type { Prisma } from '../../../../generated/client';
 import { readOrganizationCapabilityLayer } from '../organization-layer';
+import { CapabilitySetupSuggestedBotItemSchema } from '@canopy/protocol/canopy-core';
 import type {
   CapabilitySetupStore,
   ConnectorRecord,
@@ -109,8 +112,17 @@ import type {
   RecommendedConnectorCandidatesStore,
   OrganizationItemRecord,
 } from '../service';
-import { capabilitySetupDigestInput } from '../service';
-import { isBoundedCanopyJsonValue } from '@canopy/protocol/canopy-core';
+import {
+  capabilitySetupDigestInput,
+  getOrganizationCapabilityDefaults,
+  OrganizationDefaultsUpdateReceiptSchema,
+  organizationDefaultsUpdateResult,
+  updateOrganizationCapabilityDefaults,
+} from '../service';
+import {
+  CanopyJsonValueSchema,
+  isBoundedCanopyJsonValue,
+} from '@canopy/protocol/canopy-core';
 import {
   CatalogOrganizationRecommendedConnectorsListResultSchema,
   CatalogRecommendedConnectorCandidatesResultSchema,
@@ -146,6 +158,7 @@ const MEMBER = 11;
 const STRANGER = 12;
 /** A plain member who administers the project because they created it. */
 const CREATOR = 13;
+const OWNER = 14;
 
 const skill = (id: string) => ({ kind: 'skill' as const, id });
 const REVIEW = skill('00000000-0000-4000-8000-00000000c001');
@@ -210,8 +223,79 @@ const connectorRecords: ConnectorRecord[] = [
   },
 ];
 
+/** Bots shared with the whole of each organization (CAN-9817). */
+const DESIGN_BOT = '00000000-0000-4000-8000-00000000e001';
+const TRIAGE_BOT = '00000000-0000-4000-8000-00000000e002';
+const TEAM_BOT = '00000000-0000-4000-8000-00000000e003';
+let orgBots: Array<{
+  id: string;
+  name: string;
+  description: string | null;
+  contentHash: string;
+  /** The organization the Bot is shared with; null for a person or team. */
+  organizationId: number | null;
+  /** What the `custom_bots` trigger keeps: one more per audience change. */
+  shareVersion: number;
+}> = [];
+/**
+ * Changes who a Bot is shared with the way any server does, older or rolled
+ * back, with no prune: the database trigger bumps its share version
+ * (rule S). `null` makes it a person's or a team's; `undefined` deletes it.
+ */
+function moveBot(id: string, organizationId: number | null | undefined) {
+  orgBots = orgBots.flatMap((record) =>
+    record.id !== id
+      ? [record]
+      : organizationId === undefined
+        ? []
+        : [
+            {
+              ...record,
+              organizationId,
+              shareVersion: record.shareVersion + 1,
+            },
+          ],
+  );
+}
+/** The members whose role a write read under a row lock, in order. */
+let roleLocks: number[] = [];
+/** A member whose demotion committed before the write's role lock. */
+let demotedBeforeRoleLock: number | null = null;
+/** A member who has since left the organization. */
+let departedMember: number | null = null;
+
 let catalog: Array<RecommendedCatalogServer & { brandId: string }> = [];
 function memoryStore(): CapabilitySetupStore {
+  orgBots = [
+    {
+      id: DESIGN_BOT,
+      name: 'Design Review Bot',
+      description: 'Reviews designs',
+      contentHash: 'a'.repeat(64),
+      organizationId: ORG.id,
+      shareVersion: 1,
+    },
+    {
+      id: TRIAGE_BOT,
+      name: 'Triage Bot',
+      description: null,
+      contentHash: 'b'.repeat(64),
+      organizationId: ORG.id,
+      shareVersion: 1,
+    },
+    // Shared with another organization, so never ORG's to suggest.
+    {
+      id: TEAM_BOT,
+      name: 'Other Bot',
+      description: null,
+      contentHash: 'c'.repeat(64),
+      organizationId: OTHER_ORG_ID,
+      shareVersion: 1,
+    },
+  ];
+  roleLocks = [];
+  demotedBeforeRoleLock = null;
+  departedMember = null;
   catalog = [
     {
       key: 'slack',
@@ -275,6 +359,7 @@ function memoryStore(): CapabilitySetupStore {
     items: [] as unknown,
     connectorItems: [] as unknown,
     recommendedConnectorItems: [] as unknown,
+    suggestedBotItems: [] as unknown,
     revision: 0,
   };
   const setups = new Map<
@@ -303,6 +388,16 @@ function memoryStore(): CapabilitySetupStore {
       ownerOrganizationId: OTHER_ORG_ID,
     },
   ];
+  const roleOf = (userId: number) =>
+    userId === departedMember
+      ? null
+      : userId === OWNER
+        ? 'OWNER'
+        : userId === ADMIN
+          ? 'ADMIN'
+          : userId === MEMBER || userId === CREATOR
+            ? 'MEMBER'
+            : null;
   return {
     catalogServers: async (brandId, keys) =>
       catalog
@@ -313,12 +408,11 @@ function memoryStore(): CapabilitySetupStore {
         })),
     organization: async (externalId) =>
       externalId === ORG.externalId ? ORG : null,
-    role: async (_org, userId) =>
-      userId === ADMIN
-        ? 'ADMIN'
-        : userId === MEMBER || userId === CREATOR
-          ? 'MEMBER'
-          : null,
+    role: async (_org, userId) => roleOf(userId),
+    lockRole: async (_org, userId) => {
+      roleLocks.push(userId);
+      return userId === demotedBeforeRoleLock ? 'MEMBER' : roleOf(userId);
+    },
     projectAccess: async (userId, projectId) => {
       if (userId === STRANGER) return null;
       const trackedWorkspaceId =
@@ -339,10 +433,37 @@ function memoryStore(): CapabilitySetupStore {
         items: JSON.parse(JSON.stringify(written.items)),
         connectorItems: JSON.parse(JSON.stringify(written.connectorItems)),
         recommendedConnectorItems: written.recommendedConnectorItems,
+        suggestedBotItems: JSON.parse(
+          JSON.stringify(written.suggestedBotItems),
+        ),
         revision: expected + 1,
       };
       return { ok: true, revision: defaults.revision };
     },
+    // One statement decides access and visibility (rule K): only a caller
+    // who is a member when the Bots are read, and for candidates an owner or
+    // admin, sees any; a ref matches only at its share version (rule S).
+    organizationBots: async (organizationId, viewer, refs) =>
+      orgBots
+        .filter(
+          (bot) =>
+            bot.organizationId === organizationId &&
+            (viewer.editor
+              ? ['OWNER', 'ADMIN'].includes(roleOf(viewer.userId) ?? '')
+              : roleOf(viewer.userId) !== null) &&
+            (refs === undefined ||
+              refs.some(
+                (ref) =>
+                  ref.botId === bot.id && ref.shareVersion === bot.shareVersion,
+              )),
+        )
+        .map(({ id, name, description, contentHash, shareVersion }) => ({
+          id,
+          name,
+          description,
+          contentHash,
+          shareVersion,
+        })),
     readProjectSetup: async (id) =>
       setups.get(id) ?? {
         setup: null,
@@ -588,6 +709,7 @@ describe('member recommended connectors (CAN-8460)', () => {
         items: [],
         connectorItems: [],
         recommendedConnectorItems: org.map(ref),
+        suggestedBotItems: [],
       },
       0,
       ADMIN,
@@ -997,7 +1119,12 @@ describe('member recommended connectors (CAN-8460)', () => {
     const setupStore = createPrismaCapabilitySetupStore(db);
     await setupStore.writeDefaults(
       ORG.id,
-      { items: [], connectorItems: [], recommendedConnectorItems: [] },
+      {
+        items: [],
+        connectorItems: [],
+        recommendedConnectorItems: [],
+        suggestedBotItems: [],
+      },
       1,
       ADMIN,
     );
@@ -1063,6 +1190,514 @@ describe('member recommended connectors (CAN-8460)', () => {
         },
       ],
     ]);
+  });
+});
+
+describe('suggested Bots (CAN-9817)', () => {
+  const bot = (botId: string, shareVersion = 1) => ({
+    kind: 'suggestedBot' as const,
+    botId,
+    shareVersion,
+  });
+  // Readers parse each entry on its own.
+  const refsOf = (entries: unknown) =>
+    (Array.isArray(entries) ? entries : []).map(
+      (entry) => CapabilitySetupSuggestedBotItemSchema.parse(entry).ref,
+    );
+  const suggest = (
+    suggestedBots: unknown,
+    expectedRevision: number,
+    key: string,
+  ) => ({
+    organizationId: ORG.externalId,
+    expectedRevision,
+    items: [],
+    suggestedBots,
+    _meta: meta(key),
+  });
+
+  it('lets owners and admins suggest an org-shared Bot and refuses members', async () => {
+    const written = await defaultsUpdate(
+      OWNER,
+      suggest([bot(DESIGN_BOT), bot(DESIGN_BOT)], 0, 'owner-on'),
+    );
+    expect(written.suggestedBots?.items).toEqual([
+      {
+        ref: bot(DESIGN_BOT),
+        name: 'Design Review Bot',
+        description: 'Reviews designs',
+        contentHash: 'a'.repeat(64),
+      },
+    ]);
+    expect(
+      refsOf(
+        (await defaultsUpdate(ADMIN, suggest([bot(TRIAGE_BOT)], 1, 'admin-on')))
+          .suggestedBots?.items,
+      ),
+    ).toEqual([bot(TRIAGE_BOT)]);
+    expect(
+      await refusal(
+        'core.catalog.organizationDefaults.update',
+        MEMBER,
+        suggest([bot(DESIGN_BOT)], 2, 'member-on'),
+      ),
+    ).toMatchObject({ kind: 'permission_denied' });
+
+    // Members read the suggestion; only editors are offered candidates.
+    const member = await defaultsGet(MEMBER, {
+      organizationId: ORG.externalId,
+    });
+    expect(refsOf(member.suggestedBots?.items)).toEqual([bot(TRIAGE_BOT)]);
+    expect(member.suggestedBots?.candidates).toEqual([]);
+    const admin = await defaultsGet(ADMIN, { organizationId: ORG.externalId });
+    expect(refsOf(admin.suggestedBots?.candidates)).toEqual([
+      bot(DESIGN_BOT),
+      bot(TRIAGE_BOT),
+    ]);
+  });
+
+  it('authorizes the write by the role read under a row lock, so a demotion that commits first refuses it (rule L)', async () => {
+    // The unlocked check saw ADMIN; the demotion committed before the write
+    // held the membership row (`FOR SHARE`), so the locked read decides.
+    demotedBeforeRoleLock = ADMIN;
+    expect(
+      await refusal(
+        'core.catalog.organizationDefaults.update',
+        ADMIN,
+        suggest([bot(DESIGN_BOT)], 0, 'demoted'),
+      ),
+    ).toMatchObject({ kind: 'permission_denied' });
+    expect(roleLocks).toEqual([ADMIN]);
+    expect(
+      (await defaultsGet(MEMBER, { organizationId: ORG.externalId }))
+        .suggestedBots?.items,
+    ).toEqual([]);
+    // Still an admin: the write goes through.
+    demotedBeforeRoleLock = null;
+    await defaultsUpdate(ADMIN, suggest([bot(DESIGN_BOT)], 0, 'kept'));
+    expect(roleLocks).toEqual([ADMIN, ADMIN]);
+  });
+
+  it('refuses a Bot not shared with the organization, and a writer without the block keeps the suggestions', async () => {
+    for (const botId of [TEAM_BOT, '00000000-0000-4000-8000-00000000e0ff'])
+      expect(
+        await refusal(
+          'core.catalog.organizationDefaults.update',
+          ADMIN,
+          suggest([bot(DESIGN_BOT), bot(botId)], 0, `bad-${botId}`),
+        ),
+      ).toMatchObject({
+        kind: 'invalid_argument',
+        code: 'core.catalog.capabilitySetup.invalidItem',
+      });
+    await defaultsUpdate(ADMIN, suggest([bot(DESIGN_BOT)], 0, 'on'));
+    // A writer from before suggestions leaves them as they are.
+    const older = await defaultsUpdate(ADMIN, {
+      organizationId: ORG.externalId,
+      expectedRevision: 1,
+      items: [REVIEW],
+      _meta: meta('older'),
+    });
+    expect(refsOf(older.suggestedBots?.items)).toEqual([bot(DESIGN_BOT)]);
+  });
+
+  it('turning the suggestion off, or stopping the share, removes it for every member', async () => {
+    await defaultsUpdate(
+      ADMIN,
+      suggest([bot(DESIGN_BOT), bot(TRIAGE_BOT)], 0, 'both'),
+    );
+    const off = await defaultsUpdate(
+      ADMIN,
+      suggest([bot(TRIAGE_BOT)], 1, 'design-off'),
+    );
+    expect(refsOf(off.suggestedBots?.items)).toEqual([bot(TRIAGE_BOT)]);
+    // Stop sharing: the Bot is no longer the organization's, so no reader is
+    // shown it, and an admin can't turn it back on.
+    moveBot(TRIAGE_BOT, null);
+    expect(
+      (await defaultsGet(MEMBER, { organizationId: ORG.externalId }))
+        .suggestedBots?.items,
+    ).toEqual([]);
+    expect(
+      await refusal(
+        'core.catalog.organizationDefaults.update',
+        ADMIN,
+        suggest([bot(TRIAGE_BOT)], 2, 'stopped-on'),
+      ),
+    ).toMatchObject({ code: 'core.catalog.capabilitySetup.invalidItem' });
+  });
+
+  it('locks the organization row before the membership row, the order a demotion takes them', async () => {
+    const { createPrismaCapabilitySetupStore } =
+      jest.requireActual<typeof import('../prisma-store')>('../prisma-store');
+    const statements: string[] = [];
+    const tx = {
+      $queryRaw: async (strings: TemplateStringsArray) => {
+        statements.push(strings.join('?').replace(/\s+/g, ' ').trim());
+        return statements.length === 1 ? [{ id: ORG.id }] : [{ role: 'ADMIN' }];
+      },
+    } as unknown as Parameters<typeof createPrismaCapabilitySetupStore>[0];
+    expect(
+      await createPrismaCapabilitySetupStore(tx).lockRole(ORG.id, ADMIN),
+    ).toBe('ADMIN');
+    // The first defaults insert takes the organization row's key-share lock
+    // for its foreign key; taking it here first keeps every path in the
+    // organization → membership order, so a demotion cannot deadlock it.
+    expect(statements).toEqual([
+      expect.stringMatching(/FROM organizations WHERE id = \? FOR KEY SHARE$/),
+      expect.stringMatching(/FROM organization_users .* FOR SHARE$/),
+    ]);
+  });
+
+  it('a retry answers the write’s revision, with the Bots read live from the defaults still at that revision', async () => {
+    const params = suggest([bot(DESIGN_BOT), bot(TRIAGE_BOT)], 0, 'replay');
+    const first = await defaultsUpdate(ADMIN, params);
+    expect(refsOf(first.suggestedBots?.items)).toEqual([
+      bot(DESIGN_BOT),
+      bot(TRIAGE_BOT),
+    ]);
+    // Renamed and one share stopped since: the retry shows what is live.
+    moveBot(TRIAGE_BOT, null);
+    orgBots = orgBots.map((record) =>
+      record.id === DESIGN_BOT ? { ...record, name: 'Renamed Bot' } : record,
+    );
+    const retried = await defaultsUpdate(ADMIN, params);
+    expect(retried.revision).toBe(1);
+    expect(retried.suggestedBots?.items).toEqual([
+      expect.objectContaining({ ref: bot(DESIGN_BOT), name: 'Renamed Bot' }),
+    ]);
+    // The caller left the organization: the retry still answers the write's
+    // revision, but no Bot detail, id or hash.
+    departedMember = ADMIN;
+    const departed = await defaultsUpdate(ADMIN, params);
+    expect(departed.revision).toBe(1);
+    expect(departed.suggestedBots).toBeUndefined();
+    const text = JSON.stringify(departed);
+    for (const leaked of [
+      DESIGN_BOT,
+      'Renamed Bot',
+      'Reviews designs',
+      'a'.repeat(64),
+    ])
+      expect(text).not.toContain(leaked);
+    // A later write moved the defaults on: the block would answer for
+    // another revision, so the retry of the first write leaves it out.
+    departedMember = null;
+    await defaultsUpdate(ADMIN, suggest([bot(DESIGN_BOT)], 1, 'replay-later'));
+    const stale = await defaultsUpdate(ADMIN, params);
+    expect(stale.revision).toBe(1);
+    expect(stale.suggestedBots).toBeUndefined();
+  });
+
+  it('stores a receipt without Bot ids and still reads a receipt stored with them (rule R′)', async () => {
+    const receipt = await updateOrganizationCapabilityDefaults(
+      store,
+      ADMIN,
+      {
+        organizationId: ORG.externalId,
+        expectedRevision: 0,
+        items: [],
+        suggestedBots: [bot(DESIGN_BOT)],
+      },
+      'test-brand',
+    );
+    // An older server replays the stored receipt as it is, without checking
+    // membership again, so it names no Bot.
+    expect(receipt).not.toHaveProperty('suggestedBotIds');
+    expect(JSON.stringify(receipt)).not.toContain(DESIGN_BOT);
+    expect(
+      refsOf(
+        (await organizationDefaultsUpdateResult(store, ADMIN, receipt))
+          .suggestedBots?.items,
+      ),
+    ).toEqual([bot(DESIGN_BOT)]);
+    // A receipt stored before this change parses; its ids are never echoed.
+    const older = OrganizationDefaultsUpdateReceiptSchema.parse({
+      ...receipt,
+      suggestedBotIds: [TRIAGE_BOT],
+    });
+    const answer = await organizationDefaultsUpdateResult(store, ADMIN, older);
+    expect(answer).not.toHaveProperty('suggestedBotIds');
+    expect(refsOf(answer.suggestedBots?.items)).toEqual([bot(DESIGN_BOT)]);
+  });
+
+  it('decides access and visibility in the Bot read itself, so a membership revoked after the role check shows no Bot (rule K)', async () => {
+    await defaultsUpdate(ADMIN, suggest([bot(DESIGN_BOT)], 0, 'rule-k'));
+    const receipt = await updateOrganizationCapabilityDefaults(
+      store,
+      ADMIN,
+      { organizationId: ORG.externalId, expectedRevision: 1, items: [] },
+      'test-brand',
+    );
+    // The role check passes; the membership is revoked before the Bots are
+    // read, in a statement of its own.
+    const racing: CapabilitySetupStore = {
+      ...store,
+      role: async (organizationId, userId) => {
+        const role = await store.role(organizationId, userId);
+        departedMember = userId;
+        return role;
+      },
+    };
+    const read = await getOrganizationCapabilityDefaults(
+      racing,
+      ADMIN,
+      ORG.externalId,
+      'test-brand',
+    );
+    departedMember = null;
+    const answer = await organizationDefaultsUpdateResult(
+      racing,
+      ADMIN,
+      receipt,
+    );
+    expect(read.suggestedBots).toEqual({ items: [], candidates: [] });
+    expect(answer.suggestedBots?.items ?? []).toEqual([]);
+    for (const result of [read, answer]) {
+      const text = JSON.stringify(result);
+      for (const leaked of [
+        DESIGN_BOT,
+        TRIAGE_BOT,
+        'Design Review Bot',
+        'Reviews designs',
+        'a'.repeat(64),
+      ])
+        expect(text).not.toContain(leaked);
+    }
+  });
+
+  it('reads the Bots in one statement that matches each ref’s share version and joins the caller’s membership, an owner’s or admin’s for candidates (rules K and S)', async () => {
+    const { createPrismaCapabilitySetupStore } =
+      jest.requireActual<typeof import('../prisma-store')>('../prisma-store');
+    const queries: unknown[] = [];
+    const tx = {
+      customBot: {
+        findMany: async ({ where }: { where: unknown }) => {
+          queries.push(where);
+          return [];
+        },
+      },
+    } as unknown as Parameters<typeof createPrismaCapabilitySetupStore>[0];
+    const reader = createPrismaCapabilitySetupStore(tx);
+    await reader.organizationBots(ORG.id, { userId: MEMBER }, [
+      bot(DESIGN_BOT, 3),
+      bot(TRIAGE_BOT),
+      bot('not-a-uuid'),
+    ]);
+    await reader.organizationBots(ORG.id, { userId: ADMIN, editor: true });
+    const shared = (users: unknown) => ({
+      ownerType: 'ORGANIZATION',
+      ownerOrganizationId: ORG.id,
+      ownerOrganization: { deletedAt: null, users: { some: users } },
+    });
+    expect(queries).toEqual([
+      {
+        ...shared({ userId: MEMBER }),
+        OR: [
+          { externalId: DESIGN_BOT, shareVersion: 3 },
+          { externalId: TRIAGE_BOT, shareVersion: 1 },
+        ],
+      },
+      shared({ userId: ADMIN, role: { in: ['OWNER', 'ADMIN'] } }),
+    ]);
+  });
+
+  it('accepts an eligible Bot id in uppercase and stores it lowercase', async () => {
+    const written = await defaultsUpdate(
+      ADMIN,
+      suggest([bot(DESIGN_BOT.toUpperCase()), bot(DESIGN_BOT)], 0, 'uppercase'),
+    );
+    expect(refsOf(written.suggestedBots?.items)).toEqual([bot(DESIGN_BOT)]);
+    expect(
+      refsOf(
+        (await defaultsGet(MEMBER, { organizationId: ORG.externalId }))
+          .suggestedBots?.items,
+      ),
+    ).toEqual([bot(DESIGN_BOT)]);
+  });
+
+  it.each([
+    ['stops the share', [null]],
+    ['moves it to a team and back', [null, ORG.id]],
+    ['moves it to another organization and back', [OTHER_ORG_ID, ORG.id]],
+    ['stops the share and shares it again', [null, ORG.id]],
+    ['deletes the Bot', [undefined]],
+  ] as const)(
+    'a suggestion lives only as long as the share it was approved under: a server that %s, with no prune, ends it (rule S)',
+    async (history, moves: readonly (number | null | undefined)[]) => {
+      // Receipts outlive a test, so each history keys its own writes.
+      const key = (step: string) => `rule-s-${step}-${history}`;
+      const params = suggest([bot(DESIGN_BOT), bot(TRIAGE_BOT)], 0, key('on'));
+      await defaultsUpdate(ADMIN, params);
+      // Any server, older or rolled back, changes the audience; only the
+      // database trigger runs, bumping the share version.
+      for (const organizationId of moves) moveBot(DESIGN_BOT, organizationId);
+      const live = orgBots.find(
+        (record) =>
+          record.id === DESIGN_BOT && record.organizationId === ORG.id,
+      );
+
+      // Get, a fresh update without the block, and a replay: not suggested.
+      const member = await defaultsGet(MEMBER, {
+        organizationId: ORG.externalId,
+      });
+      const admin = await defaultsGet(ADMIN, {
+        organizationId: ORG.externalId,
+      });
+      const replay = await defaultsUpdate(ADMIN, params);
+      expect(replay.revision).toBe(1);
+      const older = await defaultsUpdate(ADMIN, {
+        organizationId: ORG.externalId,
+        expectedRevision: 1,
+        items: [],
+        _meta: meta(key('older-writer')),
+      });
+      for (const result of [member, admin, replay, older])
+        expect(refsOf(result.suggestedBots?.items)).toEqual([bot(TRIAGE_BOT)]);
+      // An admin is offered it again only at its new version.
+      expect(refsOf(admin.suggestedBots?.candidates)).toEqual(
+        live === undefined
+          ? [bot(TRIAGE_BOT)]
+          : expect.arrayContaining([bot(DESIGN_BOT, live.shareVersion)]),
+      );
+      // A stale page that echoes the old ref cannot turn it back on.
+      expect(
+        await refusal(
+          'core.catalog.organizationDefaults.update',
+          ADMIN,
+          suggest([bot(DESIGN_BOT), bot(TRIAGE_BOT)], 2, key('stale')),
+        ),
+      ).toMatchObject({ code: 'core.catalog.capabilitySetup.invalidItem' });
+      if (live === undefined) return;
+      // Turning it on again is a new approval at the candidate's version.
+      const again = await defaultsUpdate(
+        ADMIN,
+        suggest(
+          [bot(DESIGN_BOT, live.shareVersion), bot(TRIAGE_BOT)],
+          2,
+          key('again'),
+        ),
+      );
+      expect(refsOf(again.suggestedBots?.items)).toEqual([
+        bot(DESIGN_BOT, live.shareVersion),
+        bot(TRIAGE_BOT),
+      ]);
+    },
+  );
+
+  it('a name or content edit keeps the share version, so the Bot stays suggested (rule S control)', async () => {
+    await defaultsUpdate(ADMIN, suggest([bot(DESIGN_BOT)], 0, 'rule-s-edit'));
+    orgBots = orgBots.map((record) =>
+      record.id === DESIGN_BOT
+        ? { ...record, name: 'Renamed Bot', contentHash: 'e'.repeat(64) }
+        : record,
+    );
+    expect(
+      (await defaultsGet(MEMBER, { organizationId: ORG.externalId }))
+        .suggestedBots?.items,
+    ).toEqual([
+      expect.objectContaining({
+        ref: bot(DESIGN_BOT),
+        name: 'Renamed Bot',
+        contentHash: 'e'.repeat(64),
+      }),
+    ]);
+  });
+
+  it('refuses a save that names a Bot at a share version other than its current one (rule S)', async () => {
+    for (const shareVersion of [2, 7])
+      expect(
+        await refusal(
+          'core.catalog.organizationDefaults.update',
+          ADMIN,
+          suggest(
+            [bot(TRIAGE_BOT), bot(DESIGN_BOT, shareVersion)],
+            0,
+            `rule-s-version-${shareVersion}`,
+          ),
+        ),
+      ).toMatchObject({
+        kind: 'invalid_argument',
+        code: 'core.catalog.capabilitySetup.invalidItem',
+      });
+    expect(
+      (await defaultsGet(MEMBER, { organizationId: ORG.externalId }))
+        .suggestedBots?.items,
+    ).toEqual([]);
+  });
+
+  it('bumps the share version in the database on every change to the four owner columns, whichever server writes (rule S)', () => {
+    const migration = readFileSync(
+      join(
+        __dirname,
+        '../../../../prisma/migrations/20261209140000_add_custom_bot_share_version/migration.sql',
+      ),
+      'utf8',
+    ).replace(/\s+/g, ' ');
+    expect(migration).toContain(
+      'ADD COLUMN "share_version" INTEGER NOT NULL DEFAULT 1',
+    );
+    expect(migration).toMatch(
+      /CREATE TRIGGER custom_bot_share_version_bump BEFORE UPDATE ON custom_bots FOR EACH ROW EXECUTE FUNCTION bump_custom_bot_share_version\(\)/,
+    );
+    for (const column of [
+      'owner_type',
+      'owner_user_id',
+      'owner_organization_team_id',
+      'owner_organization_id',
+    ])
+      expect(migration).toContain(
+        `NEW.${column} IS DISTINCT FROM OLD.${column}`,
+      );
+    // Bumped when the audience changes, kept otherwise: an update never
+    // sets it.
+    expect(migration).toContain(
+      'NEW.share_version := OLD.share_version + 1; ELSE NEW.share_version := OLD.share_version;',
+    );
+  });
+
+  it('keeps the suggestedBots block within an older reader’s 32,768-character budget at its largest (rule 3)', async () => {
+    // Fifty Bots shared with the organization, each with the longest name
+    // and description, made of characters JSON escapes; twenty suggested.
+    const escaped = '"\u0001'.repeat(100);
+    const ids = Array.from(
+      { length: 50 },
+      (_, index) =>
+        `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+    );
+    orgBots = ids.map((id) => ({
+      id,
+      name: escaped,
+      description: escaped,
+      contentHash: 'd'.repeat(64),
+      organizationId: ORG.id,
+      shareVersion: 1,
+    }));
+    const suggested = ids.slice(0, 20).map((id) => bot(id));
+    const written = await defaultsUpdate(
+      ADMIN,
+      suggest(suggested, 0, 'largest'),
+    );
+    const read = await defaultsGet(ADMIN, { organizationId: ORG.externalId });
+    for (const result of [written, read]) {
+      expect(refsOf(result.suggestedBots?.items)).toEqual(suggested);
+      expect(isBoundedCanopyJsonValue(result.suggestedBots)).toBe(true);
+    }
+    // Candidates are offered as far as the budget allows.
+    expect(read.suggestedBots?.candidates.length).toBeGreaterThan(0);
+    // A desktop from before suggestions reads the block as unknown JSON.
+    expect(
+      CatalogOrganizationDefaultsGetResultSchema.omit({ suggestedBots: true })
+        .catchall(CanopyJsonValueSchema)
+        .safeParse(read).success,
+    ).toBe(true);
+    expect(
+      CatalogOrganizationDefaultsUpdateResultSchema.omit({
+        suggestedBots: true,
+      })
+        .catchall(CanopyJsonValueSchema)
+        .safeParse(written).success,
+    ).toBe(true);
   });
 });
 

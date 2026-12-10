@@ -28,6 +28,7 @@ import {
   DESKTOP_ONE_WINDOW_MODE,
   HOSTED_DELEGATION_MAX_MS,
   PAIR_PROOF_LABEL,
+  type REMOTE_BROWSER_CORE_OPERATIONS,
   type REMOTE_DESKTOP_CORE_OPERATIONS,
   VOICE_CALL_EVENT_CHANNEL,
   VOICE_CALL_SIGNAL_CHANNEL,
@@ -78,13 +79,17 @@ const CALL_CLIENT_CHANNELS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Channels a paired window reaches as core operations (CAN-8398 2b), by the
- * operation that replaces each: the window's `SHARED_CONTAINER_CORE_ROUTES`.
+ * Channels a controller reaches as core operations, by the operation that
+ * replaces each: a paired window's `SHARED_CONTAINER_CORE_ROUTES` (CAN-8398
+ * 2b), and a browser's directory listing (4b-1). file-tree:roots stays a
+ * channel until the web stops needing a root's host path.
  */
 const CORE_ROUTED_CHANNELS: ReadonlyMap<
   string,
-  keyof typeof REMOTE_DESKTOP_CORE_OPERATIONS
+  | keyof typeof REMOTE_DESKTOP_CORE_OPERATIONS
+  | keyof typeof REMOTE_BROWSER_CORE_OPERATIONS
 > = new Map([
+  [IPC_CHANNELS.fileTreeDirectory, 'worker.filesystem.directory.list'],
   [IPC_CHANNELS.sharedContainersPreview, 'core.publication.preview.get'],
   [
     IPC_CHANNELS.sharedContainersSaveFileScope,
@@ -181,6 +186,8 @@ const ARGUMENT_CHECKED_INVOKES: ReadonlySet<string> = new Set([
   REMOTE_IPC_CHANNELS.automationsListArchiveImpact,
   REMOTE_IPC_CHANNELS.activityReadChatWorkflowRun,
   REMOTE_IPC_CHANNELS.activityReadChatWorkflowAgentTranscript,
+  REMOTE_IPC_CHANNELS.slackInterestListTerms,
+  REMOTE_IPC_CHANNELS.slackInterestRemoveTerm,
   REMOTE_IPC_CHANNELS.chatCommand,
 ]);
 

@@ -1,3 +1,5 @@
+import { isReadingSettingsPath } from '@canopy/protocol/settings/route-paths';
+
 /**
  * How the app frame treats the left rail on a route.
  *
@@ -8,7 +10,11 @@
  */
 export type RailTreatment = 'main' | 'settings' | 'hidden';
 
-/** Top-level sections that render the settings navigation, with descendants. */
+/**
+ * Top-level sections that render the settings navigation, with descendants,
+ * except their pages to read (`isReadingSettingsPath`: Timeline, Statistics
+ * and Digests), which keep the main navigation.
+ */
 export const SETTINGS_RAIL_SECTIONS: ReadonlySet<string> = new Set([
   'account',
   'organization',
@@ -36,7 +42,8 @@ export function resolveRailTreatment(pathname: string | null): RailTreatment {
   const path = pathname.split(/[?#]/, 1)[0] ?? '';
   const section = path.split('/').find((segment) => segment !== '');
   if (section === undefined) return 'main';
-  if (SETTINGS_RAIL_SECTIONS.has(section)) return 'settings';
+  if (SETTINGS_RAIL_SECTIONS.has(section))
+    return isReadingSettingsPath(path) ? 'main' : 'settings';
   if (HIDDEN_RAIL_SECTIONS.has(section)) return 'hidden';
   return 'main';
 }

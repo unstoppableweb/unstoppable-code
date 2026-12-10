@@ -361,6 +361,16 @@ export interface SendMessageDispatchOptions {
    * re-enter it.
    */
   onQueuedWithoutDispatch?: (queue: QueuedWithoutDispatchLocation) => void;
+  /**
+   * A person's composer send asks to steer the running turn it names
+   * (CAN-7353). Only the composer sets it; it rides only a send handed to
+   * the host queue now, never a renderer-queued copy, and the host still
+   * decides. Excluded from {@link QueuedChatDispatchOptions}.
+   */
+  steerIntent?: {
+    readonly sendWhileRunning: 'steer';
+    readonly steerTurnId: string;
+  };
 }
 
 export interface ClaudeTerminalLaunchOptions {
@@ -380,6 +390,7 @@ export type QueuedChatDispatchOptions = Omit<
   | 'onTargetResolved'
   | 'onPreDispatchRejected'
   | 'onQueuedWithoutDispatch'
+  | 'steerIntent'
 >;
 
 /**

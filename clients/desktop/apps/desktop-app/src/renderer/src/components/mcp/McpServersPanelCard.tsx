@@ -1,4 +1,5 @@
 /* eslint-disable react-refresh/only-export-components */
+import { useNavigationStore } from '@/stores/navigationStore';
 import { useState, type JSX } from 'react';
 import type { DetectedMcpServerInfo } from '@canopy/execution-engine/types/mcp-servers';
 import {
@@ -139,6 +140,14 @@ export function McpServersPanelCard({
           servers={rows}
           getRowNavigation={getRowNavigation}
           getRowSettings={getRowSettings}
+          // A failed server or plugin opens Customize on its name, where it
+          // can be installed or fixed.
+          onOpenLoadFailure={(name): void => {
+            useNavigationStore.getState().openPluginsNavigation({
+              kind: 'discovery',
+              searchQuery: name,
+            });
+          }}
           renderRowExtra={renderRowExtra}
           rowExtraLayout={rowExtraLayout}
           onCancelSignIn={onCancelSignIn}

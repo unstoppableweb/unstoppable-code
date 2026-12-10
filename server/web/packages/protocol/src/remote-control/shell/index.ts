@@ -17,6 +17,10 @@ import type { CoworkFolderMissing } from '../../canopy-core/core/workspace/cowor
 import type { BotId } from '../../chat-targets';
 import { z } from 'zod';
 import { classifyError } from '../../app-errors/classification';
+import {
+  pairToolResultOccurrences,
+  remoteControlToolPartOccurrence,
+} from './tool-part-occurrence';
 import type { ClaudeConnectorAvailability } from './claude-connector-availability';
 export * from './claude-connector-availability';
 import type { UsageLimitsSnapshot } from '../../provider-usage';
@@ -183,6 +187,7 @@ export {
   isSendWhileRunning,
   isSteerTurnId,
   resolveSendWhileRunning,
+  resolveSendWhileRunningPreference,
   parseInputDeliveryViews,
   parseChatWatcherFiredInfo,
   parseChatAgentSentInfo,
@@ -1749,6 +1754,103 @@ export function readRemoteControlChatPartVisual(
     return null;
   }
   return { ...reference, heights };
+}
+
+const isRecordPart = isRemoteControlVisualRecord;
+
+function partKind(part: unknown): unknown {
+  return isRecordPart(part) ? (part.kind ?? part.type) : undefined;
+}
+
+function partsOf(message: unknown): readonly unknown[] {
+  return isRecordPart(message) && Array.isArray(message.parts)
+    ? message.parts
+    : [];
+}
+
+/** Whether a message starts the turn that owns the tool calls after it. */
+export function startsOwningRemoteControlTurn(message: unknown): boolean {
+  if (
+    !isRecordPart(message) ||
+    message.role !== 'user' ||
+    message.continuesTurn === true
+  )
+    return false;
+  const parts = partsOf(message);
+  if (
+    parts.some(
+      (part) =>
+        isRecordPart(part) &&
+        part.kind === 'steering' &&
+        isRecordPart(part.data) &&
+        part.data.startsTurn === false,
+    )
+  )
+    return false;
+  // Native tool responses can carry the user role and a prompt-source part.
+  return !(
+    parts.some((part) => partKind(part) === 'tool_result') &&
+    parts.every(
+      (part) =>
+        partKind(part) === 'prompt_source' || partKind(part) === 'tool_result',
+    )
+  );
+}
+
+/** A tool result's output text, as its folded call shows it. */
+export function remoteControlToolResultOutput(
+  result: Record<string, unknown>,
+): string {
+  return typeof result.output === 'string'
+    ? result.output
+    : typeof result.content === 'string'
+      ? result.content
+      : typeof result.text === 'string'
+        ? result.text
+        : '';
+}
+
+/**
+ * How clients fold tool results into calls, within each owning turn: every
+ * part with its turn, and each consumed result's index by its call's.
+ */
+export function pairRemoteControlToolResults(messages: readonly unknown[]): {
+  readonly occurrences: readonly { part: unknown; turn: number }[];
+  readonly pairs: ReadonlyMap<number, number>;
+} {
+  let turn = 0;
+  const occurrences = messages.flatMap((message) => {
+    if (startsOwningRemoteControlTurn(message)) turn++;
+    return partsOf(message).map((part) => ({ part, turn }));
+  });
+  const pairs = pairToolResultOccurrences(occurrences, ({ part, turn }) => {
+    if (!isRecordPart(part)) return undefined;
+    const kind = part.kind ?? part.type;
+    if (kind !== 'tool_use' && kind !== 'tool_result') return undefined;
+    const data = isRecordPart(part.data) ? part.data : part;
+    if (kind === 'tool_use' && data.result !== undefined) return undefined;
+    if (
+      kind === 'tool_result' &&
+      readRemoteControlChatPartVisual({ kind, data: part.data }) &&
+      remoteControlToolResultOutput(data).length === 0
+    )
+      return undefined;
+    const toolUseId =
+      typeof data.toolUseId === 'string'
+        ? data.toolUseId
+        : typeof data.tool_use_id === 'string'
+          ? data.tool_use_id
+          : undefined;
+    const occurrence = remoteControlToolPartOccurrence(part);
+    return toolUseId
+      ? {
+          kind,
+          toolUseId: JSON.stringify([turn, toolUseId]),
+          ...(occurrence ? { occurrenceId: occurrence.id } : {}),
+        }
+      : undefined;
+  });
+  return { occurrences, pairs };
 }
 
 /**
@@ -3428,6 +3530,8 @@ export interface RemoteControlPluginHarnessRow {
     | 'Not supported'
     | 'Unknown until added';
   readonly note?: string;
+  /** A failed install's raw diagnostic, shown only replay-blocked. */
+  readonly failureDetail?: string;
 }
 
 /**
@@ -3459,6 +3563,15 @@ export interface RemoteControlMarketplacePluginRow extends Pick<
    * desktop.
    */
   harnessRows?: readonly RemoteControlPluginHarnessRow[];
+  /**
+   * The record keys (`harnessInstallItemKey`) of the copies this plugin's
+   * one Add linked to it, sorted, at most four, naming only plugins in the
+   * same list (CAN-9832). Keys only: no harness, note or failure text. Sent
+   * with `harnessRows` and dropped with them when the list is over budget;
+   * the browser reads none from a truncated list. Absent from an older
+   * desktop, which reads as no links.
+   */
+  companionKeys?: readonly string[];
   /** True when the plugin has a populated local cache (or is bundled). */
   installed: boolean;
   /** Desktop retains a recoverable Codex install even without an active harness. */

@@ -35,9 +35,12 @@ import {
 } from './MessageEditEntry';
 
 const LABELS = {
-  // Until the provider confirms, the message is still on its way.
-  sending: 'Sending…',
-  pending: 'Sending…',
+  // Rows here are input into a live session, almost always a steer into the
+  // running turn, so until the provider takes one it reads as steering
+  // (CAN-7354). A Bot's handoff to a managed terminal shares this ledger and
+  // label; the view has no field that tells it apart.
+  sending: 'Steering…',
+  pending: 'Steering…',
   cancelling: 'Cancelling',
   editing: 'Editing',
   cancelled: 'Cancelled',
@@ -45,6 +48,15 @@ const LABELS = {
   uncertain: 'Delivery uncertain',
   queued: 'Queued',
 };
+
+/**
+ * A steer the running turn hasn't taken yet, including one being withdrawn,
+ * shows in the gray bubble (CAN-7354). Once it is taken, refused or its turn
+ * ends, the row reads as an ordinary message.
+ */
+function isSteerInFlight(state: ChatInputDeliveryView['state']): boolean {
+  return state === 'sending' || state === 'pending' || state === 'cancelling';
+}
 
 const DRAFT_REVISION_TIMEOUT_MS = 10_000;
 // A Save or Close the host didn't confirm keeps the editor read-only until a
@@ -778,7 +790,9 @@ const InputDeliveryRow = memo(function InputDeliveryRow({
                   ? 'info'
                   : botTint
                     ? 'bot'
-                    : 'default'
+                    : isSteerInFlight(row.state)
+                      ? 'muted'
+                      : 'default'
               }
               botColor={botTint}
             >

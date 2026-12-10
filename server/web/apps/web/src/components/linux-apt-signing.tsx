@@ -2,7 +2,6 @@
 
 import { useEffect, useState } from 'react';
 import { usePathname } from 'next/navigation';
-import { TextLink } from '@canopy/ui-shared/components';
 import styles from './linux-apt-signing.module.css';
 
 interface PublicSigningKey {
@@ -114,14 +113,14 @@ export function LinuxAptSigning({
       {keys.apt !== null && (
         <p className={styles.fingerprint}>
           Fingerprint:{' '}
-          <TextLink
-            variant="quiet-underlined"
+          <a
+            className="focus-ring text-xs fg-secondary underline underline-offset-4 transition-colors hover:fg-primary"
             href={keys.apt.publicKeyUrl}
             download
             aria-label={`Download ${REPOSITORY_NAMES[repository]} public key: ${formattedFingerprint}`}
           >
             <code>{formattedFingerprint}</code>
-          </TextLink>
+          </a>
         </p>
       )}
       {keys.manifest !== null && (

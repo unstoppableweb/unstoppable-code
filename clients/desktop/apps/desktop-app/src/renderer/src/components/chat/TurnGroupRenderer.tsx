@@ -1,12 +1,7 @@
-import { StepRow } from '@canopy/ui-shared/components';
-import { RevertIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { RevertedTurnSurface } from '@canopy/ui-shared/components/chat';
 import { TurnHoverScope } from '@canopy/ui-shared/components/chat/TurnHoverScope';
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { useScopeCapabilities } from '@/hooks/useScopeCapabilities';
-import { BrandLogo } from '@/components/BrandLogo';
-import { WorkflowIcon } from '@/components/activity/WorkflowIcon';
 import { ShareSessionControl } from '@/components/shared/ShareSessionControl';
 import { ChatWatcherButton } from '@/components/watchers/ChatWatcherButton';
 import { useTurnFileLocations } from '@/hooks/useTurnFileLocations';
@@ -61,6 +56,7 @@ import {
   type PlanTurnToolCall,
   describeStepCounts,
   formatTurnSummaryAriaLabel,
+  countTurnSteps,
   hasTurnOutcomes,
   resolveTurnCompletionStatus,
   TranscriptPagingControls,
@@ -79,39 +75,8 @@ import {
   useChatDetail,
   useTurnCollapse,
   CollapsibleBlockBody,
-  type TurnSummaryChip,
+  RevertedTurnHeader,
 } from '@canopy/ui-shared/components';
-import {
-  AgentIcon,
-  AppAdvisorIcon,
-  AppAdvisorWatcherIcon,
-  ClaudeLogo,
-  CodeBracketsIcon,
-  DocumentIcon,
-  DocumentSearchIcon,
-  GlobeIcon,
-  GraphIcon,
-  MagnifyingGlassIcon,
-  McpIcon,
-  MessageIcon,
-  MonitorIcon,
-  PipelineIcon,
-  PlanModeIcon,
-  QuestionMarkIcon,
-  SkillIcon,
-  StopIcon,
-  ScheduleIcon,
-  TaskIcon,
-  TerminalBorderedIcon,
-  TerminalIcon,
-  TrashIcon,
-  WrenchIcon,
-} from '@canopy/ui-shared/icons';
-import {
-  DocumentPencilIcon,
-  LightbulbIcon,
-  PickIcon,
-} from '@canopy/ui-shared/icons/AppIcons';
 import {
   memo,
   useCallback,
@@ -504,7 +469,6 @@ function DesktopCollapsedTurnSummary({
   isExpanded,
   onToggle,
   onJumpToOutcome,
-  isCodeReviewChat = false,
   userMessageId,
   timer,
   outcome,
@@ -525,11 +489,6 @@ function DesktopCollapsedTurnSummary({
     control: HTMLElement | null,
     toolUseId?: string,
   ) => void;
-  /** True inside a Code Review sidecar chat — every call bucketed into
-   * `counts.plan` there is `RespondToComment`/`GetReviewComments`, so the
-   * whole chip swaps to the code-flavored icon instead of the Plan Explore
-   * map glyph. */
-  isCodeReviewChat?: boolean;
   /** The turn's user message, used to scope scroll cleanup. */
   userMessageId?: string;
   /** Clean chat look: the turn's time, for "Worked for 3m 24s". */
@@ -556,60 +515,6 @@ function DesktopCollapsedTurnSummary({
   // steps; what they did reads as words on hover.
 
   const stepCounts = turnStepCounts(counts);
-
-  // The desktop vocabulary: more families than the shared summary, and the
-  // host's own brand and workflow glyphs.
-  const chips: TurnSummaryChip[] = [];
-  const chip = (
-    key: keyof TurnSummaryCounts,
-    icon: JSX.Element,
-    label: string,
-  ): void => {
-    const count = counts[key];
-    if (count > 0) chips.push({ key, icon, label, count });
-  };
-  chip('messages', <MessageIcon />, 'messages');
-  chip('thinking', <LightbulbIcon />, 'thinking');
-  chip('bash', <TerminalIcon />, 'bash');
-  chip('read', <DocumentIcon />, 'read');
-  chip('readLines', <DocumentIcon />, 'read lines');
-  chip('writeEdit', <DocumentPencilIcon />, 'write/edit');
-  chip(
-    'plan',
-    isCodeReviewChat ? <CodeBracketsIcon /> : <PlanModeIcon />,
-    isCodeReviewChat ? 'review comments' : 'plan',
-  );
-  chip('fileEdit', <DocumentPencilIcon />, 'edit');
-  chip('fileAdd', <DocumentPencilIcon />, 'write');
-  chip('fileDelete', <TrashIcon />, 'delete');
-  chip('search', <MagnifyingGlassIcon />, 'search');
-  chip('grep', <DocumentSearchIcon />, 'grep');
-  chip('web', <GlobeIcon />, 'web');
-  chip('agent', <AgentIcon />, 'agents');
-  chip('workflow', <WorkflowIcon />, 'workflows');
-  chip('tasks', <TaskIcon />, 'tasks');
-  chip('taskStop', <StopIcon />, 'stop');
-  chip('skills', <SkillIcon />, 'skills');
-  chip('monitor', <MonitorIcon />, 'monitor');
-  chip('claude', <ClaudeLogo width={14} height={14} />, 'claude');
-  // Wakeups and Claude's scheduled prompts (CronCreate and friends).
-  chip('scheduleWakeup', <ScheduleIcon />, 'scheduled');
-  chip('askUser', <QuestionMarkIcon />, 'questions');
-  chip('scriptOutput', <TerminalBorderedIcon />, 'script output');
-  chip('watcher', <AppAdvisorWatcherIcon />, 'watcher');
-  chip('canopy', <BrandLogo width={14} height={14} aria-hidden />, 'app');
-  chip('graph', <GraphIcon />, 'code graph');
-  chip('appAdvisor', <AppAdvisorIcon />, ORCHESTRATOR_LABEL.toLowerCase());
-  chip('pipelineEditor', <PipelineIcon />, 'workflow');
-  chip('computerUse', <PickIcon />, 'computer use');
-  chip('mcp', <McpIcon />, 'mcp');
-  chip('other', <WrenchIcon />, 'other');
-
-  const ariaLabel = formatTurnSummaryAriaLabel(
-    chips,
-    outcomes,
-    recoveredFailed,
-  );
 
   const handleToggle = (event: MouseEvent<HTMLButtonElement>): void => {
     const wasExpanded = isExpanded;
@@ -701,9 +606,11 @@ function DesktopCollapsedTurnSummary({
       expandable
       isOpen={isExpanded}
       onToggle={handleToggle}
-      ariaLabel={ariaLabel}
+      ariaLabel={(label) =>
+        formatTurnSummaryAriaLabel(stepCounts, outcomes, recoveredFailed, label)
+      }
       title={describeStepCounts(stepCounts) || undefined}
-      stepCount={chips.reduce((total, chip) => total + chip.count, 0)}
+      stepCount={countTurnSteps(stepCounts)}
       outcome={outcomeControl}
       pinned={pinned}
       dataTestId="turn-work-header"
@@ -1052,7 +959,21 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
     group.isComplete,
     chatDetail,
   );
-  const isCollapsed = searchMessageId ? false : collapsed;
+  // A search hit opens the turn without changing its saved state, until the
+  // person folds it again: their click wins over the hit that opened it.
+  const [searchFoldedFor, setSearchFoldedFor] = useState<string>();
+  // A fold lasts only for the hit it was made on: moving to another hit, or
+  // closing the search, forgets it, so coming back to this hit opens the
+  // turn again.
+  const [foldSearchId, setFoldSearchId] = useState(searchMessageId);
+  if (foldSearchId !== searchMessageId) {
+    setFoldSearchId(searchMessageId);
+    setSearchFoldedFor(undefined);
+  }
+  const isCollapsed =
+    searchMessageId !== undefined && searchFoldedFor !== searchMessageId
+      ? false
+      : collapsed;
   const [progressiveMessageTick, setProgressiveMessageTick] = useState(0);
   const userMessageId = group.userMessage.id;
   // A tools-loaded continuation runs under its prompt; its receipts name it.
@@ -1158,6 +1079,7 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
     } else {
       setProgressiveMessageTick((current) => current + 1);
       setIsCollapsed(true);
+      setSearchFoldedFor(searchMessageId);
     }
   };
   const [isRevertedCollapsed, setIsRevertedCollapsed] = useState(isReverted);
@@ -2261,21 +2183,11 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
   // stops or ends, even after the person folds its bar.
   const revertedFolded = isRevertedCollapsed && readingKey === null;
   const revertedHeader = isReverted ? (
-    <div className="px-2">
-      <StepRow
-        meta
-        step
-        expandable
-        isOpen={!revertedFolded}
-        onToggle={(): void => setIsRevertedCollapsed(!revertedFolded)}
-        ariaLabel={
-          revertedFolded ? 'Expand reverted turn' : 'Collapse reverted turn'
-        }
-        icon={<RevertIcon size="sm" aria-hidden="true" />}
-        label="Reverted turn"
-        detail={userPromptPreview}
-      />
-    </div>
+    <RevertedTurnHeader
+      isOpen={!revertedFolded}
+      onToggle={(): void => setIsRevertedCollapsed(!revertedFolded)}
+      preview={userPromptPreview}
+    />
   ) : null;
   if (revertedFolded && revertedHeader) return wrapReverted(revertedHeader);
 
@@ -2328,14 +2240,31 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
               isExpanded={!isCollapsed}
               onToggle={toggleSummary}
               onJumpToOutcome={jumpToOutcome}
-              isCodeReviewChat={isCodeReviewChat}
               userMessageId={group.userMessage.id}
               timer={timerBlock ?? undefined}
               outcome={headerOutcome}
               pinned={pinnedHeader}
             />,
           )
-        : null}
+        : group.isComplete && !showStarting
+          ? // A finished reply-only turn keeps its header, with nothing to
+            // fold, so the hairline and time stay where they were.
+            placeHeader(
+              <TurnWorkHeader
+                startedAt={timerBlock?.startedAt}
+                finishedAt={timerBlock?.completedAt ?? null}
+                pausedAt={timerBlock?.pausedAt}
+                resumedAt={timerBlock?.resumedAt}
+                accumulatedPausedDurationMs={
+                  timerBlock?.accumulatedPausedDurationMs
+                }
+                live={false}
+                completionStatus={headerOutcome ?? 'complete'}
+                pinned={pinnedHeader}
+                dataTestId="turn-work-header"
+              />,
+            )
+          : null}
 
       {(historyLoading || !isCollapsed || !group.isComplete) &&
         pagingTurn?.before !== undefined &&
@@ -2406,6 +2335,7 @@ export const TurnGroupRenderer = memo(function TurnGroupRenderer({
                     (revealMessageId !== undefined && id === revealMessageId)
                   );
                 })}
+                forceExpandedFor={searchMessageId ?? revealMessageId}
                 openRequest={
                   revealRequest !== undefined &&
                   segment.messages.some(

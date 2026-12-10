@@ -1,5 +1,4 @@
 'use client';
-import { CodeBlock } from '@canopy/ui-shared/primitives/CodeBlock';
 import { readAntigravityVerification } from '@canopy/protocol/session-recovery';
 import { isClaudeAiCreditsFallbackErrorCode } from '@canopy/protocol/llm-gateway';
 import {
@@ -51,9 +50,7 @@ import {
   ChatVoiceTurn,
   ToolCallCard,
   TurnTimer,
-  askUserQuestionCount,
   askUserQuestionResultEvidence,
-  askUserQuestionRowLabel,
   extractExitPlanModePlan,
   getToolDisplayInfo,
   getToolRowInput,
@@ -64,7 +61,7 @@ import {
   remoteControlAskUserQuestionRecordState,
   readToolCallResult,
   interruptedToolCallResult,
-  ToolCallResultSection,
+  ToolCallBody,
   resolveAskUserQuestionPresentation,
   SUBAGENT_UNTITLED_LABEL,
   type AgentBlockUsage,
@@ -572,38 +569,34 @@ function isTranscriptContentField(
   );
 }
 
-/** expandedSlot replaces the default input/result chrome, not just its body. */
+/**
+ * A large result's opened body: the card's own input and output, with the
+ * full-output viewer in the output box's place.
+ */
 function ToolOutputSlot({
   identity,
+  toolName,
   input,
   result,
 }: {
   readonly identity: ToolOutputIdentity;
+  readonly toolName: string;
   readonly input: string;
   readonly result: ToolCallResult;
-}): JSX.Element {
+}): JSX.Element | null {
   return (
-    <>
-      {input.length > 0 && (
-        <CodeBlock
-          variant="row"
-          size="xs"
-          wrap="all"
-          tone="secondary"
-          replay="block"
-          className="max-h-50"
-        >
-          {input}
-        </CodeBlock>
-      )}
-      <ToolCallResultSection result={result}>
+    <ToolCallBody
+      toolName={toolName}
+      input={input}
+      result={result}
+      output={
         <DeferredToolOutput
           identity={identity}
           preview={result.content}
           isError={result.kind === 'error'}
         />
-      </ToolCallResultSection>
-    </>
+      }
+    />
   );
 }
 
@@ -873,16 +866,20 @@ function ChatPartContent({
   switch (part.kind) {
     case 'mcp_activation':
       return null;
-    case 'thinking':
+    case 'thinking': {
+      const thought = readPartText(data);
+      // A thought with no text draws no row, as on desktop.
+      if (thought.trim().length === 0) return null;
       return (
         <CollapsibleBlock
           label="Thinking"
           doneLabel="Thought"
           // Only the message's last part can still be thinking.
           running={live === true && !settled}
-          content={readPartText(data)}
+          content={thought}
         />
       );
+    }
 
     case 'tool_use': {
       const toolName =
@@ -918,6 +915,7 @@ function ChatPartContent({
         outputReader && identity && result ? (
           <ToolOutputSlot
             identity={identity}
+            toolName={toolName}
             input={getToolRowInput(toolName, input, toolScope)}
             result={result}
           />
@@ -1017,27 +1015,9 @@ function ChatPartContent({
           case 'preparing':
             return <AskUserQuestionPreparingRow />;
           case 'answered':
-            return (
-              <>
-                <ToolCallCard
-                  toolFamily={family}
-                  toolName={toolName}
-                  appIcon={appIcon}
-                  label={askUserQuestionRowLabel({
-                    count: askUserQuestionCount(input),
-                    answers: presentation.answers,
-                  })}
-                  input={input}
-                  result={result}
-                  expandedSlot={outputSlot}
-                  // Set when `result` is null; without it the card would infer
-                  // `pending` and spin next to an already-answered question.
-                  status={presentation.status}
-                  dataTestId="chat-tool-call"
-                />
-                <AnsweredQuestionsBlock answers={presentation.answers} />
-              </>
-            );
+            // The answers alone, as on desktop: a row above them would
+            // repeat the same questions and answers.
+            return <AnsweredQuestionsBlock answers={presentation.answers} />;
           case 'settled':
             return (
               <ToolCallCard
@@ -1106,7 +1086,12 @@ function ChatPartContent({
               icon={<WrenchIcon />}
               result={result}
               expandedSlot={
-                <ToolOutputSlot identity={identity} input="" result={result} />
+                <ToolOutputSlot
+                  identity={identity}
+                  toolName="Tool"
+                  input=""
+                  result={result}
+                />
               }
               dataTestId="chat-tool-call"
             />
@@ -1350,7 +1335,11 @@ function ChatPartContent({
       }
       const text = readPartText(data);
       return text ? (
-        <CollapsibleBlock label={part.kind} content={text} icon={<DotIcon />} />
+        <CollapsibleBlock
+          label="Attachment"
+          content={text}
+          icon={<DotIcon />}
+        />
       ) : null;
     }
     case 'image': {
@@ -1368,7 +1357,7 @@ function ChatPartContent({
       }
       const text = readPartText(data);
       return text ? (
-        <CollapsibleBlock label={part.kind} content={text} icon={<DotIcon />} />
+        <CollapsibleBlock label="Image" content={text} icon={<DotIcon />} />
       ) : null;
     }
 

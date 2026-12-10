@@ -4,9 +4,7 @@ import {
 } from '../sharing/share-operation-result';
 import { PLUGINS_CHANNELS } from '@canopy/desktop-shared/constants/plugin-channels';
 import { PluginInstallRefreshTokenSchema } from '@canopy/protocol/remote-control';
-import { pluginCompanionsFromCatalog } from './plugin-companions';
-import { isCustomizeDiscoveryEnabledInMain } from '../lib/customize-discovery-enabled';
-import { CODEX_OFFICIAL_CATALOG_IDS } from '@canopy/ui-shared/lib/unified-plugin-entry';
+import { isCompanionSource } from '@canopy/ui-shared/lib/plugin-companions';
 import { CANOPY_CLOUD_SERVER_ID } from '@canopy/desktop-shared/constants/canopy-cloud';
 import {
   isCuratedPluginMarketplaceId,
@@ -15,7 +13,6 @@ import {
   type ListSharedPluginsRequest,
   type MarketplaceOperationProgress,
   type PluginProvider,
-  type PluginsCache,
   type SharedPluginCreateRequest,
   type SharedPluginDeleteRequest,
   type SharedPluginDetail,
@@ -48,13 +45,13 @@ import {
   harnessInstallItemKey,
   isItemInstallHarness,
   parseHarnessInstallItemRef,
-  parseItemHarnessCompanions,
   parsePluginStandInCandidate,
   pluginNeedsInstall,
   type HarnessCompatibilityHarness,
   type HarnessInstallItemRef,
   type InstallItemForHarnessesRequest,
   type ItemHarnessCompanion,
+  type ItemHarnessCompanionOutcome,
   type ItemHarnessInstalls,
   type MarketplaceInfo,
   type PluginInfo,
@@ -68,6 +65,7 @@ import {
   withPluginHarnessInstalls,
 } from './harness-installs';
 import {
+  companionDecision,
   itemHarnessInstallDeps,
   itemHarnessInstallStore,
   resyncHarnessInstallsAfterUpdate,
@@ -320,41 +318,13 @@ export async function refreshMarketplacesForCaller(
   // no listing status, rather than its own older rows. The check follows the
   // harness reads, so a change committed while they run overtakes it too.
   const served = await withServedHarnessInstalls(result);
-  // The listing status belongs to New Customize; turned off meanwhile, the
-  // refresh states none. Read before the overtake check, which awaits nothing.
-  const statusShown = await isCustomizeDiscoveryEnabledInMain();
   if (
     served.success &&
     publication &&
     !isPluginCatalogObservationCurrent(publication)
   )
     return servedCurrentCatalog();
-  return statusShown ? served : withoutCodexListingStatus(served);
-}
-
-/** Codex-official rows carry a status only from the refresh's listing. */
-function withoutCodexListingStatus<T extends { data?: PluginsCache }>(
-  result: T,
-): T {
-  if (!result.data) return result;
-  return {
-    ...result,
-    data: {
-      ...result.data,
-      marketplaces: result.data.marketplaces.map((marketplace) =>
-        CODEX_OFFICIAL_CATALOG_IDS.has(marketplace.id)
-          ? {
-              ...marketplace,
-              plugins: marketplace.plugins.map((plugin) => {
-                const unread = { ...plugin };
-                delete unread.globalInstallStatus;
-                return unread;
-              }),
-            }
-          : marketplace,
-      ),
-    },
-  };
+  return served;
 }
 
 const SERVED_CATALOG_READ_ATTEMPTS = 3;
@@ -494,23 +464,14 @@ function parseInstallForHarnessesRequest(
     throw new Error('Invalid stand-in MCP server.');
   if (standIn !== undefined && item.kind !== 'plugin')
     throw new Error('Only a plugin has a stand-in MCP server.');
-  // Native copies of the same integration for harnesses this item can't
-  // serve (Sergii's QA). Only a plugin brings them, never itself.
-  const companions =
-    item.kind === 'plugin'
-      ? parseItemHarnessCompanions(request.companions).filter(
-          (companion) =>
-            harnessInstallItemKey(companion.item) !==
-            harnessInstallItemKey(item),
-        )
-      : [];
+  // Native copies come only from main's own catalog read
+  // (`companionDecisionFromCatalog`, CAN-9832); a caller never names them.
   return {
     item,
     harnesses: parseHarnessList(request.harnesses),
     ...(pendingHarnesses.length > 0 ? { pendingHarnesses } : {}),
     ...(request.mode !== undefined ? { mode: request.mode } : {}),
     ...(standIn !== undefined ? { standIn } : {}),
-    ...(companions.length > 0 ? { companions } : {}),
   };
 }
 
@@ -581,23 +542,55 @@ async function companionInstallState(
  */
 async function installCompanions(
   item: HarnessInstallItemRef,
-  request: InstallItemForHarnessesRequest,
+  companions: readonly ItemHarnessCompanion[],
+  mode: InstallItemForHarnessesRequest['mode'],
   remote: boolean,
-): Promise<ItemHarnessInstalls | undefined> {
+): Promise<CompanionInstallResult> {
   const inFlight: string[] = [];
+  // Every selected copy reports once; anything not settled below failed.
+  const outcomes = new Map<string, ItemHarnessCompanionOutcome['outcome']>(
+    companions.map((companion) => [
+      harnessInstallItemKey(companion.item),
+      'failed',
+    ]),
+  );
   try {
-    return await installAndLinkCompanions(item, request, remote, inFlight);
+    const record = await installAndLinkCompanions(
+      item,
+      companions,
+      mode,
+      remote,
+      inFlight,
+      outcomes,
+    );
+    return {
+      record,
+      outcomes: companions.map((companion) => ({
+        companion,
+        outcome:
+          outcomes.get(harnessInstallItemKey(companion.item)) ?? 'failed',
+      })),
+    };
   } finally {
     for (const key of inFlight) endCompanionInstall(key);
   }
 }
 
+interface CompanionInstallResult {
+  /** The item's record with the new links, when any landed. */
+  readonly record: ItemHarnessInstalls | undefined;
+  readonly outcomes: readonly ItemHarnessCompanionOutcome[];
+}
+
 async function installAndLinkCompanions(
   item: HarnessInstallItemRef,
-  request: InstallItemForHarnessesRequest,
+  companions: readonly ItemHarnessCompanion[],
+  mode: InstallItemForHarnessesRequest['mode'],
   remote: boolean,
   /** The copies this Add marked in flight; the caller ends them. */
   inFlight: string[],
+  /** Each selected copy's outcome by key, `failed` until settled here. */
+  outcomes: Map<string, ItemHarnessCompanionOutcome['outcome']>,
 ): Promise<ItemHarnessInstalls | undefined> {
   // A copy this Add removes again stops being in flight first: a queued
   // removal leaves in-flight copies to the Add adopting them.
@@ -609,7 +602,6 @@ async function installAndLinkCompanions(
       inFlight.splice(index, 1);
     }
   };
-  const companions = request.companions ?? [];
   if (companions.length === 0) return undefined;
   const itemKey = harnessInstallItemKey(item);
   // An uninstall of the item while its copies install removes the copies
@@ -630,7 +622,11 @@ async function installAndLinkCompanions(
   const linked: ItemHarnessCompanion[] = [];
   for (const companion of companions) {
     if (itemUninstallGeneration(itemKey) !== generation) break;
-    if (state.independent.has(harnessInstallItemKey(companion.item))) continue;
+    if (state.independent.has(harnessInstallItemKey(companion.item))) {
+      // The user's own copy: left as it is, never linked.
+      outcomes.set(harnessInstallItemKey(companion.item), 'kept');
+      continue;
+    }
     // A removal queued before now leaves the copy this Add relies on, and
     // until the link lands another Add counts it as an item's copy.
     noteCompanionClaim(harnessInstallItemKey(companion.item));
@@ -641,19 +637,32 @@ async function installAndLinkCompanions(
     // stays behind unowned and a later Add can retry it.
     let touched = false;
     let served = false;
+    // Whether this Add fetched the copy's content: then it is `added`, even
+    // where an item's link already named it.
+    let fetched = false;
     try {
+      const before = await itemHarnessInstallStore
+        .read()
+        .then((records) => records[harnessInstallItemKey(companion.item)])
+        .catch((): undefined => undefined);
       // Installed the way Add installs any plugin, through the same source
       // gate, then recorded for its harnesses.
+      // The trust rule again on this fresh read: a marketplace that stopped
+      // being a verified official catalog since the Add began brings nothing.
       const cache = await service.loadMarketplacesCacheOnly();
-      const listed = cache.success
-        ? cache.data?.marketplaces
-            .find((entry) => entry.id === companion.item.marketplaceId)
-            ?.plugins.find(
+      const marketplace = cache.success
+        ? cache.data?.marketplaces.find(
+            (entry) => entry.id === companion.item.marketplaceId,
+          )
+        : undefined;
+      const listed =
+        marketplace !== undefined && isCompanionSource(marketplace)
+          ? marketplace.plugins.find(
               (entry) =>
                 entry.name.toLowerCase() ===
                 companion.item.pluginName.toLowerCase(),
             )
-        : undefined;
+          : undefined;
       if (listed === undefined) continue;
       // A marketplace plugin's content is already local; only an external
       // listing that hasn't been fetched yet is cloned first, the way its
@@ -673,15 +682,21 @@ async function installAndLinkCompanions(
         );
         if (!added.success) continue;
         touched = true;
+        fetched = true;
       }
       // Only the harnesses this copy serves for the item: the item itself
       // (or another copy) already covers the rest.
       const record = await installItemForHarnesses(
-        { ...itemHarnessInstallDeps, confirmedSetUpHarnesses: undefined },
+        // The copy itself is staged for its harnesses as it is.
+        {
+          ...itemHarnessInstallDeps,
+          confirmedSetUpHarnesses: undefined,
+          companionServed: undefined,
+        },
         {
           item: companion.item,
           harnesses: companion.harnesses,
-          ...(request.mode !== undefined ? { mode: request.mode } : {}),
+          ...(mode !== undefined ? { mode } : {}),
         },
       );
       touched ||= record !== null;
@@ -691,6 +706,17 @@ async function installAndLinkCompanions(
       if (installed.length > 0) {
         served = true;
         linked.push({ item: companion.item, harnesses: installed });
+        // `kept` only when every harness it now serves was installed
+        // before this Add and nothing was fetched.
+        outcomes.set(
+          harnessInstallItemKey(companion.item),
+          !fetched &&
+            installed.every(
+              (harness) => before?.harnesses[harness]?.status === 'installed',
+            )
+            ? 'kept'
+            : 'added',
+        );
       }
     } catch {
       // The item itself is installed; the companion row says nothing more.
@@ -706,6 +732,9 @@ async function installAndLinkCompanions(
     }
   }
   // A copy the user added on its own meanwhile is theirs, never linked.
+  for (const companion of linked)
+    if (addedOnItsOwn(companion))
+      outcomes.set(harnessInstallItemKey(companion.item), 'kept');
   const owned = linked.filter((companion) => !addedOnItsOwn(companion));
   if (owned.length === 0) return undefined;
   const added = owned.filter(
@@ -740,6 +769,10 @@ async function installAndLinkCompanions(
     .catch((): undefined => undefined);
   if (record === undefined || itemUninstallGeneration(itemKey) !== generation) {
     const orphaned = added.filter((companion) => !addedOnItsOwn(companion));
+    // Another item's copy keeps that link and stays installed.
+    for (const companion of orphaned)
+      if (!state.managed.has(harnessInstallItemKey(companion.item)))
+        outcomes.set(harnessInstallItemKey(companion.item), 'failed');
     if (orphaned.length > 0) {
       releaseInFlight(orphaned);
       uninstallItemCompanions(orphaned, snapshotCompanionOwnership());
@@ -752,50 +785,61 @@ async function installAndLinkCompanions(
 /**
  * New Customize's one Add for every harness (CAN-6816), the single entry
  * every Add goes through: a plugin page, a Browse row and the Portal. It
- * records what each set-up harness loads from the item, then installs the
- * native copies (resolved here from the catalog) for the harnesses it can't
- * serve, and tells every window and the Portal that installed items changed.
+ * records what each set-up harness loads from the item, then (with
+ * `AUTOMATIC_COMPANION_INSTALLS`) installs the native copies, resolved here
+ * from the catalog, for the harnesses it can't serve, and tells every window and the Portal that installed items changed.
  */
 export async function addItemForHarnesses(
   request: InstallItemForHarnessesRequest,
   remote: boolean,
 ): Promise<ItemHarnessInstalls | null> {
-  const own = await installItemForHarnesses(itemHarnessInstallDeps, request);
+  // One read of the rule (CAN-9832 fix 2): the harnesses a native copy
+  // serves are recorded `skipped`, never converted, and the same candidates
+  // then install for them. Read before staging, from the rows the Works
+  // with promise read.
+  const decision = await companionDecision(request.item);
+  const copyServed = decision?.served ?? new Set<HarnessCompatibilityHarness>();
+  const own = await installItemForHarnesses(
+    {
+      ...itemHarnessInstallDeps,
+      companionServed: () => Promise.resolve(copyServed),
+    },
+    request,
+  );
   if (own !== null && request.mode !== 'catch-up')
     await releasePluginCompanionLinks(request.item);
   let record = own;
-  // Native copies are New Customize only, checked here in main: a window
-  // still showing it after the experiment is turned off adds no copies.
-  if (
-    own !== null &&
-    request.item.kind === 'plugin' &&
-    (await isCustomizeDiscoveryEnabledInMain())
-  ) {
-    const cache = await service.loadMarketplacesCacheOnly();
-    const harnesses = ITEM_INSTALL_HARNESSES.filter(
-      (harness) =>
-        own.harnesses[harness] !== undefined &&
-        own.harnesses[harness]?.status !== 'installed',
+  let companionOutcomes: readonly ItemHarnessCompanionOutcome[] = [];
+  // Only a user's Add brings copies: a background catch-up has nobody to
+  // tell what each copy did.
+  if (decision !== undefined && own !== null && request.mode !== 'catch-up') {
+    // Only the harnesses handed to a copy that the record holds (set up, or
+    // still checking): a copy serves those, the item the rest.
+    const handed = (harness: HarnessCompatibilityHarness): boolean =>
+      copyServed.has(harness) &&
+      own.harnesses[harness] !== undefined &&
+      own.harnesses[harness]?.status !== 'installed';
+    const companions = decision.candidates.flatMap((companion) => {
+      const harnesses = companion.harnesses.filter(handed);
+      return harnesses.length === 0 ? [] : [{ ...companion, harnesses }];
+    });
+    const result = await installCompanions(
+      request.item,
+      companions,
+      request.mode,
+      remote,
     );
-    const companions =
-      cache.success && cache.data
-        ? pluginCompanionsFromCatalog(
-            cache.data.marketplaces,
-            request.item,
-            harnesses,
-          )
-        : [];
-    record =
-      (await installCompanions(
-        request.item,
-        { ...request, companions },
-        remote,
-      )) ?? own;
+    record = result.record ?? own;
+    companionOutcomes = result.outcomes;
   }
   const { notifyInstalledItemsChanged } =
     await import('../installed-items/installed-item-events');
   notifyInstalledItemsChanged();
-  return record === null ? null : servedItemRecord(request.item, record);
+  if (record === null) return null;
+  const served = await servedItemRecord(request.item, record);
+  return companionOutcomes.length > 0
+    ? { ...served, companionOutcomes }
+    : served;
 }
 
 /**

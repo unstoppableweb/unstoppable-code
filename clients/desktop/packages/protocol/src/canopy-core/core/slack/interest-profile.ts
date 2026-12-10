@@ -62,6 +62,10 @@ export const SLACK_INTEREST_PROFILE_TTL_MS = 3 * 24 * 60 * 60_000;
  * characters other than letters, digits, `#` and `-` turned into one space,
  * and a `#` after a letter or digit starting a word of its own (`PR#12544`
  * reads as `pr #12544`). Trimmed.
+ *
+ * The desktop's block list compares removed terms in this form too. It keeps
+ * each removal's raw text and normalizes it again when read (CAN-9847), so a
+ * change here still blocks every earlier removal.
  */
 export function normalizeSlackInterestText(text: string): string {
   return text

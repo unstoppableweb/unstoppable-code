@@ -57,6 +57,7 @@ import {
   WorktreeRecoverySetAsideResultSchema,
   CORE_SHARED_MULTI_REPO_INSTRUCTIONS,
   CORE_SHARED_MULTI_REPO_QUERIES,
+  WorkerFilesystemDirectoryListResultSchema,
 } from '@canopy/protocol/canopy-core';
 import {
   COWORK_HOME_WORKTREE_ID,
@@ -148,6 +149,7 @@ import { isDefaultBotTarget } from './orchestrator';
 import { readChatVisual } from './chat-visual';
 import { createChannelTranscriptReadClient } from './transcript-reads';
 import { createChannelWorkflowRunClient } from './workflow-runs';
+import { createChannelSlackInterestTermsClient } from './slack-interest-terms';
 import { createChannelVoiceCallClient } from './voice-calls';
 import { createChatEventSource, subscribeChatMessages } from './chat-messages';
 import { subscribeTransientRetry } from './chat-recovery';
@@ -370,6 +372,10 @@ function presentValues<T>(
 }
 const isFileTreeRoots = recordWithArray<WireFileTreeRoots>('roots');
 const isFileTreeDirectory = recordWithArray<WireFileTreeDirectory>('entries');
+/** The core operation behind `file-tree:directory` (CAN-8398 4b-1). */
+const DIRECTORY_LIST = 'worker.filesystem.directory.list';
+/** The host ends a forwarded directory read at 30 s, its Git ignore check included. */
+const DIRECTORY_DEADLINE_MS = 30_000;
 const isFileIndex = recordWithArray<WireFileIndex>('repos');
 const isFileContent = reply<WireFileContent>(
   (value) =>
@@ -480,6 +486,8 @@ class PortableIpcCanopyClient implements CanopyClient {
   readonly archiveScheduleImpact?: CanopyClient['archiveScheduleImpact'];
   /** The computer's chat workflow run read, when announced (CAN-9286). */
   readonly workflowRuns?: CanopyClient['workflowRuns'];
+  /** An agent's Slack interest terms, when served (CAN-9847). */
+  readonly slackInterestTerms?: CanopyClient['slackInterestTerms'];
   /** The computer's voice call signaling, when announced (CAN-8620). */
   readonly voiceCalls?: CanopyClient['voiceCalls'];
   /**
@@ -581,6 +589,14 @@ class PortableIpcCanopyClient implements CanopyClient {
         channels,
         ports.chatWorkflowRunsSupported,
         ports.chatWorkflowAgentTranscriptsSupported,
+      );
+    if (
+      ports.capabilities.slackInterestTerms === true &&
+      ports.slackInterestTermsSupported !== undefined
+    )
+      this.slackInterestTerms = createChannelSlackInterestTermsClient(
+        channels,
+        ports.slackInterestTermsSupported,
       );
     if (
       ports.capabilities.voiceCalls === true &&
@@ -957,22 +973,49 @@ class PortableIpcCanopyClient implements CanopyClient {
     }));
   }
 
+  /**
+   * A directory over `core.call` (CAN-8398 4b-1): a refusal rejects with the
+   * computer's message and is never retried on the channel.
+   */
+  private async coreDirectory(
+    core: NonNullable<IpcCanopyClientPorts['core']>,
+    args: {
+      projectId: string;
+      worktreeId: string;
+      repoId: string;
+      relativeDir: string;
+    },
+  ): Promise<WireFileTreeDirectory> {
+    const answer = await core.call(
+      DIRECTORY_LIST,
+      1,
+      {
+        scope: { workspaceId: args.projectId, worktreeId: args.worktreeId },
+        fileRootId: args.repoId,
+        relativePath: args.relativeDir,
+      },
+      { deadlineMs: DIRECTORY_DEADLINE_MS },
+    );
+    if (!answer.ok) throw new Error(answer.error.message);
+    return WorkerFilesystemDirectoryListResultSchema.parse(answer.result);
+  }
+
   private async listDirectory(args: {
     projectId: string;
     worktreeId: string;
     repoId: string;
     relativeDir: string;
   }): Promise<RemoteControlDirectoryListing> {
-    const { entries } = await this.channels.invoke(
-      C.fileTreeDirectory,
-      isFileTreeDirectory,
-      {
-        projectId: args.projectId,
-        worktreeId: args.worktreeId,
-        repoId: args.repoId,
-        relativeDir: args.relativeDir,
-      },
-    );
+    const core = this.ports.core;
+    const { entries } =
+      core && (await core.lists(DIRECTORY_LIST, 1))
+        ? await this.coreDirectory(core, args)
+        : await this.channels.invoke(C.fileTreeDirectory, isFileTreeDirectory, {
+            projectId: args.projectId,
+            worktreeId: args.worktreeId,
+            repoId: args.repoId,
+            relativeDir: args.relativeDir,
+          });
     return {
       workspaceLocalId: args.projectId,
       worktreeLocalId: args.worktreeId,

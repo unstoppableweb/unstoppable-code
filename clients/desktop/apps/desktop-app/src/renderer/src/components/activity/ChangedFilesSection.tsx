@@ -25,7 +25,12 @@ import type {
   FileTreeEntry,
   FileTreeRoot,
 } from '@canopy/desktop-shared/types';
-import { Button, HeaderActionButton } from '@canopy/ui-shared/components';
+import {
+  ActivityCardShowMore,
+  Button,
+  HeaderActionButton,
+  useInActivityCard,
+} from '@canopy/ui-shared/components';
 import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
 import { toAppError } from '@canopy/protocol/app-errors';
 import {
@@ -223,6 +228,39 @@ interface ChangedFilesFilterChrome {
   moreFilesRow: ReactNode;
 }
 
+/** The files the label filter hides, as the list's last line. */
+function FilteredFilesRow({
+  hiddenCount,
+  onOpen,
+}: {
+  readonly hiddenCount: number;
+  readonly onOpen: () => void;
+}): JSX.Element {
+  const inCard = useInActivityCard();
+  const label = `${hiddenCount} more file${hiddenCount === 1 ? '' : 's'}…`;
+  if (inCard) {
+    return (
+      <ActivityCardShowMore onClick={onOpen} testId="changed-files-more-files">
+        {label}
+      </ActivityCardShowMore>
+    );
+  }
+  // The shared Changed Files list's "Show N more files" control: a small
+  // ghost button at the list's start edge.
+  return (
+    <div className="flex flex-col items-start">
+      <Button
+        variant="ghost"
+        size="sm"
+        data-testid="changed-files-more-files"
+        onClick={onOpen}
+      >
+        {label}
+      </Button>
+    </div>
+  );
+}
+
 /** Shared filter chrome for both changed-files section variants. */
 function useChangedFilesFilterChrome(
   uncommitted: readonly ChangedFileInfo[],
@@ -246,18 +284,10 @@ function useChangedFilesFilterChrome(
 
   const moreFilesRow =
     filter.hiddenCount > 0 ? (
-      // The shared Changed Files list's "Show N more files" control: a small
-      // ghost button at the list's start edge.
-      <div className="flex flex-col items-start">
-        <Button
-          variant="ghost"
-          size="sm"
-          data-testid="changed-files-more-files"
-          onClick={() => setFilterMenuOpen(true)}
-        >
-          {`${filter.hiddenCount} more file${filter.hiddenCount === 1 ? '' : 's'}…`}
-        </Button>
-      </div>
+      <FilteredFilesRow
+        hiddenCount={filter.hiddenCount}
+        onOpen={() => setFilterMenuOpen(true)}
+      />
     ) : null;
 
   return { filter, filterAction, moreFilesRow };

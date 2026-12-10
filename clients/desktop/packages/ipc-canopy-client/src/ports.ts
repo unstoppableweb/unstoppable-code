@@ -12,6 +12,7 @@ import type { AccountOrganizationSettingsClient } from '@canopy/app-core/setting
 import type { ToolFamilyResolver } from '@canopy/agent-transcript/remote-control/persisted-chat-projection';
 import type { FeedbackReportClient } from '@canopy/protocol/feedback-report';
 import type {
+  CoreCallResult,
   RemoteIpcTransport,
   SecretRequestSettleParams,
   SecretRequestSettleResult,
@@ -103,6 +104,21 @@ export interface IpcCanopyClientPorts {
   readonly scopedFiles?: (
     worktreeId: string,
   ) => ScopedFileOperations | undefined;
+  /**
+   * Core calls on the paired computer's session (CAN-8398 4b-1). A read
+   * whose operation the open session's hello listed (`lists`) goes over
+   * `call` and never its channel, even after a refusal; otherwise the
+   * channel serves it. Absent: the channels.
+   */
+  readonly core?: {
+    lists(operation: string, version: number): Promise<boolean>;
+    call(
+      operation: string,
+      version: number,
+      params: unknown,
+      options: { deadlineMs: number },
+    ): Promise<CoreCallResult>;
+  };
   /** Report a recovered, non-fatal failure. Default: dropped. */
   readonly logError?: (message: string, details: { error: unknown }) => void;
   /**
@@ -191,6 +207,13 @@ export interface IpcCanopyClientPorts {
    * unset.
    */
   readonly chatWorkflowRunsSupported?: () => boolean;
+  /**
+   * Whether the computer serves an agent's Slack interest terms
+   * (`features.slackInterestTerms`, CAN-9847), read at call time. With the
+   * port and the `slackInterestTerms` capability, the client serves
+   * `slackInterestTerms`; without either, the member stays unset.
+   */
+  readonly slackInterestTermsSupported?: () => boolean;
   /**
    * Whether it also announced a workflow agent's transcript read
    * (`features.chatWorkflowAgentTranscripts`, CAN-9286), read at call time.

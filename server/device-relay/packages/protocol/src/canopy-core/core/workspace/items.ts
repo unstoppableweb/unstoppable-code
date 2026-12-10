@@ -139,7 +139,9 @@ export const CoreWorkspaceItemGetParamsSchema = z.strictObject({
 export const CoreWorkspaceItemListParamsSchema = z.strictObject({
   workspaceId: id,
   worktreeId: id.nullable(),
-  kinds: z.array(CoreWorkspaceItemKindSchema),
+  kinds: z
+    .array(CoreWorkspaceItemKindSchema)
+    .max(CORE_WORKSPACE_ITEM_KINDS.length),
   cursor: id.nullable(),
   limit: z.number().int().min(1).max(CORE_WORKSPACE_ITEM_LIST_MAX_LIMIT),
 });

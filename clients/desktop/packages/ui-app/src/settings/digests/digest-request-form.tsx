@@ -13,9 +13,6 @@ import {
   AI_CREDITS_PURCHASE_LABEL,
   Button,
   ErrorBanner,
-  FormField,
-  TextInput,
-  Heading,
 } from '@canopy/ui-shared/components';
 import {
   SettingsOperationError,
@@ -24,6 +21,10 @@ import {
 import { useSettingsErrorCopy, type KnownSettingsError } from '../errors';
 import { SettingsLink, useSettingsClient, useSettingsRouter } from '../host';
 import { requestDigest, type DigestOwner } from './digest-api';
+import {
+  DigestRequestFields,
+  DigestRequestIntro,
+} from './digest-request-form-view';
 import type { SettingsFailure } from '../errors';
 
 /**
@@ -254,17 +255,7 @@ export function DigestRequestForm({
     // `bg-depth` behind an explicit outline, so the raised, borderless digest
     // cards below read as a separate class of thing at a glance.
     <DigestRequestSurface testId={`${testIdPrefix}-digest-request`}>
-      <Heading level={3} variant="title">
-        Request a digest
-      </Heading>
-      <p
-        className="pt-1 text-xs fg-secondary"
-        data-testid={`${testIdPrefix}-digest-request-intro`}
-      >
-        Generate a one-off report covering any range of up to 90 days. A report
-        ending today covers everything so far today (dates are UTC). Reports are
-        billed to your AI Credits based on usage.
-      </p>
+      <DigestRequestIntro testIdPrefix={testIdPrefix} />
 
       <ErrorBanner
         errorSource="digest-request-form"
@@ -272,55 +263,18 @@ export function DigestRequestForm({
         details={error?.details}
       />
 
-      <form
-        className="pt-4 flex flex-wrap items-end gap-3"
+      <DigestRequestFields
+        testIdPrefix={testIdPrefix}
+        startDate={startDate}
+        endDate={endDate}
+        maxDate={maxDate}
+        locked={submitting || outOfCredits}
+        canSubmit={canSubmit}
+        submitting={submitting}
+        onStartDateChange={setStartDate}
+        onEndDateChange={setEndDate}
         onSubmit={handleSubmit}
-      >
-        <FormField label="Start date">
-          {(control) => (
-            <TextInput
-              {...control}
-              density="settings"
-              type="date"
-              required
-              value={startDate}
-              max={maxDate ?? undefined}
-              disabled={submitting || outOfCredits}
-              data-testid={`${testIdPrefix}-digest-request-start`}
-              onChange={(event) => setStartDate(event.target.value)}
-            />
-          )}
-        </FormField>
-        <FormField label="End date">
-          {(control) => (
-            <TextInput
-              {...control}
-              density="settings"
-              type="date"
-              required
-              value={endDate}
-              // The browser enforces the same rule the route re-checks:
-              // no end past today, and never before the start.
-              min={startDate || undefined}
-              max={maxDate ?? undefined}
-              disabled={submitting || outOfCredits}
-              data-testid={`${testIdPrefix}-digest-request-end`}
-              onChange={(event) => setEndDate(event.target.value)}
-            />
-          )}
-        </FormField>
-        <Button
-          type="submit"
-          size="compact"
-          disabled={!canSubmit}
-          loading={submitting}
-          loadingLabel="Requesting…"
-          loadingSpinnerOnly
-          data-testid={`${testIdPrefix}-digest-request-submit`}
-        >
-          Request digest
-        </Button>
-      </form>
+      />
 
       {notice && (
         <div className="pt-3 flex flex-wrap items-center gap-3">

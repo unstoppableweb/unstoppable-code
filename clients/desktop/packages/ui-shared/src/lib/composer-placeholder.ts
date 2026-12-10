@@ -1,3 +1,5 @@
+import type { SendWhileRunning } from '@canopy/protocol/remote-control/shell';
+
 /**
  * The chat composer's default placeholder, used only when a host passes none.
  * It names the affordances this composer actually has.
@@ -29,4 +31,20 @@ export function defaultChatPlaceholder(
   if (fileMentionsEnabled) return 'Send a message, @ to mention';
   if (slashEnabled) return 'Send a message, / skills and commands';
   return 'Send a message';
+}
+
+/**
+ * The placeholder while a turn runs: what the next Enter does with the
+ * message. `mode` comes from the chat's running-turn send decision, so it
+ * reads "steer" only where that send asks to steer the running turn. The
+ * phone forms drop the verb's lead-in to fit a 390px row.
+ */
+export function runningTurnPlaceholder(
+  mode: SendWhileRunning,
+  isPhone: boolean = false,
+): string {
+  if (mode === 'steer') {
+    return isPhone ? 'Steer the agent…' : 'Type to steer the agent…';
+  }
+  return isPhone ? 'Queue a follow-up…' : 'Type to queue a follow-up message…';
 }

@@ -17,6 +17,8 @@ import {
   Fact,
   FactList,
   Heading,
+  ActivityCardNote,
+  useInActivityCard,
 } from '@canopy/ui-shared/components';
 import type {
   LocalMemoryChatRef,
@@ -90,6 +92,7 @@ import {
   rowMenuItems,
 } from './memory-panel-parts';
 import { memorySyncFailureText } from './memory-sync-copy';
+import { MemoryCardList } from './MemoryCardList';
 import {
   consolidationProblem,
   problemReasonCode,
@@ -334,7 +337,10 @@ export function MemoryPanel({
   onSyncViewChange,
   detail = 'panel',
 }: MemoryPanelProps): JSX.Element {
-  const detailInDialog = detail === 'dialog';
+  // The Activity card lists memories in its own rows; an opened memory shows
+  // over the card, as in Settings, instead of replacing the list.
+  const inCard = useInActivityCard();
+  const detailInDialog = detail === 'dialog' || inCard;
   // Each scope's files under the scope's key, so a scope added or removed
   // leaves every other scope's rows, ids and filter choice as they were.
   const [lists, setLists] = useState<
@@ -782,7 +788,7 @@ export function MemoryPanel({
         if (!linked && !web) return <span>{children}</span>;
         return (
           <TextLink
-            variant="inherited"
+            variant="inline"
             target={undefined}
             rel={linked ? undefined : 'noopener noreferrer'}
             href={href ?? ''}
@@ -1319,6 +1325,53 @@ export function MemoryPanel({
     );
   }
 
+  /**
+   * The list in the Activity card's rows: no search, filters or panel menu,
+   * every memory the panel would show by default.
+   */
+  function renderCardList(): JSX.Element {
+    if (loading)
+      return (
+        <ActivityCardNote testId="memory-list-loading">
+          Loading memories…
+        </ActivityCardNote>
+      );
+    if (listError)
+      return (
+        <ActivityCardNote tone="warning" testId="memory-list-error">
+          {listError}
+        </ActivityCardNote>
+      );
+    if (shown.length === 0)
+      return (
+        <ActivityCardNote testId="memory-empty">
+          {maintenance?.scope === 'bot'
+            ? 'This Bot has no saved memories yet.'
+            : 'Ask in a chat to remember something about you or your projects.'}
+        </ActivityCardNote>
+      );
+    return (
+      <MemoryCardList
+        entries={visibleEntries(
+          entries,
+          defaultFilters(stableScopes.length),
+          '',
+          hidden,
+        )}
+        now={now}
+        scopeOf={(entry) => stableScopes[entry.scopeIndex].scope.scope}
+        onOpen={(entry) => openDetail(entry)}
+        onEdit={(entry) => openDetail(entry, true)}
+        onCopy={(entry) => {
+          void copyEntry(entry);
+        }}
+        onDelete={(entry) => {
+          void deleteEntry(entry);
+        }}
+      />
+    );
+  }
+
   function renderFacts(entry: MemoryEntry): JSX.Element {
     const source = entry.file.source;
     const chat = source ? chats.get(source.chatId) : undefined;
@@ -1700,6 +1753,8 @@ export function MemoryPanel({
         />
       ) : openEntry && !detailInDialog ? (
         renderDetail(openEntry)
+      ) : inCard ? (
+        renderCardList()
       ) : (
         <>
           <div className="flex shrink-0 items-center gap-2 px-0.5 pb-1.5 pt-0.5">

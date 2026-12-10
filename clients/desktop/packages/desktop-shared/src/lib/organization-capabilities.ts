@@ -490,3 +490,69 @@ export function withSelectionOwnersRestored(
       : {}),
   };
 }
+
+// ---------------------------------------------------------------------------
+// Bots the member's organization suggests (CAN-9817). A suggestion installs
+// nothing: desktop main keeps the list for the Bots list to show with a
+// Turn on button (CAN-9818). It travels apart from the organization layer, so
+// a reader from before suggestions never sees a `bot` kind among its items.
+// ---------------------------------------------------------------------------
+
+/** One Bot the organization suggests to every member. */
+export interface OrganizationSuggestedBot {
+  /** The shared Bot's id on the server. */
+  readonly botId: string;
+  readonly name: string;
+  readonly description: string | null;
+  /** The shared Bot's version: its content hash. */
+  readonly contentHash: string;
+}
+
+/** The suggested Bots of the signed-in member's selected organization. */
+export interface OrganizationSuggestedBotsView {
+  /** Null when no organization is selected. */
+  readonly organizationId: string | null;
+  readonly organizationName: string | null;
+  /** The organization defaults revision the list was read at; 0 for none. */
+  readonly revision: number;
+  readonly bots: readonly OrganizationSuggestedBot[];
+}
+
+export const NO_ORGANIZATION_SUGGESTED_BOTS: OrganizationSuggestedBotsView = {
+  organizationId: null,
+  organizationName: null,
+  revision: 0,
+  bots: [],
+};
+
+const SuggestedBotEntrySchema = z.object({
+  ref: z.object({ kind: z.literal('suggestedBot'), botId: z.string().min(1) }),
+  name: z.string().min(1).max(200),
+  description: z.string().max(200).nullable(),
+  contentHash: z.string().min(1).max(64),
+});
+
+/**
+ * The suggested Bots in an `organizationDefaults.get` block, each kept or
+ * dropped on its own: an entry of a kind this build does not know, or a
+ * malformed one, is left out and never fails the others.
+ */
+export function parseOrganizationSuggestedBots(
+  items: unknown,
+): OrganizationSuggestedBot[] {
+  if (!Array.isArray(items)) return [];
+  const seen = new Set<string>();
+  const bots: OrganizationSuggestedBot[] = [];
+  for (const entry of items) {
+    const parsed = SuggestedBotEntrySchema.safeParse(entry);
+    if (!parsed.success || seen.has(parsed.data.ref.botId)) continue;
+    seen.add(parsed.data.ref.botId);
+    bots.push({
+      botId: parsed.data.ref.botId,
+      name: parsed.data.name,
+      description: parsed.data.description,
+      contentHash: parsed.data.contentHash,
+    });
+  }
+  return bots;
+}

@@ -32,6 +32,22 @@
 // any follow-up or DM note. A message with files and no text is sent, not
 // greeted.
 //
+// Ambient messages (CAN-9801): another person's untagged reply in a thread
+// the owner's agent replied in. The row's owner, never its sender, is
+// resolved, and the message goes to the owner's tab as an ambient turn
+// (`ambient-copy.ts`, `turn: 'ambient'`, an `ambient-` message ID), after it
+// re-checks its claim, the thread's stop and newer human messages. It sets
+// no mark or status, and every exit is silent: its sender didn't ask this
+// agent, and never hears about the owner's computer.
+//
+// Tagged messages (CAN-9802): a message that tags linked people is an
+// ambient message too, with the same re-checks and silence. Under the claim,
+// before anything reads the owner, it goes to the first tagged person who is
+// a member of the channel (`channel-members.ts`: the cached member list,
+// filled when missing or a day old); the row's owner is rewritten when that
+// isn't the first one tagged. A failed fill, or nobody being a member, ends
+// it silently: a private channel's post never reaches someone outside it.
+//
 // Direct messages (CAN-8124): a DM is handled like a mention, with no
 // eligibility check and no stop command ("stop" is ordinary text). It is sent
 // with the DM note (`direct-message-copy.ts`) and records `source`
@@ -89,6 +105,10 @@ import {
 } from '@/lib/messaging-channels/core/dispatch';
 import type { SlackSessionOpenResult } from '@/lib/mcp-server/remotes/direct/slack-orchestrator';
 import type { SlackAttributionResolver } from './attribution';
+import type {
+  SlackConversationMembersCall,
+  SlackMemberDispatchStore,
+} from './channel-members';
 import type { SlackBotToken } from './bot-token';
 import type { SlackCopyContext } from './dispatch-copy';
 import type { SlackDispatchJob } from './dispatch-publisher';
@@ -197,6 +217,16 @@ export interface SlackDispatchSlackApi {
       readonly name: string;
     },
   ): Promise<SlackApiResult>;
+  /**
+   * `users.info` for one user (`users:read`): an ambient message's sender is
+   * checked to be a full member, never a guest (CAN-9801).
+   */
+  userInfo(token: string, user: string): Promise<SlackApiResult>;
+  /**
+   * One page of `conversations.members` (`channels:read`, `groups:read`):
+   * a tagged message reaches only a member of its channel (CAN-9802).
+   */
+  conversationMembers: SlackConversationMembersCall;
   /** The agent-session status call (CAN-8124); see `web-api.ts`. */
   setAgentSessionStatus(
     token: string,
@@ -229,6 +259,8 @@ export interface SlackDispatchDeps {
   readonly notices: SlackSetupNoticeStore;
   /** Follow-up eligibility and the stop command (CAN-7832). */
   readonly followUps: SlackFollowUpDispatchStore;
+  /** The channel member lists a tagged message is checked against (CAN-9802). */
+  readonly members: SlackMemberDispatchStore;
   resolve(input: SlackMentionInput): Promise<SlackMentionTarget>;
   /**
    * Stamps the Slack connection's last use (`touchConnectionLastUsed`), so

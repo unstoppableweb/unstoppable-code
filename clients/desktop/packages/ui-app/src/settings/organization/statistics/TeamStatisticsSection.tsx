@@ -1,43 +1,31 @@
 'use client';
 
 import { Tooltip } from '@canopy/ui-shared/components';
-import { SettingsChartLoading } from '../../pages/loading-skeletons';
 import {
   lazy,
   Suspense,
   useCallback,
   useEffect,
-  useId,
   useMemo,
-  useRef,
   useState,
   type ComponentProps,
   type JSX,
 } from 'react';
-import { SlidersHorizontal } from '@canopy/ui-shared/icons/AppIcons';
 import {
-  Button,
   DelayedLoadingPlaceholder,
-  Dot,
   ErrorBanner,
   Fact,
   FactList,
-  FormField,
   SegmentedControl,
-  SettingsSelect,
-  TabBar,
   type SegmentedControlOption,
   Heading,
   DataTable,
-  Popover,
   type DataTableColumn,
   type DataTableColumnGroup,
 } from '@canopy/ui-shared/components';
 import { getTelemetryToolCategoryLabel } from '@canopy/ui-shared/lib/telemetry-tool-category';
 import { formatImpactScore } from '@canopy/ui-shared/lib';
-import { classifyPipelineType } from '@canopy/protocol/telemetry';
 import type {
-  PipelineUsageType,
   SubscriptionPlanUsageRow,
   TelemetryTimeGranularity,
   TelemetryUserLeaderboardRow,
@@ -73,6 +61,27 @@ import { memberProfileHref } from '../profile-links';
 import { formatProviderLabel } from './run-display';
 import { HeadlineCards } from './HeadlineCards';
 import { RoutingBacktestCard } from './RoutingBacktestCard';
+import {
+  ACTIVITY_COLUMNS,
+  DEFAULT_GRANULARITY,
+  DEFAULT_RANGE_KEY,
+  DEFAULT_SCOPE,
+  DEFAULT_TAB,
+  DimToggle,
+  MS_PER_DAY,
+  PIPELINE_USAGE_COLUMNS,
+  RANGE_OPTIONS,
+  StatisticsPanel,
+  StatisticsToolbar,
+  parseGranularity,
+  parseMetricTab,
+  parseRangeKey,
+  parseScope,
+  rangeKeyForMs,
+  rangeMsForKey,
+  type MetricTab,
+} from './statistics-parts';
+import { StatisticsTabSkeleton } from './statistics-skeleton';
 import {
   costBucketTotal,
   formatCount,
@@ -171,131 +180,6 @@ interface TeamStatisticsSectionProps {
    * `scope` / `team` / `user` query params are ignored rather than sent.
    */
   personal?: boolean;
-}
-
-/** A workflow's kind: routine metadata, so plain text, not a marker. */
-const PIPELINE_TYPE_LABEL: Record<PipelineUsageType, string> = {
-  bundled: 'Bundled',
-  shared: 'Shared',
-  project: 'Project',
-  private: 'Private',
-};
-
-type MetricTab =
-  | 'overview'
-  | 'tokens'
-  | 'people'
-  | 'pipelines'
-  | 'tools'
-  | 'activity';
-
-const METRIC_TABS: ReadonlyArray<{ key: MetricTab; label: string }> = [
-  { key: 'overview', label: 'Overview' },
-  { key: 'people', label: 'People' },
-  { key: 'tokens', label: 'Tokens' },
-  { key: 'pipelines', label: 'Workflows' },
-  { key: 'tools', label: 'Tools' },
-  { key: 'activity', label: 'Activity' },
-];
-
-/** Personal statistics cover one person, so there is no People leaderboard. */
-const PERSONAL_METRIC_TABS = METRIC_TABS.filter((tab) => tab.key !== 'people');
-
-const MS_PER_HOUR = 60 * 60 * 1000;
-const MS_PER_DAY = 24 * 60 * 60 * 1000;
-
-type RangeKey = '1h' | '1d' | '7d' | '30d' | '90d';
-
-const RANGE_OPTIONS: ReadonlyArray<{
-  key: RangeKey;
-  ms: number;
-  label: string;
-}> = [
-  { key: '1h', ms: MS_PER_HOUR, label: 'Last 1 hour' },
-  { key: '1d', ms: MS_PER_DAY, label: 'Last 1 day' },
-  { key: '7d', ms: 7 * MS_PER_DAY, label: 'Last 7 days' },
-  { key: '30d', ms: 30 * MS_PER_DAY, label: 'Last 30 days' },
-  { key: '90d', ms: 90 * MS_PER_DAY, label: 'Last 90 days' },
-];
-
-const GRANULARITY_OPTIONS: ReadonlyArray<{
-  value: TelemetryTimeGranularity;
-  label: string;
-}> = [
-  { value: 'hour', label: 'Hourly' },
-  { value: 'day', label: 'Daily' },
-  { value: 'week', label: 'Weekly' },
-];
-
-// --- URL query defaults (omitted from the URL when a value matches) ---
-const DEFAULT_TAB: MetricTab = 'overview';
-const DEFAULT_SCOPE: 'organization' | 'team' = 'organization';
-const DEFAULT_GRANULARITY: TelemetryTimeGranularity = 'day';
-const DEFAULT_RANGE_KEY: RangeKey = '7d';
-
-/** Validate the `tab` query param, falling back to the default metric tab. */
-function parseMetricTab(value: string | null): MetricTab {
-  switch (value) {
-    case 'overview':
-    case 'tokens':
-    case 'people':
-    case 'pipelines':
-    case 'tools':
-    case 'activity':
-      return value;
-    default:
-      return DEFAULT_TAB;
-  }
-}
-
-/** Validate the `scope` query param, falling back to organization scope. */
-function parseScope(value: string | null): 'organization' | 'team' {
-  return value === 'team' ? 'team' : DEFAULT_SCOPE;
-}
-
-/** Validate the `gran` query param, falling back to daily granularity. */
-function parseGranularity(value: string | null): TelemetryTimeGranularity {
-  switch (value) {
-    case 'hour':
-    case 'day':
-    case 'week':
-      return value;
-    default:
-      return DEFAULT_GRANULARITY;
-  }
-}
-
-/** Validate the `range` short key, falling back to the default 7-day range. */
-function parseRangeKey(value: string | null): RangeKey {
-  switch (value) {
-    case '1h':
-    case '1d':
-    case '7d':
-    case '30d':
-    case '90d':
-      return value;
-    default:
-      return DEFAULT_RANGE_KEY;
-  }
-}
-
-function rangeMsForKey(key: RangeKey): number {
-  const match = RANGE_OPTIONS.find((entry) => entry.key === key);
-  if (match) {
-    return match.ms;
-  }
-  // Unreachable in practice (RANGE_OPTIONS covers every RangeKey and callers
-  // pass validated keys), but fall back to the configured default range rather
-  // than a hard-coded literal so this never drifts if DEFAULT_RANGE_KEY changes.
-  const fallback = RANGE_OPTIONS.find(
-    (entry) => entry.key === DEFAULT_RANGE_KEY,
-  );
-  return fallback ? fallback.ms : MS_PER_DAY;
-}
-
-function rangeKeyForMs(ms: number): RangeKey {
-  const option = RANGE_OPTIONS.find((entry) => entry.ms === ms);
-  return option ? option.key : DEFAULT_RANGE_KEY;
 }
 
 /**
@@ -486,60 +370,35 @@ export function TeamStatisticsSection({
       className="flex flex-col gap-5"
       data-testid="team-statistics-section"
     >
-      {/* Six peer views: page tabs, with the range and filter beneath. */}
-      <div className="flex flex-col gap-3">
-        <TabBar
-          items={(personal ? PERSONAL_METRIC_TABS : METRIC_TABS).map((tab) => ({
-            id: tab.key,
-            label: tab.label,
-            dataTestId: `usage-metric-tab-${tab.key}`,
-          }))}
-          value={activeTab}
-          onChange={(tab): void =>
-            updateParams({ tab: tab === DEFAULT_TAB ? null : tab })
-          }
-          label="Usage metrics"
-          scrollable
-          dataTestId="usage-metric-tabs"
-        />
-
-        <div className="flex items-center justify-end gap-2">
-          <SelectControl
-            label="Range"
-            value={String(rangeMs)}
-            testId="usage-range-select"
-            onChange={(value) => handleRangeChange(Number(value))}
-            options={RANGE_OPTIONS.map((option) => ({
-              value: String(option.ms),
-              label: option.label,
-            }))}
-          />
-
-          <FilterPopover
-            scope={scope}
-            onScopeChange={(next) =>
-              updateParams({
-                scope: next === 'organization' ? null : 'team',
-                // Switching back to the whole org clears any stale team filter.
-                team: next === 'organization' ? null : teamId,
-              })
-            }
-            teamId={teamId}
-            onTeamChange={(next) => updateParams({ team: next })}
-            subTeams={subTeams}
-            granularity={granularity}
-            onGranularityChange={(next) =>
-              updateParams({ gran: next === DEFAULT_GRANULARITY ? null : next })
-            }
-            userId={userId}
-            onUserChange={(next) => updateParams({ user: next })}
-            members={members}
-            hasActiveFilters={hasActiveFilters}
-            personal={personal}
-            blockClassName={blockClassName}
-          />
-        </div>
-      </div>
+      <StatisticsToolbar
+        personal={personal}
+        activeTab={activeTab}
+        onTabChange={(tab): void =>
+          updateParams({ tab: tab === DEFAULT_TAB ? null : tab })
+        }
+        rangeMs={rangeMs}
+        onRangeChange={handleRangeChange}
+        filters={{
+          scope,
+          onScopeChange: (next) =>
+            updateParams({
+              scope: next === 'organization' ? null : 'team',
+              // Switching back to the whole org clears any stale team filter.
+              team: next === 'organization' ? null : teamId,
+            }),
+          teamId,
+          onTeamChange: (next) => updateParams({ team: next }),
+          subTeams,
+          granularity,
+          onGranularityChange: (next) =>
+            updateParams({ gran: next === DEFAULT_GRANULARITY ? null : next }),
+          userId,
+          onUserChange: (next) => updateParams({ user: next }),
+          members,
+          hasActiveFilters,
+          blockClassName,
+        }}
+      />
 
       <ErrorBanner
         errorSource="team-statistics-section"
@@ -560,7 +419,7 @@ export function TeamStatisticsSection({
       ) : loading && !usage ? (
         <div data-testid="usage-loading">
           <DelayedLoadingPlaceholder>
-            <SettingsChartLoading />
+            <StatisticsTabSkeleton tab={activeTab} />
           </DelayedLoadingPlaceholder>
         </div>
       ) : error ? null : !usage ? (
@@ -725,7 +584,7 @@ function TabContent({
             <Heading level={2} variant="section">
               Usage details
             </Heading>
-            <Panel
+            <StatisticsPanel
               title="Usage over time"
               action={
                 <DimToggle
@@ -741,8 +600,8 @@ function TabContent({
                 valueFormatter={formatUsd}
                 ariaLabel="Observed usage over time"
               />
-            </Panel>
-            <Panel title={`Usage by ${costDim}`}>
+            </StatisticsPanel>
+            <StatisticsPanel title={`Usage by ${costDim}`}>
               <DataTable
                 testId="cost-breakdown-table"
                 rows={costBreakdown}
@@ -755,9 +614,9 @@ function TabContent({
                     : undefined,
                 )}
               />
-            </Panel>
+            </StatisticsPanel>
             {usage.billedCost ? (
-              <Panel
+              <StatisticsPanel
                 title="Subscriptions"
                 subtitle="Estimated subscription billing grouped by provider and plan type."
               >
@@ -783,10 +642,10 @@ function TabContent({
                     </p>
                   ) : null}
                 </>
-              </Panel>
+              </StatisticsPanel>
             ) : null}
             {usage.autoRoutingSavings ? (
-              <Panel
+              <StatisticsPanel
                 title="Model routing"
                 subtitle="Saved by picking a model for each message, apart from subscription savings."
                 testId="auto-routing-panel"
@@ -795,7 +654,7 @@ function TabContent({
                   <AutoRoutingSavingsPanel savings={usage.autoRoutingSavings} />
                   {routingBacktest?.('inset') ?? null}
                 </div>
-              </Panel>
+              </StatisticsPanel>
             ) : (
               (routingBacktest?.('card') ?? null)
             )}
@@ -806,7 +665,7 @@ function TabContent({
     case 'tokens': {
       return (
         <div className="flex flex-col gap-6">
-          <Panel
+          <StatisticsPanel
             title="Tokens over time"
             action={
               <DimToggle
@@ -822,8 +681,8 @@ function TabContent({
               valueFormatter={formatTokens}
               ariaLabel="Tokens over time"
             />
-          </Panel>
-          <Panel title={`Tokens by ${tokenDim}`}>
+          </StatisticsPanel>
+          <StatisticsPanel title={`Tokens by ${tokenDim}`}>
             <DataTable
               testId="tokens-breakdown-table"
               rows={tokenBreakdown}
@@ -831,7 +690,7 @@ function TabContent({
               emptyLabel="No token usage for this range."
               columns={tokenBreakdownColumns(tokenDim)}
             />
-          </Panel>
+          </StatisticsPanel>
         </div>
       );
     }
@@ -839,7 +698,7 @@ function TabContent({
     case 'people':
       return (
         <div className="flex flex-col gap-6">
-          <Panel
+          <StatisticsPanel
             title="Team impact over time"
             subtitle="Merged PRs at merge time; Cowork work items at last activity"
           >
@@ -850,9 +709,9 @@ function TabContent({
               ariaLabel="Team impact over time"
               className={blockClassName || undefined}
             />
-          </Panel>
+          </StatisticsPanel>
           {peopleSharingHint}
-          <Panel
+          <StatisticsPanel
             title="Impact leaderboard"
             action={
               <ColumnsToggle
@@ -874,9 +733,9 @@ function TabContent({
               }
               columns={peopleTableColumns}
             />
-          </Panel>
+          </StatisticsPanel>
           {peopleDetailed ? (
-            <Panel title="Workflows">
+            <StatisticsPanel title="Workflows">
               <DataTable
                 testId="people-pipelines-table"
                 rows={pipelinePeopleRows}
@@ -885,61 +744,22 @@ function TabContent({
                 defaultSort={{ key: 'agentSteps', direction: 'desc' }}
                 columns={pipelinePeopleColumns}
               />
-            </Panel>
+            </StatisticsPanel>
           ) : null}
         </div>
       );
 
     case 'pipelines':
       return (
-        <Panel title="Workflow usage">
+        <StatisticsPanel title="Workflow usage">
           <DataTable
             testId="pipelines-table"
             rows={usage.pipelines}
             rowKey={(row) => row.clientPipelineId}
             emptyLabel="No workflow runs for this range."
-            columns={[
-              {
-                key: 'pipeline',
-                header: 'Workflow',
-                render: (row) => row.pipelineName ?? row.clientPipelineId,
-              },
-              {
-                key: 'type',
-                header: 'Type',
-                render: (row) =>
-                  PIPELINE_TYPE_LABEL[
-                    classifyPipelineType(row.clientPipelineId)
-                  ],
-              },
-              {
-                key: 'runs',
-                header: 'Runs',
-                align: 'right',
-                render: (row) => formatCount(row.runCount),
-              },
-              {
-                key: 'agentTime',
-                header: 'Agent time',
-                align: 'right',
-                render: (row) => formatDuration(row.agentTimeMs),
-              },
-              {
-                key: 'cost',
-                header: 'Observed usage',
-                align: 'right',
-                render: (row) => formatUsd(row.totalCostUsd),
-              },
-              {
-                key: 'tokens',
-                header: 'Tokens',
-                align: 'right',
-                render: (row) =>
-                  formatTokens(row.inputTokens + row.outputTokens),
-              },
-            ]}
+            columns={PIPELINE_USAGE_COLUMNS}
           />
-        </Panel>
+        </StatisticsPanel>
       );
 
     case 'tools': {
@@ -948,44 +768,27 @@ function TabContent({
         value: total.total,
       }));
       return (
-        <Panel title="Tool usage by category">
+        <StatisticsPanel title="Tool usage by category">
           <CategoryBarChart
             data={data}
             valueFormatter={formatCount}
             ariaLabel="Tool usage by category"
           />
-        </Panel>
+        </StatisticsPanel>
       );
     }
 
     case 'activity':
       return (
-        <Panel title="Turns by event type & status">
+        <StatisticsPanel title="Turns by event type & status">
           <DataTable
             testId="activity-table"
             rows={usage.eventTypeStatusCounts}
             rowKey={(row, index) => `${row.eventType}-${row.status}-${index}`}
             emptyLabel="No agent activity for this range."
-            columns={[
-              {
-                key: 'eventType',
-                header: 'Event type',
-                render: (row) => row.eventType,
-              },
-              {
-                key: 'status',
-                header: 'Status',
-                render: (row) => row.status,
-              },
-              {
-                key: 'count',
-                header: 'Count',
-                align: 'right',
-                render: (row) => formatCount(row.count),
-              },
-            ]}
+            columns={ACTIVITY_COLUMNS}
           />
-        </Panel>
+        </StatisticsPanel>
       );
 
     default:
@@ -1551,250 +1354,6 @@ function peoplePipelineColumns(
   ];
 }
 
-interface FilterPopoverProps {
-  scope: 'organization' | 'team';
-  onScopeChange: (scope: 'organization' | 'team') => void;
-  teamId: string;
-  onTeamChange: (teamId: string) => void;
-  subTeams: readonly OrganizationSubTeam[];
-  granularity: TelemetryTimeGranularity;
-  onGranularityChange: (granularity: TelemetryTimeGranularity) => void;
-  userId: string;
-  onUserChange: (userId: string) => void;
-  members: readonly OrganizationMember[];
-  /** Offer granularity only: personal statistics have no team or person scope. */
-  personal: boolean;
-  /** Replay-privacy class for the Person select, which lists member names. */
-  blockClassName: string;
-  /**
-   * Renders the active-filter dot when a collapsed popover filter
-   * (scope / granularity / person) is off its default. Range is excluded — it
-   * is a visible standalone control, so it never drives the dot on its own.
-   */
-  hasActiveFilters: boolean;
-}
-
-/**
- * Collapses the Scope / Granularity / Person filters behind a single icon
- * trigger so the tab-bar row stays a clean single line. The shared `Popover`
- * owns focus, Escape, outside presses (its selects' menus count as inside)
- * and focus return. A small dot on the trigger signals when one of these
- * collapsed filters is non-default; range lives outside the popover and is
- * excluded.
- */
-function FilterPopover({
-  scope,
-  onScopeChange,
-  teamId,
-  onTeamChange,
-  subTeams,
-  granularity,
-  onGranularityChange,
-  userId,
-  onUserChange,
-  members,
-  hasActiveFilters,
-  personal,
-  blockClassName,
-}: FilterPopoverProps): JSX.Element {
-  const [open, setOpen] = useState(false);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-
-  return (
-    <div className="relative">
-      <Button
-        ref={triggerRef}
-        size="compact"
-        iconOnly
-        variant="ghost"
-        onClick={() => setOpen((prev) => !prev)}
-        aria-label="Filters"
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        aria-controls="usage-filters-panel"
-        data-testid="usage-filters-trigger"
-      >
-        <SlidersHorizontal size={14} aria-hidden="true" />
-        {hasActiveFilters && (
-          <Dot
-            tone="filter"
-            data-testid="usage-filters-active-dot"
-            className="absolute right-0.5 top-0.5"
-          />
-        )}
-      </Button>
-
-      <Popover
-        open={open}
-        onOpenChange={setOpen}
-        anchorRef={triggerRef}
-        placement="bottom-right"
-        gap={8}
-        id="usage-filters-panel"
-        aria-label="Filters"
-        data-testid="usage-controls"
-      >
-        <div className="flex flex-col gap-3">
-          {!personal && (
-            <SelectControl
-              stacked
-              label="Scope"
-              value={scope}
-              testId="usage-scope-select"
-              onChange={(value) =>
-                onScopeChange(value === 'team' ? 'team' : 'organization')
-              }
-              options={[
-                { value: 'organization', label: 'Whole organization' },
-                { value: 'team', label: 'Specific team' },
-              ]}
-            />
-          )}
-
-          {!personal && scope === 'team' && (
-            <SelectControl
-              stacked
-              label="Team"
-              value={teamId}
-              testId="usage-team-select"
-              onChange={onTeamChange}
-              options={[
-                { value: '', label: 'Select a team…' },
-                ...subTeams.map((team) => ({
-                  value: team.id,
-                  label: team.name,
-                })),
-              ]}
-            />
-          )}
-
-          <SelectControl
-            stacked
-            label="Granularity"
-            value={granularity}
-            testId="usage-granularity-select"
-            onChange={(value) => {
-              if (value === 'hour' || value === 'day' || value === 'week') {
-                onGranularityChange(value);
-              }
-            }}
-            options={GRANULARITY_OPTIONS.map((option) => ({
-              value: option.value,
-              label: option.label,
-            }))}
-          />
-
-          {!personal && (
-            <SelectControl
-              stacked
-              label="Person"
-              value={userId}
-              testId="usage-user-select"
-              selectClassName={blockClassName}
-              onChange={onUserChange}
-              options={[
-                { value: '', label: 'Everyone' },
-                ...members.map((member) => ({
-                  value: member.id,
-                  label: member.name,
-                })),
-              ]}
-            />
-          )}
-        </div>
-      </Popover>
-    </div>
-  );
-}
-
-interface SelectControlProps {
-  label: string;
-  value: string;
-  onChange: (value: string) => void;
-  options: ReadonlyArray<{ value: string; label: string }>;
-  testId: string;
-  /**
-   * Stacks the label above a full-width select instead of the default inline
-   * label-beside-select layout. Used inside the narrow filter popover.
-   */
-  stacked?: boolean;
-  /** Extra classes for the `<select>` (for example replay privacy). */
-  selectClassName?: string;
-}
-
-function SelectControl({
-  label,
-  value,
-  onChange,
-  options,
-  testId,
-  stacked = false,
-  selectClassName = '',
-}: SelectControlProps): JSX.Element {
-  const labelId = useId();
-  if (stacked) {
-    return (
-      <FormField label={label}>
-        {(control) => (
-          <div className="relative flex">
-            <SettingsSelect
-              {...control}
-              value={value}
-              onValueChange={onChange}
-              data-testid={testId}
-              width="fill"
-              replayPrivacy={{ blockClassName: selectClassName }}
-              options={options}
-            />
-          </div>
-        )}
-      </FormField>
-    );
-  }
-  // A toolbar filter: the name sits beside its dropdown on one line.
-  return (
-    <span className="inline-flex items-center gap-1.5 text-xs font-medium fg-secondary">
-      <span id={labelId}>{label}</span>
-      <div className="relative inline-flex">
-        <SettingsSelect
-          aria-labelledby={labelId}
-          value={value}
-          onValueChange={onChange}
-          data-testid={testId}
-          width="control"
-          replayPrivacy={{ blockClassName: selectClassName }}
-          options={options}
-        />
-      </div>
-    </span>
-  );
-}
-
-interface DimToggleProps {
-  value: 'provider' | 'model';
-  onChange: (value: 'provider' | 'model') => void;
-  testId: string;
-}
-
-function DimToggle({ value, onChange, testId }: DimToggleProps): JSX.Element {
-  return (
-    <SegmentedControl
-      label="Group by"
-      semantics="toggle"
-      width="content"
-      dataTestId={testId}
-      value={value}
-      onChange={onChange}
-      options={DIM_OPTIONS}
-    />
-  );
-}
-
-const DIM_OPTIONS: readonly SegmentedControlOption<'provider' | 'model'>[] = [
-  { value: 'provider', label: 'Provider' },
-  { value: 'model', label: 'Model' },
-];
-
 interface ColumnsToggleProps {
   detailed: boolean;
   onChange: (detailed: boolean) => void;
@@ -1831,14 +1390,6 @@ const COLUMNS_OPTIONS: readonly SegmentedControlOption<
     dataTestId: 'people-columns-detailed',
   },
 ];
-
-interface PanelProps {
-  title: string;
-  subtitle?: string;
-  action?: JSX.Element;
-  children: JSX.Element;
-  testId?: string;
-}
 
 /**
  * Bounded Auto comparison for the selected scope and range.
@@ -1920,33 +1471,5 @@ function AutoRoutingSavingsPanel({
         {savings.autoTurnCount === 1 ? '' : 's'}.
       </p>
     </div>
-  );
-}
-
-function Panel({
-  title,
-  subtitle,
-  action,
-  children,
-  testId,
-}: PanelProps): JSX.Element {
-  return (
-    <Surface
-      variant="elevated"
-      corner="16"
-      padding="default"
-      data-testid={testId}
-    >
-      <div className="pb-3 flex items-center justify-between gap-2">
-        <div className="flex flex-col gap-0.5">
-          <Heading level={3} variant="title">
-            {title}
-          </Heading>
-          {subtitle ? <p className="text-xs fg-secondary">{subtitle}</p> : null}
-        </div>
-        {action}
-      </div>
-      {children}
-    </Surface>
   );
 }

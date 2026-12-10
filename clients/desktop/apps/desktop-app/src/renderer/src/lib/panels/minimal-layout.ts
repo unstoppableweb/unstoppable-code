@@ -6,7 +6,7 @@ import type {
   SerializablePanelLayoutFile,
 } from '@canopy/protocol';
 import { usePanelLayoutStore } from '@/stores/panelLayoutStore';
-import { usesSimplifiedMinimalDefaults } from './minimal-layout-defaults';
+import { minimalSidePanelOptions } from './minimal-layout-defaults';
 import {
   DEFAULT_ACTIVITY_GROUP_ID,
   DEFAULT_ACTIVITY_PANEL_ID,
@@ -48,6 +48,12 @@ export interface MinimalLayoutSidePanelOptions {
    * Activity and File explorer.
    */
   readonly seedSidePanels?: boolean;
+  /**
+   * Keeps the stacked Activity panel. Only a layout with no Activity card (a
+   * shared-container viewer) passes it; everywhere else Activity is the card
+   * in the chat, so a saved Activity tab is dropped and none is added.
+   */
+  readonly keepActivityPanel?: boolean;
 }
 
 export interface MinimalLayoutPlanOptions extends MinimalLayoutSidePanelOptions {
@@ -210,6 +216,38 @@ function panelTitle(panel: ISerializedPanelEntry): string {
  * made) carries Activity and File explorer under their default panel ids.
  * Without seeding, a fresh Minimal Side Panel starts empty, so they go.
  */
+/** Drops the stacked Activity panel: Activity is the card in the chat. */
+function dropActivityPanels(
+  buckets: Record<MinimalDestination, ISerializedPanelEntry[]>,
+): void {
+  for (const target of MINIMAL_DESTINATIONS) {
+    buckets[target] = buckets[target].filter(
+      (panel) => panel.kind !== 'activity-section',
+    );
+  }
+}
+
+/** The tabs a seeded Side Panel leads with. */
+function seededSidePanels(
+  existing: readonly ISerializedPanelEntry[],
+  keepActivityPanel: boolean,
+): ISerializedPanelEntry[] {
+  const explorer: ISerializedPanelEntry = existing.find(
+    (panel) => panel.kind === 'file-explorer',
+  ) ?? {
+    panelId: DEFAULT_FILE_EXPLORER_PANEL_ID,
+    kind: 'file-explorer',
+  };
+  if (!keepActivityPanel) return [explorer];
+  const activity: ISerializedPanelEntry = existing.find(
+    (panel) => panel.kind === 'activity-section',
+  ) ?? {
+    panelId: DEFAULT_ACTIVITY_PANEL_ID,
+    kind: 'activity-section',
+  };
+  return [activity, explorer];
+}
+
 function dropDefaultSidePanels(
   buckets: Record<MinimalDestination, ISerializedPanelEntry[]>,
 ): void {
@@ -285,28 +323,20 @@ export function repairMinimalLayout(
     }
   }
 
+  const keepActivityPanel = options.keepActivityPanel === true;
+  if (!keepActivityPanel) dropActivityPanels(buckets);
   if (options.seedSidePanels !== false) {
-    const allPanels = [...buckets.chat, ...buckets.side, ...buckets.bottom];
-    const activity =
-      allPanels.find((panel) => panel.kind === 'activity-section') ??
-      ({
-        panelId: DEFAULT_ACTIVITY_PANEL_ID,
-        kind: 'activity-section',
-      } as const);
-    const explorer =
-      allPanels.find((panel) => panel.kind === 'file-explorer') ??
-      ({
-        panelId: DEFAULT_FILE_EXPLORER_PANEL_ID,
-        kind: 'file-explorer',
-      } as const);
+    const seeded = seededSidePanels(
+      [...buckets.chat, ...buckets.side, ...buckets.bottom],
+      keepActivityPanel,
+    );
+    const seededIds = new Set(seeded.map((panel) => panel.panelId));
     for (const target of MINIMAL_DESTINATIONS) {
       buckets[target] = buckets[target].filter(
-        (panel) =>
-          panel.panelId !== activity.panelId &&
-          panel.panelId !== explorer.panelId,
+        (panel) => !seededIds.has(panel.panelId),
       );
     }
-    buckets.side = [activity, explorer, ...buckets.side];
+    buckets.side = [...seeded, ...buckets.side];
   }
   if (buckets.bottom.length === 0) {
     buckets.bottom.push({
@@ -470,27 +500,17 @@ export function planMinimalLayout(
     }
   }
 
+  const keepActivityPanel = options.keepActivityPanel === true;
+  if (!keepActivityPanel) dropActivityPanels(buckets);
   if (options.seedSidePanels === false) {
     if (options.initial === true) dropDefaultSidePanels(buckets);
   } else {
-    const activity =
-      buckets.side.find((panel) => panel.kind === 'activity-section') ??
-      ({
-        panelId: DEFAULT_ACTIVITY_PANEL_ID,
-        kind: 'activity-section',
-      } as const);
-    const explorer =
-      buckets.side.find((panel) => panel.kind === 'file-explorer') ??
-      ({
-        panelId: DEFAULT_FILE_EXPLORER_PANEL_ID,
-        kind: 'file-explorer',
-      } as const);
-    const remainingSidePanels = buckets.side.filter(
-      (panel) =>
-        panel.panelId !== activity.panelId &&
-        panel.panelId !== explorer.panelId,
-    );
-    buckets.side = [activity, explorer, ...remainingSidePanels];
+    const seeded = seededSidePanels(buckets.side, keepActivityPanel);
+    const seededIds = new Set(seeded.map((panel) => panel.panelId));
+    buckets.side = [
+      ...seeded,
+      ...buckets.side.filter((panel) => !seededIds.has(panel.panelId)),
+    ];
   }
   if (!buckets.bottom.some((panel) => panel.kind === 'terminal')) {
     buckets.bottom.unshift({
@@ -654,9 +674,11 @@ export function ensureMinimalDestination(
   if (current === null) return null;
   if (leaves(current.grid.root).some((entry) => entry.groupId === groupId))
     return groupId;
-  const repaired = repairMinimalLayout(current, [], {
-    seedSidePanels: !usesSimplifiedMinimalDefaults(worktreeKey),
-  });
+  const repaired = repairMinimalLayout(
+    current,
+    [],
+    minimalSidePanelOptions(worktreeKey),
+  );
   if (!store.restoreLayout(worktreeKey, repaired)) return null;
   return leaves(repaired.grid.root).some((entry) => entry.groupId === groupId)
     ? groupId
