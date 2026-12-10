@@ -197,6 +197,7 @@ enum CanopyGlyph {
   messageCircleDashed('assets/icons/canopy/message-circle-dashed.svg'),
   metaMuse('assets/icons/canopy/meta-muse.svg', isBrandMark: true),
   microphone('assets/icons/canopy/microphone.svg'),
+  microphoneOff('assets/icons/canopy/microphone-off.svg'),
   minimax('assets/icons/canopy/minimax.svg', isBrandMark: true),
   minimize45('assets/icons/canopy/minimize-45.svg'),
   minusSmall('assets/icons/canopy/minus-small.svg'),
