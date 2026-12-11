@@ -51,8 +51,7 @@
     "daemon operation route golden requiring apps/core-daemon",
     "daemon pipeline definition route golden requiring apps/core-daemon",
     "admitted storage path census cross-check requiring planning docs",
-    "compat-host supervisor golden requiring the omitted scripts/build-compat-host.mjs",
-    "desktop interface leases and compat-host egress golden requiring the omitted scripts/build-compat-host.mjs",
+    "desktop interface leases golden",
     "Windows, macOS and Linux native vault SEA qualification requiring private release/signing helpers",
     "agent secret execution golden requiring recorded Claude lifecycle fixtures"
   ]
