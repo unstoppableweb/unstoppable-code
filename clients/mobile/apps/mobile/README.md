@@ -80,6 +80,13 @@ counts toward the satisfaction prompt, which appears once the chat is quiet.
 These features were restored in CAN-7218; see
 [chat feedback and notification choices](../../docs/mobile-computer-connect.md#chat-feedback-and-notification-choices).
 
+A chat's state and pages arrive trimmed toward the 12 MiB a phone reads at
+once (CAN-10193): the computer leaves out tab fields the phone never reads,
+and fits a page by cutting oversized messages to previews or a placeholder
+and leaving its oldest messages for the next older read. A computer older
+than that fix can still fail a very long chat with `reply_too_large`. See
+[a phone's chat reads](../../docs/remote-control-protocol.md#a-phones-chat-reads-fit-what-it-reads-at-once-can-10193).
+
 Run `flutter test test/device_link test/architecture` for regression coverage.
 The native recovery target is
 `integration_test/computer_connect_recovery_test.dart`; the isolated runner and
